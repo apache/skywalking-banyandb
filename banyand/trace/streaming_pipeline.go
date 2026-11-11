@@ -87,13 +87,15 @@ func staticTraceBatchSource(ctx context.Context, traceIDs []string, maxTraceSize
 			return
 		}
 
-		limit := len(traceIDs)
-		if maxTraceSize > 0 && maxTraceSize < limit {
-			limit = maxTraceSize
-		}
-
+		seen := make(map[string]struct{}, len(traceIDs))
+		orderedIDs := make([]string, 0, len(traceIDs))
 		var retainedBytes uint64
-		for _, traceID := range traceIDs[:limit] {
+		for _, traceID := range traceIDs {
+			if _, exists := seen[traceID]; exists {
+				continue
+			}
+			seen[traceID] = struct{}{}
+			orderedIDs = append(orderedIDs, traceID)
 			retainedBytes += uint64(len(traceID)) + 64
 		}
 		if chargeErr := query.Charge(ctx, retainedBytes); chargeErr != nil {
@@ -103,7 +105,6 @@ func staticTraceBatchSource(ctx context.Context, traceIDs []string, maxTraceSize
 			}
 			return
 		}
-		orderedIDs := append([]string(nil), traceIDs[:limit]...)
 
 		// Determine batch size. When maxTraceSize is zero, emit everything in one batch.
 		batchSize := maxTraceSize

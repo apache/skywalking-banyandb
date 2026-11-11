@@ -53,7 +53,7 @@ func (d *database[T, O]) startRotationTask() error {
 	if !d.disableRetention {
 		rt = newRetentionTask(d, options.TTL)
 	}
-	run.Go(context.Background(), "storage-rotation", d.logger, func(taskCtx context.Context) {
+	run.GoOrDie(context.Background(), "storage-rotation", d.logger, func(taskCtx context.Context) {
 		var idleCheckTicker *time.Ticker
 		var idleCheckC <-chan time.Time
 
