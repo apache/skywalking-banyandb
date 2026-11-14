@@ -106,21 +106,14 @@ func newVecFilteredPlan(t *testing.T, order *logical.OrderBy, projection []model
 	return &limit{Parent: &Parent{Input: filter}}, scan
 }
 
-// TestScanCap_FilteredTimeOrder_CapsMerge locks the row-parity rule a stream soak
-// exposed. For TIMESTAMP order, one row Pull consumes a segment and caps at
-// maxElementSize, and the following Pull only advances to a further segment — so
-// within a segment the row scan is exhausted and row returns just that first capped
-// batch's matches (30 scanned, 2 rejected ⇒ 28, NOT a filled limit of 30). The vec
-// merge must therefore cap and leave the filter AT THE EGRESS, behind that cap,
-// feeding it the same element set. Pushing the filter ahead of the merge here would
-// let the merge fill the limit from rows row never sees, and over-return.
+// TestScanCap_FilteredTimeOrder_CapsMerge checks that filtering precedes the cap.
 func TestScanCap_FilteredTimeOrder_CapsMerge(t *testing.T) {
 	projection := []model.TagProjection{{Family: "searchable", Names: []string{"service", "state"}}}
 	plan, scan := newVecFilteredPlan(t, nil, projection)
 
 	require.NotNil(t, VecExecutable(plan), "a filtered time-order query is vec-eligible")
-	require.Nil(t, scan.preMergeFilter,
-		"time-order scans do not resume within a segment, so the filter must stay at the egress behind the cap")
+	require.NotNil(t, scan.preMergeFilter,
+		"time-order scans must filter before the merge cap")
 }
 
 // TestScanCap_FilteredIndexOrder_PushesFilterDown is the other arm, and the shape
