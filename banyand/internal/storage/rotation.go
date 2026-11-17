@@ -92,7 +92,8 @@ func (d *database[T, O]) startRotationTask() error {
 						rt.run(taskCtx, t, d.logger)
 					}
 					func() {
-						ss, err := d.segmentController.segments(taskCtx, true) // Ensure segments are open
+						// Do not reopen idle-closed segments during rotation.
+						ss, err := d.segmentController.segments(taskCtx, false)
 						if err != nil {
 							d.logger.Error().Err(err).Msg("failed to get segments")
 							return
