@@ -173,7 +173,12 @@ func AnalyzeDistributed(
 	if limit == 0 {
 		limit = defaultLimit
 	}
-	nodeTemplate.Limit = limit + nodeTemplate.GetOffset()
+	// A node returns the first offset+limit rows; a window past uint32 is every row a node can return.
+	window, fits := query.AddWindow(limit, nodeTemplate.GetOffset())
+	if !fits {
+		window = math.MaxUint32
+	}
+	nodeTemplate.Limit = uint32(window)
 	nodeTemplate.Offset = 0
 	// hadTop is captured before clearing Top so the data-node Limit can
 	// be unbounded when the original query is Top-over-Agg. Without this,
