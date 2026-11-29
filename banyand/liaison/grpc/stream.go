@@ -481,7 +481,11 @@ func (s *streamService) query(ctx context.Context, req *streamv1.QueryRequest) (
 	}()
 	timeRange := req.GetTimeRange()
 	if timeRange == nil {
-		req.TimeRange = timestamp.DefaultTimeRange
+		// Install a private copy of the shared default: the schema-aware CreatedAt
+		// clamp below rewrites Begin in place, and mutating
+		// timestamp.DefaultTimeRange would silently shift the window of every
+		// later query that omits its time range, in this and every other service.
+		req.TimeRange = proto.Clone(timestamp.DefaultTimeRange).(*modelv1.TimeRange)
 	}
 	if err = timestamp.CheckTimeRange(req.GetTimeRange()); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "%v is invalid :%s", req.GetTimeRange(), err)
