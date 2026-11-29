@@ -16,7 +16,7 @@
 # under the License.
 #
 
-# The tools below are built with the Go toolchain named by go.mod's `go` directive (1.26.10).
+# The tools below are built with the Go toolchain named by go.mod's `go` directive (1.26.11).
 # CI caches bin/ keyed by this file, so change this file whenever that directive changes;
 # a tool built by an older Go cannot load packages that require the newer one.
 

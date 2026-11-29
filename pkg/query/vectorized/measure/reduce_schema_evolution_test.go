@@ -166,7 +166,7 @@ func partialSchema(t *testing.T, body []byte) *vectorized.BatchSchema {
 }
 
 func reduceToSchema(frames [][]byte, target *vectorized.BatchSchema, keyTags []string, fn AggFunc) ([]*vectorized.RecordBatch, error) {
-	got, _, reduceErr := ReduceRawFramesToSchema(frames, target, keyTags,
+	got, _, reduceErr := ReduceRawFramesToSchema(frames, target, nil, keyTags,
 		[]AggReduceSpec{{OutputName: "value", Func: fn}}, 1024, vectorized.NewMemoryTracker(1<<30))
 	return got, reduceErr
 }
@@ -305,4 +305,57 @@ func mapsEqualExact(a, b map[string]string) bool {
 		}
 	}
 	return true
+}
+
+func TestReduceRawFramesToSchema_ScopesReplicaDedupByGroup(t *testing.T) {
+	// The apache/skywalking#14069 provenance oracle: api gets 5 from one
+	// storage group and 18 from another, both on shard 0.
+	schema := evolvedRawSchema(vectorized.ColumnTypeString, 0)
+	fromA := encodeEvolvedPartial(t, schema, []evolvedRow{{svc: "api", value: 5}}, AggSum)
+	fromB := encodeEvolvedPartial(t, schema, []evolvedRow{{svc: "api", value: 18}}, AggSum)
+	sum := func(frames [][]byte, scopes []int64) string {
+		t.Helper()
+		got, _, reduceErr := ReduceRawFramesToSchema(frames, nil, scopes, []string{"svc"},
+			[]AggReduceSpec{{OutputName: "value", Func: AggSum}}, 1024, vectorized.NewMemoryTracker(1<<30))
+		if reduceErr != nil {
+			t.Fatalf("ReduceRawFramesToSchema: %v", reduceErr)
+		}
+		if len(got) != 1 || got[0].Len != 1 {
+			t.Fatalf("want one api row, got %d batches", len(got))
+		}
+		valueIdx := got[0].Schema.FieldColumns[0]
+		return columnStringAt(got[0].Columns[valueIdx], 0)
+	}
+	if got := sum([][]byte{fromA, fromB}, []int64{0, 1}); got != "23" {
+		t.Fatalf("two groups: sum = %s, want 23", got)
+	}
+	// Replicas of either contribution still count once.
+	if got := sum([][]byte{fromA, fromB, fromA, fromB}, []int64{0, 1, 0, 1}); got != "23" {
+		t.Fatalf("with replicas: sum = %s, want 23", got)
+	}
+	// One scope keeps the single-group behavior: same shard and key is a replica.
+	if got := sum([][]byte{fromA, fromA}, nil); got != "5" {
+		t.Fatalf("one group: sum = %s, want 5", got)
+	}
+}
+
+func TestReduceToSchema_RejectsScopesThatDontMatchTheFrames(t *testing.T) {
+	schema := evolvedRawSchema(vectorized.ColumnTypeString, 0)
+	fromA := encodeEvolvedPartial(t, schema, []evolvedRow{{svc: "api", value: 5}}, AggSum)
+	fromB := encodeEvolvedPartial(t, schema, []evolvedRow{{svc: "api", value: 18}}, AggSum)
+	spec := []AggReduceSpec{{OutputName: "value", Func: AggSum}}
+	tracker := vectorized.NewMemoryTracker(1 << 30)
+	// A short or misaligned scopes slice would apply the wrong group's scope, so it must fail loudly.
+	for _, scopes := range [][]int64{{0}, {0, 1, 1}} {
+		if _, _, err := ReduceRawFramesToSchema([][]byte{fromA, fromB}, nil, scopes, []string{"svc"}, spec, 1024, tracker); err == nil {
+			t.Fatalf("ReduceRawFramesToSchema with %d scopes for 2 frames: want an error", len(scopes))
+		}
+	}
+	a, decodeErr := frame.Decode(fromA)
+	if decodeErr != nil {
+		t.Fatal(decodeErr)
+	}
+	if _, _, err := ReducePartialBatchesToSchema([]*vectorized.RecordBatch{a}, nil, []int64{0, 1}, []string{"svc"}, spec, 1024, tracker); err == nil {
+		t.Fatal("ReducePartialBatchesToSchema with 2 scopes for 1 partial: want an error")
+	}
 }

@@ -90,8 +90,9 @@ func (a *BatchAggregation) markDedupSeen(b *vectorized.RecordBatch, rowIdx int, 
 			}
 		}
 	}
-	var sb [8 + 64]byte
-	dedupKey := binary.LittleEndian.AppendUint64(sb[:0], uint64(shardID))
+	var sb [16 + 64]byte
+	dedupKey := binary.LittleEndian.AppendUint64(sb[:0], uint64(a.dedupScope))
+	dedupKey = binary.LittleEndian.AppendUint64(dedupKey, uint64(shardID))
 	dedupKey = append(dedupKey, groupKey...)
 	keyStr := string(dedupKey)
 	if _, seen := a.dedupSeen[keyStr]; seen {
