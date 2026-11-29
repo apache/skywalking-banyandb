@@ -161,3 +161,36 @@ func TestProcessElementsTagsTheRowsItCannotStore(t *testing.T) {
 		require.Equal(t, c.want, common.ReasonOf(err), c.name)
 	}
 }
+
+// A row that processElements refuses must leave the batch as it found it. Its stored rows are
+// flushed by indexing timestamps, element IDs, series IDs and tag families in lockstep, so one
+// appended timestamp without a series ID is an index out of range at flush time.
+func TestProcessElementsKeepsARefusedRowOutOfTheBatch(t *testing.T) {
+	repo := &schemaRepo{Repository: dropRepository{}}
+	ts := time.Unix(1_800_000_000, 0)
+	for _, c := range []struct {
+		name   string
+		stream string
+		want   common.DropReason
+	}{
+		{unknownStream, unknownStream, common.DropReasonSchemaNotFound},
+		{knownStream, knownStream, common.DropReasonInvalidElement},
+	} {
+		es := &elements{
+			timestamps:  []int64{ts.UnixNano()},
+			elementIDs:  []uint64{1},
+			seriesIDs:   []common.SeriesID{1},
+			tagFamilies: [][]tagValues{{{}}},
+		}
+		var docs index.Documents
+		series := seriesDoc{docIDsAdded: map[uint64]struct{}{}}
+		writeEvent := streamWrite(heldGroup, c.stream, ts)
+		err := processElements(repo, es, writeEvent, ts.UnixNano(), &docs, &series, writeEvent.Request.Metadata, nil)
+		require.Error(t, err, c.name)
+		require.Equal(t, c.want, common.ReasonOf(err), c.name)
+		require.Len(t, es.timestamps, 1, c.name)
+		require.Len(t, es.elementIDs, 1, c.name)
+		require.Len(t, es.seriesIDs, 1, c.name)
+		require.Len(t, es.tagFamilies, 1, c.name)
+	}
+}
