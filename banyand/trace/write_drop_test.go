@@ -41,6 +41,7 @@ const (
 	heldGroup    = "sw_trace"
 	segment      = "segment" // registered, with a timestamp tag
 	noTimestamp  = "no_ts"   // registered, without its timestamp tag: rows do not match it
+	withIDs      = "with_ids"
 	unknownTrace = "unknown" // not registered
 	unheldGroup  = "any-name-a-writer-sends"
 )
@@ -61,6 +62,14 @@ func (dropRepository) LoadResource(metadata *commonv1.Metadata) (resourceSchema.
 	switch metadata.GetName() {
 	case segment:
 		schema.Tags = []*databasev1.TraceTagSpec{{Name: "ts", Type: databasev1.TagType_TAG_TYPE_TIMESTAMP}}
+	case withIDs:
+		schema.Tags = []*databasev1.TraceTagSpec{
+			{Name: "ts", Type: databasev1.TagType_TAG_TYPE_TIMESTAMP},
+			{Name: "trace_id", Type: databasev1.TagType_TAG_TYPE_STRING},
+			{Name: "span_id", Type: databasev1.TagType_TAG_TYPE_STRING},
+		}
+		schema.TraceIdTagName = "trace_id"
+		schema.SpanIdTagName = "span_id"
 	case noTimestamp:
 	default:
 		return nil, false
@@ -148,4 +157,27 @@ func TestWriteQueueCallbackCountsTheRowsItDrops(t *testing.T) {
 	require.Nil(t, reply.Data(), "counting a drop leaves the acknowledgement as it was")
 	w.Rev(context.Background(), bus.NewMessage(2, "not a batch"))
 	w.Rev(context.Background(), bus.NewMessage(3, []any{}))
+}
+
+// A row that processTraces refuses must leave the table as it found it. The table is flushed by
+// walking spans and reading the trace ID, tag and timestamp at the same index, so a row whose
+// trace columns were appended without its tag columns is an index out of range at flush time.
+func TestProcessTracesKeepsARefusedRowOutOfTheBatch(t *testing.T) {
+	repo := &schemaRepo{Repository: dropRepository{}}
+	metadata := &commonv1.Metadata{Group: heldGroup, Name: withIDs}
+	table := &tracesInTable{traces: generateTraces()}
+	row := traceWrite(heldGroup, withIDs,
+		&modelv1.TagValue{Value: &modelv1.TagValue_Timestamp{Timestamp: timestamppb.New(time.Unix(1_800_000_000, 0))}},
+		&modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "trace-1"}}},
+		&modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "span-1"}}},
+		&modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "extra"}}},
+	)
+	err := processTraces(repo, table, row, metadata, nil)
+	require.Error(t, err, "a row with more tags than the trace defines is refused")
+	require.Equal(t, common.DropReasonInvalidElement, common.ReasonOf(err))
+	require.Empty(t, table.traces.traceIDs)
+	require.Empty(t, table.traces.spanIDs)
+	require.Empty(t, table.traces.spans)
+	require.Empty(t, table.traces.timestamps)
+	require.Empty(t, table.traces.tags)
 }
