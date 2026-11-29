@@ -142,7 +142,6 @@ type BatchAggregation struct {
 	reserved         int64
 	rowsIn           int64
 	rowsOut          int64
-	dedupScope       int64
 	batchSize        int
 	cursor           int
 	closed           bool

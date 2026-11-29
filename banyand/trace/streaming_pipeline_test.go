@@ -99,7 +99,7 @@ func (f *fakeSIDX) QuerySync(_ context.Context, _ sidx.QueryRequest) ([]*sidx.Qu
 }
 func (f *fakeSIDX) Stats(context.Context) (*sidx.Stats, error) { return &sidx.Stats{}, nil }
 func (f *fakeSIDX) Close() error                               { return nil }
-func (f *fakeSIDX) Flush(<-chan struct{}, map[uint64]struct{}) (*sidx.FlusherIntroduction, error) {
+func (f *fakeSIDX) Flush(map[uint64]struct{}) (*sidx.FlusherIntroduction, error) {
 	panic("not implemented")
 }
 
@@ -695,7 +695,7 @@ func (f *fakeSIDXInfinite) Query(context.Context, sidx.QueryRequest) (*sidx.Quer
 }
 func (f *fakeSIDXInfinite) Stats(context.Context) (*sidx.Stats, error) { return &sidx.Stats{}, nil }
 func (f *fakeSIDXInfinite) Close() error                               { return nil }
-func (f *fakeSIDXInfinite) Flush(<-chan struct{}, map[uint64]struct{}) (*sidx.FlusherIntroduction, error) {
+func (f *fakeSIDXInfinite) Flush(map[uint64]struct{}) (*sidx.FlusherIntroduction, error) {
 	panic("not implemented")
 }
 

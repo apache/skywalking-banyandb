@@ -103,13 +103,11 @@ type chunkBuffer struct {
 }
 
 type syncSession struct {
-	startTime     time.Time
-	metadata      *clusterv1.SyncMetadata
-	partsProgress map[int]*partProgress
-	partCtx       *queue.ChunkedSyncPartContext
-	chunkBuffer   *chunkBuffer
-	// pending holds the parts the session sealed; only its completion introduces them.
-	pending        *queue.PendingParts
+	startTime      time.Time
+	metadata       *clusterv1.SyncMetadata
+	partsProgress  map[int]*partProgress
+	partCtx        *queue.ChunkedSyncPartContext
+	chunkBuffer    *chunkBuffer
 	sessionID      string
 	errorMsg       string
 	totalReceived  uint64
@@ -132,8 +130,10 @@ func (s *server) SyncPart(stream clusterv1.ChunkedSyncService_SyncPartServer) er
 		if currentSession == nil {
 			return
 		}
-		if discardErr := currentSession.pending.Discard(currentSession.partCtx); discardErr != nil {
-			s.log.Error().Err(discardErr).Str("session_id", currentSession.sessionID).Msg("failed to discard the parts of the session")
+		if currentSession.partCtx != nil {
+			if closeErr := currentSession.partCtx.Close(); closeErr != nil {
+				s.log.Error().Err(closeErr).Str("session_id", currentSession.sessionID).Msg("failed to close session partCtx")
+			}
 		}
 	}()
 
@@ -213,7 +213,6 @@ func (s *server) startOrSwitchSession(sessionID string, req *clusterv1.SyncPartR
 		startTime:      time.Now(),
 		chunksReceived: 0,
 		partsProgress:  make(map[int]*partProgress),
-		pending:        &queue.PendingParts{},
 	}
 	if s.metrics != nil {
 		op, grp, sn, sr, st := s.resolveSessionLabels(newSession)
@@ -237,9 +236,20 @@ func (s *server) cleanupPreviousSession(previousSession *syncSession) {
 		previousSession.completed = true
 	}
 
-	// A session replaced before its completion is abandoned: none of its parts is introduced.
-	if discardErr := previousSession.pending.Discard(previousSession.partCtx); discardErr != nil {
-		s.log.Error().Err(discardErr).Str("session_id", previousSession.sessionID).Msg("failed to discard the parts of the previous session")
+	if previousSession.partCtx == nil {
+		return
+	}
+	if previousSession.partCtx.Handler != nil {
+		if finishErr := previousSession.partCtx.Handler.FinishSync(); finishErr != nil {
+			if s.metrics != nil {
+				op, grp, sn, sr, st := s.resolveSessionLabels(previousSession)
+				s.metrics.totalErr.Inc(1, op, grp, sn, sr, st, "finish_sync_err")
+			}
+			s.log.Error().Err(finishErr).Str("session_id", previousSession.sessionID).Msg("failed to finish sync for previous session")
+		}
+	}
+	if closeErr := previousSession.partCtx.Close(); closeErr != nil {
+		s.log.Error().Err(closeErr).Str("session_id", previousSession.sessionID).Msg("failed to close previous session partCtx")
 	}
 }
 
@@ -397,9 +407,49 @@ func (s *server) processExpectedChunk(stream clusterv1.ChunkedSyncService_SyncPa
 	}
 
 	for partIndex, partInfo := range req.PartsInfo {
-		var switchErr error
-		if session.partCtx, switchErr = queue.SwitchPart(stream.Context(), session.partCtx, session.pending, session.metadata, partInfo, handler); switchErr != nil {
-			return switchErr
+		createNewContext := session.partCtx == nil ||
+			session.partCtx.ID != partInfo.Id
+
+		if createNewContext && session.partCtx != nil && session.partCtx.Handler != nil {
+			if finishErr := session.partCtx.Handler.FinishSync(); finishErr != nil {
+				return fmt.Errorf("failed to complete part %d: %w", session.partCtx.ID, finishErr)
+			}
+		}
+
+		if createNewContext {
+			session.partCtx = &queue.ChunkedSyncPartContext{
+				Context:               stream.Context(),
+				ID:                    partInfo.Id,
+				Group:                 session.metadata.Group,
+				ShardID:               session.metadata.ShardId,
+				CompressedSizeBytes:   partInfo.CompressedSizeBytes,
+				UncompressedSizeBytes: partInfo.UncompressedSizeBytes,
+				TotalCount:            partInfo.TotalCount,
+				BlocksCount:           partInfo.BlocksCount,
+				MinTimestamp:          partInfo.MinTimestamp,
+				MaxTimestamp:          partInfo.MaxTimestamp,
+				MinKey:                partInfo.MinKey,
+				MaxKey:                partInfo.MaxKey,
+				PartType:              partInfo.PartType,
+			}
+			partHandler, createErr := handler.CreatePartHandler(session.partCtx)
+			if createErr != nil {
+				return fmt.Errorf("failed to create part handler: %w", createErr)
+			}
+			session.partCtx.Handler = partHandler
+		} else if session.partCtx.PartType != partInfo.PartType {
+			session.partCtx.CompressedSizeBytes = partInfo.CompressedSizeBytes
+			session.partCtx.UncompressedSizeBytes = partInfo.UncompressedSizeBytes
+			session.partCtx.TotalCount = partInfo.TotalCount
+			session.partCtx.BlocksCount = partInfo.BlocksCount
+			session.partCtx.MinTimestamp = partInfo.MinTimestamp
+			session.partCtx.MaxTimestamp = partInfo.MaxTimestamp
+			session.partCtx.MinKey = partInfo.MinKey
+			session.partCtx.MaxKey = partInfo.MaxKey
+			session.partCtx.PartType = partInfo.PartType
+			if newPartErr := session.partCtx.Handler.NewPartType(session.partCtx); newPartErr != nil {
+				return fmt.Errorf("failed to new part type: %w", newPartErr)
+			}
 		}
 
 		if processErr := s.processPart(session, req, partInfo, partIndex, handler); processErr != nil {
@@ -533,20 +583,15 @@ func (s *server) processPart(session *syncSession, req *clusterv1.SyncPartReques
 }
 
 func (s *server) handleCompletion(stream clusterv1.ChunkedSyncService_SyncPartServer, session *syncSession, req *clusterv1.SyncPartRequest) error {
-	if session.chunkBuffer != nil && len(session.chunkBuffer.chunks) > 0 {
-		return fmt.Errorf("cannot complete session with buffered chunks awaiting missing data")
-	}
-	for index, progress := range session.partsProgress {
-		if !progress.completed {
-			return fmt.Errorf("cannot complete session: part %d is incomplete", index)
+	if session.partCtx != nil && session.partCtx.Handler != nil {
+		if finishErr := session.partCtx.Handler.FinishSync(); finishErr != nil {
+			if s.metrics != nil {
+				op, grp, sn, sr, st := s.resolveSessionLabels(session)
+				s.metrics.totalErr.Inc(1, op, grp, sn, sr, st, "finish_sync_err")
+			}
+			return fmt.Errorf("failed to complete part %d: %w", session.partCtx.ID, finishErr)
 		}
-	}
-	if finishErr := session.pending.Commit(session.partCtx); finishErr != nil {
-		if s.metrics != nil {
-			op, grp, sn, sr, st := s.resolveSessionLabels(session)
-			s.metrics.totalErr.Inc(1, op, grp, sn, sr, st, "finish_sync_err")
-		}
-		return finishErr
+		session.partCtx.Handler = nil
 	}
 
 	partsResults := make([]*clusterv1.PartResult, 0, len(session.partsProgress))

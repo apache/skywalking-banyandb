@@ -110,10 +110,6 @@ type queryOptions struct {
 	traceIDs       []string
 	model.TraceQueryOptions
 	QueryMemoryMiB int
-	// maxTraces is the most traces a query by trace ID may return (the request's offset plus limit), counted among the traces
-	// that exist: the IDs are not cut to it before they are looked up, and the scan stops once it has found that many traces
-	// (see scanVectorizedTraceIDs). Zero means no cap.
-	maxTraces int
 }
 
 func (t *trace) Query(ctx context.Context, tqo model.TraceQueryOptions) (model.TraceQueryResult, error) {
@@ -174,7 +170,6 @@ func (t *trace) Query(ctx context.Context, tqo model.TraceQueryOptions) (model.T
 		traceIDs:          tqo.TraceIDs,
 		schemaTagTypes:    schemaTagTypes,
 		QueryMemoryMiB:    t.vectorized.QueryMemoryMiB,
-		maxTraces:         tqo.MaxTraceSize,
 	}
 
 	// resolveSeriesEntities runs an O(series-cardinality) wildcard series-index lookup
@@ -237,7 +232,6 @@ func (t *trace) Query(ctx context.Context, tqo model.TraceQueryOptions) (model.T
 		traceQueryResultTracker.Acquire(vectorizedResult)
 		return vectorizedResult, nil
 	case len(qo.traceIDs) > 0:
-		result.maxTraces = tqo.MaxTraceSize
 		traceBatchCh := staticTraceBatchSource(pipelineCtx, qo.traceIDs, tqo.MaxTraceSize, result.keys)
 		result.cursorBatchCh = t.startBlockScanStage(pipelineCtx, tables, qo, traceBatchCh)
 	case useSIDXStreaming:
@@ -544,14 +538,10 @@ type queryResult struct {
 	currentTraceIDs     []string
 	segments            []storage.Segment[*tsTable, option]
 	hit                 int
-	maxTraces           int
 	currentIndex        int
 }
 
 func (qr *queryResult) Pull() *model.TraceResult {
-	if qr.maxTraces > 0 && qr.hit >= qr.maxTraces {
-		return nil
-	}
 	for {
 		select {
 		case <-qr.ctx.Done():

@@ -94,7 +94,7 @@ func ReduceRawFrames(
 	batchSize int,
 	tracker *vectorized.MemoryTracker,
 ) ([]*vectorized.RecordBatch, AggValuePath, error) {
-	return ReduceRawFramesToSchema(frames, nil, nil, keyTagNames, aggSpecs, batchSize, tracker)
+	return ReduceRawFramesToSchema(frames, nil, keyTagNames, aggSpecs, batchSize, tracker)
 }
 
 // ReduceRawFramesToSchema is ReduceRawFrames for partials that may come
@@ -105,17 +105,12 @@ func ReduceRawFrames(
 func ReduceRawFramesToSchema(
 	frames [][]byte,
 	target *vectorized.BatchSchema,
-	scopes []int64,
 	keyTagNames []string,
 	aggSpecs []AggReduceSpec,
 	batchSize int,
 	tracker *vectorized.MemoryTracker,
 ) ([]*vectorized.RecordBatch, AggValuePath, error) {
-	if scopes != nil && len(scopes) != len(frames) {
-		return nil, AggValuePathUnresolved, fmt.Errorf("ReduceRawFrames: %d scopes for %d frames", len(scopes), len(frames))
-	}
 	decoded := make([]*vectorized.RecordBatch, 0, len(frames))
-	var decodedScopes []int64
 	for i, body := range frames {
 		if len(body) == 0 {
 			continue
@@ -125,11 +120,8 @@ func ReduceRawFramesToSchema(
 			return nil, AggValuePathUnresolved, fmt.Errorf("ReduceRawFrames: decode partial %d: %w", i, decodeErr)
 		}
 		decoded = append(decoded, b)
-		if scopes != nil {
-			decodedScopes = append(decodedScopes, scopes[i])
-		}
 	}
-	return ReducePartialBatchesToSchema(decoded, target, decodedScopes, keyTagNames, aggSpecs, batchSize, tracker)
+	return ReducePartialBatchesToSchema(decoded, target, keyTagNames, aggSpecs, batchSize, tracker)
 }
 
 // ReducePartialBatches is the in-memory counterpart of ReduceRawFrames —
@@ -147,7 +139,7 @@ func ReducePartialBatches(
 	batchSize int,
 	tracker *vectorized.MemoryTracker,
 ) ([]*vectorized.RecordBatch, AggValuePath, error) {
-	return ReducePartialBatchesToSchema(partials, nil, nil, keyTagNames, aggSpecs, batchSize, tracker)
+	return ReducePartialBatchesToSchema(partials, nil, keyTagNames, aggSpecs, batchSize, tracker)
 }
 
 // ReducePartialBatchesToSchema is ReducePartialBatches with every
@@ -156,15 +148,11 @@ func ReducePartialBatches(
 func ReducePartialBatchesToSchema(
 	partials []*vectorized.RecordBatch,
 	target *vectorized.BatchSchema,
-	scopes []int64,
 	keyTagNames []string,
 	aggSpecs []AggReduceSpec,
 	batchSize int,
 	tracker *vectorized.MemoryTracker,
 ) ([]*vectorized.RecordBatch, AggValuePath, error) {
-	if scopes != nil && len(scopes) != len(partials) {
-		return nil, AggValuePathUnresolved, fmt.Errorf("ReducePartialBatches: %d scopes for %d partials", len(scopes), len(partials))
-	}
 	partials, alignErr := alignPartials(partials, target, keyTagNames)
 	if alignErr != nil {
 		return nil, AggValuePathUnresolved, fmt.Errorf("ReducePartialBatches: %w", alignErr)
@@ -201,9 +189,6 @@ func ReducePartialBatchesToSchema(
 	for i, b := range partials {
 		if b == nil || b.Len == 0 {
 			continue
-		}
-		if scopes != nil {
-			op.dedupScope = scopes[i]
 		}
 		if compatErr := schemaCompatible(refSchema, b.Schema); compatErr != nil {
 			return nil, path, fmt.Errorf("ReducePartialBatches: partial %d schema mismatch: %w", i, compatErr)

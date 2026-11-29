@@ -119,6 +119,7 @@ func TestFileSyncCompletionMetrics(t *testing.T) {
 		partCtx: &queue.ChunkedSyncPartContext{},
 		partsProgress: map[int]*partProgress{
 			0: {totalBytes: 10, receivedBytes: 10, completed: true},
+			1: {totalBytes: 10, receivedBytes: 0, completed: false},
 		},
 		totalReceived:  10,
 		chunksReceived: 2,
@@ -138,7 +139,8 @@ func TestFileSyncCompletionMetrics(t *testing.T) {
 	require.Equal(t, float64(1), finished.total, "totalFinished should be incremented once")
 	require.Equal(t, 1, latency.count, "totalLatency should be observed once")
 	require.Equal(t, float64(10), receivedB.total, "receivedBytes should equal totalReceived")
-	require.Equal(t, float64(0), totalErrC.total, "successful parts should not record errors")
+	// one failed part
+	require.Equal(t, float64(1), totalErrC.total, "one part_failed error should be recorded")
 	require.True(t, session.completed)
 }
 

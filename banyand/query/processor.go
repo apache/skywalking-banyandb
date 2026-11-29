@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"golang.org/x/exp/slices"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
@@ -115,25 +114,30 @@ func (p *streamQueryProcessor) Rev(ctx context.Context, message bus.Message) (re
 			resp = bus.NewMessage(bus.MessageID(time.Now().UnixNano()), common.NewError("panic"))
 		}
 	}()
-	groups, err := p.resolveStreamGroups(queryCriteria, p.distributed)
-	if err != nil {
-		resp = bus.NewMessage(bus.MessageID(now), common.NewError("%v", err))
-		return
-	}
-	if len(groups.contexts) == 0 && len(queryCriteria.GetGroups()) > 0 {
-		empty := &streamv1.QueryResponse{}
-		if queryCriteria.Trace {
-			tracer, traceCtx := query.NewTracer(ctx, n.Format(time.RFC3339Nano))
-			span, _ := tracer.StartSpan(traceCtx, "data-%s", p.queryService.nodeID)
-			span.Tag(tracelabels.TagRespCount, "0")
-			span.Stop()
-			empty.Trace = tracer.ToProto()
+	var metadata []*commonv1.Metadata
+	var schemas []logical.Schema
+	var ecc []executor.StreamExecutionContext
+	for i := range queryCriteria.Groups {
+		meta := &commonv1.Metadata{
+			Name:  queryCriteria.Name,
+			Group: queryCriteria.Groups[i],
 		}
-		resp = bus.NewMessage(bus.MessageID(now), empty)
-		return
+		ec, err := p.streamService.Stream(meta)
+		if err != nil {
+			resp = bus.NewMessage(bus.MessageID(now), common.NewError("fail to get execution context for stream %s: %v", meta.GetName(), err))
+			return
+		}
+		ecc = append(ecc, ec)
+		s, err := logical_stream.BuildSchema(ec.GetSchema(), ec.GetIndexRules())
+		if err != nil {
+			resp = bus.NewMessage(bus.MessageID(now), common.NewError("fail to build schema for stream %s: %v", meta.GetName(), err))
+			return
+		}
+		schemas = append(schemas, s)
+		metadata = append(metadata, meta)
 	}
-	queryCriteria = groups.request
-	plan, err := logical_stream.Analyze(queryCriteria, groups.metadata, groups.schemas, groups.contexts)
+
+	plan, err := logical_stream.Analyze(queryCriteria, metadata, schemas, ecc)
 	if err != nil {
 		resp = bus.NewMessage(bus.MessageID(now), common.NewError("fail to analyze the query request for stream %s: %v", queryCriteria.GetName(), err))
 		return
@@ -199,57 +203,6 @@ func (p *streamQueryProcessor) Rev(ctx context.Context, message bus.Message) (re
 		}
 	}
 	return
-}
-
-// streamGroups holds the groups of a stream query that resolved on this node. The
-// request, the metadata, the schemas and the execution contexts are aligned: the i-th
-// entry of each describes the same group.
-type streamGroups struct {
-	request  *streamv1.QueryRequest
-	metadata []*commonv1.Metadata
-	schemas  []logical.Schema
-	contexts []executor.StreamExecutionContext
-}
-
-// resolveStreamGroups resolves the stream in each requested group and returns the
-// request scoped to the resolved groups, together with the aligned metadata, schemas
-// and execution contexts.
-//
-// tolerateMissing skips a group whose schema is unknown on this node instead of
-// failing the whole query. It is set only on a distributed data node, where such a
-// schema is a node-local propagation gap rather than a client error; a standalone node
-// and the liaison still report it as an error.
-func (p *streamQueryProcessor) resolveStreamGroups(queryCriteria *streamv1.QueryRequest, tolerateMissing bool) (streamGroups, error) {
-	// Clone the request instead of copying it by value: a protobuf message embeds a
-	// mutex, and the protobuf runtime forbids copying one.
-	scoped := proto.CloneOf(queryCriteria)
-	scoped.Groups = nil
-	var groups streamGroups
-	for _, group := range queryCriteria.GetGroups() {
-		meta := &commonv1.Metadata{
-			Name:  queryCriteria.GetName(),
-			Group: group,
-		}
-		ec, err := p.streamService.Stream(meta)
-		if err != nil {
-			if tolerateMissing && errors.Is(err, stream.ErrStreamNotExist) {
-				p.log.Warn().Str("stream", meta.GetName()).Str("group", group).
-					Msg("skip the group whose stream schema is unknown on this node")
-				continue
-			}
-			return streamGroups{}, fmt.Errorf("fail to get execution context for stream %s: %w", meta.GetName(), err)
-		}
-		s, err := logical_stream.BuildSchema(ec.GetSchema(), ec.GetIndexRules())
-		if err != nil {
-			return streamGroups{}, fmt.Errorf("fail to build schema for stream %s: %w", meta.GetName(), err)
-		}
-		scoped.Groups = append(scoped.Groups, group)
-		groups.metadata = append(groups.metadata, meta)
-		groups.schemas = append(groups.schemas, s)
-		groups.contexts = append(groups.contexts, ec)
-	}
-	groups.request = scoped
-	return groups, nil
 }
 
 // tryStreamVecDispatch attempts the native columnar (vec) path for a stream

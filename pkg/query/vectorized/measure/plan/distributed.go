@@ -173,12 +173,7 @@ func AnalyzeDistributed(
 	if limit == 0 {
 		limit = defaultLimit
 	}
-	// A node returns the first offset+limit rows; a window past uint32 is every row a node can return.
-	window, fits := query.AddWindow(limit, nodeTemplate.GetOffset())
-	if !fits {
-		window = math.MaxUint32
-	}
-	nodeTemplate.Limit = uint32(window)
+	nodeTemplate.Limit = limit + nodeTemplate.GetOffset()
 	nodeTemplate.Offset = 0
 	// hadTop is captured before clearing Top so the data-node Limit can
 	// be unbounded when the original query is Top-over-Agg. Without this,
@@ -504,7 +499,7 @@ func (p *DistributedPlan) Execute(ctx context.Context) (executor.MIterator, erro
 		if queryRequest.GetAgg() == nil {
 			return p.executeRows(ctx, frames, queryRequest)
 		}
-		return p.executeAgg(ctx, frames, queryRequest, nil, nil)
+		return p.executeAgg(ctx, frames, queryRequest, nil)
 	}
 
 	// Multi-group path: one broadcast per group so each data node returns a
@@ -578,10 +573,8 @@ func (p *DistributedPlan) Execute(ctx context.Context) (executor.MIterator, erro
 	// into one layout derived from the groups' schemas, not from whichever
 	// groups returned rows.
 	flatFrames := make([][]byte, 0, len(allGroupFrames))
-	frameGroups := make([]int64, 0, len(allGroupFrames))
 	for _, gf := range allGroupFrames {
 		flatFrames = append(flatFrames, gf.body)
-		frameGroups = append(frameGroups, int64(gf.group))
 	}
 	var target *vectorized.BatchSchema
 	if len(partialSchemas) == len(groups) {
@@ -591,7 +584,7 @@ func (p *DistributedPlan) Execute(ctx context.Context) (executor.MIterator, erro
 			return nil, fmt.Errorf("vec distributed plan: %w", targetErr)
 		}
 	}
-	return p.executeAgg(ctx, flatFrames, queryRequest, target, frameGroups)
+	return p.executeAgg(ctx, flatFrames, queryRequest, target)
 }
 
 func collectRawFrameResponses(ff []bus.Future) ([][]byte, []*commonv1.Trace, error) {
@@ -664,9 +657,7 @@ func collectRawFrameResponsesWithNodes(ff []bus.Future) ([][]byte, []*commonv1.T
 
 // executeAgg reduces the agg partials in frames. A non-nil target is the
 // layout every partial is reshaped onto first (multi-group queries).
-func (p *DistributedPlan) executeAgg(
-	ctx context.Context, frames [][]byte, req *measurev1.QueryRequest, target *vectorized.BatchSchema, frameGroups []int64,
-) (executor.MIterator, error) {
+func (p *DistributedPlan) executeAgg(ctx context.Context, frames [][]byte, req *measurev1.QueryRequest, target *vectorized.BatchSchema) (executor.MIterator, error) {
 	keyTagNames := distributedGroupByTagNames(req.GetGroupBy())
 	aggFunc, aggErr := distributedAggFunc(req.GetAgg().GetFunction())
 	if aggErr != nil {
@@ -682,7 +673,7 @@ func (p *DistributedPlan) executeAgg(
 	addTraceTagf(reduceSpan, tracelabels.TagFramesIn, "%d", len(frames))
 	frameDecodeDurations := collectFrameDecodeDurations(frames)
 	// nolint:contextcheck // pure in-memory reducer; no cancelable I/O downstream
-	batches, aggValuePath, reduceErr := vmeasure.ReduceRawFramesToSchema(frames, target, frameGroups, keyTagNames, aggSpecs, p.cfg.BatchSize, tracker)
+	batches, aggValuePath, reduceErr := vmeasure.ReduceRawFramesToSchema(frames, target, keyTagNames, aggSpecs, p.cfg.BatchSize, tracker)
 	if reduceErr != nil {
 		if reduceSpan != nil {
 			reduceSpan.Error(reduceErr)

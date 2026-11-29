@@ -693,17 +693,14 @@ func fullTagAppend(bi, b *blockPointer, offset int) {
 		return
 	}
 
-	// Tags are found by index, not by pointer: appending a new tag may reallocate bi.tags, and a pointer
-	// taken before that would strand the values appended through it.
-	tagIdx := make(map[string]int, len(bi.tags))
+	tagMap := make(map[string]*tag)
 	for i := range bi.tags {
-		tagIdx[bi.tags[i].name] = i
+		tagMap[bi.tags[i].name] = &bi.tags[i]
 	}
 
 	for _, t := range b.tags {
-		if ti, exists := tagIdx[t.name]; exists {
+		if existingTag, exists := tagMap[t.name]; exists {
 			assertIdxAndOffset(t.name, len(t.values), b.idx, offset)
-			existingTag := &bi.tags[ti]
 			existingTag.values = append(existingTag.values, t.values[b.idx:offset]...)
 		} else {
 			newTag := tag{name: t.name, valueType: t.valueType}
