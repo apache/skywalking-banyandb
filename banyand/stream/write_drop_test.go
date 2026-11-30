@@ -147,12 +147,12 @@ func TestWriteQueueCallbackCountsTheRowsItDrops(t *testing.T) {
 func TestProcessElementsTagsTheRowsItCannotStore(t *testing.T) {
 	ts := time.Unix(1_800_000_000, 0)
 	for _, c := range []struct {
+		repository  resourceSchema.Repository
 		name        string
 		stream      string
-		repository  resourceSchema.Repository
-		tagFamilies []*modelv1.TagFamilyForWrite
 		want        common.DropReason
 		message     string
+		tagFamilies []*modelv1.TagFamilyForWrite
 	}{
 		{
 			name: "schema_not_found", stream: unknownStream, repository: dropRepository{},
