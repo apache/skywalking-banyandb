@@ -91,6 +91,17 @@ The row-based query execution path is gone. Stream, measure and trace queries al
 
 `--stream-vectorized-enabled`, `--trace-vectorized-enabled` and `--measure-vectorized-enabled` are removed. A node started with any of them fails at startup with an unknown-flag error. Drop them from systemd units, Helm values, container arguments and compose files as part of this upgrade. `--stream-vectorized-batch-size`, `--trace-vectorized-batch-size` and the `*-vectorized-query-memory-mib` flags are unchanged.
 
+### Compiled-plan configuration flags removed
+
+The following flags from earlier 0.12 development builds are removed:
+
+- `--bydbql-plan-cache-size`
+- `--bydbql-plan-cache-max-bytes`
+- `--bydbql-plan-max-compiles`
+- `--bydbql-plan-max-in-flight`
+
+A node started with any of these flags fails with an unknown-flag error. Remove them from startup arguments and remove their matching `BYDB_` environment overrides. There are no replacement flags. Compiled-plan reuse is enabled automatically: the liaison derives cache count and byte limits from the memory protector during startup, while compilation limits are internal constants of four active compilations and 64 tracked shared compilations. See [Compiled-plan cache](configuration.md#compiled-plan-cache) for the sizing policy and examples. The prepared-statement cache retains its existing flags.
+
 ### Stream timestamp-order queries with criteria spanning multiple segments
 
 Stream queries that are ordered by timestamp, carry a criteria filter, and span more than one segment may now return fewer elements than 0.11.x did. The removed row scan resumed segment by segment: after its first `maxElementSize`-sized batch it could keep pulling from later segments, accumulating further matches until the requested limit was filled. The vectorized scan does not see segment boundaries, so it caps at `maxElementSize` and stops there.
