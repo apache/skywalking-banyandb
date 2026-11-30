@@ -187,8 +187,12 @@ func startWriter(conn *grpclib.ClientConn, prefix string, measureN, streamN, ind
 		defer close(w.done)
 		ticker := time.NewTicker(roundInterval)
 		defer ticker.Stop()
-		for {
-			w.round(ctx)
+		for ctx.Err() == nil {
+			// Stop prevents new rounds; the current round drains its acknowledgements
+			// before the node is torn down. Canceling it leaves server-side writes active.
+			roundCtx, finishRound := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			w.round(roundCtx)
+			finishRound()
 			select {
 			case <-ctx.Done():
 				return
@@ -217,7 +221,7 @@ func (w *seriesWriter) Accepted() uint64 { return w.accepted.Load() }
 // Rejected returns the number of rows that got a non-success status.
 func (w *seriesWriter) Rejected() uint64 { return w.rejected.Load() }
 
-// Stop ends the writer.
+// Stop ends the writer after its current round has completed.
 func (w *seriesWriter) Stop() {
 	w.cancel()
 	<-w.done
