@@ -299,7 +299,9 @@ func TestProcessTracesDeduplicatesSeriesAcrossRulesAndRows(t *testing.T) {
 }
 
 func TestBuildRowTagsTimestampCardinality(t *testing.T) {
-	_, stm, _, _ := newProcessingBatch(t)
+	resource, ok := (dropRepository{}).LoadResource(&commonv1.Metadata{Group: heldGroup, Name: withIDs})
+	require.True(t, ok)
+	stm := resource.Delegated().(*trace)
 	row := processingRow("span-1")
 	tags, _, timestamps := buildRowTags(stm, row.Request, nil)
 	for _, tag := range tags {
