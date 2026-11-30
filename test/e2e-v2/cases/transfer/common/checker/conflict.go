@@ -44,8 +44,9 @@ const (
 // creates on the destination with `bydbctl group|stream create -f`: <out dir>/group.json holds
 // the conflictGroup group as exported, so it is identical to the artifact's, and
 // <out dir>/stream.json the conflictStream stream with one extra string tag, a shape
-// difference the import refuses unless a policy allows it. The revisions and timestamps the
-// server assigns are cleared. It prints the two resource ids.
+// difference the import refuses unless a policy allows it. Keep the source creation boundaries
+// so the later overwrite, which preserves target lifetimes, can query the imported older rows.
+// The revisions, update times and IDs are left to the destination. It prints the two resource ids.
 func runConflictSchema(args []string) int {
 	if len(args) != 2 {
 		usage()
@@ -61,9 +62,12 @@ func runConflictSchema(args []string) int {
 		fmt.Fprintf(os.Stderr, "artifact %s has no group %s or stream %s/%s with tags\n", dir, conflictGroup, conflictGroup, conflictStream)
 		return 1
 	}
+	groupCreatedAt, streamCreatedAt := group.GetCreatedAt(), stream.GetCreatedAt()
 	group = importer.PrepareForWrite(group).(*commonv1.Group)
+	group.CreatedAt = groupCreatedAt
 	group.Metadata.Id = 0
 	stream = importer.PrepareForWrite(stream).(*databasev1.Stream)
+	stream.CreatedAt = streamCreatedAt
 	stream.Metadata.Id = 0
 	family := stream.GetTagFamilies()[len(stream.GetTagFamilies())-1]
 	family.Tags = append(family.Tags, &databasev1.TagSpec{Name: conflictTag, Type: databasev1.TagType_TAG_TYPE_STRING})

@@ -400,11 +400,6 @@ var _ = g.Describe("rbac-data group-scoped data authorization through the real l
 	)
 
 	g.BeforeEach(func() {
-		// The write validator rejects a data point whose timestamp is finer than a
-		// millisecond, so an untruncated time.Now() would have every seeding frame refused
-		// for its precision and no scope assertion below would be reached.
-		baseTime = time.Now().Truncate(time.Millisecond)
-
 		dataRoot, releaseSpace, spaceErr := test.NewSpace()
 		gm.Expect(spaceErr).NotTo(gm.HaveOccurred())
 
@@ -472,6 +467,9 @@ var _ = g.Describe("rbac-data group-scoped data authorization through the real l
 			MinRevisions: []int64{0, 0, 0, 0, 0, 0},
 		})
 		gm.Expect(barrierErr).NotTo(gm.HaveOccurred(), "the administrator must be allowed to await the fixture schema")
+		// Seed at the next millisecond after provisioning so rows satisfy both
+		// the write precision requirement and the schemas' creation boundaries.
+		baseTime = time.Now().Truncate(time.Millisecond).Add(time.Millisecond)
 	})
 
 	g.AfterEach(func() {

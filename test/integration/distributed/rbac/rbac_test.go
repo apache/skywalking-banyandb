@@ -226,7 +226,6 @@ var _ = g.Describe("rbac-data distributed public-path smoke", func() {
 	)
 
 	g.BeforeEach(func() {
-		baseTime = time.Now().Truncate(time.Millisecond)
 		rootDir, releaseSpace, spaceErr := test.NewSpace()
 		gm.Expect(spaceErr).NotTo(gm.HaveOccurred())
 
@@ -293,6 +292,9 @@ var _ = g.Describe("rbac-data distributed public-path smoke", func() {
 			MinRevisions: []int64{0, 0, 0, 0},
 		})
 		gm.Expect(barrierErr).NotTo(gm.HaveOccurred(), "the distributed fixture schema must converge before public data calls")
+		// Seed at the next millisecond after provisioning so rows satisfy both
+		// the write precision requirement and the schemas' creation boundaries.
+		baseTime = time.Now().Truncate(time.Millisecond).Add(time.Millisecond)
 
 		seedDistributedFrames(distributedAdmin, measuresA,
 			distributedMarkerFrame(distributedAlpha, alphaMarker, baseTime, 1),
