@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"slices"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
@@ -100,7 +102,9 @@ type schemaState struct {
 // name, and neither do the values inside it -- so a stream whose families or
 // tags are in a different order would accept every event and file each value
 // under the wrong tag.
-func createSchema(ctx context.Context, repo metadata.Repo, ttlDays uint32) (schemaState, error) {
+// createdAt applies only to a newly created stream; nil leaves its lifetime to
+// the metadata service. An existing stream's creation boundary is preserved.
+func createSchema(ctx context.Context, repo metadata.Repo, ttlDays uint32, createdAt *timestamppb.Timestamp) (schemaState, error) {
 	var state schemaState
 	group := &commonv1.Group{
 		Metadata: &commonv1.Metadata{Name: GroupName},
@@ -138,6 +142,7 @@ func createSchema(ctx context.Context, repo metadata.Repo, ttlDays uint32) (sche
 	}
 
 	want := streamSpec()
+	want.CreatedAt = createdAt
 	got, getErr := repo.StreamRegistry().GetStream(ctx, want.Metadata)
 	switch {
 	case getErr == nil:

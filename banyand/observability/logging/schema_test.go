@@ -21,9 +21,11 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
@@ -185,7 +187,7 @@ func TestCreateMakesASingleShardGroup(t *testing.T) {
 	)
 	streams.EXPECT().GetStream(gomock.Any(), gomock.Any()).Return(streamSpec(), nil)
 
-	state, err := createSchema(context.Background(), repoWith(ctrl, groups, streams), 7)
+	state, err := createSchema(context.Background(), repoWith(ctrl, groups, streams), 7, nil)
 	if err != nil {
 		t.Fatalf("createSchema: %v", err)
 	}
@@ -209,11 +211,18 @@ func TestSettledSchemaIsNotRewritten(t *testing.T) {
 		Metadata:     &commonv1.Metadata{Name: GroupName},
 		ResourceOpts: &commonv1.ResourceOpts{ShardNum: 2, Ttl: &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 7}},
 	}, nil)
-	streams.EXPECT().GetStream(gomock.Any(), gomock.Any()).Return(streamSpec(), nil)
+	captureStarted := time.Date(2026, 10, 10, 0, 0, 0, 0, time.UTC)
+	existingCreatedAt := captureStarted.Add(time.Minute)
+	stored := streamSpec()
+	stored.CreatedAt = timestamppb.New(existingCreatedAt)
+	streams.EXPECT().GetStream(gomock.Any(), gomock.Any()).Return(stored, nil)
 	// No CreateGroup and no CreateStream are expected: the mock fails the test
 	// if either is called.
 
-	if _, err := createSchema(context.Background(), repoWith(ctrl, groups, streams), 7); err != nil {
+	if _, err := createSchema(context.Background(), repoWith(ctrl, groups, streams), 7, timestamppb.New(captureStarted)); err != nil {
 		t.Fatalf("createSchema: %v", err)
+	}
+	if !stored.GetCreatedAt().AsTime().Equal(existingCreatedAt) {
+		t.Fatal("an earlier collector extended the lifetime of an already-created shared stream")
 	}
 }

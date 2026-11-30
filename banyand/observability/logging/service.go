@@ -26,6 +26,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
@@ -208,7 +210,13 @@ func (s *Service) Serve() run.StopNotify {
 
 	if s.metadata != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), schemaTimeout)
-		s.applySchema(createSchema(ctx, s.metadata, s.cfg.TTLDays))
+		var createdAt *timestamppb.Timestamp
+		if collect {
+			// The initial stream owns the events captured before services start.
+			// Later recreations retain their new metadata creation boundary.
+			createdAt = timestamppb.New(time.Unix(0, s.sink.epoch).Truncate(time.Millisecond))
+		}
+		s.applySchema(createSchema(ctx, s.metadata, s.cfg.TTLDays, createdAt))
 		cancel()
 	}
 
@@ -320,7 +328,7 @@ func (s *Service) retrySchema(ctx context.Context) {
 	}
 	retryCtx, cancel := context.WithTimeout(ctx, schemaTimeout)
 	defer cancel()
-	s.applySchema(createSchema(retryCtx, s.metadata, s.cfg.TTLDays))
+	s.applySchema(createSchema(retryCtx, s.metadata, s.cfg.TTLDays, nil))
 }
 
 // applySchema records the outcome of one schema attempt. It is the only writer
