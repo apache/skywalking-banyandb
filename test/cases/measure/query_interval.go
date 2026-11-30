@@ -34,8 +34,9 @@ import (
 	"github.com/apache/skywalking-banyandb/test/cases/measure/qlgen"
 )
 
-func registerMeasureIntervalScenarios() {
-	g.Describe("measure query interval boundaries", g.Label("measure-interval"), func() {
+// RegisterMeasureIntervalTable checks interval boundaries across native and QL APIs.
+func RegisterMeasureIntervalTable() bool {
+	return g.Describe("measure query interval boundaries", g.Label("measure-interval"), func() {
 		for _, tc := range []struct {
 			name, interval string
 			width          time.Duration

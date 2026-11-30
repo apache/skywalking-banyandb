@@ -155,6 +155,7 @@ var _ = ginkgo.Describe("vec independent verification (standalone)", ginkgo.Orde
 	casesmeasure.RegisterQLTable("QL measure RPC verification")
 	casesmeasure.RegisterQLBatchTable("QL shared batch execution")
 	casesmeasure.RegisterMultiGroupAggTable("Multi-group measure aggregation")
+	casesmeasure.RegisterMeasureIntervalTable()
 	casesmeasure.RegisterGeneratedQLTable("Generated QL-only measure RPC verification")
 	casestopn.RegisterTable("Vec (standalone): TopN")
 })
