@@ -22,6 +22,7 @@ services:
     command: data --node-discovery-mode=file --node-discovery-file-path=/etc/banyandb/nodes.yaml --node-labels type=hot
     volumes:
       - ../data-generator/tmp/sw_metadata:/tmp/measure/data/sw_metadata
+      - ../data-generator/tmp/schema-property-hot:/tmp/schema-property
       - ./nodes.yaml:/etc/banyandb/nodes.yaml
     networks:
       - e2e
@@ -33,6 +34,7 @@ services:
     hostname: data-warm1
     command: data --node-discovery-mode=file --node-discovery-file-path=/etc/banyandb/nodes.yaml --node-labels type=warm
     volumes:
+      - ../data-generator/tmp/schema-property-warm:/tmp/schema-property
       - ./nodes.yaml:/etc/banyandb/nodes.yaml
     networks:
       - e2e
@@ -48,6 +50,7 @@ services:
       - ../data-generator/tmp/stream:/tmp/stream
       - ../data-generator/tmp/property:/tmp/property
       - ../data-generator/tmp/trace:/tmp/trace
+      - ../data-generator/tmp/schema-property-cold:/tmp/schema-property
       - ./nodes.yaml:/etc/banyandb/nodes.yaml
     networks:
       - e2e

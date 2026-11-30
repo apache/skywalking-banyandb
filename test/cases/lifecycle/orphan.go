@@ -224,8 +224,9 @@ var _ = ginkgo.Describe("Lifecycle orphan-schema archive", ginkgo.Ordered, func(
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		createMeasure := func(name string) {
 			_, cErr := measureReg.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: &databasev1.Measure{
-				Metadata: &commonv1.Metadata{Name: name, Group: group},
-				Entity:   &databasev1.Entity{TagNames: []string{"id"}},
+				Metadata:  &commonv1.Metadata{Name: name, Group: group},
+				CreatedAt: timestamppb.New(leftTS),
+				Entity:    &databasev1.Entity{TagNames: []string{"id"}},
 				TagFamilies: []*databasev1.TagFamilySpec{{Name: "default", Tags: []*databasev1.TagSpec{
 					{Name: "id", Type: databasev1.TagType_TAG_TYPE_STRING},
 				}}},
@@ -375,8 +376,9 @@ var _ = ginkgo.Describe("Lifecycle orphan-schema archive", ginkgo.Ordered, func(
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		createStream := func(name string) {
 			_, cErr := streamReg.Create(ctx, &databasev1.StreamRegistryServiceCreateRequest{Stream: &databasev1.Stream{
-				Metadata: &commonv1.Metadata{Name: name, Group: group},
-				Entity:   &databasev1.Entity{TagNames: []string{"entity_id"}},
+				Metadata:  &commonv1.Metadata{Name: name, Group: group},
+				CreatedAt: timestamppb.New(leftTS),
+				Entity:    &databasev1.Entity{TagNames: []string{"entity_id"}},
 				// "searchable" is the queryable/indexed tag family for streams. Mirror
 				// the proven cross_segment_log shape: a non-entity tag (business_id)
 				// alongside the entity tag (entity_id), so time-range queries resolve.

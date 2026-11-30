@@ -391,7 +391,7 @@ func TestMigrationStream(t *testing.T) {
 	defer func() { _ = srcConn.Close() }()
 
 	registerE2EGroup(t, srcConn, streamGroup, commonv1.Catalog_CATALOG_STREAM, e2eDay2Interval(), e2eDailyStage())
-	registerStreamSchema(t, srcConn)
+	registerStreamSchema(t, srcConn, aDay)
 	registerE2EIndexRule(t, srcConn, streamGroup, streamName, commonv1.Catalog_CATALOG_STREAM)
 	awaitRows(t, 0, func() (int, error) { return tryStreamCount(srcConn, aDay, bDay2) })
 
@@ -462,7 +462,7 @@ func TestMigrationStream(t *testing.T) {
 	tgtConn := dialE2E(t, tgtAddr)
 	defer func() { _ = tgtConn.Close() }()
 	registerE2EGroup(t, tgtConn, streamGroup, commonv1.Catalog_CATALOG_STREAM, e2eDay1Interval(), nil)
-	registerStreamSchema(t, tgtConn)
+	registerStreamSchema(t, tgtConn, aDay)
 	registerE2EIndexRule(t, tgtConn, streamGroup, streamName, commonv1.Catalog_CATALOG_STREAM)
 	awaitRows(t, e2eTotalCount, func() (int, error) { return tryStreamCount(tgtConn, aDay, bDay2) })
 
@@ -493,14 +493,16 @@ func TestMigrationStream(t *testing.T) {
 
 // registerStreamSchema registers the test stream: entity [instance], one
 // searchable family with trace_id / instance / duration.
-func registerStreamSchema(t *testing.T, conn *grpc.ClientConn) {
+func registerStreamSchema(t *testing.T, conn *grpc.ClientConn, createdAt time.Time) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, err := databasev1.NewStreamRegistryServiceClient(conn).Create(ctx, &databasev1.StreamRegistryServiceCreateRequest{
 		Stream: &databasev1.Stream{
 			Metadata: &commonv1.Metadata{Name: streamName, Group: streamGroup},
-			Entity:   &databasev1.Entity{TagNames: []string{"instance"}},
+			// Both instances retain a lifetime that includes the historical migration rows.
+			CreatedAt: timestamppb.New(createdAt),
+			Entity:    &databasev1.Entity{TagNames: []string{"instance"}},
 			TagFamilies: []*databasev1.TagFamilySpec{{
 				Name: streamFamily,
 				Tags: []*databasev1.TagSpec{

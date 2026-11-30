@@ -112,6 +112,9 @@ services:
     depends_on:
       asz-volume:
         condition: service_completed_successfully
+      # The scenario clock must start after its storage schemas exist.
+      oap:
+        condition: service_healthy
   # The receiver and this sender's identity, appended to the asz.yaml `build` wrote. The copy taken first names no
   # receiver: a pass over it parses and derives but sends nothing, which the lost-file stage needs.
   asz-config:

@@ -47,7 +47,7 @@ services:
     image: "ghcr.io/apache/skywalking/trace-mocker:${SW_TRACE_MOCKER_COMMIT}"
     environment:
       OAP_HOST: oap
-      MINUS_DAYS: 3
+      MINUS_DAYS: "${LIFECYCLE_FIXTURE_MINUS_DAYS:-3}"
     networks:
       - e2e
     depends_on:

@@ -100,7 +100,7 @@ func prepareGeneratedFilterFixture(base time.Time, readiness []qlgen.Case) {
 	defer cancel()
 	registry := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection)
 	schema := qlgen.T12FixtureSchema()
-	_, createErr := registry.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: schema})
+	_, createErr := createGeneratedQLFixture(ctx, registry, schema, base)
 	gm.Expect(createErr).NotTo(gm.HaveOccurred())
 	registered, getErr := registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 	gm.Expect(getErr).NotTo(gm.HaveOccurred())

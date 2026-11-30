@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
@@ -82,7 +83,7 @@ func RegisterGeneratedQLTable(description string) bool {
 			})
 			gm.Expect(bindingErr).NotTo(gm.HaveOccurred())
 			registry := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection)
-			_, createErr := registry.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: qlgen.FixtureSchema()})
+			_, createErr := createGeneratedQLFixture(ctx, registry, qlgen.FixtureSchema(), base)
 			gm.Expect(createErr).NotTo(gm.HaveOccurred())
 			registered, getErr := registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: qlgen.FixtureSchema().GetMetadata()})
 			gm.Expect(getErr).NotTo(gm.HaveOccurred())
@@ -113,7 +114,7 @@ func RegisterGeneratedQLTable(description string) bool {
 				inner.Expect(indexedQueryErr).NotTo(gm.HaveOccurred())
 			}, flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
 			t03Schema := qlgen.T03FixtureSchema()
-			_, t03CreateErr := registry.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: t03Schema})
+			_, t03CreateErr := createGeneratedQLFixture(ctx, registry, t03Schema, base)
 			gm.Expect(t03CreateErr).NotTo(gm.HaveOccurred())
 			t03Registered, t03GetErr := registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: t03Schema.GetMetadata()})
 			gm.Expect(t03GetErr).NotTo(gm.HaveOccurred())
@@ -206,6 +207,17 @@ func generatedQLReadiness(suite qlgen.Suite, name string) (qlgen.Case, error) {
 		}
 	}
 	return qlgen.Case{}, fmt.Errorf("generated QL suite lacks its successful full-fixture readiness case %q", name)
+}
+
+func createGeneratedQLFixture(ctx context.Context, registry databasev1.MeasureRegistryServiceClient,
+	schema *databasev1.Measure, base time.Time,
+) (*databasev1.MeasureRegistryServiceCreateResponse, error) {
+	// The historical seed data must belong to the fixture's lifetime, including
+	// when lifecycle tests recreate a schema and replay the same data.
+	if schema.CreatedAt == nil {
+		schema.CreatedAt = timestamppb.New(base)
+	}
+	return registry.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: schema})
 }
 
 func renderGeneratedQLCase(base time.Time, testCase qlgen.Case) (string, []byte) {

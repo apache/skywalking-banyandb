@@ -71,7 +71,6 @@ property_delete=banyandb.property.v1.PropertyService/Delete
 bydbql_query=banyandb.bydbql.v1.BydbQLService/Query
 decision_metric=banyandb_rbac_decisions_total
 
-now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 window_begin=$(date -u -d '-1 hour' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-1H +%Y-%m-%dT%H:%M:%SZ)
 window_end=$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+1H +%Y-%m-%dT%H:%M:%SZ)
 
@@ -295,21 +294,28 @@ topn_query_body() {
 }
 
 write_frame() {
+  # Use current milliseconds so markers follow schema creation and pass timestamp validation.
+  local write_time
+  write_time=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
   printf '{"metadata":{"group":"%s","name":"%s"},"messageId":"%s",' "$1" "$2" "$3"
-  printf '"dataPoint":{"timestamp":"%s","tagFamilies":[{"tags":[{"str":{"value":"%s"}}]}],' "${now}" "$4"
+  printf '"dataPoint":{"timestamp":"%s","tagFamilies":[{"tags":[{"str":{"value":"%s"}}]}],' "${write_time}" "$4"
   printf '"fields":[{"int":{"value":"1"}}]}}'
 }
 
 stream_frame() {
+  local write_time
+  write_time=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
   printf '{"metadata":{"group":"%s","name":"%s"},"messageId":"%s",' "$1" "$2" "$3"
-  printf '"element":{"elementId":"%s","timestamp":"%s",' "$4" "${now}"
+  printf '"element":{"elementId":"%s","timestamp":"%s",' "$4" "${write_time}"
   printf '"tagFamilies":[{"tags":[{"str":{"value":"%s"}}]}]}}' "$5"
 }
 
 trace_frame() {
+  local write_time
+  write_time=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
   printf '{"metadata":{"group":"%s","name":"%s"},"version":"%s",' "$1" "$2" "$3"
   printf '"tags":[{"str":{"value":"trace-%s"}},{"str":{"value":"span-%s"}},' "$3" "$3"
-  printf '{"timestamp":"%s"},{"str":{"value":"%s"}}],"span":"c3Bhbgo="}' "${now}" "$4"
+  printf '{"timestamp":"%s"},{"str":{"value":"%s"}}],"span":"c3Bhbgo="}' "${write_time}" "$4"
 }
 
 # ---------------------------------------------------------------------------

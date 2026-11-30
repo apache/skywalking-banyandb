@@ -90,8 +90,10 @@ jobs:
             config: test/e2e-v2/cases/nativelog-producers/e2e.yaml
           - name: Lifecycle File Discovery
             config: test/e2e-v2/cases/lifecycle/file-discovery/e2e.yaml
+            download-artifacts: 'true'
           - name: Lifecycle DNS Discovery
             config: test/e2e-v2/cases/lifecycle/dns-discovery/e2e.yaml
+            download-artifacts: 'true'
           - name: Transfer CSV
             config: test/e2e-v2/cases/transfer/csv/e2e.yaml
             # Its setup builds bydbctl and the export checker on the host, which needs the

@@ -73,7 +73,7 @@ func prepareGeneratedAggregateFixtures(base time.Time, fixtures []qlgen.Aggregat
 	for _, fixture := range fixtures {
 		schema := qlgen.T07FixtureSchema(fixture.Name)
 		fixtureStart := time.Now()
-		registered := createGeneratedAggregateFixtureSchema(registry, schema)
+		registered := createGeneratedAggregateFixtureSchema(registry, schema, base)
 		logGeneratedAggregatePhase(fixture.Name, "schema create+get", fixtureStart, nil)
 		writes := qlgen.T07FixtureWrites(fixture.Name, base)
 		for ordinal, request := range writes {
@@ -117,10 +117,12 @@ func logGeneratedAggregatePhase(fixture, phase string, start time.Time, err erro
 	g.GinkgoWriter.Printf("fixture %s: %s took %s\n", fixture, phase, time.Since(start).Round(time.Millisecond))
 }
 
-func createGeneratedAggregateFixtureSchema(registry databasev1.MeasureRegistryServiceClient, schema *databasev1.Measure) *databasev1.MeasureRegistryServiceGetResponse {
+func createGeneratedAggregateFixtureSchema(registry databasev1.MeasureRegistryServiceClient,
+	schema *databasev1.Measure, base time.Time,
+) *databasev1.MeasureRegistryServiceGetResponse {
 	ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
 	defer cancel()
-	_, createErr := registry.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: schema})
+	_, createErr := createGeneratedQLFixture(ctx, registry, schema, base)
 	gm.Expect(createErr).NotTo(gm.HaveOccurred())
 	registered, getErr := registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 	gm.Expect(getErr).NotTo(gm.HaveOccurred())

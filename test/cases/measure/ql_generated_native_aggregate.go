@@ -95,7 +95,7 @@ func prepareGeneratedNativeAggregateFixtures(base time.Time, fixtures []qlgen.Ag
 		})
 		gm.Expect(bindingErr).NotTo(gm.HaveOccurred())
 		schema := qlgen.T08FixtureSchema(fixture.Name)
-		_, createErr := registry.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: schema})
+		_, createErr := createGeneratedQLFixture(ctx, registry, schema, base)
 		gm.Expect(createErr).NotTo(gm.HaveOccurred())
 		registered, getErr := registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 		gm.Expect(getErr).NotTo(gm.HaveOccurred())
