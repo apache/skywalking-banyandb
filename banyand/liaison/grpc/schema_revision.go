@@ -18,11 +18,17 @@
 package grpc
 
 import (
+	"context"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/banyand/metadata"
+	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 )
 
 // clampTimeRangeBegin advances begin to the maximum value in createdAts when begin
@@ -51,14 +57,19 @@ func clampTimeRangeBegin(begin, end time.Time, createdAts []time.Time) (time.Tim
 }
 
 // clampQueryTimeRange applies the creation boundary independently of revision
-// validation. It returns true when the resulting range is empty.
-func clampQueryTimeRange(timeRange *modelv1.TimeRange, groups []string, createdAt func(string) *timestamppb.Timestamp) bool {
+// validation. Every group must resolve to a schema; legacy schemas may omit
+// CreatedAt. It returns true when the resulting range is empty.
+func clampQueryTimeRange(timeRange *modelv1.TimeRange, groups []string, createdAt func(string) (*timestamppb.Timestamp, error)) (bool, error) {
 	if timeRange == nil {
-		return false
+		return false, nil
 	}
 	createdAts := make([]time.Time, 0, len(groups))
 	for _, group := range groups {
-		if timestamp := createdAt(group); timestamp != nil {
+		timestamp, lookupErr := createdAt(group)
+		if lookupErr != nil {
+			return false, lookupErr
+		}
+		if timestamp != nil {
 			createdAts = append(createdAts, timestamp.AsTime())
 		}
 	}
@@ -69,12 +80,65 @@ func clampQueryTimeRange(timeRange *modelv1.TimeRange, groups []string, createdA
 	begin := timeRange.GetBegin().AsTime()
 	newBegin, empty := clampTimeRangeBegin(begin, end, createdAts)
 	if empty {
-		return true
+		return true, nil
 	}
 	if !newBegin.Equal(begin) {
 		timeRange.Begin = timestamppb.New(newBegin)
 	}
-	return false
+	return false, nil
+}
+
+// querySchemaCreatedAt reads through the registry when the watch-fed entity cache
+// has not loaded the schema yet. A failed lookup must never permit an unclamped query.
+func querySchemaCreatedAt(ctx context.Context, repo metadata.Repo, kind schema.Kind, id identity,
+	cachedCreatedAt *timestamppb.Timestamp, cached bool,
+) (*timestamppb.Timestamp, error) {
+	if cached {
+		return cachedCreatedAt, nil
+	}
+	notLoaded := status.Errorf(codes.Unavailable, "schema %s/%s is not loaded", id.group, id.name)
+	if repo == nil {
+		return nil, notLoaded
+	}
+	md := &commonv1.Metadata{Group: id.group, Name: id.name}
+	var createdAt *timestamppb.Timestamp
+	var found bool
+	var err error
+	switch kind {
+	case schema.KindStream:
+		registry := repo.StreamRegistry()
+		if registry == nil {
+			return nil, notLoaded
+		}
+		entity, readErr := registry.GetStream(ctx, md)
+		createdAt, found, err = entity.GetCreatedAt(), entity != nil, readErr
+	case schema.KindMeasure:
+		registry := repo.MeasureRegistry()
+		if registry == nil {
+			return nil, notLoaded
+		}
+		entity, readErr := registry.GetMeasure(ctx, md)
+		createdAt, found, err = entity.GetCreatedAt(), entity != nil, readErr
+	case schema.KindTrace:
+		registry := repo.TraceRegistry()
+		if registry == nil {
+			return nil, notLoaded
+		}
+		entity, readErr := registry.GetTrace(ctx, md)
+		createdAt, found, err = entity.GetCreatedAt(), entity != nil, readErr
+	default:
+		return nil, notLoaded
+	}
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, status.Errorf(codes.Unavailable, "read query schema %s/%s: %v", id.group, id.name, err)
+	}
+	if !found {
+		return nil, notLoaded
+	}
+	return createdAt, nil
 }
 
 // checkQueryGate evaluates the per-group ModRevision gate for a query request.

@@ -516,13 +516,15 @@ func (s *streamService) query(ctx context.Context, req *streamv1.QueryRequest) (
 	if shortCircuit {
 		return &streamv1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	if clampQueryTimeRange(req.TimeRange, req.Groups, func(group string) *timestamppb.Timestamp {
-		entity, ok := s.entityRepo.getStream(identity{name: req.Name, group: group})
-		if !ok {
-			return nil
-		}
-		return entity.GetCreatedAt()
-	}) {
+	rangeEmpty, clampErr := clampQueryTimeRange(req.TimeRange, req.Groups, func(group string) (*timestamppb.Timestamp, error) {
+		id := identity{name: req.Name, group: group}
+		entity, ok := s.entityRepo.getStream(id)
+		return querySchemaCreatedAt(ctx, s.metadataRepo, schema.KindStream, id, entity.GetCreatedAt(), ok)
+	})
+	if clampErr != nil {
+		return nil, clampErr
+	}
+	if rangeEmpty {
 		if len(gatedStatuses) > 0 {
 			return &streamv1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 		}

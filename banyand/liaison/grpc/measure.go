@@ -554,13 +554,15 @@ func (ms *measureService) executeQueryWithRawPlan(ctx context.Context, req *meas
 	if shortCircuit {
 		return &measurev1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	if clampQueryTimeRange(req.TimeRange, req.Groups, func(group string) *timestamppb.Timestamp {
-		entity, ok := ms.entityRepo.getMeasure(identity{name: req.Name, group: group})
-		if !ok {
-			return nil
-		}
-		return entity.GetCreatedAt()
-	}) {
+	rangeEmpty, clampErr := clampQueryTimeRange(req.TimeRange, req.Groups, func(group string) (*timestamppb.Timestamp, error) {
+		id := identity{name: req.Name, group: group}
+		entity, ok := ms.entityRepo.getMeasure(id)
+		return querySchemaCreatedAt(ctx, ms.metadataRepo, schema.KindMeasure, id, entity.GetCreatedAt(), ok)
+	})
+	if clampErr != nil {
+		return nil, clampErr
+	}
+	if rangeEmpty {
 		return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
 	}
 	if isEmptyRawQuery(rawPlan) {

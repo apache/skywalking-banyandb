@@ -105,6 +105,8 @@ For a multi-group query, the server uses the **maximum** `created_at` across the
 
 The clamp applies to Stream, Measure, and Trace queries independently of `group_mod_revisions`. An empty map, a zero revision, or an omitted group skips the corresponding revision check, but does not disable the creation-time boundary.
 
+If a schema is absent from the liaison's local cache, the server reads its creation boundary from the metadata registry. If that lookup is unavailable, the query returns `Unavailable` without executing; a missing cache entry never disables the clamp. A loaded legacy schema without `created_at` retains the no-op behavior above.
+
 Stream and Trace requests that omit `time_range` use the default window from the Unix epoch (`1970-01-01T00:00:00Z`) through `2262-04-11T23:47:16.854Z`, clamped to the queried schemas' `created_at`. Each query uses its own creation-time boundary; earlier queries never change the default window used by later queries.
 
 ### When the clamp matters

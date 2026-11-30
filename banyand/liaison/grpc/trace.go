@@ -588,13 +588,15 @@ func (s *traceService) Query(ctx context.Context, req *tracev1.QueryRequest) (re
 	if shortCircuit {
 		return &tracev1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	if clampQueryTimeRange(req.TimeRange, req.Groups, func(group string) *timestamppb.Timestamp {
-		entity, ok := s.entityRepo.getTrace(identity{name: req.Name, group: group})
-		if !ok {
-			return nil
-		}
-		return entity.GetCreatedAt()
-	}) {
+	rangeEmpty, clampErr := clampQueryTimeRange(req.TimeRange, req.Groups, func(group string) (*timestamppb.Timestamp, error) {
+		id := identity{name: req.Name, group: group}
+		entity, ok := s.entityRepo.getTrace(id)
+		return querySchemaCreatedAt(ctx, s.metadataRepo, schema.KindTrace, id, entity.GetCreatedAt(), ok)
+	})
+	if clampErr != nil {
+		return nil, clampErr
+	}
+	if rangeEmpty {
 		if len(gatedStatuses) > 0 {
 			return &tracev1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 		}
