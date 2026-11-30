@@ -38,8 +38,10 @@
 # is appended once and every later pass reads the one file.
 x-asz: &asz
   image: ghcr.io/apache/skywalking-ai-sessionizer:${SW_AI_SESSIONIZER_COMMIT}
+  entrypoint: ["/asz/data/_fixture/busybox", "sh", "/asz/fixture-clock.sh"]
   volumes:
     - aszdata:/asz/data
+    - ../fixture-clock.sh:/asz/fixture-clock.sh:ro
     - ../fixture.yaml:/asz/fixture.yaml:ro
     - ../three-rounds.yaml:/asz/three-rounds.yaml:ro
     - ../lost-file.yaml:/asz/lost-file.yaml:ro
@@ -96,12 +98,17 @@ services:
     networks:
       - e2e
 
-  # The asz image runs as a non-root user; a fresh named volume is root-owned.
+  # Establish one clock after the schemas exist. The static BusyBox supplies the
+  # wrapper's shell inside the unchanged, non-root distroless ASZ image.
   asz-volume:
-    image: busybox:1.36
-    command: ["sh", "-c", "chown -R 65532:65532 /asz/data"]
+    image: busybox:1.36-musl
+    command: ["sh", "/asz/fixture-clock.sh", "init"]
     volumes:
       - aszdata:/asz/data
+      - ../fixture-clock.sh:/asz/fixture-clock.sh:ro
+    depends_on:
+      oap:
+        condition: service_healthy
     networks:
       - e2e
 
@@ -138,9 +145,8 @@ services:
         condition: service_completed_successfully
       oap:
         condition: service_healthy
-  # ---- workspace-changes.yaml: every producer of a change record, one session in the same root. A scenario's
-  # clock starts when it is built and runs ahead of the wall clock, so this one waits for the fixture's pass, which
-  # waited for the OAP to be healthy: built any sooner, it would begin inside the first conversation's window.
+  # ---- workspace-changes.yaml: every producer of a change record, one session in the same root. The shared
+  # clock places this session after the first conversation's query window. Collection remains sequential.
   wc-build:
     <<: *asz
     command: ["scenario", "build", "/asz/workspace-changes.yaml", "--format", "sd", "--out", "/asz/data"]
