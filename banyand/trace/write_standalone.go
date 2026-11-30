@@ -270,9 +270,14 @@ func buildTagsAndMap(stm *trace, tracesInTable *tracesInTable, req *tracev1.Writ
 	return tags, tagMap
 }
 
+// buildSidxTags converts the stored tags of a span into secondary-index tags. Binary tags are
+// kept only in core storage: they cannot be filtered and are never read back from the sidx.
 func buildSidxTags(tags []*tagValue) []sidx.Tag {
 	sidxTags := make([]sidx.Tag, 0, len(tags))
 	for _, tag := range tags {
+		if tag.valueType == pbv1.ValueTypeBinaryData {
+			continue
+		}
 		if tag.valueArr != nil {
 			sidxTags = append(sidxTags, sidx.Tag{
 				Name:      tag.tag,

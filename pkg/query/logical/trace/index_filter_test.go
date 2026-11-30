@@ -478,3 +478,61 @@ func TestTraceAnalyzerUsesSelectedIndexRuleEntityLayout(t *testing.T) {
 		})
 	}
 }
+
+// TestBuildTraceFilterRejectsBinaryTagCondition verifies that a condition on a binary tag fails
+// at planning time, whatever its operation or value, including "= null" and a binary tag nested
+// in a logical expression.
+func TestBuildTraceFilterRejectsBinaryTagCondition(t *testing.T) {
+	trace := &databasev1.Trace{
+		Metadata: &commonv1.Metadata{Name: "test", Group: "default"},
+		Tags: []*databasev1.TraceTagSpec{
+			{Name: "trace_id", Type: databasev1.TagType_TAG_TYPE_STRING},
+			{Name: "span_id", Type: databasev1.TagType_TAG_TYPE_STRING},
+			{Name: "timestamp", Type: databasev1.TagType_TAG_TYPE_TIMESTAMP},
+			{Name: "service_id", Type: databasev1.TagType_TAG_TYPE_STRING},
+			{Name: "data_binary", Type: databasev1.TagType_TAG_TYPE_DATA_BINARY},
+		},
+		TraceIdTagName:   "trace_id",
+		SpanIdTagName:    "span_id",
+		TimestampTagName: "timestamp",
+	}
+	traceSchema, schemaErr := BuildSchema(trace, nil)
+	require.NoError(t, schemaErr)
+
+	nullValue := &modelv1.TagValue{Value: &modelv1.TagValue_Null{}}
+	binaryValue := &modelv1.TagValue{Value: &modelv1.TagValue_BinaryData{BinaryData: []byte{0x01}}}
+	binaryCondition := func(op modelv1.Condition_BinaryOp, value *modelv1.TagValue) *modelv1.Criteria {
+		return &modelv1.Criteria{Exp: &modelv1.Criteria_Condition{Condition: &modelv1.Condition{Name: "data_binary", Op: op, Value: value}}}
+	}
+	serviceCondition := &modelv1.Criteria{Exp: &modelv1.Criteria_Condition{Condition: &modelv1.Condition{
+		Name: "service_id", Op: modelv1.Condition_BINARY_OP_EQ,
+		Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "svc"}}},
+	}}}
+
+	tests := []struct {
+		criteria *modelv1.Criteria
+		name     string
+	}{
+		{name: "eq null", criteria: binaryCondition(modelv1.Condition_BINARY_OP_EQ, nullValue)},
+		{name: "ne null", criteria: binaryCondition(modelv1.Condition_BINARY_OP_NE, nullValue)},
+		{name: "eq binary", criteria: binaryCondition(modelv1.Condition_BINARY_OP_EQ, binaryValue)},
+		{name: "nested in and", criteria: &modelv1.Criteria{Exp: &modelv1.Criteria_Le{Le: &modelv1.LogicalExpression{
+			Op:    modelv1.LogicalExpression_LOGICAL_OP_AND,
+			Left:  serviceCondition,
+			Right: binaryCondition(modelv1.Condition_BINARY_OP_EQ, nullValue),
+		}}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, _, _, _, _, buildErr := buildTraceFilter( //nolint:dogsled
+				tt.criteria, traceSchema, map[string]int{}, []*modelv1.TagValue{}, "trace_id", "span_id", "")
+			require.ErrorIs(t, buildErr, logical.ErrUnsupportedConditionOp)
+			require.ErrorContains(t, buildErr, "binary tags cannot be filtered")
+		})
+	}
+
+	// A condition on a non-binary tag still plans.
+	_, _, _, _, _, _, buildErr := buildTraceFilter( //nolint:dogsled
+		serviceCondition, traceSchema, map[string]int{}, []*modelv1.TagValue{}, "trace_id", "span_id", "")
+	require.NoError(t, buildErr)
+}

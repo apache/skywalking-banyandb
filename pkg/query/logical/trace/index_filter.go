@@ -45,9 +45,15 @@ func buildFilter(criteria *modelv1.Criteria, schema logical.Schema, tagNames map
 	switch criteria.GetExp().(type) {
 	case *modelv1.Criteria_Condition:
 		if schema != nil {
-			if tagSpec := schema.FindTagSpecByName(criteria.GetCondition().Name); tagSpec == nil {
+			tagSpec := schema.FindTagSpecByName(criteria.GetCondition().Name)
+			if tagSpec == nil {
 				return nil, nil, nil, nil, math.MinInt64, math.MaxInt64,
 					errors.WithMessagef(logical.ErrTagNotDefined, "tag %q does not exist in the current schema", criteria.GetCondition().Name)
+			}
+			// Binary tags are stored only in trace core storage, so no condition on them, including "= null", can be evaluated.
+			if tagSpec.Spec.GetType() == databasev1.TagType_TAG_TYPE_DATA_BINARY {
+				return nil, nil, nil, nil, math.MinInt64, math.MaxInt64,
+					errors.WithMessagef(logical.ErrUnsupportedConditionOp, "binary tags cannot be filtered: tag %q", criteria.GetCondition().Name)
 			}
 		}
 		return buildFilterFromCondition(criteria.GetCondition(), schema, tagNames, entityDict, entity, traceIDTagName, spanIDTagName, orderByTag)
