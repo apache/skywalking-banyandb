@@ -135,7 +135,7 @@ func creationTimeQueryError(t *testing.T, kind string, er *entityRepo, broadcast
 	}
 }
 
-func creationTimeRegistry(t *testing.T, kind string, createdAt *timestamppb.Timestamp, readErr error, missing bool) metadata.Repo {
+func creationTimeRegistry(t *testing.T, kind string, createdAt *timestamppb.Timestamp, readErr error, missing bool, intervals ...string) metadata.Repo {
 	t.Helper()
 	controller := gomock.NewController(t)
 	repo := metadata.NewMockRepo(controller)
@@ -166,6 +166,9 @@ func creationTimeRegistry(t *testing.T, kind string, createdAt *timestamppb.Time
 		var entity *databasev1.Measure
 		if !missing {
 			entity = &databasev1.Measure{CreatedAt: createdAt}
+			if len(intervals) > 0 {
+				entity.Interval = intervals[0]
+			}
 		}
 		registry := schema.NewMockMeasure(controller)
 		registry.EXPECT().GetMeasure(gomock.Any(), gomock.Any()).Do(checkRead).Return(entity, readErr)

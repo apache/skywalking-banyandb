@@ -66,6 +66,7 @@ func RegisterGeneratedQLTable(description string) bool {
 		panic(t03ReadinessErr)
 	}
 	return g.Describe(description, g.Ordered, g.Label("measure-ql", "QL-generated"), func() {
+		registerMeasureIntervalScenarios()
 		var base time.Time
 		var executed int
 		g.BeforeAll(func() {

@@ -27,7 +27,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
@@ -554,11 +553,7 @@ func (ms *measureService) executeQueryWithRawPlan(ctx context.Context, req *meas
 	if shortCircuit {
 		return &measurev1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	rangeEmpty, clampErr := clampQueryTimeRange(req.TimeRange, req.Groups, func(group string) (*timestamppb.Timestamp, error) {
-		id := identity{name: req.Name, group: group}
-		entity, ok := ms.entityRepo.getMeasure(id)
-		return querySchemaCreatedAt(ctx, ms.metadataRepo, schema.KindMeasure, id, entity.GetCreatedAt(), ok)
-	})
+	rangeEmpty, clampErr := ms.clampMeasureQueryTimeRange(ctx, req.TimeRange, req.Groups, req.Name, !fromQL)
 	if clampErr != nil {
 		return nil, clampErr
 	}
