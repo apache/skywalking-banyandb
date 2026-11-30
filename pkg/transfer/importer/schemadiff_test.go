@@ -69,7 +69,7 @@ func TestDiffSchemasCreatesInDependencyOrder(t *testing.T) {
 		assert.Equal(t, DispositionCreate, w.Disposition)
 		kinds = append(kinds, w.Kind)
 		r := w.Spec.ProtoReflect()
-		assert.False(t, r.Has(r.Descriptor().Fields().ByName("created_at")), w.Name)
+		assert.True(t, r.Has(r.Descriptor().Fields().ByName("created_at")), w.Name)
 		assert.False(t, r.Has(r.Descriptor().Fields().ByName("updated_at")), w.Name)
 	}
 	assert.Equal(t, []string{
@@ -95,6 +95,30 @@ func TestPrepareForWrite(t *testing.T) {
 	assert.Zero(t, PrepareForWrite(rule).(*databasev1.IndexRule).GetMetadata().GetId(),
 		"an index rule id is left to the registry, which keeps the target's on an update")
 	assert.Equal(t, uint32(7), rule.GetMetadata().GetId(), "the input is not changed")
+}
+
+func TestSchemaWritesLeaveExistingCreationBoundariesToTheRegistry(t *testing.T) {
+	art := artifactSchemas()
+	target := mirrorTarget(art)
+	art.Streams[ResourceKey{"sw_stream", "log"}].TagFamilies[0].Tags = append(
+		art.Streams[ResourceKey{"sw_stream", "log"}].TagFamilies[0].Tags,
+		&databasev1.TagSpec{Name: "extra", Type: databasev1.TagType_TAG_TYPE_STRING},
+	)
+	art.Measures[ResourceKey{"sw_metric", "cpm"}].TagFamilies[0].Tags = append(
+		art.Measures[ResourceKey{"sw_metric", "cpm"}].TagFamilies[0].Tags,
+		&databasev1.TagSpec{Name: "extra", Type: databasev1.TagType_TAG_TYPE_STRING},
+	)
+	art.Traces[ResourceKey{"sw_trace", "segment"}].Tags = append(art.Traces[ResourceKey{"sw_trace", "segment"}].Tags,
+		&databasev1.TraceTagSpec{Name: "extra", Type: databasev1.TagType_TAG_TYPE_STRING})
+
+	opts := SchemaOptions{IncludeSchema: true, Default: config.ConflictPolicyOverwrite, Force: true}
+	writes := DiffSchemas(art, target, opts).Writes()
+	require.Len(t, writes, 3)
+	for _, write := range writes {
+		assert.Equal(t, DispositionOverwrite, write.Disposition, write.ID())
+		r := write.Spec.ProtoReflect()
+		assert.False(t, r.Has(r.Descriptor().Fields().ByName("created_at")), "%s must not replace the target's creation boundary", write.ID())
+	}
 }
 
 func TestIndexRuleWithoutIDIsValid(t *testing.T) {

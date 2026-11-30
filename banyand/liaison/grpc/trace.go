@@ -503,34 +503,6 @@ func (s *traceService) appendRow(session *writeSession, writeEntity *tracev1.Wri
 
 var emptyTraceQueryResponse = &tracev1.QueryResponse{Traces: make([]*tracev1.Trace, 0)}
 
-// applyClamp advances req.TimeRange.Begin to schema.CreatedAt independently of
-// revision validation. It returns true when the clamped range is empty.
-func (s *traceService) applyClamp(req *tracev1.QueryRequest) bool {
-	if req.TimeRange == nil {
-		return false
-	}
-	createdAts := make([]time.Time, 0, len(req.Groups))
-	for _, group := range req.Groups {
-		traceEntity, traceOK := s.entityRepo.getTrace(identity{name: req.Name, group: group})
-		if traceOK && traceEntity.GetCreatedAt() != nil {
-			createdAts = append(createdAts, traceEntity.GetCreatedAt().AsTime())
-		}
-	}
-	endTime := time.Time{}
-	if req.TimeRange.GetEnd() != nil {
-		endTime = req.TimeRange.GetEnd().AsTime()
-	}
-	originalBegin := req.TimeRange.GetBegin().AsTime()
-	newBegin, rangeEmpty := clampTimeRangeBegin(originalBegin, endTime, createdAts)
-	if rangeEmpty {
-		return true
-	}
-	if newBegin != originalBegin {
-		req.TimeRange.Begin = timestamppb.New(newBegin)
-	}
-	return false
-}
-
 func (s *traceService) Query(ctx context.Context, req *tracev1.QueryRequest) (resp *tracev1.QueryResponse, err error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "query request is nil")
@@ -581,11 +553,7 @@ func (s *traceService) Query(ctx context.Context, req *tracev1.QueryRequest) (re
 	}()
 	timeRange := req.GetTimeRange()
 	if timeRange == nil {
-		// Install a private copy of the shared default: the CreatedAt
-		// clamp below rewrites Begin in place, and mutating
-		// timestamp.DefaultTimeRange would silently shift the window of every
-		// later query that omits its time range, in this and every other service.
-		req.TimeRange = proto.Clone(timestamp.DefaultTimeRange).(*modelv1.TimeRange)
+		req.TimeRange = timestamp.NewDefaultTimeRange()
 	}
 	if err = timestamp.CheckTimeRange(req.GetTimeRange()); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "%v is invalid :%s", req.GetTimeRange(), err)
@@ -620,7 +588,13 @@ func (s *traceService) Query(ctx context.Context, req *tracev1.QueryRequest) (re
 	if shortCircuit {
 		return &tracev1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	if rangeEmpty := s.applyClamp(req); rangeEmpty {
+	if clampQueryTimeRange(req.TimeRange, req.Groups, func(group string) *timestamppb.Timestamp {
+		entity, ok := s.entityRepo.getTrace(identity{name: req.Name, group: group})
+		if !ok {
+			return nil
+		}
+		return entity.GetCreatedAt()
+	}) {
 		if len(gatedStatuses) > 0 {
 			return &tracev1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 		}

@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
@@ -102,4 +103,28 @@ func TestWriteSchemaKeepsIndexRuleIDsOnCreate(t *testing.T) {
 	f.schema.IndexRules[ResourceKey{"g", "level"}] = target
 	write(f, DispositionOverwrite, true)
 	assert.Equal(t, uint32(0), stored(f), "an update sends no artifact id; the registry keeps the target's")
+}
+
+func TestWriteSchemaPreservesImportedCreationBoundaries(t *testing.T) {
+	art := artifactSchemas()
+	f := newFakeLiaison()
+	diff := DiffSchemas(art, NewTargetState(), defaultOpts())
+	originals := make([]proto.Message, len(diff.Actions))
+	for i, action := range diff.Actions {
+		originals[i] = proto.Clone(action.Spec)
+	}
+
+	writes := diff.Writes()
+	_, err := WriteSchema(t.Context(), f.serve(t).Conn, writes, art, false)
+	require.NoError(t, err)
+	for _, resource := range collectResources(art, &f.schema) {
+		created := resource.target.(interface{ GetCreatedAt() *timestamppb.Timestamp }).GetCreatedAt()
+		assert.True(t, proto.Equal(artifactTime, created), "%s/%s/%s retains its source lifetime", resource.kind, resource.group, resource.name)
+	}
+	for _, write := range writes {
+		write.Spec.(interface{ GetCreatedAt() *timestamppb.Timestamp }).GetCreatedAt().Seconds++
+	}
+	for i, action := range diff.Actions {
+		assert.True(t, proto.Equal(originals[i], action.Spec), "%s does not mutate its artifact", action.ID())
+	}
 }

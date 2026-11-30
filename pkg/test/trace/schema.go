@@ -59,12 +59,7 @@ func PreloadResourcesOnly(ctx context.Context, e schema.Registry) error {
 	return preloadSchemaWithFuncs(ctx, e,
 		func(ctx context.Context, e schema.Registry) error {
 			return loadSchema(traceDir, &databasev1.Trace{}, func(trace *databasev1.Trace) error {
-				// Keep the fixture lifetime independent of the registry creation time.
-				if trace.CreatedAt == nil {
-					trace.CreatedAt = trace.UpdatedAt
-				}
-				_, innerErr := e.CreateTrace(ctx, trace)
-				return innerErr
+				return createTraceFixture(ctx, e, trace)
 			})
 		},
 		func(ctx context.Context, e schema.Registry) error {
@@ -93,12 +88,7 @@ func loadAllSchemas(ctx context.Context, e schema.Registry, group string) error 
 		},
 		func(ctx context.Context, e schema.Registry) error {
 			return loadSchema(traceDir, &databasev1.Trace{}, func(trace *databasev1.Trace) error {
-				// Keep the fixture lifetime independent of the registry creation time.
-				if trace.CreatedAt == nil {
-					trace.CreatedAt = trace.UpdatedAt
-				}
-				_, innerErr := e.CreateTrace(ctx, trace)
-				return innerErr
+				return createTraceFixture(ctx, e, trace)
 			})
 		},
 		func(ctx context.Context, e schema.Registry) error {
@@ -114,6 +104,15 @@ func loadAllSchemas(ctx context.Context, e schema.Registry, group string) error 
 			})
 		},
 	)
+}
+
+func createTraceFixture(ctx context.Context, e schema.Registry, trace *databasev1.Trace) error {
+	// Queries clamp at CreatedAt, so fixture lifetimes must include their historical data.
+	if trace.CreatedAt == nil {
+		trace.CreatedAt = trace.UpdatedAt
+	}
+	_, err := e.CreateTrace(ctx, trace)
+	return err
 }
 
 // preloadSchemaWithFuncs extracts the common logic for loading schemas.

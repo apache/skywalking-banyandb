@@ -75,7 +75,7 @@ func loadSchemas(ctx context.Context, e schema.Registry) error {
 		if err != nil {
 			return err
 		}
-		// Keep the fixture lifetime independent of the registry creation time.
+		// Queries clamp at CreatedAt, so fixture lifetimes must include their historical data.
 		if stream.CreatedAt == nil {
 			stream.CreatedAt = stream.UpdatedAt
 		}

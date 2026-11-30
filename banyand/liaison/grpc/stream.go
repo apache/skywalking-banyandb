@@ -481,11 +481,7 @@ func (s *streamService) query(ctx context.Context, req *streamv1.QueryRequest) (
 	}()
 	timeRange := req.GetTimeRange()
 	if timeRange == nil {
-		// Install a private copy of the shared default: the CreatedAt
-		// clamp below rewrites Begin in place, and mutating
-		// timestamp.DefaultTimeRange would silently shift the window of every
-		// later query that omits its time range, in this and every other service.
-		req.TimeRange = proto.Clone(timestamp.DefaultTimeRange).(*modelv1.TimeRange)
+		req.TimeRange = timestamp.NewDefaultTimeRange()
 	}
 	if err = timestamp.CheckTimeRange(req.GetTimeRange()); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "%v is invalid :%s", req.GetTimeRange(), err)
@@ -520,30 +516,17 @@ func (s *streamService) query(ctx context.Context, req *streamv1.QueryRequest) (
 	if shortCircuit {
 		return &streamv1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	// The entity creation boundary applies independently of revision validation.
-	if req.TimeRange != nil {
-		createdAts := make([]time.Time, 0, len(req.Groups))
-		for _, group := range req.Groups {
-			streamEntity, streamOK := s.entityRepo.getStream(identity{name: req.Name, group: group})
-			if streamOK && streamEntity.GetCreatedAt() != nil {
-				createdAts = append(createdAts, streamEntity.GetCreatedAt().AsTime())
-			}
+	if clampQueryTimeRange(req.TimeRange, req.Groups, func(group string) *timestamppb.Timestamp {
+		entity, ok := s.entityRepo.getStream(identity{name: req.Name, group: group})
+		if !ok {
+			return nil
 		}
-		endTime := time.Time{}
-		if req.TimeRange.GetEnd() != nil {
-			endTime = req.TimeRange.GetEnd().AsTime()
+		return entity.GetCreatedAt()
+	}) {
+		if len(gatedStatuses) > 0 {
+			return &streamv1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 		}
-		originalBegin := req.TimeRange.GetBegin().AsTime()
-		newBegin, rangeEmpty := clampTimeRangeBegin(originalBegin, endTime, createdAts)
-		if rangeEmpty {
-			if len(gatedStatuses) > 0 {
-				return &streamv1.QueryResponse{GroupStatuses: gatedStatuses}, nil
-			}
-			return emptyStreamQueryResponse, nil
-		}
-		if newBegin != originalBegin {
-			req.TimeRange.Begin = timestamppb.New(newBegin)
-		}
+		return emptyStreamQueryResponse, nil
 	}
 	message := bus.NewMessage(bus.MessageID(now.UnixNano()), req)
 	feat, errQuery := s.broadcaster.Publish(ctx, data.TopicStreamQuery, message)

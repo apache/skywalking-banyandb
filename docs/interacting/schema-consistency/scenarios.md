@@ -259,7 +259,9 @@ for _, batch := range chunk(keys, revs, 10000) {
 
 ### Existing clients on `mod_revision = 0`
 
-Clients that do not set `Metadata.mod_revision` (because they predate v0.11.0 or because their workload does not need the gate) keep working unchanged. Every gate is a no-op when the client value is zero.
+Clients that do not set `Metadata.mod_revision` (because they predate v0.11.0 or because their workload does not need the gate) skip the write-path revision gate. Queries with an empty `group_mod_revisions` map skip revision validation; a zero revision skips the check for that group.
+
+The creation-time clamp applies independently to Stream, Measure, and Trace queries, including queries from legacy clients. Data timestamped before the schema's `created_at` is excluded, even when no revision metadata is supplied. Schemas without `created_at` retain the requested time range. For multi-group queries, the boundary is the maximum `created_at` across the queried schemas.
 
 ### `STATUS_SCHEMA_NOT_APPLIED` enum value
 

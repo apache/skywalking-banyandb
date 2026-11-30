@@ -130,13 +130,14 @@ type SchemaDiff struct {
 	Actions []SchemaAction
 }
 
-// Writes returns the CREATE and OVERWRITE actions in dependency order, each Spec cleared by
-// PrepareForWrite.
+// Writes returns the CREATE and OVERWRITE actions in dependency order, with server metadata
+// cleared. CREATE keeps the source's created_at so imported data retains its query boundary;
+// OVERWRITE leaves created_at to the target registry, which preserves its existing lifetime.
 func (d *SchemaDiff) Writes() []SchemaAction {
 	var out []SchemaAction
 	for _, a := range d.Actions {
 		if a.Disposition.isWrite() {
-			a.Spec = PrepareForWrite(a.Spec)
+			a.Spec = prepareForWrite(a.Spec, a.Disposition == DispositionCreate)
 			out = append(out, a)
 		}
 	}
@@ -635,12 +636,19 @@ func samplerTraceCount(group string, art, target *Schemas) string {
 // kept, except an index rule's: it keys the rule's indexed fields, so the registry keeps the
 // target's id on an update and derives it from group and name on a create.
 func PrepareForWrite(m proto.Message) proto.Message {
+	return prepareForWrite(m, false)
+}
+
+func prepareForWrite(m proto.Message, keepCreatedAt bool) proto.Message {
 	out := proto.Clone(m)
 	if ir, ok := out.(*databasev1.IndexRule); ok && ir.GetMetadata() != nil {
 		ir.Metadata.Id = 0
 	}
 	r := out.ProtoReflect()
 	for _, name := range []protoreflect.Name{"updated_at", "created_at"} {
+		if name == "created_at" && keepCreatedAt {
+			continue
+		}
 		if fd := r.Descriptor().Fields().ByName(name); fd != nil {
 			r.Clear(fd)
 		}

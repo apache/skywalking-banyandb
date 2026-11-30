@@ -554,27 +554,14 @@ func (ms *measureService) executeQueryWithRawPlan(ctx context.Context, req *meas
 	if shortCircuit {
 		return &measurev1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	// The entity creation boundary applies independently of revision validation.
-	if req.TimeRange != nil {
-		createdAts := make([]time.Time, 0, len(req.Groups))
-		for _, group := range req.Groups {
-			measureEntity, measureOK := ms.entityRepo.getMeasure(identity{name: req.Name, group: group})
-			if measureOK && measureEntity.GetCreatedAt() != nil {
-				createdAts = append(createdAts, measureEntity.GetCreatedAt().AsTime())
-			}
+	if clampQueryTimeRange(req.TimeRange, req.Groups, func(group string) *timestamppb.Timestamp {
+		entity, ok := ms.entityRepo.getMeasure(identity{name: req.Name, group: group})
+		if !ok {
+			return nil
 		}
-		endTime := time.Time{}
-		if req.TimeRange.GetEnd() != nil {
-			endTime = req.TimeRange.GetEnd().AsTime()
-		}
-		originalBegin := req.TimeRange.GetBegin().AsTime()
-		newBegin, rangeEmpty := clampTimeRangeBegin(originalBegin, endTime, createdAts)
-		if rangeEmpty {
-			return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
-		}
-		if newBegin != originalBegin {
-			req.TimeRange.Begin = timestamppb.New(newBegin)
-		}
+		return entity.GetCreatedAt()
+	}) {
+		return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
 	}
 	if isEmptyRawQuery(rawPlan) {
 		return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)

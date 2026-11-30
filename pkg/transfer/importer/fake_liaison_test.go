@@ -548,6 +548,11 @@ func (r fakeTraceRegistry) List(_ context.Context, req *databasev1.TraceRegistry
 	return &databasev1.TraceRegistryServiceListResponse{Trace: inGroup(r.f.schema.Traces, req.GetGroup())}, nil
 }
 
+func (r fakeTraceRegistry) Create(_ context.Context, req *databasev1.TraceRegistryServiceCreateRequest) (*databasev1.TraceRegistryServiceCreateResponse, error) {
+	rev, err := r.f.put(schemasync.KindTrace, req.GetTrace(), true)
+	return &databasev1.TraceRegistryServiceCreateResponse{ModRevision: rev}, err
+}
+
 type fakePropertyRegistry struct {
 	databasev1.UnimplementedPropertyRegistryServiceServer
 	f *fakeLiaison
@@ -602,6 +607,13 @@ func (r fakeBindingRegistry) List(_ context.Context, req *databasev1.IndexRuleBi
 	return &databasev1.IndexRuleBindingRegistryServiceListResponse{IndexRuleBinding: inGroup(r.f.schema.IndexRuleBindings, req.GetGroup())}, nil
 }
 
+func (r fakeBindingRegistry) Create(_ context.Context, req *databasev1.IndexRuleBindingRegistryServiceCreateRequest) (
+	*databasev1.IndexRuleBindingRegistryServiceCreateResponse, error,
+) {
+	rev, err := r.f.put(schemasync.KindIndexRuleBinding, req.GetIndexRuleBinding(), true)
+	return &databasev1.IndexRuleBindingRegistryServiceCreateResponse{ModRevision: rev}, err
+}
+
 type fakeTopNRegistry struct {
 	databasev1.UnimplementedTopNAggregationRegistryServiceServer
 	f *fakeLiaison
@@ -613,6 +625,13 @@ func (r fakeTopNRegistry) List(_ context.Context, req *databasev1.TopNAggregatio
 	r.f.mu.Lock()
 	defer r.f.mu.Unlock()
 	return &databasev1.TopNAggregationRegistryServiceListResponse{TopNAggregation: inGroup(r.f.schema.TopNs, req.GetGroup())}, nil
+}
+
+func (r fakeTopNRegistry) Create(_ context.Context, req *databasev1.TopNAggregationRegistryServiceCreateRequest) (
+	*databasev1.TopNAggregationRegistryServiceCreateResponse, error,
+) {
+	rev, err := r.f.put(schemasync.KindTopNAggregation, req.GetTopNAggregation(), true)
+	return &databasev1.TopNAggregationRegistryServiceCreateResponse{ModRevision: rev}, err
 }
 
 // namedImport serves the fake's ImportService under another liaison's name.

@@ -103,12 +103,16 @@ For a multi-group query, the server uses the **maximum** `created_at` across the
 | `time_range.start >= created_at` | Untouched; full window honored |
 | `created_at == nil` (schema predates v0.11.0) | No-op; clamp does not fire |
 
-The clamp applies to Stream, Measure, and Trace queries independently of `group_mod_revisions`. An empty map, a zero revision, or an omitted group skips the corresponding revision check, but does not disable the creation-time boundary. For Stream and Trace requests that omit `time_range`, the server clamps a private copy of the default range, so one query cannot change the range used by another query.
+The clamp applies to Stream, Measure, and Trace queries independently of `group_mod_revisions`. An empty map, a zero revision, or an omitted group skips the corresponding revision check, but does not disable the creation-time boundary.
+
+Stream and Trace requests that omit `time_range` use the default window from the Unix epoch (`1970-01-01T00:00:00Z`) through `2262-04-11T23:47:16.854Z`, clamped to the queried schemas' `created_at`. Each query uses its own creation-time boundary; earlier queries never change the default window used by later queries.
 
 ### When the clamp matters
 
 - A schema was deleted and recreated with the same name (delete-then-recreate). A query that asks for the previous month must not return data from before the new schema's `created_at`. The clamp guarantees this without requiring the client to know about the delete.
 - A new measure was added today. A dashboard that asks for "last 7 days" gets data from today onward; no fabricated zeroes for the six days before the schema existed.
+
+The boundary compares record timestamps, not ingestion times. For example, a minute-bucket data point timestamped `10:00:00` is excluded when the measure's `created_at` is `10:00:30`, even if the point was written after creation. Restoring historical data must preserve the source schema's `created_at` to retain its original lifetime boundary; replacing it with the import time would exclude older records.
 
 ## Tombstone invariant for re-create
 

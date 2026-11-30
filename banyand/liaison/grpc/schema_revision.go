@@ -20,6 +20,8 @@ package grpc
 import (
 	"time"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 )
 
@@ -46,6 +48,33 @@ func clampTimeRangeBegin(begin, end time.Time, createdAts []time.Time) (time.Tim
 		return begin, true
 	}
 	return begin, false
+}
+
+// clampQueryTimeRange applies the creation boundary independently of revision
+// validation. It returns true when the resulting range is empty.
+func clampQueryTimeRange(timeRange *modelv1.TimeRange, groups []string, createdAt func(string) *timestamppb.Timestamp) bool {
+	if timeRange == nil {
+		return false
+	}
+	createdAts := make([]time.Time, 0, len(groups))
+	for _, group := range groups {
+		if timestamp := createdAt(group); timestamp != nil {
+			createdAts = append(createdAts, timestamp.AsTime())
+		}
+	}
+	end := time.Time{}
+	if timeRange.GetEnd() != nil {
+		end = timeRange.GetEnd().AsTime()
+	}
+	begin := timeRange.GetBegin().AsTime()
+	newBegin, empty := clampTimeRangeBegin(begin, end, createdAts)
+	if empty {
+		return true
+	}
+	if !newBegin.Equal(begin) {
+		timeRange.Begin = timestamppb.New(newBegin)
+	}
+	return false
 }
 
 // checkQueryGate evaluates the per-group ModRevision gate for a query request.

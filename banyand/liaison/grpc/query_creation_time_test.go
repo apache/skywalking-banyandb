@@ -114,6 +114,10 @@ func TestQueryCreationTimeIndependentOfRevisions(t *testing.T) {
 		{name: "after creation", begin: base.Add(2 * time.Hour), end: base.Add(3 * time.Hour), wantBegin: base.Add(2 * time.Hour), createdAt: timestamppb.New(createdAt)},
 		{name: "at creation", begin: createdAt, end: base.Add(3 * time.Hour), wantBegin: createdAt, createdAt: timestamppb.New(createdAt)},
 		{name: "end at creation", begin: base, end: createdAt, wantBegin: createdAt, createdAt: timestamppb.New(createdAt)},
+		{
+			name: "bucket timestamp before creation", begin: base, end: base.Add(time.Hour),
+			wantBegin: base.Add(30 * time.Second), createdAt: timestamppb.New(base.Add(30 * time.Second)),
+		},
 		{name: "missing creation", begin: base, end: base.Add(3 * time.Hour), wantBegin: base},
 		{name: "multiple groups", begin: base, end: base.Add(3 * time.Hour), wantBegin: base.Add(2 * time.Hour), createdAt: timestamppb.New(createdAt), multipleGroups: true},
 	}
@@ -162,6 +166,18 @@ func TestQueryCreationTimeIndependentOfRevisions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// snapshotDefaultTimeRange copies the shared default so a test can detect any
+// mutation of it, and returns a restore function that puts the original Begin
+// and End pointers back even if a buggy build rewrote them in place.
+func snapshotDefaultTimeRange() (func() *modelv1.TimeRange, func()) {
+	before := proto.Clone(timestamp.DefaultTimeRange).(*modelv1.TimeRange)
+	restore := func() {
+		timestamp.DefaultTimeRange.Begin = before.Begin
+		timestamp.DefaultTimeRange.End = before.End
+	}
+	return func() *modelv1.TimeRange { return before }, restore
 }
 
 func TestQueryDefaultCreationTimeIsolation(t *testing.T) {

@@ -347,31 +347,48 @@ var _ = g.Describe("Schema time-range clamp", func() {
 		// resolves, then assert the clamp excludes the pre-creation datum. Mirrors
 		// the single-group baseline retry above. Retrying only on error is safe: a
 		// genuine clamp regression surfaces as a non-empty successful response.
+		queryReq := &measurev1.QueryRequest{
+			Groups: []string{group1, group2},
+			Name:   measureName,
+			TimeRange: &modelv1.TimeRange{
+				Begin: timestamppb.New(tData1.Add(-time.Hour).Truncate(time.Millisecond)),
+				End:   timestamppb.New(time.Now().Add(time.Hour).Truncate(time.Millisecond)),
+			},
+			GroupModRevisions: map[string]int64{group1: r1, group2: r2},
+			TagProjection: &modelv1.TagProjection{
+				TagFamilies: []*modelv1.TagProjection_TagFamily{
+					{Name: "default", Tags: []string{"host"}},
+				},
+			},
+			FieldProjection: &measurev1.QueryRequest_FieldProjection{
+				Names: []string{"value"},
+			},
+			Limit: 100,
+		}
 		var queryResp *measurev1.QueryResponse
 		gm.Eventually(func() error {
 			var queryErr error
-			queryResp, queryErr = clients.MeasureWriteClient.Query(ctx, &measurev1.QueryRequest{
-				Groups: []string{group1, group2},
-				Name:   measureName,
-				TimeRange: &modelv1.TimeRange{
-					Begin: timestamppb.New(tData1.Add(-time.Hour).Truncate(time.Millisecond)),
-					End:   timestamppb.New(time.Now().Add(time.Hour).Truncate(time.Millisecond)),
-				},
-				GroupModRevisions: map[string]int64{group1: r1, group2: r2},
-				TagProjection: &modelv1.TagProjection{
-					TagFamilies: []*modelv1.TagProjection_TagFamily{
-						{Name: "default", Tags: []string{"host"}},
-					},
-				},
-				FieldProjection: &measurev1.QueryRequest_FieldProjection{
-					Names: []string{"value"},
-				},
-				Limit: 100,
-			})
-			return queryErr
+			queryResp, queryErr = clients.MeasureWriteClient.Query(ctx, queryReq)
+			if queryErr != nil {
+				return queryErr
+			}
+			for _, group := range queryReq.Groups {
+				if queryResp.GetGroupStatuses()[group] != modelv1.Status_STATUS_SUCCEED {
+					return fmt.Errorf("schema revision for %s is not applied", group)
+				}
+			}
+			return nil
 		}, 10*time.Second, 200*time.Millisecond).ShouldNot(gm.HaveOccurred())
 		gm.Expect(queryResp.GetDataPoints()).Should(gm.BeEmpty(),
 			"Rule 7 clamp invariant: T_data1 < CreatedAt2 must be excluded by the clamp; without clamp the datum would leak")
+
+		g.By("Excluding the same stored datum when the query omits revision metadata")
+		queryReq.GroupModRevisions = nil
+		queryResp, queryErr := clients.MeasureWriteClient.Query(ctx, queryReq)
+		gm.Expect(queryErr).ShouldNot(gm.HaveOccurred())
+		gm.Expect(queryResp.GetGroupStatuses()).Should(gm.BeEmpty())
+		gm.Expect(queryResp.GetDataPoints()).Should(gm.BeEmpty(),
+			"omitting revision metadata must not bypass the creation-time boundary")
 
 		for _, groupName := range []string{group1, group2} {
 			_, _ = clients.GroupClient.Delete(ctx, &databasev1.GroupRegistryServiceDeleteRequest{Group: groupName})
