@@ -237,7 +237,9 @@ func validateTags(stm *trace, req *tracev1.WriteRequest, spec *tracev1.TagSpec) 
 	return nil
 }
 
-func buildTagsAndMap(stm *trace, req *tracev1.WriteRequest, specMap map[string]int) ([]*tagValue, map[string]*tagValue, []int64) {
+// buildRowTags returns encoded tags, their name lookup, and zero or one timestamp.
+// An omitted timestamp contributes no timestamp, preserving partial-tag write behavior.
+func buildRowTags(stm *trace, req *tracev1.WriteRequest, specMap map[string]int) ([]*tagValue, map[string]*tagValue, []int64) {
 	tags := make([]*tagValue, 0, len(stm.schema.Tags))
 	tagMap := make(map[string]*tagValue, len(stm.schema.Tags))
 	var timestamps []int64
@@ -291,7 +293,6 @@ func processIndexRules(stm *trace, req *tracev1.WriteRequest,
 ) (map[string][]sidx.WriteRequest, index.Documents, error) {
 	sidxReqsMap := make(map[string][]sidx.WriteRequest)
 	var seriesDocs index.Documents
-	docIDsAdded := make(map[uint64]struct{})
 	indexRules := stm.GetIndexRules()
 	for _, indexRule := range indexRules {
 		tagName := indexRule.Tags[len(indexRule.Tags)-1]
@@ -366,14 +367,10 @@ func processIndexRules(stm *trace, req *tracev1.WriteRequest,
 		sidxName := indexRule.GetMetadata().GetName()
 		sidxReqsMap[sidxName] = append(sidxReqsMap[sidxName], writeReq)
 
-		docID := uint64(series.ID)
-		if _, existed := docIDsAdded[docID]; !existed {
-			seriesDocs = append(seriesDocs, index.Document{
-				DocID:        docID,
-				EntityValues: series.Buffer,
-			})
-			docIDsAdded[docID] = struct{}{}
-		}
+		seriesDocs = append(seriesDocs, index.Document{
+			DocID:        uint64(series.ID),
+			EntityValues: series.Buffer,
+		})
 	}
 
 	return sidxReqsMap, seriesDocs, nil
@@ -395,7 +392,7 @@ func processTraces(schemaRepo *schemaRepo, tracesInTable *tracesInTable, writeEv
 	if err != nil {
 		return err
 	}
-	tags, tagMap, timestamps := buildTagsAndMap(stm, req, specMap)
+	tags, tagMap, timestamps := buildRowTags(stm, req, specMap)
 	sidxTags := buildSidxTags(tags)
 	sidxReqsMap, seriesDocs, err := processIndexRules(stm, req, traceID, tagMap, sidxTags, metadata, specMap)
 	if err != nil {

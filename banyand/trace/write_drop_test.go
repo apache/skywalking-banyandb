@@ -19,6 +19,8 @@ package trace
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -31,7 +33,9 @@ import (
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
+	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
+	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/meter"
 	resourceSchema "github.com/apache/skywalking-banyandb/pkg/schema"
@@ -159,25 +163,156 @@ func TestWriteQueueCallbackCountsTheRowsItDrops(t *testing.T) {
 	w.Rev(context.Background(), bus.NewMessage(3, []any{}))
 }
 
-// A row that processTraces refuses must leave the table as it found it. The table is flushed by
-// walking spans and reading the trace ID, tag and timestamp at the same index, so a row whose
-// trace columns were appended without its tag columns is an index out of range at flush time.
-func TestProcessTracesKeepsARefusedRowOutOfTheBatch(t *testing.T) {
-	repo := &schemaRepo{Repository: dropRepository{}}
+// processingRepository keeps the same trace and index schema across writes in a batch.
+type processingRepository struct {
+	resourceSchema.Repository
+	trace *trace
+}
+
+func (r processingRepository) LoadResource(*commonv1.Metadata) (resourceSchema.Resource, bool) {
+	return traceResource{t: r.trace}, true
+}
+
+func newProcessingBatch(t *testing.T) (*schemaRepo, *trace, *tracesInTable, *commonv1.Metadata) {
+	t.Helper()
 	metadata := &commonv1.Metadata{Group: heldGroup, Name: withIDs}
-	table := &tracesInTable{traces: generateTraces()}
+	resource, ok := (dropRepository{}).LoadResource(metadata)
+	require.True(t, ok)
+	stm := resource.Delegated().(*trace)
+	stm.OnIndexUpdate([]*databasev1.IndexRule{
+		{Metadata: &commonv1.Metadata{Name: "by_time"}, Tags: []string{"ts"}},
+	})
+	repo := &schemaRepo{Repository: processingRepository{trace: stm}}
+	table := &tracesInTable{
+		traces:      generateTraces(),
+		sidxReqsMap: make(map[string][]sidx.WriteRequest),
+		seriesDocs:  seriesDoc{docs: make(index.Documents, 0), docIDsAdded: make(map[uint64]struct{})},
+	}
+	table.traces.reset()
+	t.Cleanup(func() { releaseTraces(table.traces) })
+	return repo, stm, table, metadata
+}
+
+func processingRow(spanID string) *tracev1.InternalWriteRequest {
 	row := traceWrite(heldGroup, withIDs,
 		&modelv1.TagValue{Value: &modelv1.TagValue_Timestamp{Timestamp: timestamppb.New(time.Unix(1_800_000_000, 0))}},
 		&modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "trace-1"}}},
-		&modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "span-1"}}},
-		&modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "extra"}}},
+		&modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: spanID}}},
 	)
-	err := processTraces(repo, table, row, metadata, nil)
-	require.Error(t, err, "a row with more tags than the trace defines is refused")
-	require.Equal(t, common.DropReasonInvalidElement, common.ReasonOf(err))
-	require.Empty(t, table.traces.traceIDs)
-	require.Empty(t, table.traces.spanIDs)
-	require.Empty(t, table.traces.spans)
-	require.Empty(t, table.traces.timestamps)
-	require.Empty(t, table.traces.tags)
+	row.Request.Span = []byte(spanID)
+	return row
+}
+
+// A refusal, even after building an index request, must preserve an already accepted row.
+func TestProcessTracesKeepsARefusedRowOutOfTheBatch(t *testing.T) {
+	for _, scenario := range []string{"too many tags", "index rule failure", "trace ID out of bounds", "span ID out of bounds", "missing span ID in spec"} {
+		t.Run(scenario, func(t *testing.T) {
+			repo, stm, table, metadata := newProcessingBatch(t)
+			require.NoError(t, processTraces(repo, table, processingRow("span-1"), metadata, nil))
+			require.Equal(t, []string{"trace-1"}, table.traces.traceIDs)
+			require.Equal(t, []string{"span-1"}, table.traces.spanIDs)
+			require.Equal(t, [][]byte{[]byte("span-1")}, table.traces.spans)
+			require.Equal(t, []int64{time.Unix(1_800_000_000, 0).UnixNano()}, table.traces.timestamps)
+			require.Len(t, table.traces.tags, 1)
+			require.Len(t, table.sidxReqsMap["by_time"], 1)
+			require.Len(t, table.seriesDocs.docs, 1)
+			require.Len(t, table.seriesDocs.docIDsAdded, 1)
+
+			before := &traces{
+				traceIDs: slices.Clone(table.traces.traceIDs), spanIDs: slices.Clone(table.traces.spanIDs),
+				spans: [][]byte{slices.Clone(table.traces.spans[0])}, timestamps: slices.Clone(table.traces.timestamps),
+			}
+			var tags []*tagValue
+			for _, tag := range table.traces.tags[0] {
+				tags = append(tags, &tagValue{tag: tag.tag, value: slices.Clone(tag.value), valueType: tag.valueType})
+			}
+			before.tags = [][]*tagValue{tags}
+			beforeRequests := map[string][]sidx.WriteRequest{"by_time": slices.Clone(table.sidxReqsMap["by_time"])}
+			beforeDocs := slices.Clone(table.seriesDocs.docs)
+			beforeDocIDs := maps.Clone(table.seriesDocs.docIDsAdded)
+
+			row := processingRow("span-rejected")
+			var spec *tracev1.TagSpec
+			var errorText string
+			switch scenario {
+			case "too many tags":
+				row.Request.Tags = append(row.Request.Tags, row.Request.Tags[1])
+				errorText = "has more tag"
+			case "index rule failure":
+				// Build a new series and sidx request before failing on the string index key.
+				stm.schema.Tags = append(stm.schema.Tags, &databasev1.TraceTagSpec{Name: "label", Type: databasev1.TagType_TAG_TYPE_STRING})
+				row.Request.Tags = append(row.Request.Tags, row.Request.Tags[1])
+				stm.OnIndexUpdate([]*databasev1.IndexRule{
+					{Metadata: &commonv1.Metadata{Name: "by_label_time"}, Tags: []string{"label", "ts"}},
+					{Metadata: &commonv1.Metadata{Name: "by_label"}, Tags: []string{"label"}},
+				})
+				errorText = "unsupported tag value type: label"
+			case "trace ID out of bounds":
+				row.Request.Tags = row.Request.Tags[:1]
+				errorText = "trace ID and span ID are at 1 and 2"
+			case "span ID out of bounds":
+				row.Request.Tags = row.Request.Tags[:2]
+				errorText = "trace ID and span ID are at 1 and 2"
+			case "missing span ID in spec":
+				spec = &tracev1.TagSpec{TagNames: []string{"ts", "trace_id"}}
+				row.Request.Tags = row.Request.Tags[:2]
+				errorText = "tag span_id not found in spec"
+			}
+			require.NotPanics(t, func() {
+				err := processTraces(repo, table, row, metadata, spec)
+				require.ErrorContains(t, err, errorText)
+				require.Equal(t, common.DropReasonInvalidElement, common.ReasonOf(err))
+			})
+			require.Equal(t, before, table.traces, "all columns must retain the accepted row")
+			require.Equal(t, beforeRequests, table.sidxReqsMap)
+			require.Equal(t, beforeDocs, table.seriesDocs.docs)
+			require.Equal(t, beforeDocIDs, table.seriesDocs.docIDsAdded)
+		})
+	}
+}
+
+func TestProcessTracesDeduplicatesSeriesAcrossRulesAndRows(t *testing.T) {
+	repo, stm, table, metadata := newProcessingBatch(t)
+	stm.OnIndexUpdate([]*databasev1.IndexRule{
+		{Metadata: &commonv1.Metadata{Name: "by_time"}, Tags: []string{"ts"}},
+		{Metadata: &commonv1.Metadata{Name: "also_by_time"}, Tags: []string{"ts"}},
+	})
+	for _, spanID := range []string{"span-1", "span-2"} {
+		require.NoError(t, processTraces(repo, table, processingRow(spanID), metadata, nil))
+	}
+	require.Equal(t, []string{"trace-1", "trace-1"}, table.traces.traceIDs)
+	require.Equal(t, []string{"span-1", "span-2"}, table.traces.spanIDs)
+	require.Equal(t, [][]byte{[]byte("span-1"), []byte("span-2")}, table.traces.spans)
+	require.Len(t, table.traces.timestamps, 2)
+	require.Len(t, table.traces.tags, 2)
+	require.Len(t, table.seriesDocs.docs, 1)
+	require.Len(t, table.seriesDocs.docIDsAdded, 1)
+	for _, name := range []string{"by_time", "also_by_time"} {
+		requests := table.sidxReqsMap[name]
+		require.Len(t, requests, 2, "series deduplication must retain every index write")
+		for _, request := range requests {
+			require.Equal(t, table.seriesDocs.docs[0].DocID, uint64(request.SeriesID))
+			require.Equal(t, time.Unix(1_800_000_000, 0).UnixNano(), request.Key)
+			require.Equal(t, append([]byte{byte(idFormatV1)}, []byte("trace-1")...), request.Data)
+		}
+	}
+}
+
+func TestBuildRowTagsTimestampCardinality(t *testing.T) {
+	_, stm, _, _ := newProcessingBatch(t)
+	row := processingRow("span-1")
+	tags, _, timestamps := buildRowTags(stm, row.Request, nil)
+	for _, tag := range tags {
+		releaseTagValue(tag)
+	}
+	require.Equal(t, []int64{time.Unix(1_800_000_000, 0).UnixNano()}, timestamps)
+
+	// Partial-tag writes can omit the timestamp; keep their existing zero-timestamp result.
+	row.Request.Tags = row.Request.Tags[1:]
+	specMap := map[string]int{"trace_id": 0, "span_id": 1}
+	tags, _, timestamps = buildRowTags(stm, row.Request, specMap)
+	for _, tag := range tags {
+		releaseTagValue(tag)
+	}
+	require.Empty(t, timestamps)
 }
