@@ -31,6 +31,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/testing/protocmp"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
@@ -80,6 +81,7 @@ const (
 
 // SchemaOptions configure DiffSchemas.
 type SchemaOptions struct {
+	createdGroups map[string]int64
 	// Default is the policy (config.ConflictPolicy*) of resources no rule matches; empty means error.
 	Default string
 	// Rules override Default for the resources they match, the first match winning.
@@ -101,7 +103,8 @@ type FieldDiff struct {
 
 // SchemaAction is the disposition of one schema resource of the artifact.
 type SchemaAction struct {
-	// Spec is the artifact's resource; nil for nothing to write.
+	// Spec is the resource to write; nil for nothing to write. Internal Top-N
+	// initialization keeps the target's definition with the source's created_at.
 	Spec        proto.Message `json:"-"`
 	Kind        string        `json:"kind"`
 	Group       string        `json:"group"`
@@ -113,7 +116,8 @@ type SchemaAction struct {
 	Diffs []FieldDiff `json:"diffs,omitempty"`
 	// Notes list the per-column consequences of writing the rows under the target schema, for
 	// an IGNORE or a resource the import does not apply.
-	Notes []string `json:"notes,omitempty"`
+	Notes       []string `json:"notes,omitempty"`
+	restoreTopN bool
 }
 
 // ID renders the resource as <kind>/<group>[/<name>].
@@ -156,9 +160,8 @@ type resource struct {
 }
 
 // DiffSchemas compares every artifact resource with the target and decides its disposition.
-// measure/<group>/_top_n_result is left out of the comparison on both sides: the target
-// creates it with its group, so it is OK, or a CONFLICT when its columns differ from the
-// target's. art is the artifact's schema; target the target's.
+// The internal _top_n_result keeps its target definition and lifetime in existing groups.
+// A newly created group initializes its automatic result measure with the artifact's lifetime.
 func DiffSchemas(art *Schemas, target *TargetState, opts SchemaOptions) *SchemaDiff {
 	if opts.Default == "" {
 		opts.Default = config.ConflictPolicyError
@@ -167,16 +170,23 @@ func DiffSchemas(art *Schemas, target *TargetState, opts SchemaOptions) *SchemaD
 	// groupWrites holds the groups the import creates or overwrites; groups come first in
 	// dependency order, so it is complete before any trace is decided.
 	groupWrites := map[string]bool{}
+	groupCreates := map[string]bool{}
+	for group := range opts.createdGroups {
+		groupCreates[group] = true
+	}
 	for _, r := range collectResources(art, &target.Schemas) {
 		var a SchemaAction
 		if r.kind == schemasync.KindMeasure && r.name == csvfmt.TopNResultMeasure {
-			a = topNResultAction(r)
+			a = topNResultAction(r, opts.IncludeSchema && groupCreates[r.group])
 		} else {
 			a = diffResource(r, art, target, opts, groupWrites)
 		}
 		d.Actions = append(d.Actions, a)
 		if r.kind == schemasync.KindGroup && a.Disposition.isWrite() {
 			groupWrites[r.group] = true
+		}
+		if r.kind == schemasync.KindGroup && a.Disposition == DispositionCreate {
+			groupCreates[r.group] = true
 		}
 	}
 	return d
@@ -223,12 +233,10 @@ func newAction(r resource) SchemaAction {
 	return a
 }
 
-// topNResultAction checks that the artifact's _top_n_result has the columns of the target's:
-// the target creates it with its group, so it is OK, never written, when they match. When the
-// target has not created it yet, it is compared with the measure the target will create
-// (topnschema.Measure, the generator the server uses); the recheck after the schema write
-// sees the real one.
-func topNResultAction(r resource) SchemaAction {
+// topNResultAction checks the artifact's internal result columns against the target,
+// predicted from the server's generator when absent. Only a group created by this
+// import may initialize that automatic measure with the source creation boundary.
+func topNResultAction(r resource, createdGroup bool) SchemaAction {
 	a := newAction(r)
 	a.Disposition = DispositionOK
 	tm, predicted := r.target, false
@@ -237,6 +245,15 @@ func topNResultAction(r resource) SchemaAction {
 	}
 	diffs := columnTypeDiffs(measureColumns(r.artifact.(*databasev1.Measure)), measureColumns(tm.(*databasev1.Measure)))
 	if len(diffs) == 0 {
+		createdAt := r.artifact.(*databasev1.Measure).GetCreatedAt()
+		if createdGroup && createdAt != nil && !proto.Equal(createdAt, tm.(*databasev1.Measure).GetCreatedAt()) {
+			a.Disposition = DispositionCreate
+			a.restoreTopN = true
+			spec := proto.Clone(tm).(*databasev1.Measure)
+			spec.CreatedAt = proto.Clone(createdAt).(*timestamppb.Timestamp)
+			a.Spec = spec
+			a.Reason = "retain the source creation boundary of the new group's Top-N results"
+		}
 		return a
 	}
 	a.Disposition = DispositionConflict

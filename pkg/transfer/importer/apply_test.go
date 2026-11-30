@@ -31,6 +31,7 @@ import (
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	schemav1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/schema/v1"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/format/csvfmt"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/schemasync"
 )
 
@@ -127,4 +128,17 @@ func TestWriteSchemaPreservesImportedCreationBoundaries(t *testing.T) {
 	for i, action := range diff.Actions {
 		assert.True(t, proto.Equal(originals[i], action.Spec), "%s does not mutate its artifact", action.ID())
 	}
+}
+
+func TestWriteSchemaPreservesImportedTopNResultLifetime(t *testing.T) {
+	art := dataSchemas()
+	key := ResourceKey{"sw_metric", csvfmt.TopNResultMeasure}
+	source := art.Measures[key]
+	source.CreatedAt = timestamppb.New(dataTime.Add(-24 * time.Hour))
+	f := newFakeLiaison()
+	diff := DiffSchemas(art, NewTargetState(), defaultOpts())
+	_, err := WriteSchema(t.Context(), f.serve(t).Conn, diff.Writes(), art, true)
+	require.NoError(t, err)
+	assert.True(t, proto.Equal(source.GetCreatedAt(), f.schema.Measures[key].GetCreatedAt()),
+		"the newly imported result measure must retain its source's query boundary")
 }

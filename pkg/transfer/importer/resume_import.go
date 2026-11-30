@@ -79,6 +79,11 @@ func loadProgress(path string, bindings importBindings) (*progressState, error) 
 		}
 		return nil, exitcode.Exit(exitcode.For(err), "%w; nothing was written. To import anyway, %s", err, separateHint)
 	}
+	return checkLoadedProgress(path, state, bindings)
+}
+
+// checkLoadedProgress also validates a row checkpoint retained during schema initialization.
+func checkLoadedProgress(path string, state *progressState, bindings importBindings) (*progressState, error) {
 	// The bindings are compared with the plan's target nodes; a plan that cannot be read is
 	// reported after them, which say more when the progress file is another import's.
 	planErr := readPlan(path, state)

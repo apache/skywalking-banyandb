@@ -205,7 +205,7 @@ All three verdict columns take closed value sets:
 
 `TOTAL` counts **every** row, blocked ones included, and `SEGMENTS` / `ROWS` / `SIZE` all use that same basis; the blocked subtotal is reported on its own line.
 
-`measure/<group>/_top_n_result` is never written and not compared as an ordinary resource: the target creates it automatically from its own hardcoded schema, so comparing it would only produce conflicts the user can neither fix nor should fix. Its **rows** are still imported (see [Top-N results](#546-top-n-results)), so its columns get a separate compatibility check: matching columns make it `OK`, counted with the identical resources and not listed, and an artifact `_top_n_result` whose tag or field names or types differ from the target's auto-created one is a `CONFLICT`.
+`measure/<group>/_top_n_result` uses the target's automatic schema definition, with a separate column compatibility check. Different tag or field names or types make it a `CONFLICT`. Matching columns normally make it `OK`; when the import creates its group and the artifact supplies a different `created_at`, it is `CREATE` so initialization preserves the source lifetime before importing its **rows** (see [Top-N results](#546-top-n-results)). An existing target group's result lifetime is preserved.
 
 ## 4. Export
 
@@ -1566,7 +1566,9 @@ Artifact resources are re-validated (`INVALID`), and a missing dependency is `MI
 
 #### 5.4.6 Top-N results
 
-`_top_n_result` is **exported and imported verbatim**, never recomputed. A standalone server would recompute it from the imported source measures, and the recomputed values, carrying newer versions, would overwrite the imported ones; the import listener therefore hands each measure row to the write path wrapped in `data.ImportedMeasureWrite`, an in-process marker that skips the Top-N flow (a cluster data node never computes Top-N on writes anyway). The imported `_top_n_result` therefore equals the artifact's exactly in both deployments. The schema itself is not created (the target auto-creates it with each measure group, and step 7 waits for it), but its columns must match the target's: a mismatch is a `CONFLICT` that refuses the whole import. The cost: a target whose `TopNAggregation` differs keeps the source's historical Top-N; new traffic is computed by the target as usual.
+`_top_n_result` is **exported and imported verbatim**, never recomputed. A standalone server would recompute it from the imported source measures, and the recomputed values, carrying newer versions, would overwrite the imported ones; the import listener therefore hands each measure row to the write path wrapped in `data.ImportedMeasureWrite`, an in-process marker that skips the Top-N flow (a cluster data node never computes Top-N on writes anyway). The imported `_top_n_result` therefore equals the artifact's exactly in both deployments. Its columns must match the target's automatic schema: a mismatch is a `CONFLICT` that refuses the whole import. The cost: a target whose `TopNAggregation` differs keeps the source's historical Top-N; new traffic is computed by the target as usual.
+
+For a group created by this import, initialization replaces the automatic result placeholder with the same ID and definition and the artifact's `created_at`, before sending any data. The checkpoint first records acknowledged group creation, then the placeholder before deletion. Resume verifies the artifact, target and unchanged group revision, restores the lifetime idempotently, and waits for the restored schema to be applied before row progress replaces this temporary checkpoint. An unknown creation acknowledgement or a changed group refuses initialization. Existing target groups and artifacts without a source creation timestamp retain the target's result lifetime.
 
 #### 5.4.7 Batches, parallelism and sources
 
@@ -1778,9 +1780,9 @@ Both commands share one flow, in the package `pkg/transfer/resume`:
    several clusters needs a `--checkpoint` per cluster after the first), or the path given by
    `--checkpoint` / `export.checkpoint` / `import.checkpoint`. A run that finds no progress file is
    a fresh run, except that an import given `--resume` exits `1` (`--resume given but no progress
-   file at <path>`). A `--schema-only` import uses no progress file: it reads none and takes no lock,
-   and with `--resume` or `--restart` prints `NOTE a schema-only import uses no progress file:
-   --resume and --restart are ignored, <file> is left as it is`.
+   file at <path>`). A `--schema-only` import tracks no row progress and ignores `--resume` and
+   `--restart`. New-group Top-N initialization may use this path and its lock for a temporary
+   schema checkpoint, removed on success or replaced with any previous row checkpoint.
 2. **Check the bindings** ([7.2.1](#721-progress-file), [7.3.1](#731-progress-file)). A file that cannot
    be parsed, has another `kind` or `version`, or whose bindings differ from this invocation exits
    `6` and **deletes nothing**. The message names every differing binding. An import also compares
@@ -2344,7 +2346,7 @@ no baseline (below). `version` is the format version of the progress file and of
   …, now …`, `liaisons differs (…):` and `targetNodes differs (…):` with `recorded [...], now [...]:
   none of the recorded … is a … of the target` or `target node data-a of the recorded import is no
   longer a data node of the target`, `options differs (…):` with one `allSources: recorded false,
-  now true` line per option). `options` holds `allSources` and `includeSchema`; a `schemaOnly` option in a progress file is ignored, since a schema-only import reads no progress file.
+  now true` line per option). `options` holds `allSources` and `includeSchema`; a `schemaOnly` option in a progress file is ignored because schema-only imports do not resume rows.
 - **Layer 2, what the target holds** (`checkPresence`, after the target is read, before a resumed
   push and before `already imported`). Names do not tell a cluster apart from one deployed from the
   same Helm values, StatefulSet or compose file (node names default to the host name), or from the
@@ -2496,6 +2498,8 @@ no baseline (below). `version` is the format version of the progress file and of
   it set, and every later run verifies again (`verifyFinished`) until one passes, unless
   `--verify=false`, which does not turn off the verify `skippedPayloads` force. The per-node counts
   cover also the groups of recorded items a gate refuses this time.
+
+Before the row-progress flow below, new-group Top-N lifetime initialization uses a temporary schema checkpoint at the same path. This applies to schema-only imports too, takes the checkpoint lock, and retains any prior checkpoint. A rerun validates and finishes this phase even with `--restart`, which must not discard the proof of group ownership. Successful schema-only initialization restores the prior checkpoint byte for byte or removes the temporary one. An interrupted restart retains the earlier checkpoint's exact bytes until `--restart` can archive them through the normal backup flow.
 
 | Moment | Record | Persist |
 |---|---|---|

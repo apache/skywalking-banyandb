@@ -75,8 +75,8 @@ func ProgressPath(opts config.Import) string {
 // CheckResume refuses, before anything is contacted, a --checkpoint that cannot be a progress
 // file: a directory, such as the artifact directory itself, a file of the artifact, which
 // --restart would move aside, or a name that ends in that of a side file ("-plan.json",
-// "-cursor.json"). Every failure is a usage error (exit 1). A schema-only import uses no
-// progress file and is not checked.
+// "-cursor.json"). Every failure is a usage error (exit 1). A schema-only import
+// checks this only when new-group initialization needs a temporary checkpoint.
 func CheckResume(sources config.Sources, opts *config.Import) error {
 	if opts.SchemaOnly {
 		return nil
@@ -496,8 +496,8 @@ const otherTargetHint = anotherClusterHint + "; to import it again into this clu
 // and data nodes may be added, removed or restarted, but a cluster sharing none of them is another
 // one. Every target node of an item of the recorded plan that is not complete must also still be
 // a data node of the target. A progress file without the liaisons is of an older format and
-// cannot be checked. A schema-only import reads no progress file, so the schemaOnly option an
-// earlier version recorded is not compared.
+// cannot be checked. Schema-only imports resume no row progress, so the schemaOnly
+// option an earlier version recorded is not compared.
 func diffBindings(state *progressState, current importBindings) string {
 	rec := state.Bindings
 	liaisons, nodes := targetDiffs(state, current)

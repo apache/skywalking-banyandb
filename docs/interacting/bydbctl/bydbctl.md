@@ -623,8 +623,9 @@ The import:
 
 1. connects to the liaisons and checks the artifact: `manifest.json`, and every schema and data file with its size and CRC32 (with
    `--schema-only`, data files by size only); a file that is missing or damaged refuses the import;
-2. takes the [lock](#progress-file-lock) of its progress file (`<progress file>.lock`, not under `--dry-run` or `--schema-only`) and
-   reads the progress file an earlier run of this import left, if there is one ([Import resume](#import-resume));
+2. takes the [lock](#progress-file-lock) of its progress file (`<progress file>.lock`, not under `--dry-run`) and reads the
+   progress file an earlier run of this import left, if there is one ([Import resume](#import-resume)); `--schema-only` uses the
+   path and lock only when initializing a new group's Top-N lifetime;
 3. compares the artifact's schema with the target's, read-only, and resolves every difference with the schema conflict policy
    (`--on-schema-conflict error|ignore|overwrite`, or rules per resource in `import.schemaConflictPolicy` of `plan.yaml`);
 4. asks the liaison where every (group, stage) is routed and decides the plan: one work item per shard of a segment (one per segment
@@ -651,7 +652,8 @@ The import:
    one line per problem.
 
 Nothing is written before step 6: a refusal up to there (exit `1` or `2`) leaves the target as it was. Importing the schema only
-(`--schema-only`) stops after step 6, keeps no progress file and pushes no data; `--include-schema=false` neither compares nor writes
+(`--schema-only`) stops after step 6 and pushes no data; initializing a new group's Top-N schema may use a temporary checkpoint,
+which is removed on success (or replaced with any previous checkpoint). `--include-schema=false` neither compares nor writes
 the schema, so every resource the artifact needs must exist on the target already.
 
 **Schema conflicts.** A resource that differs from the target's is a `CONFLICT` and refuses the import (exit `2`) under the default
@@ -669,8 +671,11 @@ import:
       policy: overwrite
 ```
 
-The internal `_top_n_result` measure is imported verbatim, never recomputed; its schema is created by the target with every measure
-group and must match the artifact's columns.
+The internal `_top_n_result` measure is imported verbatim, never recomputed, and its columns must match the target's automatic
+schema. When the import creates a measure group, it initializes that group's result schema with the artifact's `created_at`,
+preserving the automatic schema's ID and definition before sending data. A checkpoint records acknowledged group creation and
+the original placeholder so an interrupted initialization can resume. An existing target group's result lifetime is preserved;
+an ambiguous creation acknowledgement or a changed group refuses initialization without importing data.
 
 **Several sources.** An artifact holds every source node's copy of a replicated shard. The import pushes the minimal set of sources
 that covers each shard; `--all-sources` pushes every one (stream and trace rows are then stored once per source), and
@@ -735,7 +740,9 @@ are in one side file next to it (`<file without .json>-plan.json`), and while a 
 
 - **When it is written.** Before the schema is written (also under `--dry-run`) the import checks that a file can be created
   next to the progress file: a read-only artifact directory, or a `--checkpoint` whose directory does not exist, is exit `1`
-  with nothing written. A fresh import creates the progress file once the schema is written and the plan re-checked, and prints
+  with nothing written. Initializing a new group's Top-N lifetime first records a temporary schema checkpoint at this path.
+  It retains any earlier row checkpoint and is replaced atomically with row progress after schema initialization and validation.
+  A fresh import otherwise creates the progress file once the schema is written and the plan re-checked, and prints
   `progress: <file> (kept after the import; the same command resumes an interrupted one)`; a resumed import prints the same line
   before it writes the schema. A run that cannot write it exits `3`, and every failure after it exists names it: `the progress
   file <file> is kept: run the same command again to resume (add --resume when not at a terminal)`.
@@ -744,10 +751,11 @@ are in one side file next to it (`<file without .json>-plan.json`), and while a 
   another cluster needs its own `--checkpoint`.
 - **The lock.** For the whole run (fresh, resumed or `--restart`; not `--dry-run` or `--schema-only`) the import holds the
   [lock](#progress-file-lock) of the progress file; a refusal adds `; to import this artifact into another cluster give
-  --checkpoint <another path>`, and the `WARN` of a lock file a killed run left behind goes to the import's log.
-- **`--schema-only`** uses no progress file at all: it reads none, takes no lock and writes none, and with `--resume` or
-  `--restart` it prints `NOTE a schema-only import uses no progress file: --resume and --restart are ignored, <file> is left as
-  it is`.
+  --checkpoint <another path>`, and the `WARN` of a lock file a killed run left behind goes to the import's log. A schema-only
+  import also holds this lock while initializing a new group's Top-N lifetime.
+- **`--schema-only`** tracks no row progress and ignores `--resume` and `--restart`. Initializing a new group's Top-N lifetime
+  uses the checkpoint path and its lock for a temporary schema checkpoint. On success it restores any previous checkpoint byte for byte
+  or removes the temporary checkpoint; an interrupted initialization keeps it so the same schema-only command can finish safely.
 - **What a crash can cost.** A native import records a payload as in flight, synced, before it sends it, so at most one payload
   per worker is in doubt after a crash; the resume reconciles or pushes it again. A CSV import records how far it sent an item
   before each batch and the position of every acknowledged batch, unsynced, and folds them into the progress file, synced, every
@@ -1068,7 +1076,7 @@ Choosing a policy:
 | `--input` | `import.input`, else `BYDBCTL_IMPORT_INPUT` | the artifact directory `data export` wrote; required |
 | `--dry-run` | `BYDBCTL_DRY_RUN`, else `false` | print the plan and write nothing: `0` = it would proceed (or the progress file records it as already imported), `2` = it would be refused, `1` = the progress file cannot be written where it would go, `6` = the progress file records another import, is unusable, or the target or the plan no longer matches what it records ([What to do when a resume exits 6](#what-to-do-when-a-resume-exits-6)) |
 | `-o`, `--output-format` | `BYDBCTL_OUTPUT_FORMAT`, else `table` | rendering of the plan: `table`, `yaml` or `json` |
-| `--schema-only` | `import.schemaOnly`, else `BYDBCTL_IMPORT_SCHEMA_ONLY`, else `false` | write the schema only, without data and without a progress file |
+| `--schema-only` | `import.schemaOnly`, else `BYDBCTL_IMPORT_SCHEMA_ONLY`, else `false` | write the schema only, without data or row progress; Top-N initialization may use a temporary schema checkpoint |
 | `--include-schema` | `import.includeSchema`, else `BYDBCTL_IMPORT_INCLUDE_SCHEMA`, else `true` | `false` neither compares nor writes the artifact's schema |
 | `--on-schema-conflict` | `import.schemaConflictPolicy.default`, else `BYDBCTL_IMPORT_ON_SCHEMA_CONFLICT`, else `error` | default handling of a schema that differs from the target: `error`, `ignore` or `overwrite`; rules in `plan.yaml` win over it |
 | `--force` | `false` | confirm an `overwrite` of a group that holds data |

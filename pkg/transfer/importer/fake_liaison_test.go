@@ -34,6 +34,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
@@ -83,25 +84,28 @@ type fakeLiaison struct {
 	// inactive names the data nodes the liaison is not connected to.
 	inactive []string
 	// createErr, when set, is the answer to every Create.
-	createErr  error
-	schema     Schemas
-	counts     map[CountKey]int64
-	properties map[CountKey]int64
+	createErr     error
+	topNCreateErr error
+	groupAckErr   error
+	schema        Schemas
+	counts        map[CountKey]int64
+	properties    map[CountKey]int64
 	// dropNode, when set, names a node that acknowledges rows without storing them.
 	dropNode string
 	// segment, when set, is the suffix the Plan reports every segment under instead of fakeSegment.
-	segment     string
-	inits       []*transferv1.ImportRowsRequest_Init
-	batches     []*transferv1.ImportRowsRequest_RowBatch
-	writes      []string
-	awaits      []*schemav1.AwaitSchemaAppliedRequest
-	nodes       []string
-	unreachable []string
-	targetCalls int
-	revProbes   int
-	planCalls   int
-	rev         int64
-	mu          sync.Mutex
+	segment        string
+	inits          []*transferv1.ImportRowsRequest_Init
+	batches        []*transferv1.ImportRowsRequest_RowBatch
+	writes         []string
+	awaits         []*schemav1.AwaitSchemaAppliedRequest
+	nodes          []string
+	unreachable    []string
+	targetCalls    int
+	revProbes      int
+	planCalls      int
+	rev            int64
+	topNCreateRace bool
+	mu             sync.Mutex
 }
 
 func newFakeLiaison() *fakeLiaison {
@@ -472,6 +476,16 @@ type fakeGroupRegistry struct {
 	f *fakeLiaison
 }
 
+func (r fakeGroupRegistry) Get(_ context.Context, req *databasev1.GroupRegistryServiceGetRequest) (*databasev1.GroupRegistryServiceGetResponse, error) {
+	r.f.mu.Lock()
+	defer r.f.mu.Unlock()
+	g := r.f.schema.Groups[req.GetGroup()]
+	if g == nil {
+		return nil, status.Error(codes.NotFound, "group not found")
+	}
+	return &databasev1.GroupRegistryServiceGetResponse{Group: proto.Clone(g).(*commonv1.Group)}, nil
+}
+
 func (r fakeGroupRegistry) List(context.Context, *databasev1.GroupRegistryServiceListRequest) (*databasev1.GroupRegistryServiceListResponse, error) {
 	r.f.mu.Lock()
 	defer r.f.mu.Unlock()
@@ -487,6 +501,11 @@ func (r fakeGroupRegistry) List(context.Context, *databasev1.GroupRegistryServic
 
 func (r fakeGroupRegistry) Create(_ context.Context, req *databasev1.GroupRegistryServiceCreateRequest) (*databasev1.GroupRegistryServiceCreateResponse, error) {
 	rev, err := r.f.put(schemasync.KindGroup, req.GetGroup(), true)
+	r.f.mu.Lock()
+	if err == nil {
+		err = r.f.groupAckErr
+	}
+	r.f.mu.Unlock()
 	return &databasev1.GroupRegistryServiceCreateResponse{ModRevision: rev}, err
 }
 
@@ -521,6 +540,29 @@ type fakeMeasureRegistry struct {
 	f *fakeLiaison
 }
 
+func (r fakeMeasureRegistry) Get(_ context.Context, req *databasev1.MeasureRegistryServiceGetRequest) (*databasev1.MeasureRegistryServiceGetResponse, error) {
+	r.f.mu.Lock()
+	defer r.f.mu.Unlock()
+	m := r.f.schema.Measures[keyOf(req.GetMetadata())]
+	if m == nil {
+		return nil, status.Error(codes.NotFound, "measure not found")
+	}
+	return &databasev1.MeasureRegistryServiceGetResponse{Measure: proto.Clone(m).(*databasev1.Measure)}, nil
+}
+
+func (r fakeMeasureRegistry) Delete(_ context.Context, req *databasev1.MeasureRegistryServiceDeleteRequest) (*databasev1.MeasureRegistryServiceDeleteResponse, error) {
+	r.f.mu.Lock()
+	defer r.f.mu.Unlock()
+	key := keyOf(req.GetMetadata())
+	if r.f.schema.Measures[key] == nil {
+		return &databasev1.MeasureRegistryServiceDeleteResponse{}, nil
+	}
+	delete(r.f.schema.Measures, key)
+	r.f.rev++
+	r.f.writes = append(r.f.writes, "delete measure/"+key.Group+"/"+key.Name)
+	return &databasev1.MeasureRegistryServiceDeleteResponse{Deleted: true, ModRevision: r.f.rev}, nil
+}
+
 func (r fakeMeasureRegistry) List(_ context.Context, req *databasev1.MeasureRegistryServiceListRequest) (*databasev1.MeasureRegistryServiceListResponse, error) {
 	r.f.mu.Lock()
 	defer r.f.mu.Unlock()
@@ -528,6 +570,23 @@ func (r fakeMeasureRegistry) List(_ context.Context, req *databasev1.MeasureRegi
 }
 
 func (r fakeMeasureRegistry) Create(_ context.Context, req *databasev1.MeasureRegistryServiceCreateRequest) (*databasev1.MeasureRegistryServiceCreateResponse, error) {
+	r.f.mu.Lock()
+	createErr := r.f.topNCreateErr
+	race := r.f.topNCreateRace && req.GetMeasure().GetMetadata().GetName() == csvfmt.TopNResultMeasure
+	if race {
+		r.f.topNCreateRace = false
+	}
+	r.f.mu.Unlock()
+	if req.GetMeasure().GetMetadata().GetName() == csvfmt.TopNResultMeasure && createErr != nil {
+		return nil, createErr
+	}
+	if race {
+		placeholder := testTopNResult(req.GetMeasure().GetMetadata().GetGroup())
+		placeholder.CreatedAt = timestamppb.New(dataNow)
+		if _, err := r.f.put(schemasync.KindMeasure, placeholder, true); err != nil {
+			return nil, err
+		}
+	}
 	rev, err := r.f.put(schemasync.KindMeasure, req.GetMeasure(), true)
 	return &databasev1.MeasureRegistryServiceCreateResponse{ModRevision: rev}, err
 }
