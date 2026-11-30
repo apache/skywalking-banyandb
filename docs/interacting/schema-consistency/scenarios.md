@@ -155,7 +155,7 @@ queryResp, _ := measureClient.Query(ctx, &measurev1.QueryRequest{
 
 The integration suite  (`shape-break: delete+apply new shape creates the new measure`) is the canonical regression for this pattern.
 
-**Pitfall:** Issuing queries without `group_mod_revisions` opts out of the clamp. After a shape-break, ungated queries can return mixed-shape elements until TTL eventually expires the old data. Either gate the query or wait for TTL.
+**Pitfall:** The creation-time clamp applies even without `group_mod_revisions`, but it does not validate the server's schema revision. Keep the query gate when the workflow must confirm that the recreated schema has propagated before querying.
 
 ---
 

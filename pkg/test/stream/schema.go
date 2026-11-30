@@ -75,6 +75,10 @@ func loadSchemas(ctx context.Context, e schema.Registry) error {
 		if err != nil {
 			return err
 		}
+		// Keep the fixture lifetime independent of the registry creation time.
+		if stream.CreatedAt == nil {
+			stream.CreatedAt = stream.UpdatedAt
+		}
 		if _, innerErr := e.CreateStream(ctx, &stream); innerErr != nil {
 			return innerErr
 		}

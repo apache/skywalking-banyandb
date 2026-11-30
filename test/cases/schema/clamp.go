@@ -38,8 +38,8 @@ import (
 
 // sendStreamQueryWithRange issues a unary stream Query with an explicit time range.
 // It returns the QueryResponse or an error; callers inspect Elements / GroupStatuses.
-// The query carries GroupModRevisions so the schema-aware clamp activates — without
-// it the liaison treats the request as a legacy query and skips clamping.
+// The query carries GroupModRevisions to validate the schema revision; the
+// creation-time clamp applies independently of revision validation.
 func sendStreamQueryWithRange(
 	ctx context.Context,
 	client streamv1.StreamServiceClient,
@@ -286,7 +286,7 @@ var _ = g.Describe("Schema time-range clamp", func() {
 				"write at T_data1 must return STATUS_SUCCEED")
 		}, flags.EventuallyTimeout).Should(gm.Succeed())
 
-		g.By("Sanity-checking that querying group1 alone returns the datum (legacy unclamped baseline — pass modRevision=0)")
+		g.By("Sanity-checking that querying group1 alone returns the datum without revision validation")
 		// TWO distinct races have to settle before this query can succeed, and the
 		// budget has to cover both of them, not just the second:
 		//

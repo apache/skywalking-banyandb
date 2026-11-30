@@ -481,7 +481,7 @@ func (s *streamService) query(ctx context.Context, req *streamv1.QueryRequest) (
 	}()
 	timeRange := req.GetTimeRange()
 	if timeRange == nil {
-		// Install a private copy of the shared default: the schema-aware CreatedAt
+		// Install a private copy of the shared default: the CreatedAt
 		// clamp below rewrites Begin in place, and mutating
 		// timestamp.DefaultTimeRange would silently shift the window of every
 		// later query that omits its time range, in this and every other service.
@@ -520,9 +520,8 @@ func (s *streamService) query(ctx context.Context, req *streamv1.QueryRequest) (
 	if shortCircuit {
 		return &streamv1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	// See measure.go for rationale: gate the clamp on the same opt-in trigger as the
-	// query gate so legacy clients that omit GroupModRevisions are not affected.
-	if req.TimeRange != nil && len(req.GroupModRevisions) > 0 {
+	// The entity creation boundary applies independently of revision validation.
+	if req.TimeRange != nil {
 		createdAts := make([]time.Time, 0, len(req.Groups))
 		for _, group := range req.Groups {
 			streamEntity, streamOK := s.entityRepo.getStream(identity{name: req.Name, group: group})

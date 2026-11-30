@@ -503,12 +503,10 @@ func (s *traceService) appendRow(session *writeSession, writeEntity *tracev1.Wri
 
 var emptyTraceQueryResponse = &tracev1.QueryResponse{Traces: make([]*tracev1.Trace, 0)}
 
-// applyClamp rewrites req.TimeRange.Begin to schema.CreatedAt for schema-aware
-// queries (those carrying GroupModRevisions). Returns true when the clamped
-// range is empty, in which case the caller should short-circuit with an empty
-// response. See measure.go for the rationale on the GroupModRevisions opt-in.
+// applyClamp advances req.TimeRange.Begin to schema.CreatedAt independently of
+// revision validation. It returns true when the clamped range is empty.
 func (s *traceService) applyClamp(req *tracev1.QueryRequest) bool {
-	if req.TimeRange == nil || len(req.GroupModRevisions) == 0 {
+	if req.TimeRange == nil {
 		return false
 	}
 	createdAts := make([]time.Time, 0, len(req.Groups))
@@ -583,7 +581,7 @@ func (s *traceService) Query(ctx context.Context, req *tracev1.QueryRequest) (re
 	}()
 	timeRange := req.GetTimeRange()
 	if timeRange == nil {
-		// Install a private copy of the shared default: the schema-aware CreatedAt
+		// Install a private copy of the shared default: the CreatedAt
 		// clamp below rewrites Begin in place, and mutating
 		// timestamp.DefaultTimeRange would silently shift the window of every
 		// later query that omits its time range, in this and every other service.

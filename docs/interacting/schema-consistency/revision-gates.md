@@ -2,7 +2,7 @@
 
 The barrier RPCs let clients **block** on propagation. The revision gates let clients **send a write or query that fails fast** when the schema view does not align. Both surfaces use the same `mod_revision` value the server returned on the originating Create/Update.
 
-This page describes the three places a revision matters at request time:
+This page describes the revision gates and creation-time boundary applied at request time:
 
 1. The **write-path gate** (`Metadata.mod_revision` on `WriteRequest`)
 2. The **query-path gate** (`group_mod_revisions` on `QueryRequest`)
@@ -103,7 +103,7 @@ For a multi-group query, the server uses the **maximum** `created_at` across the
 | `time_range.start >= created_at` | Untouched; full window honored |
 | `created_at == nil` (schema predates v0.11.0) | No-op; clamp does not fire |
 
-The clamp is **opt-in** by virtue of `group_mod_revisions`. If a query does not specify any per-group revision, the server does not invoke the clamp at all — pre-existing queries that do not yet know about the gate continue to behave as before. This protects bydbctl and other tools that may issue queries without schema awareness.
+The clamp applies to Stream, Measure, and Trace queries independently of `group_mod_revisions`. An empty map, a zero revision, or an omitted group skips the corresponding revision check, but does not disable the creation-time boundary. For Stream and Trace requests that omit `time_range`, the server clamps a private copy of the default range, so one query cannot change the range used by another query.
 
 ### When the clamp matters
 
@@ -136,6 +136,6 @@ The error indicates a clock or batching issue; it is not retried automatically b
 ## Pitfalls
 
 - **Threading `mod_revision` through retries.** A retry that captured the original `mod_revision` may find the schema has advanced. Re-fetch the spec (or the most recent `mod_revision` from a registry sync) on each retry rather than reusing a stale value.
-- **Mixing gated and ungated traffic.** A workflow that gates writes but issues ungated queries (`group_mod_revisions` empty) loses the clamp. If the workflow depends on the clamp for correctness, it must populate per-group revisions even when it does not care about the gate's three-way split.
+- **Mixing gated and ungated traffic.** Queries with an empty `group_mod_revisions` map still apply the creation-time clamp, but skip revision validation. Populate per-group revisions when a workflow must verify that the server has the expected schema revision.
 - **Treating `STATUS_EXPIRED_SCHEMA` and `STATUS_SCHEMA_NOT_APPLIED` as the same.** They are opposites: expired ⇒ refresh schema, not-applied ⇒ wait or call `AwaitRevisionApplied`. Lumping them into a single error path masks real misconfiguration.
-- **Forgetting that the clamp is opt-in.** Tools such as bydbctl issue queries without `group_mod_revisions`. Their results are not clamped; an integration test that depends on the clamp must populate the map.
+- **Using historical data with a newly created schema.** Tools such as bydbctl also apply the creation-time clamp. Data timestamped before the schema's `created_at` is excluded even when `group_mod_revisions` is empty.

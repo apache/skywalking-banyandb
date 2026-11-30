@@ -59,6 +59,10 @@ func PreloadResourcesOnly(ctx context.Context, e schema.Registry) error {
 	return preloadSchemaWithFuncs(ctx, e,
 		func(ctx context.Context, e schema.Registry) error {
 			return loadSchema(traceDir, &databasev1.Trace{}, func(trace *databasev1.Trace) error {
+				// Keep the fixture lifetime independent of the registry creation time.
+				if trace.CreatedAt == nil {
+					trace.CreatedAt = trace.UpdatedAt
+				}
 				_, innerErr := e.CreateTrace(ctx, trace)
 				return innerErr
 			})
@@ -89,6 +93,10 @@ func loadAllSchemas(ctx context.Context, e schema.Registry, group string) error 
 		},
 		func(ctx context.Context, e schema.Registry) error {
 			return loadSchema(traceDir, &databasev1.Trace{}, func(trace *databasev1.Trace) error {
+				// Keep the fixture lifetime independent of the registry creation time.
+				if trace.CreatedAt == nil {
+					trace.CreatedAt = trace.UpdatedAt
+				}
 				_, innerErr := e.CreateTrace(ctx, trace)
 				return innerErr
 			})
