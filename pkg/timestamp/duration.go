@@ -18,6 +18,7 @@
 package timestamp
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -28,26 +29,36 @@ import (
 // decimal numbers, each with optional fraction and a unit suffix,
 // such as "300ms", "-1.5h" or "2h45m".
 // Valid time units are "ns", "us" (or "µs"), "ms", "s", "m", "h", "d".
+// Days must be a whole number and come first, such as "1d" or "1d12h".
 func ParseDuration(s string) (time.Duration, error) {
 	i := strings.Index(s, "d")
 	if i <= 0 {
 		return time.ParseDuration(s)
 	}
+	orig := s
 	neg := false
-	if s != "" {
-		c := s[0]
-		if c == '-' || c == '+' {
-			neg = c == '-'
-			s = s[1:]
-			i--
-		}
+	if c := s[0]; c == '-' || c == '+' {
+		neg = c == '-'
+		s = s[1:]
+		i--
 	}
-	d, err := strconv.Atoi(s[:i])
-	if neg {
-		d = -d
-	}
+	days, err := strconv.Atoi(s[:i])
 	if err != nil {
 		return 0, err
 	}
-	return time.Hour * 24 * time.Duration(d), nil
+	d := time.Hour * 24 * time.Duration(days)
+	if rest := s[i+1:]; rest != "" {
+		if rest[0] == '-' || rest[0] == '+' {
+			return 0, fmt.Errorf("invalid duration %q", orig)
+		}
+		restDuration, restErr := time.ParseDuration(rest)
+		if restErr != nil {
+			return 0, fmt.Errorf("invalid duration %q: %w", orig, restErr)
+		}
+		d += restDuration
+	}
+	if neg {
+		d = -d
+	}
+	return d, nil
 }
