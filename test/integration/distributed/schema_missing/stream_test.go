@@ -88,8 +88,10 @@ var _ = Describe("Stream query with a data node missing the schema", Ordered, fu
 		}})
 		Expect(err).NotTo(HaveOccurred())
 		_, err = streamClient.Create(ctx, &databasev1.StreamRegistryServiceCreateRequest{Stream: &databasev1.Stream{
-			Metadata: &commonv1.Metadata{Group: group, Name: streamName},
-			Entity:   &databasev1.Entity{TagNames: []string{"svc"}},
+			// The minute-aligned fixture rows must fall within the stream's lifetime.
+			CreatedAt: timestamppb.New(baseTime),
+			Metadata:  &commonv1.Metadata{Group: group, Name: streamName},
+			Entity:    &databasev1.Entity{TagNames: []string{"svc"}},
 			TagFamilies: []*databasev1.TagFamilySpec{{
 				Name: "default",
 				// seq carries the writer's row ID: a query returns the element's internal ID, and
@@ -265,7 +267,8 @@ var _ = Describe("Stream query with a data node missing the schema", Ordered, fu
 		req := request([]string{missingGroup}, 10, modelv1.Sort_SORT_ASC)
 		req.Name = "not_registered"
 		_, err := query(req)
-		Expect(err).To(MatchError(ContainSubstring("stream %s", req.Name)), "only a data node skips a schema it lacks; the liaison still reports it")
+		Expect(err).To(MatchError(ContainSubstring("%s/%s", missingGroup, req.Name)),
+			"only a data node skips a schema it lacks; the liaison still reports it")
 	})
 
 	It("returns an empty result when every data node misses the schema", func() {
