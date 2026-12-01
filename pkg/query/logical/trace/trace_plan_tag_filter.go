@@ -50,6 +50,7 @@ type unresolvedTraceTagFilter struct {
 	timestampTagName string
 	projectionTags   [][]*logical.Tag
 	groupIndex       int
+	excludeSpan      bool
 }
 
 func (uis *unresolvedTraceTagFilter) Analyze(s logical.Schema) (logical.Plan, error) {
@@ -191,6 +192,7 @@ func (uis *unresolvedTraceTagFilter) selectTraceScanner(ctx *traceAnalyzeContext
 		minVal:            minVal,
 		maxVal:            maxVal,
 		groupIndex:        uis.groupIndex,
+		excludeSpan:       uis.excludeSpan,
 	}
 }
 
@@ -313,12 +315,12 @@ func (tfti *traceTagFilterIterator) Next() (model.TraceResult, bool) {
 			return model.TraceResult{}, false
 		}
 
-		// If there are no spans, skip this result
-		if len(result.Spans) == 0 {
+		// If there are no spans, skip this result. Rows are counted by span ID: the span bytes may be excluded.
+		if len(result.SpanIDs) == 0 {
 			continue
 		}
 
-		maxRows := len(result.Spans)
+		maxRows := len(result.SpanIDs)
 		matched := false
 
 		// Check each row to see if any matches the filter

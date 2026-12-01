@@ -256,6 +256,7 @@ func parseTraceTags(criteria *tracev1.QueryRequest, metadata *commonv1.Metadata,
 		indexRuleName:    criteria.GetOrderBy().GetIndexRuleName(),
 		timestampTagName: timestampTagName,
 		groupIndex:       groupIndex,
+		excludeSpan:      criteria.GetExcludeSpan(),
 	}
 }
 
