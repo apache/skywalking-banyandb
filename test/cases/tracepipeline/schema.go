@@ -54,10 +54,6 @@ func PreloadSchema(ctx context.Context, e schema.Registry) error {
 		},
 		func(ctx context.Context, e schema.Registry) error {
 			return loadSchema(traceDir, &databasev1.Trace{}, func(trace *databasev1.Trace) error {
-				// Queries clamp at CreatedAt; pipeline fixtures seed traces two hours in the past.
-				if trace.CreatedAt == nil {
-					trace.CreatedAt = trace.UpdatedAt
-				}
 				_, innerErr := e.CreateTrace(ctx, trace)
 				return innerErr
 			})

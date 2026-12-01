@@ -205,7 +205,7 @@ All three verdict columns take closed value sets:
 
 `TOTAL` counts **every** row, blocked ones included, and `SEGMENTS` / `ROWS` / `SIZE` all use that same basis; the blocked subtotal is reported on its own line.
 
-`measure/<group>/_top_n_result` uses the target's automatic schema definition, with a separate column compatibility check. Different tag or field names or types make it a `CONFLICT`. Matching columns normally make it `OK`; when the import creates its group and the artifact supplies a different `created_at`, it is `CREATE` so initialization preserves the source lifetime before importing its **rows** (see [Top-N results](#546-top-n-results)). An existing target group's result lifetime is preserved.
+`measure/<group>/_top_n_result` is never written and not compared as an ordinary resource: the target creates it automatically from its own hardcoded schema, so comparing it would only produce conflicts the user can neither fix nor should fix. Its **rows** are still imported (see [Top-N results](#546-top-n-results)), so its columns get a separate compatibility check: matching columns make it `OK`, counted with the identical resources and not listed, and an artifact `_top_n_result` whose tag or field names or types differ from the target's auto-created one is a `CONFLICT`.
 
 ## 4. Export
 
@@ -1073,12 +1073,12 @@ message Node { // api/proto/banyandb/database/v1/database.proto
 
 1. **Connection check** — call `GetCurrentNode` on each node.
 2. **Artifact check** — validate `manifest.json`, the artifact version, and every file's CRC32.
-3. **Schema check** — compare the artifact's schemas with the target cluster's. Two resources compare equal unless they differ outside the ignore set `created_at`, `updated_at` and `Metadata.{id, create_revision, mod_revision}`; `created_at` may differ across clusters, so it does not cause a `CONFLICT`. `indexRule`'s `Metadata.id` is the exception — it is materialised into the inverted files, so the native channel compares it out of band and refuses a mismatch.
+3. **Schema check** — compare the artifact's schemas with the target cluster's. Two resources compare equal unless they differ outside the ignore set `created_at`, `updated_at` and `Metadata.{id, create_revision, mod_revision}`; `created_at` always differs across clusters, so counting it would make every import a `CONFLICT`. `indexRule`'s `Metadata.id` is the exception — it is materialised into the inverted files, so the native channel compares it out of band and refuses a mismatch.
 4. **Version compatibility** — for CSV, check the locally generated version against the data nodes; for native, check each shard's part version.
 5. **Timezone check** — for native, the target node timezone must match the artifact's, or the import fails.
 6. **TTL check** — skip data that has already expired.
 7. **Topology check** — the target stage's `shardNum` and `segmentInterval` must equal the artifact's; a mismatch rejects the unit for native. The default stage is always written as `hot`: the server reports it as an empty string, and the client normalises that so the default tier has a stable name in the manifest and the gates. A unit is routed to the target stage **of the same name** — both sides' stage definitions are already known, from the artifact's `groups[].stages[]` and the target schema, so no mapping is configured — and a unit whose stage the target does not have falls back to `hot` and is re-checked against *that* stage — routing with the wrong stage's shard number writes shard directories that `loadShards` skips on restart, so the data is written, is queryable, and vanishes on the next restart. Equality also guarantees that no source shard ID reaches or exceeds the target's `shardNum`. `LocateAll` returns `<group>-<N> is a unknown shard` for such a shard, so the data is simply unroutable. This must be listed and blocked during dry run, not discovered halfway through a push. Topology drift frequently arrives together with a `shardNum` change, so the two conditions co-occur.
-8. **Schema import** — create or overwrite per policy, then rerun checks 2–7. A newly created schema retains the artifact's `created_at` so its source lifetime remains queryable; an overwrite preserves the existing target schema's creation boundary.
+8. **Schema import** — create or overwrite per policy, then rerun checks 2–7.
 9. **Data import** — per data type, as below.
 
 Two routing failures must be distinguished: zero nodes returns `nil` plus `no nodes available`, while an out-of-range shard returns `... is a unknown shard`. Separately, `LocateAll` deduplicates its result set, so it can silently return fewer targets than the requested `copies` with no error, log, or warning. The import side must compare `len(targets)` against the requested `copies` itself; `--strict-replicas` cannot use `len(targets)` as its denominator. A shortfall is a WARN by default; `--strict-replicas` promotes it to an error that aborts the run.
@@ -1560,15 +1560,13 @@ A resource name the target schema lacks, a header that does not match the layout
 - G6 — an `overwrite` the registry's `Update` would refuse is `CONFLICT` up front, so no run writes half a schema: a changed stream or measure entity, a removed entity tag or its family, a changed existing measure field spec, a removed reserved trace tag, or enabling a sampler pipeline on a group with several traces.
 - `ignore` with a type difference in a tag or field present on both sides is `CONFLICT`; extra or missing columns are dropped or sent as null and listed.
 
-Artifact resources are re-validated (`INVALID`), and a missing dependency is `MISSING`. Any `CONFLICT`, `INVALID` or `MISSING` exits `2` with nothing written. `CREATE` uses the registry `Create` and retains the artifact's `created_at`, preserving the source lifetime for historical queries. `OVERWRITE` uses `Update` and omits `created_at`, leaving the target registry to preserve its existing creation boundary. Both clear `updated_at` and the metadata revisions so the server stamps them. If the artifact has no `created_at`, the registry assigns the import time; timestamps before that boundary remain excluded from queries. An existing target's creation boundary also continues to exclude earlier timestamps, including after an overwrite. A resource someone else created between steps 2 and 6 makes `Create` fail with `AlreadyExists` (exit `3`). G0 (tombstones) is not implemented because the registry does not expose them; G2/G3 are native only.
+Artifact resources are re-validated (`INVALID`), and a missing dependency is `MISSING`. Any `CONFLICT`, `INVALID` or `MISSING` exits `2` with nothing written. `CREATE` uses the registry `Create` and `OVERWRITE` its `Update`, with `created_at`, `updated_at` and the metadata revisions cleared so the server stamps them. A resource someone else created between steps 2 and 6 makes `Create` fail with `AlreadyExists` (exit `3`). G0 (tombstones) is not implemented because the registry does not expose them; G2/G3 are native only.
 
 **[4] TTL.** The effective TTL is the group TTL plus every stage TTL up to the mapped target stage (`CumulativeTTL`, checked against `pub.ResolveStageResourceOpts`); the default stage, including a fallback, has the group TTL only; property is exempt. A unit's newest time is the largest `maxTimestamp` of its selected sources, or, for index-mode segment files, the segment end parsed in the source node's timezone. Retention removes a whole segment, and queries hide it, only once the segment's end is before `now − effectiveTTL`; a row older than that in a segment ending later stays visible. So the gate projects the newest time onto the target stage's segment grid (`IntervalRule.Standard`: buckets of the stage's segment interval anchored at 1970-01-01 in the target's time zone: for native, the source node's, which the TZ gate makes equal to the target's; for CSV, that of the first target data node of the route that reports one, else the source node's) and refuses a unit (`STATUS` `expired`) unless `--force-ttl` only when that segment ends before `now − effectiveTTL`. A unit just inside the window may still land in a segment that expires soon after. Some units refused and the rest imported exits `0`; all refused exits `2`.
 
 #### 5.4.6 Top-N results
 
-`_top_n_result` is **exported and imported verbatim**, never recomputed. A standalone server would recompute it from the imported source measures, and the recomputed values, carrying newer versions, would overwrite the imported ones; the import listener therefore hands each measure row to the write path wrapped in `data.ImportedMeasureWrite`, an in-process marker that skips the Top-N flow (a cluster data node never computes Top-N on writes anyway). The imported `_top_n_result` therefore equals the artifact's exactly in both deployments. Its columns must match the target's automatic schema: a mismatch is a `CONFLICT` that refuses the whole import. The cost: a target whose `TopNAggregation` differs keeps the source's historical Top-N; new traffic is computed by the target as usual.
-
-For a group created by this import, initialization replaces the automatic result placeholder with the same ID and definition and the artifact's `created_at`, before sending any data. The checkpoint first records acknowledged group creation, then the placeholder before deletion. Resume verifies the artifact, target and unchanged group revision, restores the lifetime idempotently, and waits for the restored schema to be applied before row progress replaces this temporary checkpoint. An unknown creation acknowledgement or a changed group refuses initialization. Existing target groups and artifacts without a source creation timestamp retain the target's result lifetime.
+`_top_n_result` is **exported and imported verbatim**, never recomputed. A standalone server would recompute it from the imported source measures, and the recomputed values, carrying newer versions, would overwrite the imported ones; the import listener therefore hands each measure row to the write path wrapped in `data.ImportedMeasureWrite`, an in-process marker that skips the Top-N flow (a cluster data node never computes Top-N on writes anyway). The imported `_top_n_result` therefore equals the artifact's exactly in both deployments. The schema itself is not created (the target auto-creates it with each measure group, and step 7 waits for it), but its columns must match the target's: a mismatch is a `CONFLICT` that refuses the whole import. The cost: a target whose `TopNAggregation` differs keeps the source's historical Top-N; new traffic is computed by the target as usual.
 
 #### 5.4.7 Batches, parallelism and sources
 
@@ -1780,9 +1778,9 @@ Both commands share one flow, in the package `pkg/transfer/resume`:
    several clusters needs a `--checkpoint` per cluster after the first), or the path given by
    `--checkpoint` / `export.checkpoint` / `import.checkpoint`. A run that finds no progress file is
    a fresh run, except that an import given `--resume` exits `1` (`--resume given but no progress
-   file at <path>`). A `--schema-only` import tracks no row progress and ignores `--resume` and
-   `--restart`. New-group Top-N initialization may use this path and its lock for a temporary
-   schema checkpoint, removed on success or replaced with any previous row checkpoint.
+   file at <path>`). A `--schema-only` import uses no progress file: it reads none and takes no lock,
+   and with `--resume` or `--restart` prints `NOTE a schema-only import uses no progress file:
+   --resume and --restart are ignored, <file> is left as it is`.
 2. **Check the bindings** ([7.2.1](#721-progress-file), [7.3.1](#731-progress-file)). A file that cannot
    be parsed, has another `kind` or `version`, or whose bindings differ from this invocation exits
    `6` and **deletes nothing**. The message names every differing binding. An import also compares
@@ -2346,7 +2344,7 @@ no baseline (below). `version` is the format version of the progress file and of
   …, now …`, `liaisons differs (…):` and `targetNodes differs (…):` with `recorded [...], now [...]:
   none of the recorded … is a … of the target` or `target node data-a of the recorded import is no
   longer a data node of the target`, `options differs (…):` with one `allSources: recorded false,
-  now true` line per option). `options` holds `allSources` and `includeSchema`; a `schemaOnly` option in a progress file is ignored because schema-only imports do not resume rows.
+  now true` line per option). `options` holds `allSources` and `includeSchema`; a `schemaOnly` option in a progress file is ignored, since a schema-only import reads no progress file.
 - **Layer 2, what the target holds** (`checkPresence`, after the target is read, before a resumed
   push and before `already imported`). Names do not tell a cluster apart from one deployed from the
   same Helm values, StatefulSet or compose file (node names default to the host name), or from the
@@ -2498,8 +2496,6 @@ no baseline (below). `version` is the format version of the progress file and of
   it set, and every later run verifies again (`verifyFinished`) until one passes, unless
   `--verify=false`, which does not turn off the verify `skippedPayloads` force. The per-node counts
   cover also the groups of recorded items a gate refuses this time.
-
-Before the row-progress flow below, new-group Top-N lifetime initialization uses a temporary schema checkpoint at the same path. This applies to schema-only imports too, takes the checkpoint lock, and retains any prior checkpoint. A rerun validates and finishes this phase even with `--restart`, which must not discard the proof of group ownership. Successful schema-only initialization restores the prior checkpoint byte for byte or removes the temporary one. An interrupted restart retains the earlier checkpoint's exact bytes until `--restart` can archive them through the normal backup flow.
 
 | Moment | Record | Persist |
 |---|---|---|

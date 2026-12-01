@@ -1090,7 +1090,7 @@ func TestResumeCSV_DryRunStructuredOutputNamesTheProgress(t *testing.T) {
 	assert.NotContains(t, none.out, `"resumed"`)
 }
 
-// A schema-only import resumes no row progress: it writes the schema over an import finished or
+// A schema-only import reads no progress file: it writes the schema over an import finished or
 // interrupted, and leaves the progress file and its cursor side file as they are.
 func TestImport_SchemaOnlyIgnoresTheProgressFile(t *testing.T) {
 	fastPolls(t)
@@ -1119,7 +1119,7 @@ func TestImport_SchemaOnlyIgnoresTheProgressFile(t *testing.T) {
 		run := runImportEnv(context.Background(), f, li, opts, nil, nil)
 		require.NoError(t, run.err, run.log)
 		assert.Contains(t, run.log, "schema-only import done")
-		assert.Contains(t, run.log, "NOTE a schema-only import records no row progress")
+		assert.Contains(t, run.log, "NOTE a schema-only import uses no progress file")
 		assert.NotContains(t, run.log, "RESUME ")
 		assert.Len(t, f.receivedBatches(), batches)
 		after, err := os.ReadFile(path)

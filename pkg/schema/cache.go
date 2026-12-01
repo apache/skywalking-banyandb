@@ -748,7 +748,7 @@ func (sr *schemaRepo) Close() {
 		}
 		return true
 	})
-	sr.groupMap.Clear()
+	sr.groupMap = sync.Map{}
 }
 
 var _ Group = (*group)(nil)

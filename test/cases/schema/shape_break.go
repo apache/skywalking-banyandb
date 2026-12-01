@@ -114,8 +114,9 @@ func throughputMeasureSpecV2(group, name string) *databasev1.Measure {
 }
 
 // queryMeasureRange issues a unary measure Query over the given time range.
-// modRevision enables schema revision validation when nonzero. Pass 0 to skip
-// revision validation; the creation-time clamp applies in either case.
+// modRevision opts the request into the schema-aware path: the liaison clamps
+// TimeRange.Begin to schema.CreatedAt only when GroupModRevisions is non-empty.
+// Pass 0 to keep the query in the legacy unclamped mode.
 func queryMeasureRange(
 	ctx context.Context,
 	client measurev1.MeasureServiceClient,

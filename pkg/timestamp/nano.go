@@ -24,7 +24,6 @@ import (
 	_ "unsafe"
 
 	"github.com/pkg/errors"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
@@ -85,12 +84,6 @@ var (
 	errTimeNotMillisecond = errors.Errorf("time is not millisecond precision")
 	errTimeEmpty          = errors.Errorf("time is empty")
 )
-
-// NewDefaultTimeRange returns an independent default query range.
-// Callers may clamp its endpoints without changing other queries' defaults.
-func NewDefaultTimeRange() *modelv1.TimeRange {
-	return proto.Clone(DefaultTimeRange).(*modelv1.TimeRange)
-}
 
 // Check checks that a time is valid.
 func Check(t time.Time) error {

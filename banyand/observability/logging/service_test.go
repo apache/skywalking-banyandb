@@ -30,7 +30,6 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.uber.org/mock/gomock"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	clusterv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/cluster/v1"
@@ -251,60 +250,6 @@ func waitSettled(t *testing.T, sink *Sink) {
 	waitFor(t, "every charged byte to be settled", func() bool {
 		return sink.QueuedBytes() == 0 && sink.InFlightBytes() == 0
 	})
-}
-
-// TestSchemaLifetimeIncludesStartupOnlyOnInitialCreation keeps buffered startup
-// logs queryable without carrying their old lifetime into a recreated stream.
-func TestSchemaLifetimeIncludesStartupOnlyOnInitialCreation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	groups := schema.NewMockGroup(ctrl)
-	streams := schema.NewMockStream(ctrl)
-	groups.EXPECT().GetGroup(gomock.Any(), GroupName).Return(&commonv1.Group{}, nil).AnyTimes()
-	var stored *databasev1.Stream
-	var createdAts []*timestamppb.Timestamp
-	streams.EXPECT().GetStream(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(context.Context, *commonv1.Metadata) (*databasev1.Stream, error) {
-			if stored == nil {
-				return nil, schema.ErrGRPCResourceNotFound
-			}
-			return stored, nil
-		}).AnyTimes()
-	streams.EXPECT().CreateStream(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, stream *databasev1.Stream) (int64, error) {
-			stored = stream
-			createdAts = append(createdAts, stream.GetCreatedAt())
-			return 1, nil
-		}).Times(2)
-
-	beforeSink := time.Now().Truncate(time.Millisecond)
-	sink := newSink(func(cfg *queue.BufferedConfig) { cfg.FlushInterval = 10 * time.Millisecond })
-	beforeAdmission := time.Now().Truncate(time.Millisecond)
-	sink.Admit(zerolog.InfoLevel, "ROOT", []byte(sampleLine))
-	client := &fakeClient{}
-	svc := NewService(sink, &logger.NativeLogging{Enabled: true, TTLDays: 7}, repoWith(ctrl, groups, streams), client, nil, nil)
-	svc.timing.schemaRetry = time.Hour
-	if err := svc.PreRun(context.Background()); err != nil {
-		t.Fatalf("PreRun: %v", err)
-	}
-	svc.Serve()
-	t.Cleanup(svc.GracefulStop)
-	if len(createdAts) != 1 || createdAts[0] == nil {
-		t.Fatal("the initial log stream did not retain the capture lifetime of its buffered startup event")
-	}
-	createdAt := createdAts[0].AsTime()
-	if createdAt.Before(beforeSink) || createdAt.After(beforeAdmission) {
-		t.Fatalf("initial created_at %s does not begin with capture in [%s, %s]", createdAt, beforeSink, beforeAdmission)
-	}
-	waitFor(t, "the buffered startup event to be published", func() bool { return client.published.Load() == 1 })
-	svc.retrySchema(context.Background())
-	if len(createdAts) != 1 || !stored.GetCreatedAt().AsTime().Equal(createdAt) {
-		t.Fatal("a schema retry rewrote the existing capture lifetime")
-	}
-	stored = nil
-	svc.retrySchema(context.Background())
-	if len(createdAts) != 2 || createdAts[1] != nil {
-		t.Fatal("a recreated log stream reused the previous capture lifetime")
-	}
 }
 
 // TestEveryAdmittedEventIsWrittenOrCounted is the accounting invariant: on the

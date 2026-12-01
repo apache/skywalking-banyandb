@@ -180,13 +180,13 @@ func RunImport(ctx context.Context, env Env, opts config.Import) (*Result, error
 		return nil, err
 	}
 	defer unlock()
-	bindings, state, bootstrap, err := openRun(env, &opts, path)
+	bindings, state, err := openRun(env, &opts, path)
 	if err != nil {
 		return nil, err
 	}
 	d := decider{
 		liaisons: env.Liaisons.All, cluster: env.Cluster, art: art, opts: &opts, endpoint: env.Cluster.Liaison + " (ROLE_LIAISON)",
-		complete: completeItems(state), bootstrap: bootstrap,
+		complete: completeItems(state),
 	}
 	wait := phaseWaiter{log: env.Log, terminal: env.Terminal}
 	var first *decision
@@ -219,7 +219,7 @@ func RunImport(ctx context.Context, env Env, opts config.Import) (*Result, error
 		return res, exitcode.Exit(exitcode.ExitRuntime, "render the import plan: %w", err)
 	}
 	warnUnneededForce(env.Log, &opts, first)
-	if finishedSchema(state, first.plan, bootstrap) {
+	if finished(state, first.plan) {
 		return res, verifyFinished(ctx, env, conn, &opts, res, path, state, first)
 	}
 	if first.plan.Refused() {
@@ -250,11 +250,11 @@ func RunImport(ctx context.Context, env Env, opts config.Import) (*Result, error
 			return res, err
 		}
 	}
-	run := &realImport{env: env, opts: opts, art: art, conn: conn, path: path, state: state, resumed: resumed, res: res, bootstrap: bootstrap}
+	run := &realImport{env: env, opts: opts, art: art, conn: conn, path: path, state: state, resumed: resumed, res: res}
 	defer run.closeTracker()
 	err = run.run(ctx, &d, wait, first, bindings)
 	var named *progressNamedError
-	if err != nil && run.hasCheckpoint() && exitcode.For(err) == exitcode.ExitRuntime && !errors.As(err, &named) {
+	if err != nil && run.track != nil && exitcode.For(err) == exitcode.ExitRuntime && !errors.As(err, &named) {
 		err = exitcode.Exit(exitcode.ExitRuntime, "%w; the progress file %s is kept: %s", err, path, resumeHint)
 	}
 	return res, err
@@ -264,7 +264,7 @@ func RunImport(ctx context.Context, env Env, opts config.Import) (*Result, error
 // this run resumes, if there is one, before the target is read: a progress file that cannot be
 // resumed stops the run first. One that needs --resume when not at a terminal is refused later,
 // after the resume summary is printed.
-func openRun(env Env, opts *config.Import, path string) (importBindings, *progressState, *schemaBootstrap, error) {
+func openRun(env Env, opts *config.Import, path string) (importBindings, *progressState, error) {
 	if opts.SchemaOnly && (opts.Resume || opts.Restart) {
 		noteSchemaOnlyNoProgress(env.Log, path)
 	}
@@ -273,27 +273,13 @@ func openRun(env Env, opts *config.Import, path string) (importBindings, *progre
 	}
 	bindings, err := currentBindings(opts, env.Cluster)
 	if err != nil {
-		return bindings, nil, nil, err
-	}
-	bootstrap, err := loadSchemaBootstrap(path, bindings)
-	if err != nil {
-		return bindings, nil, nil, err
-	}
-	if bootstrap != nil {
-		var previous *progressState
-		if !opts.SchemaOnly && !opts.Restart {
-			previous, err = bootstrap.previousRows(bindings)
-			if err != nil {
-				return bindings, nil, nil, err
-			}
-		}
-		return bindings, previous, bootstrap, nil
+		return bindings, nil, err
 	}
 	state, err := readProgress(opts, path, bindings)
 	if err != nil {
-		return bindings, nil, nil, err
+		return bindings, nil, err
 	}
-	return bindings, state, nil, nil
+	return bindings, state, nil
 }
 
 // refusedForResume tells whether a run is certain to be refused after its summary for a progress
@@ -353,10 +339,6 @@ func finished(state *progressState, plan *Plan) bool {
 	return state != nil && state.FinishedAt != nil && len(remaining(plan, state).Entries) == 0
 }
 
-func finishedSchema(state *progressState, plan *Plan, bootstrap *schemaBootstrap) bool {
-	return bootstrap == nil && finished(state, plan)
-}
-
 // onlyNewItemsLeft tells whether every item of plan left to push is one the recorded plan of state
 // lacks, a gate having refused it then: such an item has no progress, so pushing it repeats
 // nothing. An item of the recorded plan left, such as one a gate refused on the run that finished
@@ -375,7 +357,7 @@ func importStartOverHint(path string) string {
 // claimProgress checks that a progress file is at path when the --resume flag asks for one (with
 // fromEnv, --resume came from BYDBCTL_IMPORT_RESUME, which without one starts a fresh import), takes
 // its lock for the whole run and removes the temporary files a crash left of it. A dry run and a
-// schema-only import use no row progress file; schema initialization claims its lock separately.
+// schema-only import use no progress file.
 func claimProgress(log io.Writer, opts *config.Import, fromEnv bool, path string) (func(), error) {
 	if opts.DryRun || opts.SchemaOnly {
 		return func() {}, nil
@@ -560,20 +542,15 @@ func bakExists(path, stamp string) bool {
 
 // realImport is a real import from the schema write on.
 type realImport struct {
-	bootstrap *schemaBootstrap
-	env       Env
-	conn      *grpc.ClientConn
-	art       *Artifact
-	state     *progressState
-	track     *tracker
-	res       *Result
-	path      string
-	opts      config.Import
-	resumed   bool
-}
-
-func (r *realImport) hasCheckpoint() bool {
-	return r.track != nil || (r.bootstrap != nil && r.bootstrap.saved)
+	env     Env
+	conn    *grpc.ClientConn
+	art     *Artifact
+	state   *progressState
+	track   *tracker
+	res     *Result
+	path    string
+	opts    config.Import
+	resumed bool
 }
 
 // closeTracker closes the tracker on the way out of a failed run; a write failure is only
@@ -599,22 +576,15 @@ func (r *realImport) run(ctx context.Context, d *decider, wait phaseWaiter, firs
 		}
 		return startErr
 	}
-	unlock, err := r.prepareSchemaBootstrap(first.diff, bindings)
-	if err != nil {
-		return err
+	if r.resumed {
+		if err = startTracking(); err != nil {
+			return err
+		}
 	}
-	defer unlock()
-	d.bootstrap = r.bootstrap
-	if res.SchemaWrites, err = writeAndAwaitSchema(ctx, r.conn, first.diff, r.art, opts, env.Log, wait, r.bootstrap); err != nil {
+	if res.SchemaWrites, err = writeAndAwaitSchema(ctx, r.conn, first.diff, r.art, opts, env.Log, wait); err != nil {
 		return err
-	}
-	if err = r.bootstrap.checkRestored(ctx, r.conn, &r.art.Schemas); err != nil {
-		return exitcode.Exit(exitcode.ExitRuntime, "%w", err)
 	}
 	if opts.SchemaOnly {
-		if err = r.bootstrap.finishSchemaOnly(); err != nil {
-			return exitcode.Exit(exitcode.ExitRuntime, "finish schema initialization checkpoint %s: %w", r.path, err)
-		}
 		schemaOnlyDone(env.Log, res.SchemaWrites)
 		return nil
 	}
@@ -626,8 +596,10 @@ func (r *realImport) run(ctx context.Context, d *decider, wait phaseWaiter, firs
 	entries := second.plan.Entries
 	if !r.resumed {
 		// --restart sets the progress file aside only now: a run refused before keeps it in place.
-		if err = r.restartRows(first.plan, bindings); err != nil {
-			return err
+		if opts.Restart && resume.Exists(r.path) {
+			if err = restartProgress(env.Log, r.path, first.plan, bindings, r.art.Native(), env.Now()); err != nil {
+				return err
+			}
 		}
 		// A fresh import records its progress from here: nothing was refused or sent so far, and the
 		// schema write is idempotent, so a failure before leaves nothing to resume.
@@ -643,9 +615,9 @@ func (r *realImport) run(ctx context.Context, d *decider, wait phaseWaiter, firs
 		if r.state.PlanDigest, err = writePlan(r.path, r.state.Plan, nil); err != nil {
 			return exitcode.Exit(exitcode.ExitRuntime, "%w", err)
 		}
-	}
-	if err = startTracking(); err != nil {
-		return err
+		if err = startTracking(); err != nil {
+			return err
+		}
 	}
 	pre, rec, err := r.preparePush(ctx, wait, second)
 	if err != nil {
@@ -687,17 +659,6 @@ func (r *realImport) run(ctx context.Context, d *decider, wait phaseWaiter, firs
 		return exitcode.Exit(exitcode.ExitRuntime, "%w", err)
 	}
 	return r.closeChecked()
-}
-
-func (r *realImport) restartRows(plan *Plan, bindings importBindings) error {
-	if !r.opts.Restart || !resume.Exists(r.path) ||
-		(r.bootstrap != nil && r.bootstrap.Previous == nil && r.bootstrap.PreviousFile == nil) {
-		return nil
-	}
-	if err := r.bootstrap.finishSchemaOnly(); err != nil {
-		return exitcode.Exit(exitcode.ExitRuntime, "restore the row checkpoint before --restart: %w", err)
-	}
-	return restartProgress(r.env.Log, r.path, plan, bindings, r.art.Native(), r.env.Now())
 }
 
 // preparePush checks the re-checked plan against the recorded one, records the baseline (and the
@@ -1342,7 +1303,7 @@ func logRates(log, warn io.Writer, opts *config.Import, native bool) {
 // writeAndAwaitSchema writes the planned schema changes and waits until every node applied
 // them; it reports how many resources were written.
 func writeAndAwaitSchema(ctx context.Context, conn *grpc.ClientConn, diff *SchemaDiff, art *Artifact, opts *config.Import, log io.Writer,
-	wait phaseWaiter, bootstrap *schemaBootstrap,
+	wait phaseWaiter,
 ) (int, error) {
 	writes := diff.Writes()
 	if !opts.IncludeSchema || len(writes) == 0 {
@@ -1350,7 +1311,7 @@ func writeAndAwaitSchema(ctx context.Context, conn *grpc.ClientConn, diff *Schem
 	}
 	written := 0
 	err := wait.run(ctx, fmt.Sprintf("writing %d schema resource(s) and waiting for every node to apply them", len(writes)), func() error {
-		req, writeErr := writeSchema(ctx, conn, writes, &art.Schemas, art.Native(), bootstrap)
+		req, writeErr := WriteSchema(ctx, conn, writes, &art.Schemas, art.Native())
 		if writeErr != nil {
 			return writeErr
 		}
@@ -1372,7 +1333,6 @@ type decision struct {
 }
 
 type decider struct {
-	bootstrap *schemaBootstrap
 	// complete are the work items a progress file records as complete: their rows are not checked.
 	complete map[string]bool
 	cluster  *cluster.Info
@@ -1398,10 +1358,6 @@ func (d *decider) decide(ctx context.Context, now time.Time, checkRows bool) (*d
 	if err != nil {
 		return nil, err
 	}
-	if err = d.bootstrap.validate(state); err != nil {
-		return nil, err
-	}
-	schemaOpts.createdGroups = d.bootstrap.revisions()
 	diff := DiffSchemas(&d.art.Schemas, state, schemaOpts)
 	predicted := PredictState(state, diff.Actions)
 	ruleIDs := make(map[ResourceKey]uint32, len(state.IndexRules))

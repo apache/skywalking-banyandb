@@ -60,7 +60,8 @@ func PreloadResourcesOnly(ctx context.Context, e schema.Registry) error {
 	return preloadSchemaWithFuncs(ctx, e,
 		func(ctx context.Context, e schema.Registry) error {
 			return loadSchema(measureDir, &databasev1.Measure{}, func(measure *databasev1.Measure) error {
-				return createMeasureFixture(ctx, e, measure)
+				_, innerErr := e.CreateMeasure(ctx, measure)
+				return innerErr
 			})
 		},
 		func(ctx context.Context, e schema.Registry) error {
@@ -95,7 +96,8 @@ func loadAllSchemas(ctx context.Context, e schema.Registry, groupDirectory strin
 		},
 		func(ctx context.Context, e schema.Registry) error {
 			return loadSchema(measureDir, &databasev1.Measure{}, func(measure *databasev1.Measure) error {
-				return createMeasureFixture(ctx, e, measure)
+				_, innerErr := e.CreateMeasure(ctx, measure)
+				return innerErr
 			})
 		},
 		func(ctx context.Context, e schema.Registry) error {
@@ -117,15 +119,6 @@ func loadAllSchemas(ctx context.Context, e schema.Registry, groupDirectory strin
 			})
 		},
 	)
-}
-
-func createMeasureFixture(ctx context.Context, e schema.Registry, measure *databasev1.Measure) error {
-	// Queries clamp at CreatedAt, so fixture lifetimes must include their historical data.
-	if measure.CreatedAt == nil {
-		measure.CreatedAt = measure.UpdatedAt
-	}
-	_, err := e.CreateMeasure(ctx, measure)
-	return err
 }
 
 // preloadSchemaWithFuncs extracts the common logic for loading schemas.

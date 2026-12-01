@@ -40,7 +40,6 @@ import (
 
 	"github.com/pkg/errors"
 	"google.golang.org/protobuf/types/known/structpb"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
@@ -233,7 +232,5 @@ func traceSchema(group string) *databasev1.Trace {
 		TraceIdTagName:   "trace_id",
 		SpanIdTagName:    "span_id",
 		TimestampTagName: "timestamp",
-		// Match the historical pipeline fixture lifetime so queries include past-dated seed data.
-		CreatedAt: timestamppb.New(time.Date(2021, 4, 15, 1, 30, 15, 10*int(time.Millisecond), time.UTC)),
 	}
 }

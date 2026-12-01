@@ -105,20 +105,18 @@ func tagFamilyMoveMeasureGroup(name string) *commonv1.Group {
 	}
 }
 
-func tagFamilyMoveMeasureSpec(groupName, measureName string, createdAt time.Time) *databasev1.Measure {
+func tagFamilyMoveMeasureSpec(groupName, measureName string) *databasev1.Measure {
 	return &databasev1.Measure{
 		Metadata:    &commonv1.Metadata{Name: measureName, Group: groupName},
-		CreatedAt:   timestamppb.New(createdAt),
 		Entity:      &databasev1.Entity{TagNames: []string{tagFamilyMoveEntityTag}},
 		TagFamilies: tagFamilyMoveInitialFamilies(),
 		Fields:      tagFamilyMoveMeasureFields(),
 	}
 }
 
-func tagFamilyMoveStorageToSearchableMeasureSpec(groupName, measureName string, createdAt time.Time) *databasev1.Measure {
+func tagFamilyMoveStorageToSearchableMeasureSpec(groupName, measureName string) *databasev1.Measure {
 	return &databasev1.Measure{
 		Metadata:    &commonv1.Metadata{Name: measureName, Group: groupName},
-		CreatedAt:   timestamppb.New(createdAt),
 		Entity:      &databasev1.Entity{TagNames: []string{tagFamilyMoveEntityTag}},
 		TagFamilies: tagFamilyMoveStorageToSearchableInitialFamilies(),
 		Fields:      tagFamilyMoveMeasureFields(),
@@ -174,19 +172,17 @@ func tagFamilyMoveMeasureStorageToSearchableUpdatedWriteSpec() *measurev1.DataPo
 	}
 }
 
-func tagFamilyMoveStreamSpec(groupName, streamName string, createdAt time.Time) *databasev1.Stream {
+func tagFamilyMoveStreamSpec(groupName, streamName string) *databasev1.Stream {
 	return &databasev1.Stream{
 		Metadata:    &commonv1.Metadata{Name: streamName, Group: groupName},
-		CreatedAt:   timestamppb.New(createdAt),
 		Entity:      &databasev1.Entity{TagNames: []string{tagFamilyMoveEntityTag}},
 		TagFamilies: tagFamilyMoveInitialFamilies(),
 	}
 }
 
-func tagFamilyMoveStorageToSearchableStreamSpec(groupName, streamName string, createdAt time.Time) *databasev1.Stream {
+func tagFamilyMoveStorageToSearchableStreamSpec(groupName, streamName string) *databasev1.Stream {
 	return &databasev1.Stream{
 		Metadata:    &commonv1.Metadata{Name: streamName, Group: groupName},
-		CreatedAt:   timestamppb.New(createdAt),
 		Entity:      &databasev1.Entity{TagNames: []string{tagFamilyMoveEntityTag}},
 		TagFamilies: tagFamilyMoveStorageToSearchableInitialFamilies(),
 	}
@@ -977,7 +973,7 @@ var _ = g.Describe("Schema tag family move", func() {
 
 		g.By("Creating stream with searchable and storage-only tag families")
 		createResp, createStreamErr := clients.StreamRegClient.Create(ctx, &databasev1.StreamRegistryServiceCreateRequest{
-			Stream: tagFamilyMoveStreamSpec(groupName, streamName, begin),
+			Stream: tagFamilyMoveStreamSpec(groupName, streamName),
 		})
 		gm.Expect(createStreamErr).ShouldNot(gm.HaveOccurred())
 		baseRevision := createResp.GetModRevision()
@@ -1075,7 +1071,7 @@ var _ = g.Describe("Schema tag family move", func() {
 
 		g.By("Creating stream with host in the storage-only tag family")
 		createResp, createStreamErr := clients.StreamRegClient.Create(ctx, &databasev1.StreamRegistryServiceCreateRequest{
-			Stream: tagFamilyMoveStorageToSearchableStreamSpec(groupName, streamName, begin),
+			Stream: tagFamilyMoveStorageToSearchableStreamSpec(groupName, streamName),
 		})
 		gm.Expect(createStreamErr).ShouldNot(gm.HaveOccurred())
 		baseRevision := createResp.GetModRevision()
@@ -1178,7 +1174,7 @@ var _ = g.Describe("Schema tag family move", func() {
 
 		g.By("Creating measure with searchable and storage-only tag families")
 		createResp, createMeasureErr := clients.MeasureRegClient.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{
-			Measure: tagFamilyMoveMeasureSpec(groupName, measureName, begin),
+			Measure: tagFamilyMoveMeasureSpec(groupName, measureName),
 		})
 		gm.Expect(createMeasureErr).ShouldNot(gm.HaveOccurred())
 		baseRevision := createResp.GetModRevision()
@@ -1275,7 +1271,7 @@ var _ = g.Describe("Schema tag family move", func() {
 
 		g.By("Creating measure with host in the storage-only tag family")
 		createResp, createMeasureErr := clients.MeasureRegClient.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{
-			Measure: tagFamilyMoveStorageToSearchableMeasureSpec(groupName, measureName, begin),
+			Measure: tagFamilyMoveStorageToSearchableMeasureSpec(groupName, measureName),
 		})
 		gm.Expect(createMeasureErr).ShouldNot(gm.HaveOccurred())
 		baseRevision := createResp.GetModRevision()

@@ -173,9 +173,6 @@ spec:
             - name: lifecycle-data
               mountPath: /tmp/measure/data/sw_metadata
               subPath: sw_metadata
-            - name: lifecycle-data
-              mountPath: /tmp/schema-property
-              subPath: schema-property
           resources:
             limits:
               memory: 1536Mi

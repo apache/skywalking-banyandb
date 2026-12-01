@@ -104,8 +104,6 @@ func preloadTraceBenchSchema(shardNum int) func(context.Context, schema.Registry
 			TimestampTagName: traceTagTimestamp,
 			SpanIdTagName:    traceTagSpanID,
 			UpdatedAt:        updatedAt,
-			// Benchmark timestamps can precede setup; queries clamp at the fixture creation time.
-			CreatedAt: updatedAt,
 		}
 		if _, createErr := registry.CreateTrace(ctx, trace); createErr != nil && !errors.Is(createErr, schema.ErrGRPCAlreadyExists) {
 			return fmt.Errorf("create trace benchmark resource: %w", createErr)

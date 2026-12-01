@@ -30,9 +30,6 @@
 //	checker native <artifact dir>                                    (native.go)
 //	checker resume-state <what> <path>...                            (resume.go)
 //
-// The setup-only fixture-lifetimes subcommand establishes the disposable source's historical
-// schema lifetimes after its writers stop (fixture.go), before any transfer checks run.
-//
 // Every row is checked against its group's schema, and the rows of known sources (the events
 // report-events.sh reports, trace-mocker's services and their metrics, the UI template
 // the setup creates) are printed under data, by resource, with their non-null columns, for the
@@ -109,8 +106,6 @@ func main() {
 			os.Exit(runNative(os.Args[2:]))
 		case "resume-state":
 			os.Exit(runResumeState(os.Args[2:]))
-		case "fixture-lifetimes":
-			os.Exit(runFixtureLifetimes(os.Args[2:]))
 		}
 	}
 	if len(os.Args) != 3 && len(os.Args) != 4 {

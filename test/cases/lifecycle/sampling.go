@@ -62,8 +62,7 @@ var _ = ginkgo.Describe("Trace lifecycle native sampling", ginkgo.Ordered, func(
 		defer connection.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_, left, right := crossSegmentTimestamps()
-		createSampledTraceSchema(ctx, connection, left)
+		createSampledTraceSchema(ctx, connection)
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
@@ -71,6 +70,7 @@ var _ = ginkgo.Describe("Trace lifecycle native sampling", ginkgo.Ordered, func(
 				&databasev1.GroupRegistryServiceDeleteRequest{Group: sampledTraceGroup, Force: true})
 			gomega.Expect(cleanupErr).NotTo(gomega.HaveOccurred())
 		}()
+		_, left, right := crossSegmentTimestamps()
 		client := tracev1.NewTraceServiceClient(connection)
 		for round := 0; round < 3; round++ {
 			timestamp := left.Add(time.Duration(round) * time.Second)
@@ -113,11 +113,11 @@ func buildLifecycleSampler(directory string) {
 	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "native sampler must build with the lifecycle test toolchain: %s", output)
 }
 
-func createSampledTraceSchema(ctx context.Context, connection *grpc.ClientConn, createdAt time.Time) {
-	createSampledTraceSchemaForGroup(ctx, connection, sampledTraceGroup, createdAt)
+func createSampledTraceSchema(ctx context.Context, connection *grpc.ClientConn) {
+	createSampledTraceSchemaForGroup(ctx, connection, sampledTraceGroup)
 }
 
-func createSampledTraceSchemaForGroup(ctx context.Context, connection *grpc.ClientConn, group string, createdAt time.Time) {
+func createSampledTraceSchemaForGroup(ctx context.Context, connection *grpc.ClientConn, group string) {
 	_, err := databasev1.NewGroupRegistryServiceClient(connection).Create(ctx, &databasev1.GroupRegistryServiceCreateRequest{Group: &commonv1.Group{
 		Metadata: &commonv1.Metadata{Name: group}, Catalog: commonv1.Catalog_CATALOG_TRACE, ResourceOpts: orphanStages(),
 		Pipeline: &commonv1.TracePipelineConfig{Enabled: true, SchemaNames: []string{sampledTraceSchema}, Stages: []*commonv1.StageRule{{
@@ -130,7 +130,6 @@ func createSampledTraceSchemaForGroup(ctx context.Context, connection *grpc.Clie
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	_, err = databasev1.NewTraceRegistryServiceClient(connection).Create(ctx, &databasev1.TraceRegistryServiceCreateRequest{Trace: &databasev1.Trace{
 		Metadata:       &commonv1.Metadata{Name: sampledTraceSchema, Group: group},
-		CreatedAt:      timestamppb.New(createdAt),
 		TraceIdTagName: "trace_id", SpanIdTagName: "span_id", TimestampTagName: "timestamp",
 		Tags: []*databasev1.TraceTagSpec{
 			{Name: "trace_id", Type: databasev1.TagType_TAG_TYPE_STRING},

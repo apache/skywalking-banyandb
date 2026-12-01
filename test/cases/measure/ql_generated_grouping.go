@@ -88,7 +88,7 @@ func prepareGeneratedGroupingFixtures(base time.Time, fixtures []qlgen.Aggregate
 	registry := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection)
 	for _, fixture := range fixtures {
 		schema := qlgen.T16FixtureSchema(fixture.Name)
-		_, createErr := createGeneratedQLFixture(ctx, registry, schema, base)
+		_, createErr := registry.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: schema})
 		gm.Expect(createErr).NotTo(gm.HaveOccurred())
 		registered, getErr := registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 		gm.Expect(getErr).NotTo(gm.HaveOccurred())

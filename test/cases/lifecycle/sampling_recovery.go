@@ -64,8 +64,7 @@ var _ = ginkgo.Describe("Trace lifecycle native sampling recovery", func() {
 		defer connection.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_, timestamp, _ := crossSegmentTimestamps()
-		createSampledTraceSchemaForGroup(ctx, connection, recoveredTraceGroup, timestamp)
+		createSampledTraceSchemaForGroup(ctx, connection, recoveredTraceGroup)
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
@@ -73,6 +72,7 @@ var _ = ginkgo.Describe("Trace lifecycle native sampling recovery", func() {
 				&databasev1.GroupRegistryServiceDeleteRequest{Group: recoveredTraceGroup, Force: true})
 			gomega.Expect(cleanupErr).NotTo(gomega.HaveOccurred())
 		}()
+		_, timestamp, _ := crossSegmentTimestamps()
 		client := tracev1.NewTraceServiceClient(connection)
 		for round := 0; round < 3; round++ {
 			gomega.Eventually(func() error {

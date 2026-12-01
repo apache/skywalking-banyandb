@@ -48,6 +48,7 @@ await_applied=banyandb.schema.v1.SchemaBarrierService/AwaitSchemaApplied
 measure_query=banyandb.measure.v1.MeasureService/Query
 measure_write=banyandb.measure.v1.MeasureService/Write
 
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 window_begin=$(date -u -d '-1 hour' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-1H +%Y-%m-%dT%H:%M:%SZ)
 window_end=$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+1H +%Y-%m-%dT%H:%M:%SZ)
 
@@ -202,11 +203,8 @@ measure_query_body() {
 }
 
 write_frame() {
-  # Use current milliseconds so markers follow schema creation and pass timestamp validation.
-  local write_time
-  write_time=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
   printf '{"metadata":{"group":"%s","name":"%s"},"messageId":"%s",' "$1" "$2" "$3"
-  printf '"dataPoint":{"timestamp":"%s","tagFamilies":[{"tags":[{"str":{"value":"%s"}}]}],' "${write_time}" "$4"
+  printf '"dataPoint":{"timestamp":"%s","tagFamilies":[{"tags":[{"str":{"value":"%s"}}]}],' "${now}" "$4"
   printf '"fields":[{"int":{"value":"1"}}]}}'
 }
 

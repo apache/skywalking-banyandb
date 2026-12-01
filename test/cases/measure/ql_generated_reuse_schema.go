@@ -38,7 +38,7 @@ func prepareGeneratedReuseFixture(base time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
 	defer cancel()
 	registry := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection)
-	created, createErr := createGeneratedQLFixture(ctx, registry, qlgen.T05FixtureSchema(), base)
+	created, createErr := registry.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: qlgen.T05FixtureSchema()})
 	gm.Expect(createErr).NotTo(gm.HaveOccurred())
 	awaitGeneratedReuseSchema(qlgen.FixtureGroup, qlgen.T05FixtureName, created.GetModRevision())
 	writeGeneratedReuseFixture(base)
@@ -140,7 +140,7 @@ func verifyReuseSchemaLifecycle(base time.Time, scenario qlgen.ReuseScenario) {
 	gm.Eventually(func() error {
 		return executeGeneratedReuseCall(context.Background(), base, scenario.Cases[2])
 	}, flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
-	created, recreateErr := createGeneratedQLFixture(ctx, registry, qlgen.T05FixtureSchema(), base)
+	created, recreateErr := registry.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: qlgen.T05FixtureSchema()})
 	gm.Expect(recreateErr).NotTo(gm.HaveOccurred())
 	awaitGeneratedReuseSchema(qlgen.FixtureGroup, qlgen.T05FixtureName, created.GetModRevision())
 	writeGeneratedReuseFixture(base)
@@ -164,7 +164,8 @@ func verifyReuseMultiGroup(base time.Time, scenario qlgen.ReuseScenario) {
 	gm.Expect(groupErr).NotTo(gm.HaveOccurred())
 	schema := qlgen.T05FixtureSchema()
 	schema.Metadata.Group = other
-	created, schemaErr := createGeneratedQLFixture(ctx, databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection), schema, base)
+	created, schemaErr := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection).
+		Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: schema})
 	gm.Expect(schemaErr).NotTo(gm.HaveOccurred())
 	awaitGeneratedReuseSchema(other, qlgen.T05FixtureName, created.GetModRevision())
 	cases := scenario.Cases
@@ -173,7 +174,8 @@ func verifyReuseMultiGroup(base time.Time, scenario qlgen.ReuseScenario) {
 	// Updating an unreferenced object must leave this multi-group plan reusable.
 	unrelated := qlgen.T05FixtureSchema()
 	unrelated.Metadata.Name = "ql_t05_unrelated"
-	unrelatedCreated, unrelatedErr := createGeneratedQLFixture(ctx, databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection), unrelated, base)
+	unrelatedCreated, unrelatedErr := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection).
+		Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: unrelated})
 	gm.Expect(unrelatedErr).NotTo(gm.HaveOccurred())
 	awaitGeneratedReuseSchema(qlgen.FixtureGroup, unrelated.GetMetadata().GetName(), unrelatedCreated.GetModRevision())
 	gm.Expect(executeGeneratedReuseCall(context.Background(), base, cases[1])).To(gm.Succeed())
@@ -208,7 +210,8 @@ func verifyReuseRevision(base time.Time, scenario qlgen.ReuseScenario) {
 func restoreGeneratedReuseFixture(base time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
 	defer cancel()
-	created, createErr := createGeneratedQLFixture(ctx, databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection), qlgen.T05FixtureSchema(), base)
+	created, createErr := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection).
+		Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: qlgen.T05FixtureSchema()})
 	if status.Code(createErr) != codes.AlreadyExists {
 		gm.Expect(createErr).NotTo(gm.HaveOccurred())
 		awaitGeneratedReuseSchema(qlgen.FixtureGroup, qlgen.T05FixtureName, created.GetModRevision())

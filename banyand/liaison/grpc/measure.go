@@ -27,6 +27,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
@@ -553,12 +554,32 @@ func (ms *measureService) executeQueryWithRawPlan(ctx context.Context, req *meas
 	if shortCircuit {
 		return &measurev1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	rangeEmpty, clampErr := ms.clampMeasureQueryTimeRange(ctx, req.TimeRange, req.Groups, req.Name, !fromQL)
-	if clampErr != nil {
-		return nil, clampErr
-	}
-	if rangeEmpty {
-		return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
+	// Gate the clamp on the same opt-in trigger as the query gate (GroupModRevisions
+	// non-empty). Schema-aware clients that pass per-group revisions also accept
+	// pre-creation filtering; legacy clients that omit GroupModRevisions retain the
+	// pre-Step-1.6 behavior where data with timestamps preceding CreatedAt is still
+	// returned. This keeps backward compatibility for fixtures that write historical
+	// data into a freshly-created measure.
+	if req.TimeRange != nil && len(req.GroupModRevisions) > 0 {
+		createdAts := make([]time.Time, 0, len(req.Groups))
+		for _, group := range req.Groups {
+			measureEntity, measureOK := ms.entityRepo.getMeasure(identity{name: req.Name, group: group})
+			if measureOK && measureEntity.GetCreatedAt() != nil {
+				createdAts = append(createdAts, measureEntity.GetCreatedAt().AsTime())
+			}
+		}
+		endTime := time.Time{}
+		if req.TimeRange.GetEnd() != nil {
+			endTime = req.TimeRange.GetEnd().AsTime()
+		}
+		originalBegin := req.TimeRange.GetBegin().AsTime()
+		newBegin, rangeEmpty := clampTimeRangeBegin(originalBegin, endTime, createdAts)
+		if rangeEmpty {
+			return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
+		}
+		if newBegin != originalBegin {
+			req.TimeRange.Begin = timestamppb.New(newBegin)
+		}
 	}
 	if isEmptyRawQuery(rawPlan) {
 		return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)

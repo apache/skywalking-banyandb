@@ -238,7 +238,6 @@ func registerDistributedMeasureSuite(describe, suffix string, tinyChunks bool) {
 		casesmeasure.RegisterQLBatchTable("QL shared batch execution"+suffix, observeQLFixture)
 		casesmeasure.RegisterMultiGroupAggTable("Multi-group measure aggregation" + suffix)
 		if !tinyChunks {
-			casesmeasure.RegisterMeasureIntervalTable()
 			casesmeasure.RegisterGeneratedQLTable("Generated QL-only measure RPC verification")
 			casestopn.RegisterTable("Vec (distributed): TopN")
 		}

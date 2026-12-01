@@ -20,8 +20,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
@@ -35,19 +33,4 @@ func TestMToN(t *testing.T) {
 
 func TestDefaultTimeRange(t *testing.T) {
 	assert.NoError(t, timestamp.CheckTimeRange(timestamp.DefaultTimeRange))
-}
-
-func TestNewDefaultTimeRangeIsIndependent(t *testing.T) {
-	first := timestamp.NewDefaultTimeRange()
-	second := timestamp.NewDefaultTimeRange()
-	before := proto.Clone(timestamp.DefaultTimeRange)
-	require.NoError(t, timestamp.CheckTimeRange(first))
-	require.True(t, proto.Equal(before, first))
-	require.NotSame(t, timestamp.DefaultTimeRange, first)
-	require.NotSame(t, first.Begin, second.Begin)
-	require.NotSame(t, first.End, second.End)
-	first.Begin.Seconds++
-	first.End.Seconds--
-	require.True(t, proto.Equal(before, timestamp.DefaultTimeRange))
-	require.True(t, proto.Equal(before, second))
 }

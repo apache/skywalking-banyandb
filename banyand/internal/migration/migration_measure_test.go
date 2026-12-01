@@ -68,7 +68,7 @@ func TestMigrationMeasure(t *testing.T) {
 	defer func() { _ = srcConn.Close() }()
 
 	registerE2EGroup(t, srcConn, measureGroup, commonv1.Catalog_CATALOG_MEASURE, e2eDay2Interval(), e2eDailyStage())
-	registerMeasureSchema(t, srcConn, aDay)
+	registerMeasureSchema(t, srcConn)
 	registerE2EIndexRule(t, srcConn, measureGroup, measureName, commonv1.Catalog_CATALOG_MEASURE)
 	awaitRows(t, 0, func() (int, error) { return tryMeasureCount(srcConn, aDay, bDay2) })
 
@@ -137,7 +137,7 @@ func TestMigrationMeasure(t *testing.T) {
 	tgtConn := dialE2E(t, tgtAddr)
 	defer func() { _ = tgtConn.Close() }()
 	registerE2EGroup(t, tgtConn, measureGroup, commonv1.Catalog_CATALOG_MEASURE, e2eDay1Interval(), nil)
-	registerMeasureSchema(t, tgtConn, aDay)
+	registerMeasureSchema(t, tgtConn)
 	registerE2EIndexRule(t, tgtConn, measureGroup, measureName, commonv1.Catalog_CATALOG_MEASURE)
 	awaitRows(t, e2eTotalCount, func() (int, error) { return tryMeasureCount(tgtConn, aDay, bDay2) })
 
@@ -168,16 +168,14 @@ func TestMigrationMeasure(t *testing.T) {
 
 // registerMeasureSchema registers the test measure: entity [instance], one
 // tag family with trace_id / instance / duration plus one int field.
-func registerMeasureSchema(t *testing.T, conn *grpc.ClientConn, createdAt time.Time) {
+func registerMeasureSchema(t *testing.T, conn *grpc.ClientConn) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, err := databasev1.NewMeasureRegistryServiceClient(conn).Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{
 		Measure: &databasev1.Measure{
 			Metadata: &commonv1.Metadata{Name: measureName, Group: measureGroup},
-			// Both instances retain a lifetime that includes the historical migration rows.
-			CreatedAt: timestamppb.New(createdAt),
-			Entity:    &databasev1.Entity{TagNames: []string{"instance"}},
+			Entity:   &databasev1.Entity{TagNames: []string{"instance"}},
 			TagFamilies: []*databasev1.TagFamilySpec{{
 				Name: measureFamily,
 				Tags: []*databasev1.TagSpec{

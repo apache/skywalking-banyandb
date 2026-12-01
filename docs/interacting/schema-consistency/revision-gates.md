@@ -2,7 +2,7 @@
 
 The barrier RPCs let clients **block** on propagation. The revision gates let clients **send a write or query that fails fast** when the schema view does not align. Both surfaces use the same `mod_revision` value the server returned on the originating Create/Update.
 
-This page describes the revision gates and creation-time boundary applied at request time:
+This page describes the three places a revision matters at request time:
 
 1. The **write-path gate** (`Metadata.mod_revision` on `WriteRequest`)
 2. The **query-path gate** (`group_mod_revisions` on `QueryRequest`)
@@ -88,44 +88,44 @@ for group, status := range resp.GetGroupStatuses() {
 
 ## Time-range clamp
 
-Stream and Trace queries whose `time_range.start` falls before a schema's `created_at` are silently clamped:
+The creation-time boundary supports schema-aware queries during online schema changes, such as adding a schema or deleting and recreating one while the cluster is serving traffic. It is opt-in through a non-empty `group_mod_revisions` map; the server does not independently detect whether an online change is in progress.
+
+For Stream, Measure, and Trace queries that opt in and pass the revision gate, a requested start before the schema's `created_at` is silently clamped:
 
 ```
 effective_start = max(request.time_range.start, schema.created_at)
 ```
 
-Native Measure queries also align the beginning to the measure's interval:
+For a multi-group query, the server uses the **maximum** `created_at` across the queried groups, so the result set never reaches into a window before any of the participating schemas existed.
 
-```
-group_start = floor_to_interval(max(request.time_range.start, schema.created_at))
-effective_start = max(group_start across queried groups)
-```
-
-Intervals are fixed durations aligned to the Unix epoch, independent of the server's timezone. For example, `1d` and `24h` align to midnight UTC. A measure created at `10:05:30` with interval `1d` has a creation boundary of `00:00:00` that day. A query beginning at `11:00:00` also starts at that day's midnight. The query end is unchanged, and the server checks for an empty range after aligning the beginning. An absent or nonpositive legacy interval retains the exact timestamp boundary.
-
-BydbQL applies the same interval-aligned creation boundary while preserving explicit SQL time predicates. For example, a DAY measure's first midnight bucket is available to `WHERE time >= midnight`, but `WHERE time > midnight` still excludes that point.
-
-For a multi-group query, the server uses the **maximum** creation boundary across the queried groups. For Measure, each group's boundary is aligned using its own interval first. Stream and Trace retain the exact `created_at` boundary.
-
-| Range relative to the creation boundary | Result |
+| Range relative to `created_at` | Result |
 |---|---|
-| `time_range.end < boundary` | Empty result set, no error |
-| `time_range.start < boundary <= time_range.end` | Window begins at the creation boundary |
-| `time_range.start >= boundary` | Stream and Trace retain the requested beginning; Measure aligns it to the interval |
-| `created_at == nil` (schema predates v0.11.0) | No creation clamp; Measure still aligns the requested beginning to its interval |
+| `time_range.end < created_at` | Empty result set, no error |
+| `time_range.start < created_at <= time_range.end` | Window is clipped; only data on or after `created_at` is returned |
+| `time_range.start >= created_at` | Untouched; full window honored |
+| `created_at == nil` (schema predates v0.11.0) | No-op; clamp does not fire |
 
-The clamp applies to Stream, Measure, and Trace queries independently of `group_mod_revisions`. An empty map, a zero revision, or an omitted group skips the corresponding revision check, but does not disable the creation-time boundary.
+The clamp is **opt-in** by virtue of `group_mod_revisions`. With an omitted or empty map, the server does not invoke this clamp. This preserves historical-data queries from clients such as bydbctl that do not opt into schema revision handling.
 
-If a schema is absent from the liaison's local cache, the server reads its creation boundary and measure interval from the metadata registry. If that lookup is unavailable, the query returns `Unavailable` without executing; a missing cache entry never disables the clamp. A loaded legacy schema without `created_at` retains the behavior above.
+The trigger is the presence of entries in the map, not their revision values. A zero value skips revision validation for that group, but a non-empty map still enables the clamp. The creation boundary is collected across the queried groups, including groups omitted from the map.
 
-Stream and Trace requests that omit `time_range` use the default window from the Unix epoch (`1970-01-01T00:00:00Z`) through `2262-04-11T23:47:16.854Z`, clamped to the queried schemas' `created_at`. Each query uses its own creation-time boundary; earlier queries never change the default window used by later queries.
+`created_at` identifies the beginning of a schema's lifetime. An ordinary update preserves it and advances `updated_at` and the modification revision instead. Sending `group_mod_revisions` does not change either timestamp. Deleting and recreating a schema starts a new lifetime; using `updated_at` as the query boundary would incorrectly hide earlier data after every ordinary update.
+
+### Example: online re-create and historical queries
+
+Suppose a stream is recreated at `10:05`, and a client explicitly requests the window `09:00–11:00`:
+
+| Request | Creation-time behavior |
+|---|---|
+| Non-empty `group_mod_revisions`, revision gate passes | The effective window starts at `10:05` |
+| Omitted or empty `group_mod_revisions` | This clamp leaves the requested window at `09:00–11:00` |
+
+If the recreated schema is updated at `10:30`, its `created_at` stays at `10:05`. A revision-aware query using the current revision still starts at `10:05`, not `10:30`. Skipping the clamp does not restore deleted or expired data; normal storage and query rules still apply.
 
 ### When the clamp matters
 
-- A schema was deleted and recreated with the same name (delete-then-recreate). A query that asks for the previous month must not return data before the new creation boundary. For Measure, the bucket containing the new `created_at` remains queryable. The clamp guarantees this without requiring the client to know about the delete.
-- A new measure was added today. A dashboard that asks for "last 7 days" gets data from today onward; no fabricated zeroes for the six days before the schema existed.
-
-The boundary compares record timestamps, not ingestion times. For example, a measure with interval `1m` and `created_at` of `10:00:30` retains the minute-bucket data point timestamped `10:00:00`, while excluding points before that minute. Restoring historical data must preserve the source schema's `created_at` to retain its original lifetime boundary; replacing it with the import time would exclude earlier buckets.
+- A schema was deleted and recreated with the same name (delete-then-recreate). A query that asks for the previous month must not return data from before the new schema's `created_at`. A query that opts in to revision handling gets this boundary without needing the delete timestamp.
+- A new measure was added today. A dashboard that opts in to revision handling and asks for "last 7 days" gets data from today onward; no fabricated zeroes for the six days before the schema existed.
 
 ## Tombstone invariant for re-create
 
@@ -153,6 +153,6 @@ The error indicates a clock or batching issue; it is not retried automatically b
 ## Pitfalls
 
 - **Threading `mod_revision` through retries.** A retry that captured the original `mod_revision` may find the schema has advanced. Re-fetch the spec (or the most recent `mod_revision` from a registry sync) on each retry rather than reusing a stale value.
-- **Mixing gated and ungated traffic.** Queries with an empty `group_mod_revisions` map still apply the creation-time clamp, but skip revision validation. Populate per-group revisions when a workflow must verify that the server has the expected schema revision.
+- **Mixing gated and ungated traffic.** A workflow that gates writes but issues ungated queries (`group_mod_revisions` empty) loses the clamp. If the workflow depends on the clamp for correctness, it must populate per-group revisions even when it does not care about the gate's three-way split.
 - **Treating `STATUS_EXPIRED_SCHEMA` and `STATUS_SCHEMA_NOT_APPLIED` as the same.** They are opposites: expired ⇒ refresh schema, not-applied ⇒ wait or call `AwaitRevisionApplied`. Lumping them into a single error path masks real misconfiguration.
-- **Using historical data with a newly created schema.** Tools such as bydbctl also apply the creation-time clamp. Data before the schema's creation boundary is excluded even when `group_mod_revisions` is empty. Measure aligns this boundary to its interval.
+- **Forgetting that the clamp is opt-in.** Tools such as bydbctl issue queries without `group_mod_revisions`. Their results are not clamped; an integration test that depends on the clamp must populate the map.

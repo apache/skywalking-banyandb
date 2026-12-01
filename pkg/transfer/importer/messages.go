@@ -64,8 +64,7 @@ func resumeWithoutAsking(w io.Writer, path, source string) {
 }
 
 func noteSchemaOnlyNoProgress(w io.Writer, path string) {
-	notef(w, "a schema-only import records no row progress: --resume and --restart are ignored for rows; "+
-		"new-group schema initialization may temporarily use %s", path)
+	notef(w, "a schema-only import uses no progress file: --resume and --restart are ignored, %s is left as it is", path)
 }
 
 func noteDryRunRestart(w io.Writer, path string) {

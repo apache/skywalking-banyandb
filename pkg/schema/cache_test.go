@@ -20,7 +20,6 @@ package schema
 import (
 	"context"
 	"errors"
-	"runtime"
 	"sync"
 	"testing"
 
@@ -31,36 +30,7 @@ import (
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	pkglogger "github.com/apache/skywalking-banyandb/pkg/logger"
-	"github.com/apache/skywalking-banyandb/pkg/run"
 )
-
-func TestCloseConcurrentGroupLookup(t *testing.T) {
-	l := testLogger()
-	for range 100 {
-		repo := &schemaRepo{closer: run.NewChannelCloser(), eventCh: make(chan MetadataEvent), l: l}
-		g := newGroup(nil, repo.l, nil)
-		g.groupSchema.Store(&commonv1.Group{Metadata: &commonv1.Metadata{Name: "g"}})
-		repo.groupMap.Store("g", g)
-		started := make(chan struct{})
-		done := make(chan struct{})
-		//panicdiag:allow-rawgo test reader joined after the repository closes
-		go func() {
-			defer close(done)
-			close(started)
-			for {
-				if _, ok := repo.LoadGroup("g"); !ok {
-					return
-				}
-				runtime.Gosched()
-			}
-		}()
-		<-started
-		repo.Close()
-		<-done
-		_, present := repo.LoadGroup("g")
-		require.False(t, present)
-	}
-}
 
 // testLogger returns a logger suitable for unit tests in this package.
 func testLogger() *pkglogger.Logger {

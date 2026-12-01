@@ -121,7 +121,7 @@ func prepareGeneratedSortingFixtures(base time.Time, fixtures []qlgen.AggregateF
 		schema := qlgen.T17FixtureSchema(fixture.Name)
 		registered, getErr := registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 		if status.Code(getErr) == codes.NotFound {
-			_, createErr := createGeneratedQLFixture(ctx, registry, schema, base)
+			_, createErr := registry.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: schema})
 			gm.Expect(createErr).NotTo(gm.HaveOccurred())
 			registered, getErr = registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 		}

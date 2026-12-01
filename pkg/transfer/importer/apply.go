@@ -52,9 +52,7 @@ var barrierKinds = map[string]string{
 // WriteSchema creates or updates every resource of writes, in their (dependency) order, and
 // returns the barrier request that waits for all of them, at the revision the registry
 // answered, plus the _top_n_result of every measure group it creates when the artifact has
-// one in that group. The automatic result schema retains its target definition and ID;
-// initializing a newly created group's result lifetime preserves the artifact's created_at.
-// A resource created by someone
+// one in that group (the target creates it asynchronously). A resource created by someone
 // else since the comparison makes Create fail with ALREADY_EXISTS; that and every other
 // failure is a runtime error (exit 3): earlier resources stay written. With keepIndexRuleIDs,
 // an index rule is created with the artifact's id instead of one the target assigns: native
@@ -62,17 +60,7 @@ var barrierKinds = map[string]string{
 func WriteSchema(ctx context.Context, conn *grpc.ClientConn, writes []SchemaAction, art *Schemas,
 	keepIndexRuleIDs bool,
 ) (*schemav1.AwaitSchemaAppliedRequest, error) {
-	return writeSchema(ctx, conn, writes, art, keepIndexRuleIDs, nil)
-}
-
-func writeSchema(ctx context.Context, conn *grpc.ClientConn, writes []SchemaAction, art *Schemas,
-	keepIndexRuleIDs bool, bootstrap *schemaBootstrap,
-) (*schemav1.AwaitSchemaAppliedRequest, error) {
 	req := &schemav1.AwaitSchemaAppliedRequest{}
-	created := bootstrap.revisions()
-	if created == nil {
-		created = map[string]int64{}
-	}
 	for i := range writes {
 		w := &writes[i]
 		create := w.Disposition == DispositionCreate
@@ -85,19 +73,8 @@ func writeSchema(ctx context.Context, conn *grpc.ClientConn, writes []SchemaActi
 				w = &kept
 			}
 		}
-		var rev int64
-		var err error
-		if w.restoreTopN {
-			rev, err = restoreTopNResult(ctx, conn, w, created[w.Group], bootstrap)
-		} else {
-			rev, err = writeOne(ctx, conn, w)
-		}
+		rev, err := writeOne(ctx, conn, w)
 		if err != nil {
-			if w.Kind == schemasync.KindGroup && create && status.Code(err) == codes.AlreadyExists {
-				if releaseErr := bootstrap.notCreated(w.Group); releaseErr != nil {
-					return nil, exitcode.Exit(exitcode.ExitRuntime, "release schema initialization intent for existing group %s: %w", w.Group, releaseErr)
-				}
-			}
 			verb := "update"
 			if create {
 				verb = "create"
@@ -108,12 +85,6 @@ func writeSchema(ctx context.Context, conn *grpc.ClientConn, writes []SchemaActi
 			}
 			return nil, exitcode.Exit(exitcode.ExitRuntime, "%s %s%s: %w; %d of %d schema resource(s) were written before it",
 				verb, w.ID(), hint, err, i, len(writes))
-		}
-		if w.Kind == schemasync.KindGroup && create {
-			created[w.Group] = rev
-			if err = bootstrap.created(w.Group, rev); err != nil {
-				return nil, err
-			}
 		}
 		if key := barrierKey(w); key != nil {
 			req.Keys = append(req.Keys, key)
