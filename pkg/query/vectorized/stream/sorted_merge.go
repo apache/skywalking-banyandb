@@ -145,9 +145,9 @@ func (s *SortedMerge) OutputSchema() *vectorized.BatchSchema {
 }
 
 // Consume buffers references to every active row in the batch, then prunes the
-// buffer back to the in-order top-N once it outgrows the prune threshold. The
-// batch is retained (not copied); callers must not recycle a consumed batch
-// until this operator is closed.
+// buffer back to the in-order top-N once it outgrows the prune threshold or the
+// query needs memory headroom. The batch is retained (not copied); callers must
+// not recycle a consumed batch until this operator is closed.
 func (s *SortedMerge) Consume(ctx context.Context, batch *vectorized.RecordBatch) error {
 	if batch == nil || batch.ActiveLen() == 0 {
 		return nil
@@ -181,8 +181,14 @@ func (s *SortedMerge) Consume(ctx context.Context, batch *vectorized.RecordBatch
 	// one row per retained ElementID), so the threshold needs no backoff. The
 	// buffer is checked only after a whole batch has been appended, so it peaks
 	// just under pruneAt (2*maxRows) plus one batch; each prune is therefore
-	// O(maxRows + batchSize) work, amortized O(N log(maxRows + batchSize)).
-	if s.pruneAt > 0 && len(s.rows) >= s.pruneAt {
+	// O(maxRows + batchSize) work, normally amortized O(N log(maxRows + batchSize)).
+	//
+	// Prune sooner when the query has spent half its lease. Keeping nearly 2*N
+	// large rows can prevent the scan from decoding its next block before the
+	// normal row threshold is reached. Leave room for decoding and compaction,
+	// but avoid sorting when there are no excess rows to discard.
+	memoryPressure := s.lease != nil && s.lease.Used() >= s.lease.Limit()/2
+	if s.pruneAt > 0 && (len(s.rows) >= s.pruneAt || (len(s.rows) > s.maxRows && memoryPressure)) {
 		s.sortRows()
 		s.capByDistinctElementID()
 		s.refundDropped()
@@ -303,6 +309,17 @@ func (s *SortedMerge) compactSparse(ctx context.Context) error {
 	}
 	if newCharge >= oldCharge {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Compaction is optional: keep the existing batches if copying their
+	// survivors would exceed the lease. A later prune can release more rows.
+	if s.lease != nil {
+		used, limit := s.lease.Used(), s.lease.Limit()
+		if used >= limit || newCharge > limit-used {
+			return nil
+		}
 	}
 	if chargeErr := query.Charge(ctx, newCharge); chargeErr != nil {
 		return chargeErr
