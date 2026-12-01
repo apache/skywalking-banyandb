@@ -1,0 +1,8 @@
+{
+  "group": {
+    "metadata": {
+      "name": "_monitoring_log"
+    },
+    "catalog": "CATALOG_STREAM"
+  }
+}

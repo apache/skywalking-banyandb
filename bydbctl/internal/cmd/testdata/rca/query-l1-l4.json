@@ -1,0 +1,337 @@
+{
+  "elements": [
+    {
+      "elementId": "e1",
+      "timestamp": "2026-11-18T10:01:00Z",
+      "tagFamilies": [
+        {
+          "name": "searchable",
+          "tags": [
+            {
+              "key": "node_id",
+              "value": {
+                "str": {
+                  "value": "data-0"
+                }
+              }
+            },
+            {
+              "key": "node_type",
+              "value": {
+                "str": {
+                  "value": "data"
+                }
+              }
+            },
+            {
+              "key": "module",
+              "value": {
+                "str": {
+                  "value": "STREAM"
+                }
+              }
+            },
+            {
+              "key": "level",
+              "value": {
+                "str": {
+                  "value": "error"
+                }
+              }
+            },
+            {
+              "key": "grpc_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17912"
+                }
+              }
+            },
+            {
+              "key": "http_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17913"
+                }
+              }
+            },
+            {
+              "key": "message",
+              "value": {
+                "str": {
+                  "value": "query failed, \"sw_trace\" unavailable"
+                }
+              }
+            },
+            {
+              "key": "log_id",
+              "value": {
+                "str": {
+                  "value": "data-0-1794996060-1"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "data",
+          "tags": [
+            {
+              "key": "fields",
+              "value": {
+                "binaryData": "eyJncm91cCI6InN3X3RyYWNlIiwiZXJyIjp7ImNvZGUiOiJVbmF2YWlsYWJsZSJ9fQ=="
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "elementId": "e2",
+      "timestamp": "2026-11-18T10:02:30Z",
+      "tagFamilies": [
+        {
+          "name": "searchable",
+          "tags": [
+            {
+              "key": "node_id",
+              "value": {
+                "str": {
+                  "value": "data-0"
+                }
+              }
+            },
+            {
+              "key": "node_type",
+              "value": {
+                "str": {
+                  "value": "data"
+                }
+              }
+            },
+            {
+              "key": "module",
+              "value": {
+                "str": {
+                  "value": "ROOT"
+                }
+              }
+            },
+            {
+              "key": "level",
+              "value": {
+                "str": {
+                  "value": "warn"
+                }
+              }
+            },
+            {
+              "key": "grpc_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17912"
+                }
+              }
+            },
+            {
+              "key": "http_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17913"
+                }
+              }
+            },
+            {
+              "key": "message",
+              "value": {
+                "str": {
+                  "value": "line one\nline two\r\nend"
+                }
+              }
+            },
+            {
+              "key": "log_id",
+              "value": {
+                "str": {
+                  "value": "data-0-1794996150-2"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "data",
+          "tags": [
+            {
+              "key": "fields",
+              "value": {
+                "binaryData": "gZ8AAP8="
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "elementId": "e3",
+      "timestamp": "2026-11-18T10:02:30Z",
+      "tagFamilies": [
+        {
+          "name": "searchable",
+          "tags": [
+            {
+              "key": "node_id",
+              "value": {
+                "str": {
+                  "value": "data-0"
+                }
+              }
+            },
+            {
+              "key": "node_type",
+              "value": {
+                "str": {
+                  "value": "data"
+                }
+              }
+            },
+            {
+              "key": "module",
+              "value": {
+                "str": {
+                  "value": "ROOT"
+                }
+              }
+            },
+            {
+              "key": "level",
+              "value": {
+                "str": {
+                  "value": "error"
+                }
+              }
+            },
+            {
+              "key": "grpc_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17912"
+                }
+              }
+            },
+            {
+              "key": "http_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17913"
+                }
+              }
+            },
+            {
+              "key": "message",
+              "value": {
+                "str": {
+                  "value": "\\N"
+                }
+              }
+            },
+            {
+              "key": "log_id",
+              "value": {
+                "str": {
+                  "value": "data-0-1794996150-3"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "data",
+          "tags": [
+            {
+              "key": "fields",
+              "value": {
+                "binaryData": "eyJhdXRoIjp7InRva2VuIjoiRkFLRS1TRUNSRVQtbm90LXJlYWwifSwNCiAicmV0cnkiOjJ9"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "elementId": "e4",
+      "timestamp": "2026-11-18T10:06:00Z",
+      "tagFamilies": [
+        {
+          "name": "searchable",
+          "tags": [
+            {
+              "key": "node_id",
+              "value": {
+                "str": {
+                  "value": "data-0"
+                }
+              }
+            },
+            {
+              "key": "node_type",
+              "value": {
+                "str": {
+                  "value": "data"
+                }
+              }
+            },
+            {
+              "key": "module",
+              "value": {
+                "str": {
+                  "value": "ROOT"
+                }
+              }
+            },
+            {
+              "key": "level",
+              "value": {
+                "str": {
+                  "value": "error"
+                }
+              }
+            },
+            {
+              "key": "grpc_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17912"
+                }
+              }
+            },
+            {
+              "key": "http_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17913"
+                }
+              }
+            },
+            {
+              "key": "message",
+              "value": {
+                "str": {
+                  "value": "outside the window"
+                }
+              }
+            },
+            {
+              "key": "log_id",
+              "value": {
+                "str": {
+                  "value": "data-0-1794996360-4"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
