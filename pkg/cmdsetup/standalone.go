@@ -44,6 +44,18 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/version"
 )
 
+// standaloneGRPCStartup preserves the gRPC server's configuration and pre-run
+// order while its service is registered earlier for shutdown.
+type standaloneGRPCStartup interface {
+	run.Config
+	run.PreRunner
+	run.Role
+}
+
+type standaloneGRPCSetup struct{ standaloneGRPCStartup }
+
+type standaloneGRPCService struct{ run.Service }
+
 func newStandaloneCmd(runners ...run.Unit) *cobra.Command {
 	l := logger.GetLogger("bootstrap")
 	ctx := context.Background()
@@ -99,7 +111,9 @@ func newStandaloneCmd(runners ...run.Unit) *cobra.Command {
 
 	var units []run.Unit
 	units = append(units, runners...)
+	// Stop ingress before the pipeline and storage it uses.
 	units = append(units,
+		standaloneGRPCService{grpcServer.(run.Service)},
 		dataPipeline,
 		metricSvc,
 		metaSvc,
@@ -111,7 +125,7 @@ func newStandaloneCmd(runners ...run.Unit) *cobra.Command {
 		traceSvc,
 		exportSvc,
 		q,
-		grpcServer,
+		standaloneGRPCSetup{grpcServer.(standaloneGRPCStartup)},
 		httpServer,
 		profSvc,
 	)
