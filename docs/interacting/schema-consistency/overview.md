@@ -46,7 +46,9 @@ See [Barrier RPCs](barriers.md) for the full reference.
 
 ## Backward compatibility
 
-Every gate is opt-in. A client that does not set `Metadata.mod_revision` (or sends `0`) and does not populate `QueryRequest.group_mod_revisions` (or sends `0` per group) sees exactly the prior behavior — no rejection, no clamp, no waiting.
+Revision handling is opt-in. A write with `Metadata.mod_revision` omitted or set to `0` skips the write gate. A query with `QueryRequest.group_mod_revisions` omitted or empty skips both the query revision gate and the creation-time clamp. A zero revision skips validation for that group, but a non-empty map still enables the clamp.
+
+The creation-time boundary supports online schema changes; it is not a universal cutoff for historical-data queries. Ordinary schema updates preserve `created_at`, so advancing a modification revision does not move the boundary to `updated_at`. See [Time-range clamp](revision-gates.md#time-range-clamp) for examples and the distinction between an empty map and zero-valued entries.
 
 The new response fields are additive on the wire; older clients that ignore unknown fields keep working unchanged. The only enum addition is `STATUS_SCHEMA_NOT_APPLIED = 10`. Strict-unmarshal clients that reject unknown enum values must be upgraded before deploying against a v0.11.0 server. See the migration appendix in [Scenarios](scenarios.md#migration-appendix) for details.
 
