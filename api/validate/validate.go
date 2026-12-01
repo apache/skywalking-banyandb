@@ -108,6 +108,11 @@ func Group(group *commonv1.Group) error {
 		if group.ResourceOpts.Ttl != nil {
 			return errors.New("ttl should be nil")
 		}
+		for idx, stage := range group.ResourceOpts.Stages {
+			if stage.GetCloudStorage() != nil {
+				return fmt.Errorf("group stages[%d].cloud_storage is not supported for property groups", idx)
+			}
+		}
 		return nil
 	}
 	return GroupForNonProperty(group)
@@ -191,6 +196,9 @@ func validateResourceOptsBounds(opts *commonv1.ResourceOpts) error {
 		}
 		if stage.GetNodeSelector() != "" && len(stage.GetNodeSelector()) > 1024 {
 			return fmt.Errorf("group stages[%d].node_selector exceeds maximum 1024 characters", idx)
+		}
+		if csErr := validateStageCloudStorage(idx, stage); csErr != nil {
+			return csErr
 		}
 	}
 	if len(opts.DefaultStages) > 16 {
@@ -509,6 +517,56 @@ func MeasureUpdate(prevMeasure, newMeasure *databasev1.Measure) error {
 		}
 		if prevField.String() != newField.String() {
 			return fmt.Errorf("field %s is different: %s != %s", prevField.GetName(), prevField.String(), newField.String())
+		}
+	}
+	return nil
+}
+
+// Only closed, non-hot stages may offload to cloud storage so live ingestion stays local.
+func validateStageCloudStorage(idx int, stage *commonv1.LifecycleStage) error {
+	cs := stage.GetCloudStorage()
+	if cs == nil {
+		return nil
+	}
+	if strings.EqualFold(stage.GetName(), "hot") {
+		return fmt.Errorf("group stages[%d].cloud_storage is not allowed on hot stage", idx)
+	}
+	if !stage.GetClose() {
+		return fmt.Errorf("group stages[%d].close must be true when cloud_storage is set", idx)
+	}
+	switch cs.GetProvider() {
+	case "s3", "gcs", "azure":
+	default:
+		return fmt.Errorf("group stages[%d].cloud_storage.provider %q is unsupported; must be one of s3, gcs, azure", idx, cs.GetProvider())
+	}
+	if strings.TrimSpace(cs.GetTarget()) == "" {
+		return fmt.Errorf("group stages[%d].cloud_storage.target is required", idx)
+	}
+	if err := cs.Validate(); err != nil {
+		return fmt.Errorf("group stages[%d].cloud_storage is invalid: %w", idx, err)
+	}
+	return nil
+}
+
+// GroupUpdate validates group updates, keeping stage cloud_storage.target immutable to prevent orphaned cloud segments.
+func GroupUpdate(prevGroup, newGroup *commonv1.Group) error {
+	prevList := prevGroup.GetResourceOpts().GetStages()
+	newList := newGroup.GetResourceOpts().GetStages()
+	if len(prevList) == 0 || len(newList) == 0 {
+		return nil
+	}
+	prevStages := make(map[string]*commonv1.LifecycleStage, len(prevList))
+	for _, stage := range prevList {
+		prevStages[stage.GetName()] = stage
+	}
+	for _, newStage := range newList {
+		prevStage, exists := prevStages[newStage.GetName()]
+		if !exists || prevStage.GetCloudStorage() == nil || newStage.GetCloudStorage() == nil {
+			continue
+		}
+		if prevStage.GetCloudStorage().GetTarget() != newStage.GetCloudStorage().GetTarget() {
+			return fmt.Errorf("group stage %q cloud_storage.target is immutable: %q != %q",
+				newStage.GetName(), prevStage.GetCloudStorage().GetTarget(), newStage.GetCloudStorage().GetTarget())
 		}
 	}
 	return nil
