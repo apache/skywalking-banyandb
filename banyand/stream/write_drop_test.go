@@ -29,6 +29,7 @@ import (
 	"github.com/apache/skywalking-banyandb/api/common"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/index"
@@ -141,23 +142,74 @@ func TestWriteQueueCallbackCountsTheRowsItDrops(t *testing.T) {
 	w.Rev(context.Background(), bus.NewMessage(3, []any{}))
 }
 
-// A stream checks the schema of a row after it has a table for it, so both listeners reach
-// these reasons through processElements, which they share.
+// A stream checks the schema after selecting a table. A refused row must preserve
+// every column and index document of rows already in that table.
 func TestProcessElementsTagsTheRowsItCannotStore(t *testing.T) {
-	repo := &schemaRepo{Repository: dropRepository{}}
 	ts := time.Unix(1_800_000_000, 0)
 	for _, c := range []struct {
-		name string
-		want common.DropReason
+		repository  resourceSchema.Repository
+		name        string
+		stream      string
+		want        common.DropReason
+		message     string
+		tagFamilies []*modelv1.TagFamilyForWrite
 	}{
-		{unknownStream, common.DropReasonSchemaNotFound},
-		{knownStream, common.DropReasonInvalidElement}, // the element has no tag family
+		{
+			name: "schema_not_found", stream: unknownStream, repository: dropRepository{},
+			want: common.DropReasonSchemaNotFound, message: "cannot find stream definition",
+		},
+		{
+			name: "no_tag_family", stream: knownStream, repository: dropRepository{},
+			want: common.DropReasonInvalidElement, message: "has no tag family",
+		},
+		{
+			name: "too_many_tag_families", stream: knownStream, repository: dropRepository{},
+			tagFamilies: []*modelv1.TagFamilyForWrite{{}, {}},
+			want:        common.DropReasonInvalidElement, message: "has more tag families",
+		},
+		{
+			name: "inconsistent_index_schema", stream: knownStream, repository: inconsistentIndexRepository{},
+			tagFamilies: []*modelv1.TagFamilyForWrite{{}},
+			want:        common.DropReasonInvalidElement, message: "metadata crashed, tag family rule length 0, tag family length 1",
+		},
 	} {
-		writeEvent := streamWrite(heldGroup, c.name, ts)
-		var docs index.Documents
-		series := seriesDoc{docIDsAdded: map[uint64]struct{}{}}
-		err := processElements(repo, &elements{}, writeEvent, ts.UnixNano(), &docs, &series, writeEvent.Request.Metadata, nil)
-		require.Error(t, err, c.name)
-		require.Equal(t, c.want, common.ReasonOf(err), c.name)
+		t.Run(c.name, func(t *testing.T) {
+			repo := &schemaRepo{Repository: c.repository}
+			stored := elements{
+				timestamps:  []int64{ts.UnixNano()},
+				elementIDs:  []uint64{1},
+				seriesIDs:   []common.SeriesID{1},
+				tagFamilies: [][]tagValues{{{tag: "stored"}}},
+			}
+			es := stored
+			storedDocs := index.Documents{{DocID: 1, Timestamp: ts.UnixNano()}}
+			docs := storedDocs
+			storedSeries := seriesDoc{
+				docs:        index.Documents{{DocID: 1}},
+				docIDsAdded: map[uint64]struct{}{1: {}},
+			}
+			series := storedSeries
+			writeEvent := streamWrite(heldGroup, c.stream, ts.Add(time.Millisecond))
+			writeEvent.Request.Element.TagFamilies = c.tagFamilies
+			err := processElements(repo, &es, writeEvent, ts.Add(time.Millisecond).UnixNano(), &docs, &series, writeEvent.Request.Metadata, nil)
+			require.ErrorContains(t, err, c.message)
+			require.Equal(t, c.want, common.ReasonOf(err))
+			require.Equal(t, stored, es)
+			require.Equal(t, storedDocs, docs)
+			require.Equal(t, storedSeries.docs, series.docs)
+			require.Equal(t, map[uint64]struct{}{1: {}}, series.docIDsAdded)
+		})
 	}
+}
+
+// inconsistentIndexRepository reaches the refusal after series construction.
+// Its stream defines a tag family but its index schema has no matching locator.
+type inconsistentIndexRepository struct{ dropRepository }
+
+func (r inconsistentIndexRepository) LoadResource(metadata *commonv1.Metadata) (resourceSchema.Resource, bool) {
+	resource, ok := r.dropRepository.LoadResource(metadata)
+	if ok {
+		resource.Delegated().(*stream).indexSchema.Store(indexSchema{})
+	}
+	return resource, ok
 }
