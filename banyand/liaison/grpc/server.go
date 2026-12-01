@@ -894,6 +894,9 @@ func (s *server) GracefulStop() {
 	select {
 	case <-t.C:
 		s.ser.Stop()
+		// Stop cancels active RPCs but does not wait for their handlers.
+		// GracefulStop does, including their in-flight write batches.
+		<-stopped
 		s.log.Info().Msg("force stopped")
 	case <-stopped:
 		t.Stop()
