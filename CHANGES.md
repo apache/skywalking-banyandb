@@ -169,6 +169,7 @@ Release Notes.
 - Bound the memory a stream ordered query holds for its top-N. The global merge kept every consumed batch alive, and charged it in full, for as long as one retained row pointed into it, so a limit over a wide window and many series held up to two whole batches of rows per retained row and could be rejected with `query memory pool exhausted` while needing kilobytes. The merge now copies the rows it keeps out of sparsely-kept batches into compact ones and refunds the batches they leave; the order, the duplicate-ElementID rule and the results are unchanged.
 - Keep slow reopens and deletes of cold segments out of the segment controller lock, so a query over an idle-closed segment or the disk monitor's forced cleanup no longer stalls the group's writes. Forced cleanup can now evict idle-closed segments, and a closed or removed segment is no longer reopened or loses a reference held by a reader.
 - Fix the FODC agent reporting the last value of a metric series forever after BanyanDB stops exporting it.
+- Fix a data race and nil-pointer panic when a measure write is still in flight after its segment was closed, as at standalone shutdown. The segment's series index is now read under the segment lock, and a measure write whose segment was already closed fails with an error instead of dereferencing a nil index (apache/skywalking#14285).
 
 ### Document
 
