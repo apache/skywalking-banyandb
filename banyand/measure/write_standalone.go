@@ -484,6 +484,7 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 		}
 		groups = newGroups
 	}
+	var closedSegmentErr error
 	for groupName := range groups {
 		g := groups[groupName]
 		for j := range g.tables {
@@ -494,13 +495,28 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 			if dps.dataPoints != nil {
 				releaseDataPoints(dps.dataPoints)
 			}
+			if len(dps.metadataDocs) == 0 && len(dps.indexModeDocs) == 0 {
+				continue
+			}
+			indexDB, indexErr := segmentIndexDB(dps.segment)
+			if indexErr != nil && closedSegmentErr == nil {
+				closedSegmentErr = fmt.Errorf("measure group %s: %w", groupName, indexErr)
+			}
 			if len(dps.metadataDocs) > 0 {
-				if err := dps.segment.IndexDB().Insert(dps.metadataDocs); err != nil {
+				err := indexErr
+				if err == nil {
+					err = indexDB.Insert(dps.metadataDocs)
+				}
+				if err != nil {
 					w.l.Error().Err(err).Msg("cannot write metadata")
 				}
 			}
 			if len(dps.indexModeDocs) > 0 {
-				if err := dps.segment.IndexDB().Update(dps.indexModeDocs); err != nil {
+				err := indexErr
+				if err == nil {
+					err = indexDB.Update(dps.indexModeDocs)
+				}
+				if err != nil {
 					w.l.Error().Err(err).Msg("cannot write index")
 				}
 			}
@@ -510,7 +526,19 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 		}
 		g.tsdb.Tick(g.latestTS)
 	}
+	if closedSegmentErr != nil {
+		return bus.NewMessage(message.ID(), common.NewError("cannot write measure index: %v", closedSegmentErr))
+	}
 	return
+}
+
+// segmentIndexDB returns the index, or ErrSegmentClosed if shutdown closed it.
+func segmentIndexDB(segment storage.Segment[*tsTable, option]) (storage.IndexDB, error) {
+	indexDB := segment.IndexDB()
+	if indexDB == nil {
+		return nil, fmt.Errorf("series index of segment %s: %w", segment.GetTimeRange(), storage.ErrSegmentClosed)
+	}
+	return indexDB, nil
 }
 
 func encodeFieldValue(name string, fieldType databasev1.FieldType, fieldValue *modelv1.FieldValue) *nameValue {
