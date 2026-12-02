@@ -36,7 +36,9 @@ import (
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
+	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	"github.com/apache/skywalking-banyandb/pkg/run"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
@@ -1721,4 +1723,70 @@ func TestCreateSegment_WhileRemovedSegmentStillHeld(t *testing.T) {
 	require.NoError(t, err)
 	require.DirExists(t, recreated.Location())
 	recreated.DecRef()
+}
+
+// TestSegmentIndexDBConcurrentWithControllerClose pins the standalone shutdown
+// race: a write holding a segment reference reads the series index through
+// IndexDB() while segmentController.close releases the segment's resources
+// regardless of refCount. IndexDB() must not observe the index while a close
+// is in progress, must report an untyped nil once the segment is closed, and a
+// write racing with the close must fail with an error rather than panic.
+func TestSegmentIndexDBConcurrentWithControllerClose(t *testing.T) {
+	sc, _, cleanup := newAlignmentTestController(t, IntervalRule{Unit: DAY, Num: 1})
+	defer cleanup()
+	l := logger.GetLogger("test-indexdb-close")
+
+	seg, err := sc.createSegment(time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)) // pinned, like a writer holds it
+	require.NoError(t, err)
+	require.NotNil(t, seg.IndexDB())
+
+	// A close in progress holds the segment lock while it tears the index down.
+	// An IndexDB() call issued meanwhile must wait for it and then see the closed state.
+	seg.mu.Lock()
+	observed := make(chan IndexDB, 1)
+	run.Go(t.Context(), "indexdb-during-close", l, func(context.Context) {
+		observed <- seg.IndexDB()
+	})
+	select {
+	case idx := <-observed:
+		seg.mu.Unlock()
+		t.Fatalf("IndexDB() returned %v while the segment close held the lock", idx)
+	case <-time.After(200 * time.Millisecond):
+	}
+	seg.closeResourcesLocked()
+	seg.mu.Unlock()
+	select {
+	case idx := <-observed:
+		require.True(t, idx == nil, "IndexDB() issued during the close must return untyped nil once it completes")
+	case <-time.After(10 * time.Second):
+		t.Fatal("IndexDB() did not return after the close released the segment lock")
+	}
+
+	// Reopen and race a writer against the controller close.
+	seg.mu.Lock()
+	require.NoError(t, seg.initialize(t.Context()))
+	seg.mu.Unlock()
+	docs := index.Documents{{EntityValues: []byte("series-a")}}
+	stop := make(chan struct{})
+	writerDone := make(chan struct{})
+	run.Go(t.Context(), "indexdb-writer", l, func(context.Context) {
+		defer close(writerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if idx := seg.IndexDB(); idx != nil {
+				_ = idx.Insert(docs) // nil or an error, never a panic
+			}
+		}
+	})
+	time.Sleep(50 * time.Millisecond)
+	sc.close()
+	close(stop)
+	<-writerDone
+
+	require.True(t, seg.IndexDB() == nil, "IndexDB() must return untyped nil after the controller is closed")
+	seg.DecRef()
 }

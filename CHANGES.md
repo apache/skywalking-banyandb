@@ -173,6 +173,7 @@ Release Notes.
 - Keep a row that a stream write listener refuses out of the batch it arrived in. The listener appended the row's timestamp, element ID and series ID before checking that the stream schema exists and that the row's tag families fit, so a refused row that followed a stored one left two timestamps against one series ID, and flushing that batch indexed past the end of the series list and panicked. A refused row now leaves the batch unchanged.
 - Prune retained stream query rows earlier under memory pressure so a limited query leaves room to decode the next storage block instead of failing before its normal row-count pruning threshold.
 - Fix the FODC agent reporting the last value of a metric series forever after BanyanDB stops exporting it.
+- Fix a data race and nil-pointer panic when a measure write is still in flight after its segment was closed, as at standalone shutdown. The segment's series index is now read under the segment lock, and a measure write whose segment was already closed fails with an error instead of dereferencing a nil index (apache/skywalking#14285).
 
 ### Document
 
