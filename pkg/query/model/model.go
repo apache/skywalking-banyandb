@@ -232,6 +232,9 @@ type TraceQueryOptions struct {
 	MaxTraceSize   int
 	MinVal         int64
 	MaxVal         int64
+	// ExcludeSpan leaves the raw span bytes out of the results. Span IDs and projected tags are still returned,
+	// and each result keeps one nil span per span ID.
+	ExcludeSpan bool
 }
 
 // Reset resets the TraceQueryOptions.
@@ -245,6 +248,7 @@ func (t *TraceQueryOptions) Reset() {
 	t.Entities = nil
 	t.TraceIDs = nil
 	t.MaxTraceSize = 0
+	t.ExcludeSpan = false
 }
 
 // CopyFrom copies the TraceQueryOptions from other to t.
@@ -257,6 +261,7 @@ func (t *TraceQueryOptions) CopyFrom(other *TraceQueryOptions) {
 	t.TagProjection = other.TagProjection
 	t.Entities = other.Entities
 	t.MaxTraceSize = other.MaxTraceSize
+	t.ExcludeSpan = other.ExcludeSpan
 }
 
 // TraceResult is the result of a query.

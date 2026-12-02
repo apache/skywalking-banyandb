@@ -1,0 +1,11 @@
+{
+    "metadata": {
+        "name": "sw-binary-timestamp",
+        "group": "binaryTrace"
+    },
+    "tags": [
+        "timestamp"
+    ],
+    "type": "TYPE_TREE",
+    "updated_at": "2021-04-15T01:30:15.01Z"
+}
