@@ -29,7 +29,13 @@ import (
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 )
 
-const qlbT05Cardinality = 1024
+const (
+	qlbT05Cardinality    = 1024
+	qlbT05ProtectorLimit = 1 << 30
+	// Automatic sizing assigns 1/64 of the protector limit, with a 16-KiB count allowance per plan.
+	qlbT05CacheMaxBytes = qlbT05ProtectorLimit / 64
+	qlbT05CacheSize     = qlbT05CacheMaxBytes / (16 << 10)
+)
 
 var qlbT05Shapes = []string{"legacy_simple", "typed_wide"}
 
@@ -188,7 +194,7 @@ func validateQLBT05Metrics(metrics map[string]uint64, enabled bool) error {
 	}
 	if enabled {
 		if metrics["plan_cache_hits"] != 1000 || metrics["plan_cache_compiles"] != 0 || metrics["warmup_plan_compiles"] != 1 ||
-			metrics["plan_cache_entries"] == 0 || metrics["plan_cache_entries"] > 4000 || metrics["plan_cache_retained_bytes"] > 64<<20 {
+			metrics["plan_cache_entries"] == 0 || metrics["plan_cache_entries"] > qlbT05CacheSize || metrics["plan_cache_retained_bytes"] > qlbT05CacheMaxBytes {
 			return fmt.Errorf("T05 warm cache did not reuse one compiled plan")
 		}
 	} else if metrics["plan_cache_hits"] != 0 || metrics["plan_cache_compiles"] != 1000 || metrics["warmup_plan_compiles"] != 20 ||
