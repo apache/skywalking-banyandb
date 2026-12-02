@@ -8,6 +8,7 @@ Release Notes.
 
 - Parse duration components following a day unit instead of silently dropping them.
 - Keep rejected trace rows from partially modifying a write batch and causing flush failures.
+- Keep rejected stream rows out of their batches, and prune retained query rows earlier under memory pressure.
 - Upgrade Go to 1.26.11, OpenTelemetry to 1.47.0, and klauspost/compress to 1.20.2 for security fixes.
 - Continue distributed stream queries when a data node temporarily lacks a stream schema.
 - Restart the process after a panic in a long-lived background loop, so it cannot remain healthy with essential work stopped.

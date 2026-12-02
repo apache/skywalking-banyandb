@@ -168,7 +168,6 @@ func processElements(schemaRepo *schemaRepo, elements *elements, writeEvent *str
 ) error {
 	req := writeEvent.Request
 
-	elements.timestamps = append(elements.timestamps, ts)
 	var eID uint64
 	switch {
 	case writeEvent.RawElementId != 0:
@@ -182,7 +181,6 @@ func processElements(schemaRepo *schemaRepo, elements *elements, writeEvent *str
 	default:
 		eID = schemaRepo.idGen.NextID()
 	}
-	elements.elementIDs = append(elements.elementIDs, eID)
 
 	stm, ok := schemaRepo.loadStream(metadata)
 	if !ok {
@@ -204,7 +202,6 @@ func processElements(schemaRepo *schemaRepo, elements *elements, writeEvent *str
 	if err := series.Marshal(); err != nil {
 		return fmt.Errorf("cannot marshal series: %w", err)
 	}
-	elements.seriesIDs = append(elements.seriesIDs, series.ID)
 
 	is := stm.indexSchema.Load().(indexSchema)
 	tagFamilies := make([]tagValues, 0, len(stm.schema.TagFamilies))
@@ -270,6 +267,9 @@ func processElements(schemaRepo *schemaRepo, elements *elements, writeEvent *str
 			tagFamilies = append(tagFamilies, tf)
 		}
 	}
+	elements.timestamps = append(elements.timestamps, ts)
+	elements.elementIDs = append(elements.elementIDs, eID)
+	elements.seriesIDs = append(elements.seriesIDs, series.ID)
 	elements.tagFamilies = append(elements.tagFamilies, tagFamilies)
 
 	*tableDocs = append(*tableDocs, index.Document{
