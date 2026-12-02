@@ -67,6 +67,7 @@
     - [TopNResponse](#banyandb-measure-v1-TopNResponse)
   
 - [banyandb/common/v1/common.proto](#banyandb_common_v1_common-proto)
+    - [CloudStorage](#banyandb-common-v1-CloudStorage)
     - [Group](#banyandb-common-v1-Group)
     - [IntervalRule](#banyandb-common-v1-IntervalRule)
     - [LifecycleStage](#banyandb-common-v1-LifecycleStage)
@@ -1530,6 +1531,25 @@ TopNResponse is the response for a query to the Query module.
 
 
 
+<a name="banyandb-common-v1-CloudStorage"></a>
+
+### CloudStorage
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| provider | [string](#string) |  | Cloud provider identifier: &#34;s3&#34;, &#34;gcs&#34;, &#34;azure&#34;. |
+| target | [string](#string) |  | Storage bucket or container name (e.g., &#34;banyandb-cold&#34;). |
+| identity | [string](#string) |  | Cloud-agnostic IAM identity: - AWS: IAM Role ARN (e.g. &#34;arn:aws:iam::123456789012:role/StorageRole&#34;) - GCP: Service Account email - Azure: Managed Identity Client ID |
+| prefix | [string](#string) |  | Optional root prefix within the bucket (e.g., &#34;prod-cluster&#34;). |
+| verify_on_save | [bool](#bool) |  | Optional toggle to trigger the preflight canary probe on creation/update. |
+
+
+
+
+
+
 <a name="banyandb-common-v1-Group"></a>
 
 ### Group
@@ -1581,6 +1601,7 @@ IntervalRule is a structured duration
 | node_selector | [string](#string) |  | Node selector specifying target nodes for this stage. Optional; if provided, it must be a non-empty string. |
 | close | [bool](#bool) |  | Indicates whether segments that are no longer live should be closed. |
 | replicas | [uint32](#uint32) |  | replicas is the number of replicas for this stage. This is an optional field and defaults to 0. A value of 0 means no replicas, while a value of 1 means one primary shard and one replica. Higher values indicate more replicas. |
+| cloud_storage | [CloudStorage](#banyandb-common-v1-CloudStorage) |  | Cloud storage configuration for offloading sealed segments to cloud object storage. |
 
 
 

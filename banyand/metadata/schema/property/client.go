@@ -981,7 +981,10 @@ func (r *SchemaRegistry) UpdateGroup(ctx context.Context, group *commonv1.Group)
 	// The pipeline check runs as an updateResource validator so it executes only
 	// after the existing group has been confirmed — a missing group surfaces as
 	// not-found rather than FailedPrecondition.
-	return updateResource(ctx, r, schema.KindGroup, group, func(_ *commonv1.Group) error {
+	return updateResource(ctx, r, schema.KindGroup, group, func(prev *commonv1.Group) error {
+		if updateErr := validate.GroupUpdate(prev, group); updateErr != nil {
+			return updateErr
+		}
 		return r.checkPipelineAgainstTraces(ctx, group)
 	})
 }

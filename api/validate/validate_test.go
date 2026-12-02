@@ -512,3 +512,149 @@ func TestGroupPipelineExecutionSelection(t *testing.T) {
 		})
 	}
 }
+
+func cloudGroup(stageName string, closeStage bool, cs *commonv1.CloudStorage) *commonv1.Group {
+	return &commonv1.Group{
+		Metadata: &commonv1.Metadata{Name: "sw_metric"},
+		Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+		ResourceOpts: &commonv1.ResourceOpts{
+			ShardNum:        1,
+			SegmentInterval: &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 1},
+			Ttl:             &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 7},
+			Stages: []*commonv1.LifecycleStage{{
+				Name:            stageName,
+				ShardNum:        1,
+				SegmentInterval: &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 1},
+				Ttl:             &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 30},
+				Close:           closeStage,
+				CloudStorage:    cs,
+			}},
+		},
+	}
+}
+
+func TestGroupCloudStorage(t *testing.T) {
+	for _, provider := range []string{"s3", "gcs", "azure"} {
+		t.Run("valid_"+provider, func(t *testing.T) {
+			g := cloudGroup("cold", true, &commonv1.CloudStorage{
+				Provider:     provider,
+				Target:       "banyandb-cold",
+				Identity:     "arn:aws:iam::123456789012:role/StorageRole",
+				Prefix:       "prod-cluster",
+				VerifyOnSave: true,
+			})
+			assert.NoError(t, Group(g))
+			assert.NoError(t, g.Validate())
+		})
+	}
+
+	t.Run("rejects_unclosed_stage", func(t *testing.T) {
+		g := cloudGroup("cold", false, &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold"})
+		assert.ErrorContains(t, Group(g), "close must be true")
+	})
+
+	t.Run("rejects_invalid_provider", func(t *testing.T) {
+		g := cloudGroup("cold", true, &commonv1.CloudStorage{Provider: "invalid", Target: "banyandb-cold"})
+		assert.ErrorContains(t, Group(g), "unsupported")
+	})
+
+	t.Run("rejects_empty_target", func(t *testing.T) {
+		g := cloudGroup("cold", true, &commonv1.CloudStorage{Provider: "s3", Target: ""})
+		assert.ErrorContains(t, Group(g), "target is required")
+	})
+}
+
+func TestGroupUpdateCloudStorage(t *testing.T) {
+	prev := cloudGroup("cold", true, &commonv1.CloudStorage{
+		Provider: "s3", Target: "banyandb-cold", Identity: "role-a", Prefix: "p1", VerifyOnSave: false,
+	})
+
+	t.Run("allows_non_target_updates", func(t *testing.T) {
+		next := cloudGroup("cold", true, &commonv1.CloudStorage{
+			Provider: "s3", Target: "banyandb-cold", Identity: "role-b", Prefix: "p2", VerifyOnSave: true,
+		})
+		assert.NoError(t, GroupUpdate(prev, next))
+	})
+
+	t.Run("rejects_target_mutation", func(t *testing.T) {
+		next := cloudGroup("cold", true, &commonv1.CloudStorage{
+			Provider: "s3", Target: "other-bucket",
+		})
+		assert.ErrorContains(t, GroupUpdate(prev, next), "cloud_storage.target is immutable")
+	})
+}
+
+func TestGroupCloudStorageRegression(t *testing.T) {
+	validCS := func() *commonv1.CloudStorage {
+		return &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold"}
+	}
+
+	t.Run("hot_stage_case_insensitive", func(t *testing.T) {
+		for _, name := range []string{"hot", "HOT", "Hot"} {
+			assert.ErrorContains(t, Group(cloudGroup(name, true, validCS())), "not allowed on hot stage")
+		}
+	})
+
+	t.Run("whitespace_only_target", func(t *testing.T) {
+		for _, target := range []string{"   ", "\t\n"} {
+			assert.ErrorContains(t, Group(cloudGroup("cold", true, &commonv1.CloudStorage{
+				Provider: "s3", Target: target,
+			})), "target is required")
+		}
+	})
+
+	t.Run("property_catalog_stage_cloud_storage", func(t *testing.T) {
+		g := &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "prop_group"},
+			Catalog:  commonv1.Catalog_CATALOG_PROPERTY,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum: 1,
+				Stages: []*commonv1.LifecycleStage{{
+					Name:         "cold",
+					Close:        true,
+					CloudStorage: validCS(),
+				}},
+			},
+		}
+		assert.ErrorContains(t, Group(g), "not supported for property groups")
+	})
+
+	t.Run("mixed_local_and_cloud_stages", func(t *testing.T) {
+		g := cloudGroup("warm", false, nil)
+		g.ResourceOpts.Stages = append(g.ResourceOpts.Stages, &commonv1.LifecycleStage{
+			Name:            "cold",
+			ShardNum:        1,
+			SegmentInterval: &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 1},
+			Ttl:             &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 30},
+			Close:           true,
+			CloudStorage:    validCS(),
+		})
+		assert.NoError(t, Group(g))
+
+		g.ResourceOpts.Stages[1].Close = false
+		assert.ErrorContains(t, Group(g), "group stages[1].close must be true")
+	})
+}
+
+func TestGroupUpdateCloudStorageRegression(t *testing.T) {
+	t.Run("nil_inputs_no_panic", func(t *testing.T) {
+		g := cloudGroup("cold", true, &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold"})
+		assert.NoError(t, GroupUpdate(nil, g))
+		assert.NoError(t, GroupUpdate(g, nil))
+		assert.NoError(t, GroupUpdate(&commonv1.Group{}, &commonv1.Group{}))
+	})
+
+	t.Run("enable_cloud_storage_on_existing_local_stage", func(t *testing.T) {
+		prev := cloudGroup("cold", true, nil)
+		next := cloudGroup("cold", true, &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold"})
+		assert.NoError(t, GroupUpdate(prev, next))
+	})
+
+	t.Run("clear_cloud_storage_or_remove_stage_no_panic", func(t *testing.T) {
+		prev := cloudGroup("cold", true, &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold"})
+		assert.NoError(t, GroupUpdate(prev, cloudGroup("cold", true, nil)))
+		noStages := cloudGroup("cold", true, nil)
+		noStages.ResourceOpts.Stages = nil
+		assert.NoError(t, GroupUpdate(prev, noStages))
+	})
+}
