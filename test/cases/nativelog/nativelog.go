@@ -266,6 +266,16 @@ var _ = g.Describe("Native self-stored logs", func() {
 			findInitialized(inner, node, before)
 		}, flags.EventuallyTimeout, time.Second).Should(gm.Succeed())
 
+		// Stored logs do not guarantee that every data node has discovered itself.
+		// Deletion requires complete data info, so wait for that same prerequisite.
+		gm.Eventually(func(inner gm.Gomega) {
+			inspectCtx, inspectCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer inspectCancel()
+			_, inspectErr := databasev1.NewGroupRegistryServiceClient(node.Conn).
+				Inspect(inspectCtx, &databasev1.GroupRegistryServiceInspectRequest{Group: logGroup})
+			inner.Expect(inspectErr).NotTo(gm.HaveOccurred())
+		}, flags.EventuallyTimeout, time.Second).Should(gm.Succeed())
+
 		// The failure is injected at the destination, on the real write path:
 		// the log group and every row in it are removed while the node runs.
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

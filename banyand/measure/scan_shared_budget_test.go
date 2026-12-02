@@ -426,6 +426,8 @@ func TestTrueUpChargesTheDecoderBackingTheCursorKeeps(t *testing.T) {
 	defer budget.releaseWorkspace()
 	budget.rowBytes = 16 + 24 + 8 // timestamp and version, one string tag, one int field
 	encoded := bc.bm.uncompressedSizeBytes
+	// Pooled cursors can retain a decoder backing; AdoptBacking only accepts an empty decoder.
+	bc.columnValuesDecoder.ResetBounded(0)
 	bc.columnValuesDecoder.AdoptBacking(make([]byte, 0, 2*encoded))
 	r := &scanReservation{cursor: bc, sharedBytes: budget.sharedBlockBytes(bc)}
 	require.NoError(t, budget.reserveCurrent(ctx, encoded, r))
