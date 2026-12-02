@@ -19,6 +19,7 @@ package convert
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -75,13 +76,24 @@ func ParseSize(sizeStr string) (int64, error) {
 		return -1, fmt.Errorf("invalid size: '%s'", sizeStr)
 	}
 
-	if len(sfx) == 0 {
-		return int64(value), nil
+	unit := int64(1)
+	if len(sfx) > 0 {
+		var ok bool
+		unit, ok = units[strings.ToUpper(sfx)]
+		if !ok {
+			return -1, fmt.Errorf("invalid size: '%s'", sizeStr)
+		}
 	}
-	sfx = strings.ToUpper(sfx)
-	unit, ok := units[sfx]
-	if !ok {
-		return -1, fmt.Errorf("invalid size: '%s'", sizeStr)
+	if unit == 1 {
+		// A whole number of bytes is parsed exactly, so it is not rounded through float64.
+		if n, intErr := strconv.ParseInt(num, 10, 64); intErr == nil {
+			return n, nil
+		}
 	}
-	return int64(value * float64(unit)), nil
+	size := value * float64(unit)
+	// float64(math.MaxInt64) is 2^63, the first value that does not fit in an int64.
+	if size >= float64(math.MaxInt64) {
+		return -1, fmt.Errorf("size is too large: '%s'", sizeStr)
+	}
+	return int64(size), nil
 }
