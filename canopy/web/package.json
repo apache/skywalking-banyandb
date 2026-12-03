@@ -16,7 +16,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@fastify/static": "10.1.2",
+    "@fastify/static": "10.1.12",
     "@tanstack/react-query": "^5.80.0",
     "canopy-shared": "*",
     "react": "^19.2.7",

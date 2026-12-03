@@ -6,6 +6,7 @@ Release Notes.
 
 ### Bug Fixes
 
+- Update MCP and Canopy dependencies to address security advisories.
 - Parse duration components following a day unit instead of silently dropping them.
 - Keep rejected trace rows from partially modifying a write batch and causing flush failures.
 - Keep rejected stream rows out of their batches, and prune retained query rows earlier under memory pressure.
