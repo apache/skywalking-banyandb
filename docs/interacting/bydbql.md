@@ -832,7 +832,7 @@ returning its single count row. A positive `LIMIT` cannot reduce that input;
 `LIMIT 0` or a positive `OFFSET` suppresses the row. With no matching input, the
 count is zero. Grouped queries keep their existing native behavior and restrictions.
 
-### 5.7. Compiled-plan cache controls
+### 5.7. Compiled-plan cache
 
 The liaison caches immutable compiled templates for parameterized measure QL,
 separately from its prepared-statement/parse cache. Identical query text can reuse
@@ -841,20 +841,20 @@ clock, checks schema dependencies and current authorization, and creates private
 requests/operators. Literal queries bypass compiled reuse. Results and permission
 decisions are not cached.
 
-| Liaison flag | Default | Meaning of zero |
-|---|---:|---|
-| `--bydbql-plan-cache-size` | 4,000 retained templates | Disable compiled-plan reuse |
-| `--bydbql-plan-cache-max-bytes` | 67,108,864 bytes (64 MiB) | Use the default byte limit |
-| `--bydbql-plan-max-compiles` | 4 concurrent compilations | Use the default concurrency limit |
-| `--bydbql-plan-max-in-flight` | 64 distinct shared compilations | Use the default in-flight limit |
+Compiled-plan reuse is enabled automatically. At startup, the liaison derives
+the cache's count and byte limits from the memory protector; there are no public
+flags for compiled-plan cache limits or compilation concurrency. See
+[automatic compiled-plan sizing](../operation/configuration.md#compiled-plan-cache)
+for the sizing policy and examples. Four compilation slots bound active work,
+and at most 64 distinct shared compilations are tracked. Requests for the same
+query can share a tracked compilation; when shared-work admission is full, a new
+query compiles uncached through the same slots.
 
-Negative values are rejected. Count and byte limits include evicted templates
-still held by active executions. Byte accounting estimates retained plan memory;
-it is not an exact allocator heap measurement. Oversized plans or unstable local
-schema views execute uncached under existing compilation/query resource limits.
-Disabling compiled reuse preserves QL functionality and the separate prepared
-cache. In particular, setting compiled-plan maximum bytes to zero does not remove
-its byte bound.
+Count and byte limits include evicted templates still held by active executions.
+Byte accounting estimates retained plan memory; it is not an exact allocator heap
+measurement. Oversized plans or unstable local schema views execute uncached
+under existing compilation/query resource limits. The separate prepared cache
+keeps its own configuration.
 
 Cache activity is visible through `bydbql_plan_cache_total{result}`,
 `bydbql_plan_compiles_total`, `bydbql_plan_cache_count`,

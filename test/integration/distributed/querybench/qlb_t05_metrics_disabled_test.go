@@ -26,6 +26,10 @@ type (
 	qlbT05MetricsSnapshot struct{}
 )
 
+func qlbT05SetCacheEnabled(bool) (func(), error) {
+	return nil, fmt.Errorf("qlb_t05 requires a test binary built with -tags=querymetrics")
+}
+
 func qlbT05CacheSnapshot() qlbT05CacheStats { return qlbT05CacheStats{} }
 
 func qlbT05MetricsStart() (qlbT05MetricsSnapshot, error) {

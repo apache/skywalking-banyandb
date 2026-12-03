@@ -53,11 +53,20 @@ type writeCallback struct {
 	pm                  protector.Memory
 	drops               *common.WriteDrops
 	maxDiskUsagePercent int
+	// skipActiveSeries keeps the writes of this listener out of the active series count.
+	skipActiveSeries bool
+}
+
+// withoutActiveSeries returns a copy of the write callback cb whose writes are not counted as active series.
+func withoutActiveSeries(cb *writeCallback) bus.MessageListener {
+	w := *cb
+	w.skipActiveSeries = true
+	return &w
 }
 
 func setUpWriteCallback(l *logger.Logger, schemaRepo *schemaRepo, maxDiskUsagePercent int, pm protector.Memory,
 	dropped meter.Counter,
-) bus.MessageListener {
+) *writeCallback {
 	if maxDiskUsagePercent > 100 {
 		maxDiskUsagePercent = 100
 	}
@@ -156,6 +165,9 @@ func (w *writeCallback) handle(ctx context.Context, dst map[string]*dataPointsIn
 			tables:   make([]*dataPointsInTable, 0),
 			segments: make([]storage.Segment[*tsTable, option], 0),
 		}
+		if !w.skipActiveSeries {
+			dpg.activeSeries = storage.ActiveSeriesOf(tsdb)
+		}
 		dst[gn] = dpg
 	}
 	if dpg.latestTS < ts {
@@ -210,9 +222,17 @@ func (w *writeCallback) handle(ctx context.Context, dst map[string]*dataPointsIn
 		dpg.tables = append(dpg.tables, dpt)
 	}
 
+	countActive := stm.countActiveSeries && dpg.activeSeries != nil
+	before := len(dpt.metadataDocs) + len(dpt.indexModeDocs)
 	sid, err := processDataPoint(dpt, req, writeEvent, stm, is, ts, metadata, spec)
 	if err != nil {
 		return nil, err
+	}
+	if countActive && len(dpt.metadataDocs)+len(dpt.indexModeDocs) > before {
+		if dpt.activeSeriesIDs == nil {
+			dpt.activeSeriesIDs = generateActiveSeriesIDs()
+		}
+		*dpt.activeSeriesIDs = append(*dpt.activeSeriesIDs, sid)
 	}
 	if !skipTopN {
 		w.schemaRepo.inFlow(ctx, stm.GetSchema(), sid, writeEvent.EntityValues, req.DataPoint, spec)
@@ -536,16 +556,35 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 			if dps.dataPoints != nil {
 				releaseDataPoints(dps.dataPoints)
 			}
+			if dps.activeSeriesIDs != nil {
+				g.activeSeries.AddIDs(dps.shardID, *dps.activeSeriesIDs)
+				releaseActiveSeriesIDs(dps.activeSeriesIDs)
+				dps.activeSeriesIDs = nil
+			}
+			if len(dps.metadataDocs) == 0 && len(dps.indexModeDocs) == 0 {
+				continue
+			}
+			// A shutdown may have closed the segment while this write held it; fail the
+			// index writes instead of dereferencing a nil index, and do not retry them.
+			indexDB, indexErr := segmentIndexDB(dps.segment)
 			if len(dps.metadataDocs) > 0 {
-				// Inserting a series that exists is a no-op, so the write may be retried.
-				if err := common.RetryWrite(ctx, func() error { return dps.segment.IndexDB().Insert(dps.metadataDocs) }); err != nil {
+				err := indexErr
+				if err == nil {
+					// Inserting a series that exists is a no-op, so the write may be retried.
+					err = common.RetryWrite(ctx, func() error { return indexDB.Insert(dps.metadataDocs) })
+				}
+				if err != nil {
 					w.l.Error().Err(err).Msg("cannot write metadata")
 					common.RecordWriteFailure(ctx, fmt.Errorf("measure group %s: cannot write series metadata: %w", groupName, err))
 				}
 			}
 			if len(dps.indexModeDocs) > 0 {
-				// Documents are upserted, so the write may be retried.
-				if err := common.RetryWrite(ctx, func() error { return dps.segment.IndexDB().Update(dps.indexModeDocs) }); err != nil {
+				err := indexErr
+				if err == nil {
+					// Documents are upserted, so the write may be retried.
+					err = common.RetryWrite(ctx, func() error { return indexDB.Update(dps.indexModeDocs) })
+				}
+				if err != nil {
 					w.l.Error().Err(err).Msg("cannot write index")
 					common.RecordWriteFailure(ctx, fmt.Errorf("measure group %s: cannot write index-mode documents: %w", groupName, err))
 				}
@@ -557,6 +596,17 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 		g.tsdb.Tick(g.latestTS)
 	}
 	return
+}
+
+// segmentIndexDB returns the segment's series index, or an error wrapping
+// storage.ErrSegmentClosed when the segment was closed under a held reference,
+// as a shutdown does.
+func segmentIndexDB(segment storage.Segment[*tsTable, option]) (storage.IndexDB, error) {
+	indexDB := segment.IndexDB()
+	if indexDB == nil {
+		return nil, fmt.Errorf("series index of segment %s: %w", segment.GetTimeRange(), storage.ErrSegmentClosed)
+	}
+	return indexDB, nil
 }
 
 func encodeFieldValue(name string, fieldType databasev1.FieldType, fieldValue *modelv1.FieldValue) *nameValue {

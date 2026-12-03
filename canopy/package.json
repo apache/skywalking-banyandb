@@ -30,11 +30,10 @@
     "typescript": "^5.8.3"
   },
   "overrides": {
-    "brace-expansion": "^5.0.9",
     "fast-uri@^3": "3.1.9",
     "fast-uri@^4": "4.2.3",
-    "minimatch": "^10.0.3",
     "react": "^19.2.7",
-    "react-dom": "^19.2.7"
+    "react-dom": "^19.2.7",
+    "glob@^13": "^14.0.7"
   }
 }

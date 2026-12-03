@@ -43,6 +43,41 @@ func TestParseDuration(t *testing.T) {
 			arg:  "5h",
 			want: time.Hour * 5,
 		},
+		{
+			name: "one day and 12 hours",
+			arg:  "1d12h",
+			want: time.Hour * 36,
+		},
+		{
+			name: "negative one day and 12 hours",
+			arg:  "-1d12h",
+			want: -time.Hour * 36,
+		},
+		{
+			name: "two days and 30 minutes",
+			arg:  "2d30m",
+			want: time.Hour*48 + time.Minute*30,
+		},
+		{
+			name:    "unknown unit after day",
+			arg:     "1day",
+			wantErr: true,
+		},
+		{
+			name:    "day repeated",
+			arg:     "1d1d",
+			wantErr: true,
+		},
+		{
+			name:    "sign after day",
+			arg:     "1d-2h",
+			wantErr: true,
+		},
+		{
+			name:    "fractional day",
+			arg:     "1.5d",
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

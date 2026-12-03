@@ -19,14 +19,73 @@ package grpc
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/pkg/bydbql"
 )
+
+type planCacheSizingProtector struct {
+	protector.Nop
+	limit uint64
+}
+
+func (p *planCacheSizingProtector) GetLimit() uint64 { return p.limit }
+
+func TestCompiledPlanCacheAutomaticSizing(t *testing.T) {
+	testCases := []struct {
+		name       string
+		limit      uint64
+		maxBytes   int64
+		maxEntries int
+	}{
+		{name: "disabled", maxBytes: 4 << 20, maxEntries: 256},
+		{name: "tiny", limit: 1, maxBytes: 1, maxEntries: 1},
+		{name: "below_entry_allowance", limit: (1 << 20) - 1, maxBytes: (16 << 10) - 1, maxEntries: 1},
+		{name: "256MiB", limit: 256 << 20, maxBytes: 4 << 20, maxEntries: 256},
+		{name: "1GiB", limit: 1 << 30, maxBytes: 16 << 20, maxEntries: 1024},
+		{name: "4GiB", limit: 4 << 30, maxBytes: 64 << 20, maxEntries: 4096},
+		{name: "maximum", limit: math.MaxUint64, maxBytes: (1 << 58) - 1, maxEntries: int(min(uint64(1<<44-1), uint64(math.MaxInt)))},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			pm := &planCacheSizingProtector{limit: testCase.limit}
+			cfg := defaultPlanCacheConfig(pm)
+			require.Same(t, protector.QueryBudgetFor(pm), cfg.Budget)
+			require.Equal(t, testCase.maxBytes, cfg.MaxBytes)
+			require.Equal(t, testCase.maxEntries, cfg.MaxEntries)
+			require.Equal(t, 4, cfg.MaxCompiles)
+			require.Equal(t, 64, cfg.MaxInFlight)
+		})
+	}
+}
+
+func TestCompiledPlanCacheFallbackSizing(t *testing.T) {
+	cfg := defaultPlanCacheConfig(nil)
+	require.Equal(t, int64(4<<20), cfg.MaxBytes)
+	require.Equal(t, 256, cfg.MaxEntries)
+	cache, _ := planCacheFixture(t, cfg)
+	text := "SELECT svc AS node FROM g.m LIMIT ?"
+	statement, err := bydbql.Prepare(text)
+	require.NoError(t, err)
+	first, outcome, err := cache.acquire(t.Context(), text, statement)
+	require.NoError(t, err)
+	require.Equal(t, "miss", outcome)
+	require.NotNil(t, first)
+	first.Release()
+	second, outcome, err := cache.acquire(t.Context(), text, statement)
+	require.NoError(t, err)
+	require.Equal(t, "hit", outcome)
+	require.Same(t, first.template, second.template)
+	second.Release()
+	require.LessOrEqual(t, cache.snapshot().RetainedBytes, cfg.MaxBytes)
+	require.Zero(t, cfg.Budget.Reserved())
+}
 
 func planCacheFixture(t *testing.T, cfg planCacheConfig) (*compiledPlanCache, *entityRepoSchemaSource) {
 	t.Helper()

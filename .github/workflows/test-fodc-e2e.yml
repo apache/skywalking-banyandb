@@ -70,9 +70,7 @@ jobs:
 
       - name: Install kind
         run: |
-          mkdir -p "${HOME}/.local/bin"
-          curl -fsSL -o "${RUNNER_TEMP}/kind" "https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64"
-          install -m 0755 "${RUNNER_TEMP}/kind" "${HOME}/.local/bin/kind"
+          bash test/fodc/install-kind.sh "${HOME}/.local/bin"
           echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
 
       - name: Create Kind cluster

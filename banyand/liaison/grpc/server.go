@@ -154,10 +154,6 @@ type server struct {
 	bydbqlTopKReparseTTL     time.Duration
 	bydbqlCacheSize          int
 	bydbqlCacheMaxBytes      int
-	bydbqlPlanCacheSize      int
-	bydbqlPlanCacheMaxBytes  int64
-	bydbqlPlanMaxCompiles    int
-	bydbqlPlanMaxInFlight    int
 	port                     uint32
 	tls                      bool
 	enableIngestionAccessLog bool
@@ -434,11 +430,8 @@ func (s *server) PreRun(ctx context.Context) error {
 	s.traceSVC.metrics = metrics
 	s.bydbQLSVC.metrics = metrics
 	s.bydbQLSVC.cache = newPreparedCache(s.bydbqlCacheSize, s.bydbqlCacheMaxBytes, metrics)
-	s.bydbQLSVC.planCache = newCompiledPlanCache(planCacheConfig{
-		MaxEntries: s.bydbqlPlanCacheSize, MaxBytes: s.bydbqlPlanCacheMaxBytes,
-		MaxCompiles: s.bydbqlPlanMaxCompiles, MaxInFlight: s.bydbqlPlanMaxInFlight,
-		Budget: s.measureSVC.queryBudget,
-	}, s.bydbQLSVC.planSource, s.bydbQLSVC.transformer, metrics)
+	s.bydbQLSVC.planCache = newCompiledPlanCache(defaultPlanCacheConfig(s.protector),
+		s.bydbQLSVC.planSource, s.bydbQLSVC.transformer, metrics)
 	s.bydbQLSVC.slowThreshold = s.bydbqlSlowThreshold
 	s.bydbQLSVC.paramMode = s.bydbqlParamMode
 	// The dump goroutine lives for the server's lifetime and is stopped by Close(),
@@ -533,12 +526,6 @@ func (s *server) FlagSet() *run.FlagSet {
 		"max number of prepared BydbQL statements cached on the query path; 0 disables the cache")
 	fs.IntVar(&s.bydbqlCacheMaxBytes, "bydbql-prepared-cache-max-bytes", 10*1024*1024,
 		"max total estimated size (bytes) of the cached BydbQL prepared statements; 0 removes the byte bound")
-	fs.IntVar(&s.bydbqlPlanCacheSize, "bydbql-plan-cache-size", 4000,
-		"max retained compiled measure QL plans, including evicted plans still in use; 0 disables reuse")
-	fs.Int64Var(&s.bydbqlPlanCacheMaxBytes, "bydbql-plan-cache-max-bytes", 64*1024*1024,
-		"max estimated bytes retained by compiled measure QL plans, including plans still in use")
-	fs.IntVar(&s.bydbqlPlanMaxCompiles, "bydbql-plan-max-compiles", 4, "max concurrent measure QL compilations")
-	fs.IntVar(&s.bydbqlPlanMaxInFlight, "bydbql-plan-max-in-flight", 64, "max distinct shared measure QL compilations")
 	fs.DurationVar(&s.bydbqlSlowThreshold, "bydbql-slow-query-threshold", time.Second,
 		"end-to-end latency above which a BydbQL query is counted as slow; 0 disables slow-query tracking")
 	fs.DurationVar(&s.bydbqlTopKLogInterval, "bydbql-topk-log-interval", 5*time.Minute,
@@ -603,9 +590,6 @@ func (s *server) Validate() error {
 	}
 	if err := s.validateParamMode(); err != nil {
 		return err
-	}
-	if s.bydbqlPlanCacheSize < 0 || s.bydbqlPlanCacheMaxBytes < 0 || s.bydbqlPlanMaxCompiles < 0 || s.bydbqlPlanMaxInFlight < 0 {
-		return errors.New("BydbQL plan-cache bounds must not be negative")
 	}
 	if !s.tls {
 		return nil
@@ -894,6 +878,9 @@ func (s *server) GracefulStop() {
 	select {
 	case <-t.C:
 		s.ser.Stop()
+		// Stop cancels active RPCs but does not wait for their handlers.
+		// GracefulStop does, including their in-flight write batches.
+		<-stopped
 		s.log.Info().Msg("force stopped")
 	case <-stopped:
 		t.Stop()

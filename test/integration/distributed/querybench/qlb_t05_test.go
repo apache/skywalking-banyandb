@@ -59,15 +59,21 @@ func runQLBT05SingleShot(t *testing.T, cfg Config) {
 
 func runQLBT05CacheChild(t *testing.T, cfg Config, setting string) {
 	t.Helper()
-	cacheSize := 0
+	enabled := false
 	switch setting {
 	case "on":
-		cacheSize = 4000
+		enabled = true
 	case "off":
 	default:
 		t.Fatalf("invalid T05 child cache setting %q", setting)
 	}
-	cluster, base, clusterErr := startBenchCluster(t, cfg, fmt.Sprintf("--bydbql-plan-cache-size=%d", cacheSize))
+	restoreCacheHooks, hooksErr := qlbT05SetCacheEnabled(enabled)
+	if hooksErr != nil {
+		t.Fatal(hooksErr)
+	}
+	defer restoreCacheHooks()
+	// Pin the protector limit so both variants exercise the same automatic cache sizing.
+	cluster, base, clusterErr := startBenchCluster(t, cfg, fmt.Sprintf("--allowed-bytes=%d", qlbT05ProtectorLimit))
 	if clusterErr != nil {
 		t.Fatalf("T05 start child cluster: %v", clusterErr)
 	}
@@ -80,7 +86,7 @@ func runQLBT05CacheChild(t *testing.T, cfg Config, setting string) {
 	if visibilityErr := waitForQLBT03Visibility(ctx, cluster.conn, qlbT05Cardinality, base); visibilityErr != nil {
 		t.Fatal(visibilityErr)
 	}
-	variants, runErr := runQLBT05Variants(ctx, cluster.conn, cfg, base, setting == "on")
+	variants, runErr := runQLBT05Variants(ctx, cluster.conn, cfg, base, enabled)
 	if runErr != nil {
 		t.Fatalf("run T05 child variants: %v", runErr)
 	}
