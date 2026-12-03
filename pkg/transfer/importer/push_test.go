@@ -70,7 +70,7 @@ func newPushFixture(t *testing.T) *pushFixture {
 func pushOpts(log *bytes.Buffer) PushOptions {
 	return PushOptions{
 		Log: log, Import: config.Import{
-			WriteBatchSize: 1000, WriteBatchBytes: 4 << 20, WriteInflightBatches: 2, SendRetryTimeout: time.Second, Parallelism: math.MaxInt,
+			WriteBatchSize: 1000, WriteBatchBytes: 4 << 20, SendRetryTimeout: time.Second, Parallelism: math.MaxInt,
 		},
 	}
 }
@@ -633,7 +633,7 @@ func TestPushInflightWindowDoesNotChangeTheRequests(t *testing.T) {
 		opts := pushOpts(&log)
 		opts.Parallelism = 1
 		opts.WriteBatchSize = 1
-		opts.WriteInflightBatches = window
+		setImportLimits(t, window, checkpointEveryBatches)
 		res, err := p.push(t, nil, opts)
 		require.NoError(t, err)
 		assert.Len(t, res.Done, len(p.entries))
@@ -646,7 +646,7 @@ func TestPushInflightWindowDoesNotChangeTheRequests(t *testing.T) {
 	one := requests(1)
 	assert.Len(t, one, 7)
 	assert.Equal(t, one, requests(2))
-	assert.Equal(t, one, requests(config.MaxWriteInflightBatches))
+	assert.Equal(t, one, requests(8))
 }
 
 func TestPushSendsTheNextBatchBeforeTheAck(t *testing.T) {
@@ -680,7 +680,7 @@ func TestPushSendsTheNextBatchBeforeTheAck(t *testing.T) {
 			opts := pushOpts(&log)
 			opts.Parallelism = 1
 			opts.WriteBatchSize = 1
-			opts.WriteInflightBatches = c.window
+			setImportLimits(t, c.window, checkpointEveryBatches)
 			res, err := p.push(t, nil, opts)
 			require.NoError(t, err)
 			assert.Len(t, res.Done, len(p.entries))
@@ -786,4 +786,12 @@ func TestPushSendsPropertiesInFileOrder(t *testing.T) {
 	}
 	// The artifact lists p1@5 before p1@3 (a tombstone): both are sent as read.
 	assert.Equal(t, []string{"p1@5/0 new", fmt.Sprintf("p1@3/%d old", dataTime.UnixNano())}, sent)
+}
+
+// setImportLimits adjusts internal limits for deterministic crash and buffering tests.
+func setImportLimits(t *testing.T, window, checkpointInterval int) {
+	t.Helper()
+	oldWindow, oldInterval := writeInflightBatches, checkpointEveryBatches
+	writeInflightBatches, checkpointEveryBatches = window, checkpointInterval
+	t.Cleanup(func() { writeInflightBatches, checkpointEveryBatches = oldWindow, oldInterval })
 }

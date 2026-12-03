@@ -52,7 +52,7 @@ func TestResolveImport_Defaults(t *testing.T) {
 	assert.Equal(t, Import{
 		OutputFormat: "table", OnSchemaConflict: ConflictPolicyError, WriteBatchBytes: 4 << 20, PartChunkSize: 1 << 20,
 		SendRetryTimeout: 15 * time.Minute, VerifyTimeout: 2 * time.Minute, Parallelism: math.MaxInt,
-		WriteBatchSize: 1000, WriteInflightBatches: 2, CheckpointEveryBatches: 64, IncludeSchema: true, Verify: true, DuplicationPolicy: DuplicationWarn,
+		WriteBatchSize: 1000, IncludeSchema: true, Verify: true, DuplicationPolicy: DuplicationWarn,
 	}, *imp)
 	require.NoError(t, imp.Validate(sources))
 }
@@ -64,7 +64,6 @@ connection:
 import:
   input: ./backup
   checkpoint: /var/lib/import-progress.json
-  checkpointEveryBatches: 16
   resumeDuplicationPolicy: block
   includeSchema: true
   schemaOnly: false
@@ -83,7 +82,6 @@ import:
   nodeRowRateLimit: 60000/min
   writeBatchSize: 500
   writeBatchBytes: 1MiB
-  writeInflightBatches: 4
   partRateLimit: 20MiB/s
   partChunkSize: 256KiB
   sendRetryTimeout: 1h
@@ -95,7 +93,7 @@ func TestResolveImport_Plan(t *testing.T) {
 	imp, sources, err := resolveImport(t, boundImport(t), writePlan(t, importPlanYAML), nil)
 	require.NoError(t, err)
 	assert.Equal(t, Import{
-		Input: "./backup", Checkpoint: "/var/lib/import-progress.json", CheckpointEveryBatches: 16, OutputFormat: "table", OnSchemaConflict: ConflictPolicyIgnore,
+		Input: "./backup", Checkpoint: "/var/lib/import-progress.json", OutputFormat: "table", OnSchemaConflict: ConflictPolicyIgnore,
 		DuplicationPolicy: DuplicationBlock,
 		ConflictRules: []ConflictRule{
 			{Match: "group/sw_metric", Policy: ConflictPolicyOverwrite},
@@ -105,7 +103,7 @@ func TestResolveImport_Plan(t *testing.T) {
 		WriteBatchBytes: 1 << 20, PartChunkSize: 256 << 10, PartRateLimit: 20 << 20,
 		WriteRateLimit: 50000, LiaisonRateLimit: 100 << 20, NodeRateLimit: 50 << 20, NodeRowRateLimit: 1000,
 		SendRetryTimeout: time.Hour, VerifyTimeout: 5 * time.Minute, Parallelism: 4, WriteBatchSize: 500,
-		WriteInflightBatches: 4, IncludeSchema: true,
+		IncludeSchema: true,
 	}, *imp)
 	assert.Equal(t, "plan.yaml import.schemaConflictPolicy.rules", labelsOf(sources)["import.schemaConflictPolicy.rules"],
 		"a plan-only setting is keyed by its plan path")
@@ -175,13 +173,11 @@ func TestResolveImport_EnvNames(t *testing.T) {
 		"BYDBCTL_NODE_ROW_RATE_LIMIT":              "90/s",
 		"BYDBCTL_IMPORT_WRITE_BATCH_SIZE":          "10",
 		"BYDBCTL_IMPORT_WRITE_BATCH_BYTES":         "128KiB",
-		"BYDBCTL_IMPORT_WRITE_INFLIGHT_BATCHES":    "8",
 		"BYDBCTL_IMPORT_SEND_RETRY_TIMEOUT":        "1m",
 		"BYDBCTL_IMPORT_STRICT_COVERAGE":           "true",
 		"BYDBCTL_IMPORT_VERIFY":                    "false",
 		"BYDBCTL_IMPORT_VERIFY_TIMEOUT":            "30s",
 		"BYDBCTL_IMPORT_CHECKPOINT":                "/p.json",
-		"BYDBCTL_IMPORT_CHECKPOINT_EVERY_BATCHES":  "8",
 		"BYDBCTL_IMPORT_RESUME_DUPLICATION_POLICY": "skip",
 		"BYDBCTL_IMPORT_RESUME":                    "true",
 		// --restart, like --force, is never taken from the environment.
@@ -198,8 +194,8 @@ func TestResolveImport_EnvNames(t *testing.T) {
 	assert.Equal(t, Import{
 		Input: "/in", OutputFormat: "json", OnSchemaConflict: ConflictPolicyOverwrite, WriteBatchBytes: 128 << 10, PartChunkSize: 1 << 20,
 		WriteRateLimit: 10, LiaisonRateLimit: 1 << 20, NodeRateLimit: 2 << 20, NodeRowRateLimit: 20, SendRetryTimeout: time.Minute, VerifyTimeout: 30 * time.Second,
-		Parallelism: 3, WriteBatchSize: 10, WriteInflightBatches: 8, DryRun: true, SchemaOnly: true, StrictCoverage: true,
-		Checkpoint: "/p.json", CheckpointEveryBatches: 8, DuplicationPolicy: DuplicationSkip, Resume: true,
+		Parallelism: 3, WriteBatchSize: 10, DryRun: true, SchemaOnly: true, StrictCoverage: true,
+		Checkpoint: "/p.json", DuplicationPolicy: DuplicationSkip, Resume: true,
 	}, *imp)
 	fs := boundImport(t)
 	for _, name := range []string{"force", "force-ttl", "all-sources", "abort-on-plan-change", "restart"} {
@@ -250,7 +246,6 @@ func TestResolveImport_Errors(t *testing.T) {
 		{plan: rulesPlan("{match: group/a, Match: group/b, policy: ignore}"), want: `rules: [0]: must be a {match, policy} mapping: unknown field "Match"`},
 		{plan: rulesPlan("{match: group/a, POLICY: ignore}"), want: `rules: [0]: must be a {match, policy} mapping: unknown field "POLICY"`},
 		{args: []string{"--resume-duplication-policy", "Block"}, want: `--resume-duplication-policy: unsupported resume duplication policy "Block"`},
-		{args: []string{"--checkpoint-every-batches", "0"}, want: "--checkpoint-every-batches: count must be an integer >= 1"},
 		{plan: "import:\n  resumeDuplicationPolicy:\n    default: warn\n", want: "plan.yaml import.resumeDuplicationPolicy: must be a string"},
 		{plan: "import:\n  resumeDuplicationPolicy: drop\n", want: `plan.yaml import.resumeDuplicationPolicy: unsupported resume duplication policy "drop"`},
 	} {
@@ -302,8 +297,8 @@ func TestParseCount(t *testing.T) {
 func TestImportValidate(t *testing.T) {
 	base := func() *Import {
 		return &Import{
-			OnSchemaConflict: ConflictPolicyError, WriteBatchBytes: 4 << 20, PartChunkSize: 1 << 20, WriteBatchSize: 1000, WriteInflightBatches: 2,
-			CheckpointEveryBatches: 64, IncludeSchema: true, Verify: true, VerifyTimeout: 2 * time.Minute,
+			OnSchemaConflict: ConflictPolicyError, WriteBatchBytes: 4 << 20, PartChunkSize: 1 << 20, WriteBatchSize: 1000,
+			IncludeSchema: true, Verify: true, VerifyTimeout: 2 * time.Minute,
 		}
 	}
 	b := base()
@@ -343,12 +338,6 @@ func TestImportValidate(t *testing.T) {
 		},
 		{mutate: func(i *Import) { i.VerifyTimeout = 0 }, labels: map[string]string{"verify-timeout": "--verify-timeout"}, want: "--verify-timeout: 0s must be positive"},
 		{mutate: func(i *Import) { i.VerifyTimeout = -time.Second }, want: "--verify-timeout: -1s must be positive"},
-		{
-			mutate: func(i *Import) { i.WriteInflightBatches = 0 }, labels: map[string]string{"write-inflight-batches": "plan.yaml import.writeInflightBatches"},
-			want: "plan.yaml import.writeInflightBatches: 0 is outside [1, 8]",
-		},
-		{mutate: func(i *Import) { i.WriteInflightBatches = 9 }, want: "--write-inflight-batches: 9 is outside [1, 8]"},
-		{mutate: func(i *Import) { i.CheckpointEveryBatches = 10001 }, want: "--checkpoint-every-batches: 10001 is outside [1, 10000]"},
 		{mutate: func(i *Import) { i.Force = true }, want: "--force confirms an overwrite"},
 		{
 			mutate: func(i *Import) {
@@ -373,13 +362,13 @@ func TestImportValidate(t *testing.T) {
 		{
 			name: "bounds are inclusive",
 			mutate: func(i *Import) {
-				i.WriteBatchSize, i.WriteBatchBytes, i.WriteInflightBatches, i.CheckpointEveryBatches = 10000, 64<<20, 8, MaxCheckpointEveryBatches
+				i.WriteBatchSize, i.WriteBatchBytes = 10000, 64<<20
 			},
 		},
 		{
 			name: "lower bounds are inclusive",
 			mutate: func(i *Import) {
-				i.WriteBatchSize, i.WriteBatchBytes, i.WriteInflightBatches, i.CheckpointEveryBatches = 1, 64<<10, 1, 1
+				i.WriteBatchSize, i.WriteBatchBytes = 1, 64<<10
 			},
 		},
 		{
@@ -392,7 +381,6 @@ func TestImportValidate(t *testing.T) {
 		},
 		{name: "dry run ignores verify-timeout", mutate: func(i *Import) { i.Verify, i.DryRun = false, true }, labels: map[string]string{"verify-timeout": "--verify-timeout"}},
 		{name: "dry run ignores write-batch-size", mutate: func(i *Import) { i.DryRun, i.WriteBatchSize = true, 20000 }},
-		{name: "dry run ignores write-inflight-batches", mutate: func(i *Import) { i.DryRun, i.WriteInflightBatches = true, 0 }},
 		{name: "a short verify-timeout", mutate: func(i *Import) { i.VerifyTimeout = time.Second }},
 		{name: "dry run skips the verify-timeout check", mutate: func(i *Import) { i.DryRun, i.VerifyTimeout = true, 0 }},
 		{name: "schema only skips the verify-timeout check", mutate: func(i *Import) { i.SchemaOnly, i.VerifyTimeout = true, 0 }},
@@ -468,14 +456,14 @@ func TestImport_ResumeFromTheEnvironment(t *testing.T) {
 
 	imp, sources, err = resolveImport(t, boundImport(t, "--restart"), "", env)
 	require.NoError(t, err)
-	imp.WriteBatchSize, imp.CheckpointEveryBatches, imp.VerifyTimeout = 1, 1, time.Second
+	imp.WriteBatchSize, imp.VerifyTimeout = 1, time.Second
 	require.NoError(t, imp.Validate(sources))
 	assert.True(t, imp.Restart)
 	assert.False(t, imp.Resume, "a resume from the environment yields to --restart")
 
 	imp, sources, err = resolveImport(t, boundImport(t, "--restart", "--resume"), "", nil)
 	require.NoError(t, err)
-	imp.WriteBatchSize, imp.CheckpointEveryBatches, imp.VerifyTimeout = 1, 1, time.Second
+	imp.WriteBatchSize, imp.VerifyTimeout = 1, time.Second
 	err = imp.Validate(sources)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--restart and --resume exclude each other")
@@ -486,8 +474,30 @@ func TestImportValidate_DryRunAndSchemaOnlyIgnoreResumeWithRestart(t *testing.T)
 	for _, mode := range []string{"--dry-run", "--schema-only"} {
 		imp, sources, err := resolveImport(t, boundImport(t, "--restart", "--resume", mode), "", nil)
 		require.NoError(t, err)
-		imp.WriteBatchSize, imp.CheckpointEveryBatches, imp.VerifyTimeout = 1, 1, time.Second
+		imp.WriteBatchSize, imp.VerifyTimeout = 1, time.Second
 		require.NoError(t, imp.Validate(sources), mode)
 		assert.False(t, imp.Resume, mode)
 	}
+}
+
+func TestResolveImport_InternalLimitsHaveNoUserSettings(t *testing.T) {
+	for _, name := range []string{"write-inflight-batches", "checkpoint-every-batches"} {
+		fs := boundImport(t)
+		require.Nil(t, fs.Lookup(name))
+		require.ErrorContains(t, fs.Parse([]string{"--" + name, "1"}), "unknown flag")
+	}
+	for _, key := range []string{"writeInflightBatches", "checkpointEveryBatches"} {
+		_, _, err := resolveImport(t, boundImport(t), writePlan(t, "import:\n  "+key+": 1\n"), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), key)
+	}
+	defaults, _, err := resolveImport(t, boundImport(t), "", nil)
+	require.NoError(t, err)
+	imp, sources, err := resolveImport(t, boundImport(t), "", map[string]string{
+		"BYDBCTL_IMPORT_WRITE_INFLIGHT_BATCHES":   "invalid",
+		"BYDBCTL_IMPORT_CHECKPOINT_EVERY_BATCHES": "invalid",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, defaults, imp)
+	assert.Empty(t, labelsOf(sources))
 }

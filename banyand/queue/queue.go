@@ -177,8 +177,8 @@ type ChunkedSyncClient interface {
 // PartTypeCore is the PartInfo.part_type of a core part on the chunked sync wire.
 const PartTypeCore = "core"
 
-// DefaultReceiveMemWaitTimeout is the default of the --{stream,measure,trace}-lifecycle-receive-mem-wait-timeout
-// flags: how long a chunked sync receiver waits for memory before it answers SERVER_BUSY.
+// DefaultReceiveMemWaitTimeout bounds how long a chunked sync receiver waits for memory
+// to recover before it answers SERVER_BUSY.
 const DefaultReceiveMemWaitTimeout = 5 * time.Minute
 
 // ChunkedSyncPartContext represents the context for a chunked sync operation.

@@ -35,12 +35,12 @@ import (
 // --restart are the exceptions: the dry run plan warns about rows larger than the first, its
 // resume summary names the policy of every ambiguous payload, and with --restart it previews a
 // fresh import. The settings are still range-checked under
-// --dry-run, except --write-batch-size, --write-inflight-batches and --checkpoint-every-batches.
+// --dry-run, except --write-batch-size.
 func dryRunIgnoredImportSettings(o *config.Import) []any {
 	return []any{
-		&o.AbortOnPlanChange, &o.Verify, &o.VerifyTimeout, &o.WriteBatchSize, &o.WriteInflightBatches, &o.WriteRateLimit,
+		&o.AbortOnPlanChange, &o.Verify, &o.VerifyTimeout, &o.WriteBatchSize, &o.WriteRateLimit,
 		&o.SendRetryTimeout, &o.LiaisonRateLimit, &o.NodeRateLimit, &o.NodeRowRateLimit, &o.Parallelism,
-		&o.PartRateLimit, &o.PartChunkSize, &o.CheckpointEveryBatches, &o.Resume,
+		&o.PartRateLimit, &o.PartChunkSize, &o.Resume,
 	}
 }
 
