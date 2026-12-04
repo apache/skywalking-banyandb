@@ -63,7 +63,7 @@ var sideLosses = map[string]func(t *testing.T, side string){
 // crashedAfterFold leaves the progress of the data fixture as a power loss leaves it: the progress
 // file was last written when the stream item had two rows acknowledged and none in flight, and the
 // third row was sent and acknowledged since, which only the cursor side file records; loss says
-// what became of that file. With checkpoint-every-batches 3 the sixth acknowledgement of the run,
+// what became of that file. With a checkpoint interval of 3 the sixth acknowledgement of the run,
 // the second row of the stream item after the two of the measure and the two of the property item,
 // is the last fold.
 func crashedAfterFold(t *testing.T, loss func(t *testing.T, side string)) (*fakeLiaison, *cluster.Liaison, config.Import, int) {
@@ -72,7 +72,7 @@ func crashedAfterFold(t *testing.T, loss func(t *testing.T, side string)) (*fake
 	f := newFakeLiaison()
 	li := f.serve(t)
 	opts := resumeImport(t, writeDataArtifact(t))
-	opts.CheckpointEveryBatches = 3
+	setImportLimits(t, writeInflightBatches, 3)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	hook, restore := crashAt(t, 7, cancel)
@@ -210,7 +210,7 @@ func TestResumeCSV_EndedRunLeavesNoSendLimit(t *testing.T) {
 	f := newFakeLiaison()
 	li := f.serve(t)
 	opts := resumeImport(t, writeDataArtifact(t))
-	opts.CheckpointEveryBatches = 3
+	setImportLimits(t, writeInflightBatches, 3)
 	interruptedCSV(t, f, li, opts, 6)
 	path := ProgressPath(opts)
 	cursor := readState(t, path).Done[streamItemKey].Cursor
@@ -313,7 +313,7 @@ func TestTracker_SendWaitsForTheSyncedSendLimit(t *testing.T) {
 
 // With the limit put ahead as far as the checkpoint interval and the batches in flight, the sender
 // never writes the progress file itself in a steady run: every state written is a fold, and a fold
-// is one per --checkpoint-every-batches acknowledgements.
+// is one after each checkpoint interval of acknowledgements.
 func TestTracker_SteadyRunAddsNoSyncedWriteForTheSendLimit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "p.json")
 	writes := countingFoldWrites(t)

@@ -39,11 +39,12 @@ func TestStandaloneDefaultTracePipelineMergeGrace(t *testing.T) {
 		require.NotNil(t, flags.Lookup(flagName), "expected pipeline flag %q", flagName)
 	}
 	for _, removedFlagName := range []string{
+		"trace-lifecycle-receive-mem-wait-timeout",
 		"trace-pipeline-merge-grace-default",
 		"trace-pipeline-max-fragment-gap",
 		"trace-pipeline-finalize-grace-default",
 	} {
-		require.Nil(t, flags.Lookup(removedFlagName), "removed pipeline flag %q must not be registered", removedFlagName)
+		require.Nil(t, flags.Lookup(removedFlagName), "removed flag %q must not be registered", removedFlagName)
 	}
 }
 

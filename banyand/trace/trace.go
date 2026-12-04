@@ -59,7 +59,6 @@ type option struct {
 	seriesCacheMaxSize           run.Bytes
 	flushTimeout                 time.Duration
 	syncInterval                 time.Duration
-	memWaitTimeout               time.Duration
 	mergeGraceDefault            time.Duration
 	finalizeGraceDefault         time.Duration
 	decideTimeout                time.Duration
