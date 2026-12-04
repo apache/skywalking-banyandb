@@ -117,11 +117,6 @@ type Import struct {
 	// Parallelism is math.MaxInt for "max".
 	Parallelism    int `flag:"parallelism" plan:"import.parallelism" env:"IMPORT_PARALLELISM" default:"max" parse:"parallelism" usage:"number of units imported concurrently: max (the target data nodes) or an integer >= 1"`
 	WriteBatchSize int `flag:"write-batch-size" plan:"import.writeBatchSize" env:"IMPORT_WRITE_BATCH_SIZE" default:"1000" parse:"count" usage:"rows sent in one batch, 1 to 10000"`
-	// WriteInflightBatches is how many batches a worker keeps sent and not yet acknowledged
-	// on one import stream.
-	// CheckpointEveryBatches is how many acknowledged CSV batches the progress file folds at once.
-	CheckpointEveryBatches int `flag:"checkpoint-every-batches" plan:"import.checkpointEveryBatches" env:"IMPORT_CHECKPOINT_EVERY_BATCHES" default:"64" parse:"count" usage:"CSV only: acknowledged batches between two synced writes of the progress file, 1 to 10000; the position of every batch is still written, unsynced"`
-	WriteInflightBatches   int `flag:"write-inflight-batches" plan:"import.writeInflightBatches" env:"IMPORT_WRITE_INFLIGHT_BATCHES" default:"2" parse:"count" usage:"batches a worker keeps sent and not yet acknowledged per import stream, 1 to 8; a worker holds up to this many times --write-batch-bytes"`
 
 	DryRun            bool `flag:"dry-run" env:"DRY_RUN" usage:"print the import plan and exit without importing anything: 0 = it would proceed (or the progress file records it as already imported), 2 = it would be refused, 1 = the progress file cannot be written where it would go, 6 = the progress file records another import"`
 	Resume            bool `flag:"resume" env:"IMPORT_RESUME" usage:"continue an interrupted import recorded in the progress file without asking; the flag without a progress file exits 1, BYDBCTL_IMPORT_RESUME without one starts a fresh import"`

@@ -216,7 +216,6 @@ func (l *lifecycleService) FlagSet() *run.FlagSet {
 	flagS.BoolVar(&l.samplingHost.Enabled, "trace-sampling-enabled", false, "Enable native sampler hosting for source-stage trace migration policies")
 	flagS.StringVar(&l.samplingHost.TrustedDirectory, "trace-sampling-trusted-dir", "", "Trusted directory containing migration sampler plugins")
 	flagS.DurationVar(&l.samplingHost.Timeout, "trace-sampling-timeout", time.Second, "Maximum execution time for a migration sampling batch")
-	flagS.IntVar(&l.samplingHost.CircuitBreakN, "trace-sampling-circuit-break", 3, "Consecutive sampling timeouts before retaining all subsequent batches")
 
 	// Lifecycle server flags
 	flagS.BoolVar(&l.lifecycleTLS, "lifecycle-tls", false, "connection uses TLS if true, else plain TCP")
@@ -243,9 +242,6 @@ func (l *lifecycleService) Validate() error {
 		}
 		if l.samplingHost.Timeout <= 0 {
 			return errors.New("trace-sampling-timeout must be positive")
-		}
-		if l.samplingHost.CircuitBreakN <= 0 {
-			return errors.New("trace-sampling-circuit-break must be positive")
 		}
 	}
 

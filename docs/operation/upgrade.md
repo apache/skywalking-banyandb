@@ -63,6 +63,22 @@ If you don't have enough resource to perform a rolling upgrade or you have a lar
 
 This section describes breaking changes and important behavioral changes when upgrading to BanyanDB 0.12.0.
 
+### Lifecycle and import tuning flags removed
+
+Deployments using earlier 0.12 development builds must remove these flags:
+
+| Removed flags | Internal behavior |
+| --- | --- |
+| `--stream-lifecycle-receive-mem-wait-timeout`, `--measure-lifecycle-receive-mem-wait-timeout`, `--trace-lifecycle-receive-mem-wait-timeout` | Receivers wait up to five minutes for memory pressure to recover. |
+| `--trace-sampling-circuit-break` | Three consecutive sampling timeouts open the circuit for the shard session; subsequent traces are retained. |
+| `--write-inflight-batches` | CSV import workers keep at most two batches in flight per stream. |
+| `--checkpoint-every-batches` | CSV imports fold acknowledged positions into the synced progress file every 64 batches and when a work item completes. |
+
+Remove `import.writeInflightBatches` and `import.checkpointEveryBatches` from import plan files;
+they are rejected as unknown keys. Remove `BYDBCTL_IMPORT_WRITE_INFLIGHT_BATCHES` and
+`BYDBCTL_IMPORT_CHECKPOINT_EVERY_BATCHES` from the environment; they no longer affect imports.
+The fixed limits match the previous defaults. Existing import progress files remain usable.
+
 ### Rolling and mixed-version upgrades are not supported (breaking)
 
 BanyanDB 0.12.0 does **not** support rolling upgrades. Upgrade the whole cluster at once:
