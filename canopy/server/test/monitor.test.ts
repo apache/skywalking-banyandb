@@ -18,7 +18,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { parsePrometheusText, sumOf } from '../src/lib/prometheus.js';
+import { bucketsOf, parsePrometheusText, quantileBetween, sumOf } from '../src/lib/prometheus.js';
 import { parseMonitorRoles } from '../src/config.js';
 
 describe('parsePrometheusText', () => {
@@ -56,5 +56,26 @@ describe('parseMonitorRoles', () => {
   it('rejects unknown or empty role lists', () => {
     expect(() => parseMonitorRoles('root')).toThrow(/unknown role "root"/);
     expect(() => parseMonitorRoles(' , ')).toThrow(/at least one role/);
+  });
+});
+
+describe('quantileBetween', () => {
+  const histogram = (counts: Record<string, number>) => bucketsOf(parsePrometheusText(
+    Object.entries(counts).map(([le, n]) => `lat_bucket{le="${le}",group="a"} ${n}\nlat_bucket{le="${le}",group="b"} 0`).join('\n'),
+  ), 'lat');
+
+  it('interpolates inside the bucket holding the rank, over the new observations only', () => {
+    const prev = histogram({ '0.01': 10, '0.1': 10, '1': 10, '+Inf': 10 });
+    const cur = histogram({ '0.01': 10, '0.1': 60, '1': 110, '+Inf': 110 });
+    // 100 new observations: 50 in (0.01, 0.1], 50 in (0.1, 1]. p99 is rank 99, 98% into the second bucket.
+    expect(quantileBetween(prev, cur, 0.99)).toBeCloseTo(0.1 + 0.9 * (49 / 50));
+    expect(quantileBetween(prev, cur, 0.5)).toBeCloseTo(0.1);
+  });
+
+  it('is undefined with no new observations, a reset, or a rank in +Inf', () => {
+    const h = histogram({ '0.1': 5, '+Inf': 5 });
+    expect(quantileBetween(h, h, 0.99)).toBeUndefined();
+    expect(quantileBetween(histogram({ '0.1': 9, '+Inf': 9 }), h, 0.99)).toBeUndefined();
+    expect(quantileBetween(new Map(), histogram({ '0.1': 0, '+Inf': 5 }), 0.99)).toBeUndefined();
   });
 });

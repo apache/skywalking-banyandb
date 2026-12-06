@@ -6,6 +6,7 @@ Release Notes.
 
 ### Features
 
+- Show the query p99 on the Canopy Monitor page, with the query rate, from BanyanDB's query latency histogram, so each client query counts once. A BanyanDB without the histogram still gets the average, labelled as such.
 - Replace lifecycle receiver memory-wait, sampling circuit-break, CSV import in-flight batch and checkpoint-frequency flags with internal defaults. See [Lifecycle and import tuning flags removed](docs/operation/upgrade.md#lifecycle-and-import-tuning-flags-removed).
 
 - Count the rows a stream, measure or trace write listener skips (missing group or schema, invalid timestamp, row that does not match its schema, undecodable or wrong-typed row) in `banyandb_stream_write_dropped_total`, `banyandb_measure_write_dropped_total` and `banyandb_trace_write_dropped_total`, labelled `group` and `reason`, on liaison and data nodes. The acknowledgement of a write is unchanged: a skipped row is still logged and not reported, so the counters are where the loss shows. Interim step of [apache/skywalking#14158](https://github.com/apache/skywalking/issues/14158).

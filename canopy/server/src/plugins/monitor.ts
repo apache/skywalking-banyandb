@@ -20,7 +20,7 @@
 import { request as undiciRequest } from 'undici';
 import type { FastifyInstance } from 'fastify';
 import { checkEndpointSafe, SsrfError } from '../lib/ssrf.js';
-import { parsePrometheusText, sumOf, type Sample } from '../lib/prometheus.js';
+import { bucketsOf, parsePrometheusText, quantileBetween, sumOf, type Sample } from '../lib/prometheus.js';
 import { requireMonitorRole } from '../lib/role.js';
 import type { Config } from '../config.js';
 
@@ -37,7 +37,11 @@ const MAX_HISTORY = HISTORY_MS / HISTORY_STEP_MS + 1;
 // Rates over a shorter window are mostly noise.
 const MIN_WINDOW_MS = 1_000;
 
-// The query panel counts executions by the data services. BydbQL is left out: a BydbQL
+// query_latency_seconds observes each client query once, BydbQL under its own service only,
+// so it gives both the query rate and its p99. It appears with the first query on a BanyanDB
+// that has it; before that, and on older versions, the panel falls back to the counters below.
+const QUERY_HISTOGRAM = 'banyandb_liaison_grpc_query_latency_seconds';
+// Counter fallback: executions by the data services. BydbQL is left out: a BydbQL
 // query runs through one of these services too, so counting both would count it twice.
 const QUERY_SERVICES = ['measure', 'stream', 'trace', 'property'];
 
@@ -52,10 +56,12 @@ interface Counters {
   readonly queryStarted?: number;
   readonly queryFinished?: number;
   readonly queryLatencySeconds?: number;
+  readonly queryCount?: number;
+  readonly queryBuckets?: ReadonlyMap<number, number>;
   readonly errors?: number;
 }
 
-type CounterKey = Exclude<keyof Counters, 't'>;
+type CounterKey = Exclude<keyof Counters, 't' | 'queryBuckets'>;
 
 function readCounters(samples: readonly Sample[], t: number): Counters {
   const total = (...names: string[]) => names.reduce((sum, name) => sum + (sumOf(samples, name) ?? 0), 0);
@@ -69,6 +75,8 @@ function readCounters(samples: readonly Sample[], t: number): Counters {
     // Latency is added when a request finishes, so its average divides by finished requests.
     queryFinished: queries('banyandb_liaison_grpc_total_finished'),
     queryLatencySeconds: queries('banyandb_liaison_grpc_total_latency'),
+    queryCount: sumOf(samples, `${QUERY_HISTOGRAM}_count`),
+    queryBuckets: bucketsOf(samples, QUERY_HISTOGRAM),
     errors: total(
       'banyandb_liaison_grpc_total_err',
       'banyandb_liaison_grpc_total_registry_err',
@@ -77,6 +85,8 @@ function readCounters(samples: readonly Sample[], t: number): Counters {
     ),
   };
 }
+
+const toMs = (seconds: number | undefined) => (seconds === undefined ? undefined : seconds * 1000);
 
 // A missing counter or one that went backwards (process restart) has no rate.
 function delta(prev: Counters, cur: Counters, key: CounterKey): number | undefined {
@@ -97,6 +107,7 @@ function buildStandaloneNode(samples: readonly Sample[], history: readonly Count
   const prev = history.slice(0, -1).reverse().find(h => cur.t - h.t >= MIN_WINDOW_MS);
   const finished = prev && delta(prev, cur, 'queryFinished');
   const latency = prev && delta(prev, cur, 'queryLatencySeconds');
+  const histogram = cur.queryBuckets?.size ? cur : undefined;
   const errors = perSecond(prev, cur, 'errors');
   const paths = new Map<string, { used: number; total: number }>();
   for (const s of samples) {
@@ -123,10 +134,16 @@ function buildStandaloneNode(samples: readonly Sample[], history: readonly Count
     heapInuseBytes: sumOf(samples, 'go_memstats_heap_inuse_bytes'),
     disk: [...paths].map(([path, d]) => ({ path, usedBytes: d.used, totalBytes: d.total })),
     write: { perSecond: perSecond(prev, cur, 'written') },
-    query: {
-      perSecond: perSecond(prev, cur, 'queryStarted'),
-      avgLatencyMs: finished && latency !== undefined ? (latency / finished) * 1000 : undefined,
-    },
+    query: histogram
+      ? {
+          perSecond: perSecond(prev, cur, 'queryCount'),
+          // A previous sample without the histogram means every observation in it is new.
+          latency: { stat: 'p99' as const, ms: prev ? toMs(quantileBetween(prev.queryBuckets ?? new Map(), histogram.queryBuckets!, 0.99)) : undefined },
+        }
+      : {
+          perSecond: perSecond(prev, cur, 'queryStarted'),
+          latency: { stat: 'avg' as const, ms: finished && latency !== undefined ? (latency / finished) * 1000 : undefined },
+        },
     errorsPerMinute: errors === undefined ? undefined : errors * 60,
     cpuHistory,
   };

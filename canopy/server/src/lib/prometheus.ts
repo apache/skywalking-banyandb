@@ -55,3 +55,32 @@ export function sumOf(samples: readonly Sample[], name: string, match: Readonly<
   }
   return total;
 }
+
+/** Cumulative bucket counts by upper bound, summed over every series of `name`_bucket matching `match`. */
+export function bucketsOf(samples: readonly Sample[], name: string, match: Readonly<Record<string, string>> = {}): Map<number, number> {
+  const buckets = new Map<number, number>();
+  for (const s of samples) {
+    if (s.name !== `${name}_bucket` || !Object.entries(match).every(([k, v]) => s.labels[k] === v)) continue;
+    const le = Number(s.labels.le === '+Inf' ? Infinity : s.labels.le);
+    if (!Number.isNaN(le)) buckets.set(le, (buckets.get(le) ?? 0) + s.value);
+  }
+  return buckets;
+}
+
+/**
+ * The q-quantile of the observations made between two scrapes of a histogram, interpolated
+ * inside the bucket like PromQL's histogram_quantile. Undefined when nothing was observed,
+ * the histogram was reset, or the quantile falls in the +Inf bucket.
+ */
+export function quantileBetween(prev: ReadonlyMap<number, number>, cur: ReadonlyMap<number, number>, q: number): number | undefined {
+  const bounds = [...cur.keys()].sort((a, b) => a - b);
+  const counts = bounds.map(le => cur.get(le)! - (prev.get(le) ?? 0));
+  const total = counts[counts.length - 1];
+  if (!bounds.length || bounds[bounds.length - 1] !== Infinity || !(total > 0) || counts.some(c => c < 0)) return undefined;
+  const rank = q * total;
+  const i = counts.findIndex(c => c >= rank);
+  if (bounds[i] === Infinity) return undefined;
+  const lower = i === 0 ? 0 : bounds[i - 1];
+  const below = i === 0 ? 0 : counts[i - 1];
+  return lower + (bounds[i] - lower) * ((rank - below) / (counts[i] - below || 1));
+}
