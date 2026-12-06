@@ -17,6 +17,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
@@ -52,11 +53,13 @@ var rcaCSVHeader = []string{
 // rcaFakeLiaison serves the three REST calls rca collect makes, from the files in testdata/rca.
 type rcaFakeLiaison struct {
 	t            *testing.T
+	queryStarted chan struct{}
 	queryFile    string
 	queries      [][]byte
 	groupStatus  int
 	streamStatus int
 	mu           sync.Mutex
+	stallQuery   bool
 }
 
 func newRCAFakeLiaison(t *testing.T, queryFile string) (*rcaFakeLiaison, *httptest.Server) {
@@ -79,6 +82,12 @@ func (f *rcaFakeLiaison) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.queries = append(f.queries, body)
 		f.mu.Unlock()
+		if f.stallQuery {
+			// Hold the query open until the client gives up, so the test can cancel mid-request.
+			close(f.queryStarted)
+			<-r.Context().Done()
+			return
+		}
 		f.serveQuery(w, body)
 	default:
 		http.Error(w, `{"code":5,"message":"not found"}`, http.StatusNotFound)
@@ -134,6 +143,24 @@ type rcaRun struct {
 // the returned error into the exit code the real binary would use (-1 for an error without one).
 func runRCA(t *testing.T, addr string, args ...string) rcaRun {
 	t.Helper()
+	return runRCAWithCancel(t, nil, addr, args...)
+}
+
+// runRCAWithCancel cancels the command's context once cancelOn is closed (or after 10s, so a
+// broken test cannot hang); a nil cancelOn never cancels.
+func runRCAWithCancel(t *testing.T, cancelOn <-chan struct{}, addr string, args ...string) rcaRun {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if cancelOn != nil {
+		go func() {
+			select {
+			case <-cancelOn:
+			case <-time.After(10 * time.Second):
+			}
+			cancel()
+		}()
+	}
 	ResetFlags()
 	t.Cleanup(ResetFlags)
 	root := &cobra.Command{Use: "root"}
@@ -144,7 +171,7 @@ func runRCA(t *testing.T, addr string, args ...string) rcaRun {
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
-	err := root.Execute()
+	err := root.ExecuteContext(ctx)
 	run := rcaRun{stderr: stderr.String()}
 	var exitErr *exitcode.ExitError
 	switch {
@@ -246,6 +273,9 @@ func TestRCANativeLogCollect(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, entries, 2, "only manifest.json and native-logs.csv, no temp files")
 
+		if raw, readErr := os.ReadFile(filepath.Join(out, "manifest.json")); readErr == nil {
+			t.Logf("manifest.json from the fixtures:\n%s", raw)
+		}
 		m := readRCAManifest(t, out)
 		assert.Equal(t, "rca.workspace.v1", m["workspace_version"])
 		assert.Equal(t, true, m["private"])
@@ -364,6 +394,37 @@ func TestRCANativeLogCollect(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, begin.Equal(time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)), "begin %s", begin)
 		assert.True(t, end.Equal(time.Date(2026, 11, 18, 10, 5, 0, 500_000_000, time.UTC)), "end %s", end)
+	})
+
+	t.Run("unreachable endpoint fails without an artifact", func(t *testing.T) {
+		srv := httptest.NewServer(http.NotFoundHandler())
+		addr := srv.URL
+		srv.Close()
+		out := filepath.Join(t.TempDir(), "incident")
+		run := runRCA(t, addr, append(rcaWindowArgs(out), "--node", "data-0", "--level", "error")...)
+		require.Equal(t, exitcode.ExitRuntime, run.exit, run.stderr)
+		m := readRCAManifest(t, out)
+		assert.Equal(t, "unreachable", m["source_status"])
+		assert.Equal(t, "failed", m["collection"])
+		assert.NoFileExists(t, filepath.Join(out, "native-logs.csv"))
+	})
+
+	t.Run("cancel during the query leaves no success marker", func(t *testing.T) {
+		fake, srv := newRCAFakeLiaison(t, "query-l1-l3.json")
+		fake.stallQuery = true
+		fake.queryStarted = make(chan struct{})
+		out := filepath.Join(t.TempDir(), "incident")
+		start := time.Now()
+		run := runRCAWithCancel(t, fake.queryStarted, srv.URL, append(rcaWindowArgs(out), "--node", "data-0", "--level", "error")...)
+		require.Equal(t, exitcode.ExitRuntime, run.exit, run.stderr)
+		assert.Less(t, time.Since(start), 10*time.Second, "cancel must end the run, not the timeout")
+		m := readRCAManifest(t, out)
+		assert.Equal(t, "canceled", m["collection"])
+		assert.Empty(t, m["artifacts"])
+		entries, err := os.ReadDir(out)
+		require.NoError(t, err)
+		require.Len(t, entries, 1, "only manifest.json: no CSV, no temp files")
+		assert.Equal(t, "manifest.json", entries[0].Name())
 	})
 
 	t.Run("bad flags write nothing", func(t *testing.T) {
