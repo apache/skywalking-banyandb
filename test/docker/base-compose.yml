@@ -62,7 +62,7 @@ services:
       - sw_agent:/skywalking-java-agent
 
   oap:
-    image: "ghcr.io/hanahmily/skywalking/oap:${SW_OAP_COMMIT}"
+    image: "docker.io/hanahmily/skywalking-oap:${SW_OAP_COMMIT}"
     expose:
       - 11800
       - 12800

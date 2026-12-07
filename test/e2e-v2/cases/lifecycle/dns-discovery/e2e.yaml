@@ -57,7 +57,7 @@ setup:
           --version "0.0.0-${SW_KUBERNETES_COMMIT_SHA}" \
           --timeout 15m \
           --set fullnameOverride=skywalking \
-          --set oap.image.repository=ghcr.io/hanahmily/skywalking/oap \
+          --set oap.image.repository=docker.io/hanahmily/skywalking-oap \
           --set oap.image.tag=${SW_OAP_COMMIT} \
           --set ui.enabled=false \
           -f test/e2e-v2/cases/lifecycle/dns-discovery/skywalking-values.yaml
