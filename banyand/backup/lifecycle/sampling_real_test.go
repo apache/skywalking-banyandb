@@ -150,7 +150,7 @@ func TestSamplingRealSnapshot(t *testing.T) {
 		Group: sourceGroup, SourceStage: "hot", TargetStage: "warm", TargetShardNum: targetGroup.ResourceOpts.ShardNum,
 		SegmentInterval: sourceGroup.ResourceOpts.SegmentInterval, TargetSegmentInterval: targetGroup.ResourceOpts.SegmentInterval,
 		SamplingHost: samplingHostConfig{
-			Enabled: true, TrustedDirectory: pluginDirectory, Timeout: time.Second, CircuitBreakN: 3, ArtifactRoot: filepath.Join(output, "artifacts"),
+			Enabled: true, TrustedDirectory: pluginDirectory, Timeout: time.Second, ArtifactRoot: filepath.Join(output, "artifacts"),
 		},
 	}
 	policy, err := resolveSamplingPolicy(context.Background(), group, metadataService)

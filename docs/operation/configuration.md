@@ -94,6 +94,25 @@ The following flags tune the BydbQL prepared-statement cache on the query path. 
 - `--bydbql-prepared-cache-size int`: Max number of prepared BydbQL statements cached on the query path; `0` disables the cache (default: 4000).
 - `--bydbql-prepared-cache-max-bytes int`: Max total estimated size (in bytes) of the cached prepared statements; `0` removes the byte bound (default: 10485760, i.e. 10MiB).
 
+#### Compiled-plan cache
+
+The liaison also reuses immutable compiled plans for parameterized measure BydbQL queries. Compiled-plan reuse is enabled automatically and has no public cache-limit or compilation-concurrency flags. The prepared-statement cache above remains separately configurable.
+
+The compiled-plan limits are calculated once during startup, after the memory protector initializes. The compiled-plan byte ceiling is `max(1, protectorMemoryLimit / 64)`, and the plan-count ceiling is `max(1, cacheMaxBytes / 16384)`. Integer division rounds down. With an active protector, the byte ceiling is approximately 1.56% of its memory limit, equivalent to one sixteenth of its query-pool capacity. If the protector is disabled or unavailable, the cache uses a finite 4 MiB byte ceiling independently of the query pool's host-memory fallback.
+
+| Protector memory limit | Compiled-plan byte ceiling | Plan-count ceiling |
+|---|---:|---:|
+| 256 MiB | 4 MiB | 256 |
+| 1 GiB | 16 MiB | 1,024 |
+| 4 GiB | 64 MiB | 4,096 |
+| Disabled or unavailable | 4 MiB | 256 |
+
+Both ceilings include evicted plans still held by active queries. The 16 KiB divisor sets the count ceiling; the byte ceiling is enforced using each plan's estimated retained memory. Oversized plans execute uncached. The same byte ceiling separately bounds shared-compilation bookkeeping. Compilation work continues to reserve memory from the shared query budget.
+
+Internal limits allow four concurrent compilations and track up to 64 distinct shared compilations, including those waiting for a compilation slot. Repeated requests for the same query can join an existing compilation. When shared-work admission is full, a new distinct query compiles uncached through the same four slots; the tracked-work limit does not bound the total number of waiting requests. Cache activity is visible through the `bydbql_plan_*` metrics described in the [BydbQL reference](../interacting/bydbql.md#57-compiled-plan-cache).
+
+#### Query diagnostics
+
 These flags surface the queries behind cache misses and slow responses without exposing high-cardinality query text as metric labels: Prometheus gets only two counters (`bydbql_prepared_cache_total{result="miss"}` and `bydbql_slow_query_total`), while the specific hot queries are logged.
 
 - `--bydbql-slow-query-threshold duration`: End-to-end latency above which a BydbQL query is counted as slow (increments `bydbql_slow_query_total`) and tracked in the slow-query top-K; `0` disables slow-query tracking (default: `1s`).
@@ -156,6 +175,10 @@ The same certificate/key pair can be reused for both external traffic and the in
 
 ### Data & Storage
 
+Lifecycle and native-import receivers wait up to five minutes for the memory protector
+to allow external segment introduction. This timeout is an internal default shared
+by stream, measure and trace receivers.
+
 The following flags are used to configure the measure storage engine:
 
 - `--measure-flush-timeout duration`: The memory data timeout of measure (default: 5s).
@@ -163,7 +186,6 @@ The following flags are used to configure the measure storage engine:
 - `--measure-data-path string`: The data directory path of measure. If not set, `<measure-root-path>/measure/data` is used.
 - `--measure-export-snapshot-path string`: The directory holding export session snapshots of measure. If not set, `<measure-root-path>/measure/export-snapshots` is used: the default follows the root path, not `--measure-data-path`. It must be on the same filesystem as the data path because session snapshots are hard links, so set it explicitly when `--measure-data-path` is on another filesystem than the root path. It must not equal or be nested inside any catalog's backup snapshot directory (`<root-path>/<catalog>/snapshots`), equal, contain or be nested inside any catalog's data path, or overlap another catalog's export snapshot path; the server refuses to start otherwise.
 - `--measure-max-fan-out-size bytes`: the upper bound of a single file size after merge of measure (default 8.00EiB)
-- `--measure-lifecycle-receive-mem-wait-timeout duration`: Max time a lifecycle-migration receiver waits for memory to recover before introducing an external segment (default: 5m).
 
 The following flags are used to configure the stream storage engine:
 
@@ -173,7 +195,6 @@ The following flags are used to configure the stream storage engine:
 - `--stream-export-snapshot-path string`: The directory holding export session snapshots of stream. If not set, `<stream-root-path>/stream/export-snapshots` is used: the default follows the root path, not `--stream-data-path`. It must be on the same filesystem as the data path because session snapshots are hard links, so set it explicitly when `--stream-data-path` is on another filesystem than the root path. It must not equal or be nested inside any catalog's backup snapshot directory (`<root-path>/<catalog>/snapshots`), equal, contain or be nested inside any catalog's data path, or overlap another catalog's export snapshot path; the server refuses to start otherwise.
 - `--stream-max-fan-out-size bytes`: the upper bound of a single file size after merge of stream (default 8.00EiB)
 - `--element-index-flush-timeout duration`: The element index timeout of stream (default: 1s).
-- `--stream-lifecycle-receive-mem-wait-timeout duration`: Max time a lifecycle-migration receiver waits for memory to recover before introducing an external segment (default: 5m).
 
 The following flags are used to configure the trace storage engine:
 
@@ -181,7 +202,6 @@ The following flags are used to configure the trace storage engine:
 - `--trace-root-path string`: The root path of the database (default: "/tmp").
 - `--trace-export-snapshot-path string`: The directory holding export session snapshots of trace. If not set, `<trace-root-path>/trace/export-snapshots` is used. It must be on the same filesystem as the data path because session snapshots are hard links, so set it explicitly when the data path is on another volume than the root path. It must not equal or be nested inside any catalog's backup snapshot directory (`<root-path>/<catalog>/snapshots`), equal, contain or be nested inside any catalog's data path, or overlap another catalog's export snapshot path; the server refuses to start otherwise.
 - `--trace-max-fan-out-size bytes`: the upper bound of a single file size after merge of trace (default 8.00EiB)
-- `--trace-lifecycle-receive-mem-wait-timeout duration`: Max time a lifecycle-migration receiver waits for memory to recover before introducing an external segment (default: 5m).
 
 The following flags configure the remaining per-catalog storage roots:
 

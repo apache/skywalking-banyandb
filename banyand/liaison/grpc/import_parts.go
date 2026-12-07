@@ -42,9 +42,9 @@ import (
 
 // relayFrameTimeout bounds the wait for one target's answer to one frame, so a stalled or
 // partitioned node fails on its own instead of holding the barrier of every other target. It
-// must outlast the data node's --{stream,measure,trace}-lifecycle-receive-mem-wait-timeout, so a
+// must outlast the data node's internal memory recovery timeout, so a
 // busy receiver's own SERVER_BUSY or error reaches the client rather than a relay timeout; it
-// is twice that flag's default. A variable so tests can shorten it.
+// is twice the receiver's timeout. A variable so tests can shorten it.
 var relayFrameTimeout = 2 * queue.DefaultReceiveMemWaitTimeout
 
 // syncPartStream is the client side of one cluster.v1 SyncPart stream.

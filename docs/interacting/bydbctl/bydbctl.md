@@ -751,11 +751,11 @@ are in one side file next to it (`<file without .json>-plan.json`), and while a 
 - **What a crash can cost.** A native import records a payload as in flight, synced, before it sends it, so at most one payload
   per worker is in doubt after a crash; the resume reconciles or pushes it again. A CSV import records how far it sent an item
   before each batch and the position of every acknowledged batch, unsynced, and folds them into the progress file, synced, every
-  `--checkpoint-every-batches` acknowledged batches across the import (default `64`) and when a work item completes. After a
+  64 acknowledged batches across the import and when a work item completes. After a
   `kill -9` the resume knows every position; after a power loss or an OS crash it may know only those of the last fold, and the
   rows acknowledged or sent since are pushed again as rows that were never sent, without the duplication policy and without being
-  counted as possible duplicates (stream and trace rows among them are then stored twice). A lower value narrows that window at
-  the cost of one more synced write each time; the default suits most imports.
+  counted as possible duplicates (stream and trace rows among them are then stored twice). Each worker keeps at most two
+  batches in flight; both this limit and the checkpoint interval are internal constants.
 - **Stopping cleanly.** When a worker fails, or on Ctrl-C or SIGTERM, the CSV workers stop sending and wait up to 30 s for the
   acknowledgements of the batches they have in flight (`waiting up to 30s for the acknowledgements of <n> batch(es) in flight, so
   that they are recorded; press Ctrl-C again to stop now`). A native worker cancels a payload still being sent at once, but waits
@@ -1082,7 +1082,6 @@ Choosing a policy:
 | `--send-retry-timeout` | `import.sendRetryTimeout`, else `BYDBCTL_IMPORT_SEND_RETRY_TIMEOUT`, else `15m` | how long to keep reopening a stream the liaison refused as unavailable or busy (next liaison) or for a schema not live yet (same liaison) |
 | `--write-batch-size` | `import.writeBatchSize`, else `BYDBCTL_IMPORT_WRITE_BATCH_SIZE`, else `1000` | CSV rows sent in one batch, `1` to `10000` |
 | `--write-batch-bytes` | `import.writeBatchBytes`, else `BYDBCTL_IMPORT_WRITE_BATCH_BYTES`, else `4MiB` | bytes of rows sent in one batch, `64KiB` to `64MiB` |
-| `--write-inflight-batches` | `import.writeInflightBatches`, else `BYDBCTL_IMPORT_WRITE_INFLIGHT_BATCHES`, else `2` | batches a worker keeps sent and not yet acknowledged per stream, `1` to `8` |
 | `--write-rate-limit` | `import.writeRateLimit`, else `BYDBCTL_IMPORT_WRITE_RATE_LIMIT`, else `0` | CSV only: rows per period across the import, e.g. `50000/s`; `0` = unlimited |
 | `--liaison-rate-limit` | `connection.rateLimit`, else `BYDBCTL_LIAISON_RATE_LIMIT`, else `0` | CSV only: bytes per period each liaison receives from this import |
 | `--node-rate-limit` | `import.nodeRateLimit`, else `BYDBCTL_IMPORT_NODE_RATE_LIMIT`, else `0` | CSV only: bytes per period each target data node admits from the imports, however many liaisons write to it |
@@ -1090,7 +1089,6 @@ Choosing a policy:
 | `--part-rate-limit` | `import.partRateLimit`, else `BYDBCTL_IMPORT_PART_RATE_LIMIT`, else `0` | native only: total byte rate of the part files the import sends, e.g. `50MiB/s`; `0` = unlimited |
 | `--part-chunk-size` | `import.partChunkSize`, else `BYDBCTL_IMPORT_PART_CHUNK_SIZE`, else `1MiB` | native only: bytes of part files sent in one frame, `64KiB` to `4MiB`; out of range is exit `1` |
 | `--checkpoint` | `import.checkpoint`, else `BYDBCTL_IMPORT_CHECKPOINT`, else `<input>/.import-progress.json` | the progress file ([Import resume](#import-resume)); one outside the input directory must be given again on every run; a directory, the `--input` directory itself, a file of the artifact (`manifest.json` or a file it lists) or a name that ends in `-plan.json` or `-cursor.json` is exit `1` |
-| `--checkpoint-every-batches` | `import.checkpointEveryBatches`, else `BYDBCTL_IMPORT_CHECKPOINT_EVERY_BATCHES`, else `64` | CSV only: acknowledged batches between two synced progress-file writes, `1` to `10000` |
 | `--resume` | `BYDBCTL_IMPORT_RESUME`, else `false` | continue an interrupted import without asking; the flag without a progress file at the path exits `1`, the variable without one starts a fresh import; ignored by `--dry-run` and `--schema-only`, which therefore accept it together with `--restart` |
 | `--restart` | `false` (no variable, no plan field) | keep the progress file and its side files as `.bak` files and import from scratch ([Starting over](#starting-over)); excludes the `--resume` flag except under `--dry-run` or `--schema-only` (a resume from the variable yields to it); with `--dry-run`, preview the fresh import without reading the progress file; ignored by `--schema-only` |
 | `--resume-duplication-policy` | `import.resumeDuplicationPolicy`, else `BYDBCTL_IMPORT_RESUME_DUPLICATION_POLICY`, else `warn` (the help says `(default "warn")`) | the policy of the stream and trace payloads: `block`, `warn`, `push` or `skip` ([Duplication policy](#duplication-policy)) |
@@ -1107,7 +1105,6 @@ connection:
 import:
   input: ./backup-20261010
   checkpoint: /var/lib/bydbctl/import-progress.json  # default <input>/.import-progress.json
-  checkpointEveryBatches: 64                         # CSV, 1 to 10000
   verify: true
   verifyTimeout: 2m
   parallelism: max

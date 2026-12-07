@@ -21,6 +21,7 @@ import (
 	"container/list"
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"time"
 
@@ -33,12 +34,40 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/run"
 )
 
+const (
+	planCacheMemoryFraction = 64
+	planCacheEntryAllowance = 16 << 10
+	defaultPlanCacheBytes   = 4 << 20
+	defaultPlanMaxCompiles  = 4
+	defaultPlanMaxInFlight  = 64
+)
+
 type planCacheConfig struct {
 	Budget      *protector.QueryBudget
 	MaxEntries  int
 	MaxBytes    int64
 	MaxCompiles int
 	MaxInFlight int
+}
+
+func defaultPlanCacheConfig(pm protector.Memory) planCacheConfig {
+	limit := uint64(0)
+	if pm != nil {
+		limit = pm.GetLimit()
+	}
+	// Keep residency finite when the protector is disabled, independently of the
+	// query pool's host-memory fallback and current query pressure.
+	maxBytes := uint64(defaultPlanCacheBytes)
+	if limit > 0 {
+		maxBytes = max(uint64(1), limit/planCacheMemoryFraction)
+	}
+	// The allowance sets a count ceiling; retained plans are also charged by their
+	// estimated size, so larger plans reach the byte ceiling first.
+	maxEntries := min(max(uint64(1), maxBytes/planCacheEntryAllowance), uint64(math.MaxInt))
+	return planCacheConfig{
+		Budget: protector.QueryBudgetFor(pm), MaxEntries: int(maxEntries), MaxBytes: int64(maxBytes),
+		MaxCompiles: defaultPlanMaxCompiles, MaxInFlight: defaultPlanMaxInFlight,
+	}
 }
 
 type compiledPlanEntry struct {
@@ -109,22 +138,21 @@ type compiledPlanCache struct {
 }
 
 func newCompiledPlanCache(cfg planCacheConfig, source *entityRepoSchemaSource, transformer *bydbql.Transformer, m *metrics) *compiledPlanCache {
+	if cfg.Budget == nil {
+		cfg.Budget = protector.QueryBudgetFor(nil)
+	}
 	if cfg.MaxCompiles <= 0 {
-		cfg.MaxCompiles = 4
+		cfg.MaxCompiles = defaultPlanMaxCompiles
 	}
 	if cfg.MaxInFlight <= 0 {
-		cfg.MaxInFlight = 64
+		cfg.MaxInFlight = defaultPlanMaxInFlight
 	}
 	if cfg.MaxBytes <= 0 {
-		cfg.MaxBytes = 64 << 20
-	}
-	budget := cfg.Budget
-	if budget == nil {
-		budget = protector.QueryBudgetFor(nil)
+		cfg.MaxBytes = defaultPlanCacheBytes
 	}
 	stop, cancel := context.WithCancel(context.Background())
 	cache := &compiledPlanCache{
-		cfg: cfg, source: source, transformer: transformer, metrics: m, budget: budget, stop: stop, cancel: cancel,
+		cfg: cfg, source: source, transformer: transformer, metrics: m, budget: cfg.Budget, stop: stop, cancel: cancel,
 		entries: make(map[string]*compiledPlanEntry), flights: make(map[string]*compiledPlanFlight), slots: make(chan struct{}, cfg.MaxCompiles),
 	}
 	registerCompiledPlanCache(cache)

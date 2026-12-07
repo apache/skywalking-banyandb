@@ -198,23 +198,19 @@ func (w *writeCallback) prepareTracesInTable(eg *tracesInGroup, writeEvent *trac
 	return et, nil
 }
 
-func extractTraceSpanInfo(stm *trace, tracesInTable *tracesInTable, req *tracev1.WriteRequest, specMap map[string]int) (string, error) {
-	idx, err := getTagIndex(stm, stm.schema.TraceIdTagName, specMap)
+func traceSpanIDs(stm *trace, req *tracev1.WriteRequest, specMap map[string]int) (string, string, error) {
+	traceIDIdx, err := getTagIndex(stm, stm.schema.TraceIdTagName, specMap)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	traceID := req.Tags[idx].GetStr().GetValue()
-	tracesInTable.traces.traceIDs = append(tracesInTable.traces.traceIDs, traceID)
-
-	idx, err = getTagIndex(stm, stm.schema.SpanIdTagName, specMap)
+	spanIDIdx, err := getTagIndex(stm, stm.schema.SpanIdTagName, specMap)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	spanID := req.Tags[idx].GetStr().GetValue()
-	tracesInTable.traces.spanIDs = append(tracesInTable.traces.spanIDs, spanID)
-	tracesInTable.traces.spans = append(tracesInTable.traces.spans, req.Span)
-
-	return traceID, nil
+	if traceIDIdx >= len(req.Tags) || spanIDIdx >= len(req.Tags) {
+		return "", "", fmt.Errorf("%s has %d tags, but the trace ID and span ID are at %d and %d", req.Metadata, len(req.Tags), traceIDIdx, spanIDIdx)
+	}
+	return req.Tags[traceIDIdx].GetStr().GetValue(), req.Tags[spanIDIdx].GetStr().GetValue(), nil
 }
 
 func validateTags(stm *trace, req *tracev1.WriteRequest, spec *tracev1.TagSpec) error {
@@ -241,9 +237,12 @@ func validateTags(stm *trace, req *tracev1.WriteRequest, spec *tracev1.TagSpec) 
 	return nil
 }
 
-func buildTagsAndMap(stm *trace, tracesInTable *tracesInTable, req *tracev1.WriteRequest, specMap map[string]int) ([]*tagValue, map[string]*tagValue) {
+// buildRowTags returns encoded tags, their name lookup, and zero or one timestamp.
+// An omitted timestamp contributes no timestamp, preserving partial-tag write behavior.
+func buildRowTags(stm *trace, req *tracev1.WriteRequest, specMap map[string]int) ([]*tagValue, map[string]*tagValue, []int64) {
 	tags := make([]*tagValue, 0, len(stm.schema.Tags))
 	tagMap := make(map[string]*tagValue, len(stm.schema.Tags))
+	var timestamps []int64
 	tagSpecs := stm.GetSchema().GetTags()
 
 	for i := range tagSpecs {
@@ -259,15 +258,14 @@ func buildTagsAndMap(stm *trace, tracesInTable *tracesInTable, req *tracev1.Writ
 			tagValue = req.Tags[tagIdx]
 		}
 		if tagSpec.Name == stm.schema.TimestampTagName && tagValue != pbv1.NullTagValue {
-			tracesInTable.traces.timestamps = append(tracesInTable.traces.timestamps, tagValue.GetTimestamp().AsTime().UnixNano())
+			timestamps = append(timestamps, tagValue.GetTimestamp().AsTime().UnixNano())
 		}
 		tv := encodeTagValue(tagSpec.Name, tagSpec.Type, tagValue)
 		tags = append(tags, tv)
 		tagMap[tagSpec.Name] = tv
 	}
-	tracesInTable.traces.tags = append(tracesInTable.traces.tags, tags)
 
-	return tags, tagMap
+	return tags, tagMap, timestamps
 }
 
 // buildSidxTags converts the stored tags of a span into secondary-index tags. Binary tags are
@@ -295,9 +293,11 @@ func buildSidxTags(tags []*tagValue) []sidx.Tag {
 	return sidxTags
 }
 
-func processIndexRules(stm *trace, tracesInTable *tracesInTable, req *tracev1.WriteRequest,
+func processIndexRules(stm *trace, req *tracev1.WriteRequest,
 	traceID string, tagMap map[string]*tagValue, sidxTags []sidx.Tag, metadata *commonv1.Metadata, specMap map[string]int,
-) error {
+) (map[string][]sidx.WriteRequest, index.Documents, error) {
+	sidxReqsMap := make(map[string][]sidx.WriteRequest)
+	var seriesDocs index.Documents
 	indexRules := stm.GetIndexRules()
 	for _, indexRule := range indexRules {
 		tagName := indexRule.Tags[len(indexRule.Tags)-1]
@@ -310,7 +310,7 @@ func processIndexRules(stm *trace, tracesInTable *tracesInTable, req *tracev1.Wr
 			continue
 		}
 		if tv.valueType != pbv1.ValueTypeInt64 && tv.valueType != pbv1.ValueTypeTimestamp {
-			return fmt.Errorf("unsupported tag value type: %s", tv.tag)
+			return nil, nil, fmt.Errorf("unsupported tag value type: %s", tv.tag)
 		}
 
 		var key int64
@@ -339,7 +339,7 @@ func processIndexRules(stm *trace, tracesInTable *tracesInTable, req *tracev1.Wr
 			EntityValues: entityValues,
 		}
 		if err := series.Marshal(); err != nil {
-			return fmt.Errorf("cannot marshal series: %w", err)
+			return nil, nil, fmt.Errorf("cannot marshal series: %w", err)
 		}
 
 		// Filter sidxTags to remove tags that are in indexRule.Tags
@@ -370,23 +370,15 @@ func processIndexRules(stm *trace, tracesInTable *tracesInTable, req *tracev1.Wr
 		}
 
 		sidxName := indexRule.GetMetadata().GetName()
+		sidxReqsMap[sidxName] = append(sidxReqsMap[sidxName], writeReq)
 
-		if tracesInTable.sidxReqsMap[sidxName] == nil {
-			tracesInTable.sidxReqsMap[sidxName] = make([]sidx.WriteRequest, 0)
-		}
-		tracesInTable.sidxReqsMap[sidxName] = append(tracesInTable.sidxReqsMap[sidxName], writeReq)
-
-		docID := uint64(series.ID)
-		if _, existed := tracesInTable.seriesDocs.docIDsAdded[docID]; !existed {
-			tracesInTable.seriesDocs.docs = append(tracesInTable.seriesDocs.docs, index.Document{
-				DocID:        docID,
-				EntityValues: series.Buffer,
-			})
-			tracesInTable.seriesDocs.docIDsAdded[docID] = struct{}{}
-		}
+		seriesDocs = append(seriesDocs, index.Document{
+			DocID:        uint64(series.ID),
+			EntityValues: series.Buffer,
+		})
 	}
 
-	return nil
+	return sidxReqsMap, seriesDocs, nil
 }
 
 func processTraces(schemaRepo *schemaRepo, tracesInTable *tracesInTable, writeEvent *tracev1.InternalWriteRequest,
@@ -397,17 +389,35 @@ func processTraces(schemaRepo *schemaRepo, tracesInTable *tracesInTable, writeEv
 	if !ok {
 		return fmt.Errorf("cannot find trace definition: %s", metadata)
 	}
-	specMap := buildSpecMap(spec)
-	traceID, err := extractTraceSpanInfo(stm, tracesInTable, req, specMap)
-	if err != nil {
-		return err
-	}
 	if err := validateTags(stm, req, spec); err != nil {
 		return err
 	}
-	tags, tagMap := buildTagsAndMap(stm, tracesInTable, req, specMap)
+	specMap := buildSpecMap(spec)
+	traceID, spanID, err := traceSpanIDs(stm, req, specMap)
+	if err != nil {
+		return err
+	}
+	tags, tagMap, timestamps := buildRowTags(stm, req, specMap)
 	sidxTags := buildSidxTags(tags)
-	return processIndexRules(stm, tracesInTable, req, traceID, tagMap, sidxTags, metadata, specMap)
+	sidxReqsMap, seriesDocs, err := processIndexRules(stm, req, traceID, tagMap, sidxTags, metadata, specMap)
+	if err != nil {
+		return err
+	}
+	for sidxName, sidxReqs := range sidxReqsMap {
+		tracesInTable.sidxReqsMap[sidxName] = append(tracesInTable.sidxReqsMap[sidxName], sidxReqs...)
+	}
+	for _, doc := range seriesDocs {
+		if _, existed := tracesInTable.seriesDocs.docIDsAdded[doc.DocID]; !existed {
+			tracesInTable.seriesDocs.docs = append(tracesInTable.seriesDocs.docs, doc)
+			tracesInTable.seriesDocs.docIDsAdded[doc.DocID] = struct{}{}
+		}
+	}
+	tracesInTable.traces.traceIDs = append(tracesInTable.traces.traceIDs, traceID)
+	tracesInTable.traces.spanIDs = append(tracesInTable.traces.spanIDs, spanID)
+	tracesInTable.traces.spans = append(tracesInTable.traces.spans, req.Span)
+	tracesInTable.traces.timestamps = append(tracesInTable.traces.timestamps, timestamps...)
+	tracesInTable.traces.tags = append(tracesInTable.traces.tags, tags)
+	return nil
 }
 
 func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.Message) {
