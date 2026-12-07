@@ -111,6 +111,13 @@ function Bar({ label, value, title }: { label: string; value: number | undefined
   );
 }
 
+// p99 when BanyanDB has its query latency histogram, otherwise the average; named either way.
+function QueryLatency({ latency }: { latency: MonitorNode['query']['latency'] }) {
+  const stat = latency?.stat ?? 'avg';
+  const ms = latency?.ms;
+  return <span data-level={(ms ?? 0) >= SLOW_MS ? 'warn' : undefined}>{stat} {ms === undefined ? 'n/a' : formatMs(ms)}</span>;
+}
+
 function Sparkline({ points, max }: { points: MonitorNode['cpuHistory']; max: number }) {
   if (points.length < 2) return <p className="mon-faint">Collecting samples…</p>;
   const w = 300;
@@ -315,8 +322,8 @@ export function MonitorPage() {
               </span>
               <span className="mon-work">
                 <span className="mon-k">write</span><span>{formatRate(node.write.perSecond)}</span>
-                <span className="mon-k" title="Measure, stream, trace and property query executions">query</span>
-                <span>{formatRate(node.query.perSecond)} · <span data-level={(node.query.avgLatencyMs ?? 0) >= SLOW_MS ? 'warn' : undefined}>avg {node.query.avgLatencyMs === undefined ? 'n/a' : formatMs(node.query.avgLatencyMs)}</span></span>
+                <span className="mon-k" title="Queries this node served for clients">query</span>
+                <span>{formatRate(node.query.perSecond)} · <QueryLatency latency={node.query.latency} /></span>
                 <span className="mon-k">error</span><span data-level={node.errorsPerMinute ? 'danger' : undefined}>{node.errorsPerMinute === undefined ? '—' : `${node.errorsPerMinute.toFixed(node.errorsPerMinute >= 10 ? 0 : 1)}/min`}</span>
               </span>
             </button>
