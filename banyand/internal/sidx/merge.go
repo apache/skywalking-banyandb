@@ -180,6 +180,7 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 	defer releaseDecoder()
 	loadAndRename := func() bool {
 		br.loadBlockDataForMerge(getDecoder())
+		dropBinaryTags(&br.block.block)
 		renameConflictTags(&br.block.block, conflictTags)
 		if keep != nil {
 			filterBlockPointer(br.block, keep)
@@ -340,6 +341,20 @@ func readFirstTagValueType(tmReader fs.Reader) (pbv1.ValueType, error) {
 		return pbv1.ValueTypeUnknown, fmt.Errorf("cannot unmarshal tag metadata: %w", unmarshalErr)
 	}
 	return tm.valueType, nil
+}
+
+// dropBinaryTags removes binary-typed tag columns from a block being merged. Binary tags are kept
+// only in the owner's core storage (trace is the only production user of sidx): they are never
+// filtered on nor read back from a secondary index, so the columns that legacy parts still carry
+// are dropped as merges rewrite those parts. Every row is kept.
+func dropBinaryTags(b *block) {
+	for name, td := range b.tags {
+		if td.valueType != pbv1.ValueTypeBinaryData {
+			continue
+		}
+		delete(b.tags, name)
+		releaseTagData(td)
+	}
 }
 
 func renameConflictTags(b *block, conflictTags map[string]struct{}) {

@@ -34,6 +34,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 	"github.com/apache/skywalking-banyandb/pkg/run"
 	"github.com/apache/skywalking-banyandb/pkg/test"
@@ -248,6 +249,47 @@ func TestOmitIdentityTagProjection(t *testing.T) {
 
 	// Nil projection passthrough.
 	require.Nil(t, omitIdentityTagProjection(nil, "trace_id", "span_id"))
+}
+
+func TestSidxTagProjectionOmitsBinaryTags(t *testing.T) {
+	schemaTagTypes := map[string]pbv1.ValueType{
+		"trace_id":  pbv1.ValueTypeStr,
+		"span_id":   pbv1.ValueTypeStr,
+		"timestamp": pbv1.ValueTypeTimestamp,
+		"service":   pbv1.ValueTypeStr,
+		"duration":  pbv1.ValueTypeInt64,
+		"data":      pbv1.ValueTypeBinaryData,
+		"raw":       pbv1.ValueTypeBinaryData,
+	}
+	nonBinarySchemaTags := []string{"duration", "service", "timestamp"}
+
+	t.Run("binary tags are removed", func(t *testing.T) {
+		projection := &model.TagProjection{Family: "default", Names: []string{"service", "data", "duration", "raw"}}
+		got := sidxTagProjection(projection, schemaTagTypes, "trace_id", "span_id")
+		require.Equal(t, &model.TagProjection{Family: "default", Names: []string{"service", "duration"}}, got)
+		require.Equal(t, []string{"service", "data", "duration", "raw"}, projection.Names, "the input projection must not change")
+	})
+
+	t.Run("binary-only projection falls back to the non-binary schema tags", func(t *testing.T) {
+		got := sidxTagProjection(&model.TagProjection{Family: "default", Names: []string{"data"}}, schemaTagTypes, "trace_id", "span_id")
+		require.Equal(t, &model.TagProjection{Family: "default", Names: nonBinarySchemaTags}, got)
+	})
+
+	t.Run("empty projection falls back to the non-binary schema tags", func(t *testing.T) {
+		got := sidxTagProjection(&model.TagProjection{Names: []string{}}, schemaTagTypes, "trace_id", "span_id")
+		require.Equal(t, nonBinarySchemaTags, got.Names)
+	})
+
+	t.Run("nil projection falls back to the non-binary schema tags", func(t *testing.T) {
+		got := sidxTagProjection(nil, schemaTagTypes, "trace_id", "span_id")
+		require.NotNil(t, got)
+		require.Equal(t, nonBinarySchemaTags, got.Names)
+	})
+
+	t.Run("no non-binary schema tags leaves the projection unset", func(t *testing.T) {
+		onlyBinary := map[string]pbv1.ValueType{"trace_id": pbv1.ValueTypeStr, "span_id": pbv1.ValueTypeStr, "data": pbv1.ValueTypeBinaryData}
+		require.Nil(t, sidxTagProjection(&model.TagProjection{Names: []string{"data"}}, onlyBinary, "trace_id", "span_id"))
+	})
 }
 
 func TestQueryResultMultipleBatches(t *testing.T) {
