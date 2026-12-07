@@ -257,8 +257,8 @@ dst_group() {
 # import_slow are the flags that slow an import of E down so it can be stopped half way. Native:
 # parts by bytes; the part limiter's burst is one chunk, and all the parts of E fit in less than
 # the default 1MiB chunk, so the smallest chunk keeps the burst well below what E holds. CSV: rows
-# by rows in small batches, folded into the progress file every 8 batches, with up to 4 batches
-# in flight: the importer reads the acknowledgements only once 4 batches are in flight, so while
+# by rows in small batches, folded into the progress file every 64 batches, with up to 2 batches
+# in flight: the importer reads the acknowledgements only once 2 batches are in flight, so while
 # the rate limiter holds the next batch back, the cursor side file records rows sent after the
 # cursor and not acknowledged, which a kill leaves as the ambiguous window.
 #
@@ -269,6 +269,6 @@ import_slow() {
   if [ "$FORMAT" = native ]; then
     echo "--part-rate-limit 4KiB/s --part-chunk-size 64KiB --parallelism 1"
   else
-    echo "--write-rate-limit 50/s --write-batch-size 10 --write-inflight-batches 4 --checkpoint-every-batches 8 --parallelism 1"
+    echo "--write-rate-limit 50/s --write-batch-size 10 --parallelism 1"
   fi
 }

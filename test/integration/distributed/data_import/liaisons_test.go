@@ -65,7 +65,7 @@ var _ = ginkgo.Describe("Import resumed through another liaison", ginkgo.Ordered
 
 	ginkgo.It("records both liaisons, resumes through the second one and is then already imported", func() {
 		opts := importOptions(csvArtifact)
-		opts.Parallelism, opts.WriteInflightBatches, opts.WriteBatchSize = 1, 1, 5
+		opts.Parallelism, opts.WriteBatchSize = 1, 5
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		var seen atomic.Int32

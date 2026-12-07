@@ -173,13 +173,12 @@ var _ = ginkgo.Describe("CSV import between two clusters", ginkgo.Ordered, func(
 		}
 		paid := copies / uint64(len(target2.nodes))
 		gomega.Expect(paid).To(gomega.BeNumerically(">", 0))
-		// The rate admits a node's share in about 20s, and a batch costs about 4s of it:
-		// with up to 8 batches in flight on a stream, later batches queue past the node's slack,
-		// are answered busy and resent, instead of timing out.
-		rate := max(paid/20, 1)
+		// The rate admits a node's share in about 60s, and a batch costs about 12s of it:
+		// with two batches in flight, a later batch can queue past the node's 10s slack,
+		// be answered busy and be resent instead of timing out.
+		rate := max(paid/60, 1)
 		opts.NodeRowRateLimit = float64(rate)
-		opts.WriteBatchSize = int(min(max(4*rate, 1), 10000))
-		opts.WriteInflightBatches = 8
+		opts.WriteBatchSize = int(min(max(12*rate, 1), 10000))
 		start := time.Now()
 		run := transfertest.RunImport(context.Background(), target2.liaisonAddr, opts, nil)
 		elapsed := time.Since(start)
