@@ -36,6 +36,8 @@ const HISTORY_STEP_MS = 5_000;
 const MAX_HISTORY = HISTORY_MS / HISTORY_STEP_MS + 1;
 // Rates over a shorter window are mostly noise.
 const MIN_WINDOW_MS = 1_000;
+// FODC's own default agent limit; pods past it are not tracked, so retained history stays bounded.
+const MAX_PODS = 1_000;
 
 // query_latency_seconds observes each client query once, BydbQL under its own service only,
 // so it gives both the query rate and its p99. It appears with the first query on a BanyanDB
@@ -58,10 +60,12 @@ interface Counters {
   readonly queryLatencySeconds?: number;
   readonly queryCount?: number;
   readonly queryBuckets: ReadonlyMap<number, number>;
+  // A data node's queries always come with a latency histogram, so it never falls back to an average.
+  readonly queryHistogramOnly?: boolean;
   readonly errors?: number;
 }
 
-type CounterKey = Exclude<keyof Counters, 't' | 'queryBuckets'>;
+type CounterKey = Exclude<keyof Counters, 't' | 'queryBuckets' | 'queryHistogramOnly'>;
 
 function readCounters(samples: readonly Sample[], t: number): Counters {
   const total = (...names: string[]) => names.reduce((sum, name) => sum + (sumOf(samples, name) ?? 0), 0);
@@ -87,6 +91,19 @@ function readCounters(samples: readonly Sample[], t: number): Counters {
   };
 }
 
+// What a data node does for the liaisons, from its internal queue: points written and queries run.
+function readDataCounters(samples: readonly Sample[], t: number): Counters {
+  return {
+    t,
+    cpuSeconds: sumOf(samples, 'process_cpu_seconds_total'),
+    written: sumOf(samples, 'banyandb_queue_sub_total_message_finished', { operation: 'batch-write' }) ?? 0,
+    queryCount: sumOf(samples, 'banyandb_queue_sub_total_latency_count', { operation: 'query' }) ?? 0,
+    queryBuckets: bucketsOf(samples, 'banyandb_queue_sub_total_latency', {}, { operation: 'query' }),
+    queryHistogramOnly: true,
+    errors: sumOf(samples, 'banyandb_queue_sub_total_err') ?? 0,
+  };
+}
+
 const toMs = (seconds: number | undefined) => (seconds === undefined ? undefined : seconds * 1000);
 
 // A missing counter or one that went backwards (process restart) has no rate.
@@ -104,7 +121,7 @@ function perSecond(prev: Counters | undefined, cur: Counters, key: CounterKey): 
 
 // The p99 from the histogram, else the average from the counters of a BanyanDB without it.
 function queryPanel(prev: Counters | undefined, cur: Counters) {
-  if (cur.queryBuckets.size > 0) {
+  if (cur.queryBuckets.size > 0 || cur.queryHistogramOnly) {
     // A previous sample without the histogram means every observation in it is new.
     const ms = prev ? toMs(quantileBetween(prev.queryBuckets, cur.queryBuckets, 0.99)) : undefined;
     return { perSecond: perSecond(prev, cur, 'queryCount'), latency: { stat: 'p99' as const, ms } };
@@ -117,8 +134,15 @@ function queryPanel(prev: Counters | undefined, cur: Counters) {
   };
 }
 
+interface NodeIdentity {
+  readonly id: string;
+  readonly role: 'standalone' | 'liaison' | 'data';
+  readonly addr?: string;
+  readonly tier?: string;
+}
+
 // history is oldest first and ends with cur, the counters read from samples.
-function buildStandaloneNode(samples: readonly Sample[], history: readonly Counters[], id: string) {
+function buildNode(samples: readonly Sample[], history: readonly Counters[], identity: NodeIdentity) {
   const cur = history[history.length - 1];
   const prev = history.slice(0, -1).reverse().find(h => cur.t - h.t >= MIN_WINDOW_MS);
   const errors = perSecond(prev, cur, 'errors');
@@ -136,8 +160,7 @@ function buildStandaloneNode(samples: readonly Sample[], history: readonly Count
     if (v !== undefined) cpuHistory.push({ t: history[i].t, v });
   }
   return {
-    id,
-    role: 'standalone' as const,
+    ...identity,
     uptimeSeconds: sumOf(samples, 'banyandb_system_up_time'),
     cpuCores: sumOf(samples, 'banyandb_system_cpu_limit_cores'),
     cpuUsedCores: perSecond(prev, cur, 'cpuSeconds'),
@@ -150,6 +173,45 @@ function buildStandaloneNode(samples: readonly Sample[], history: readonly Count
     query: queryPanel(prev, cur),
     errorsPerMinute: errors === undefined ? undefined : errors * 60,
     cpuHistory,
+  };
+}
+
+interface Publish {
+  readonly t: number;
+  // Per data node address: sends started and their latency histogram, summed over the liaisons.
+  readonly targets: ReadonlyMap<string, { readonly started: number; readonly buckets: ReadonlyMap<number, number> }>;
+  readonly errors: number;
+}
+
+// The liaisons' tier-2 publish of writes to each data node.
+function readPublish(samples: readonly Sample[], t: number): Publish {
+  const match = { operation: 'batch-write', remote_role: 'data' };
+  const targets = new Map<string, { started: number; buckets: ReadonlyMap<number, number> }>();
+  for (const s of samples) {
+    const node = s.labels.remote_node;
+    if (s.name !== 'banyandb_queue_pub_total_started' || !node || targets.has(node) || !Object.entries(match).every(([k, v]) => s.labels[k] === v)) continue;
+    targets.set(node, {
+      started: sumOf(samples, s.name, { ...match, remote_node: node }) ?? 0,
+      buckets: bucketsOf(samples, 'banyandb_queue_pub_total_latency', {}, { ...match, remote_node: node }),
+    });
+    if (targets.size >= MAX_PODS) break;
+  }
+  return { t, targets, errors: sumOf(samples, 'banyandb_queue_pub_total_err', { remote_role: 'data' }) ?? 0 };
+}
+
+function buildPublish(prev: Publish | undefined, cur: Publish) {
+  const seconds = prev && (cur.t - prev.t) / 1000;
+  const errors = prev && cur.errors >= prev.errors && seconds ? ((cur.errors - prev.errors) / seconds) * 60 : undefined;
+  return {
+    targets: [...cur.targets].map(([node, p]) => {
+      const before = prev?.targets.get(node);
+      return {
+        node,
+        perSecond: before && seconds && p.started >= before.started ? (p.started - before.started) / seconds : undefined,
+        latency: { stat: 'p99' as const, ms: before ? toMs(quantileBetween(before.buckets, p.buckets, 0.99)) : undefined },
+      };
+    }),
+    errorsPerMinute: errors,
   };
 }
 
@@ -172,29 +234,33 @@ function groupSizes(samples: readonly Sample[]) {
   return [...sizes.values()];
 }
 
+type Mode = 'standalone' | 'cluster';
+
 interface Failure {
   readonly status: number;
-  readonly body: { readonly error: string; readonly message: string; readonly path: string };
+  // mode lets the page say what to check even before its first successful scrape.
+  readonly body: { readonly error: string; readonly message: string; readonly path: string; readonly mode: Mode };
 }
 
-const upstreamError = (message: string): Failure => ({ status: 502, body: { error: 'upstream_error', message, path: '/metrics' } });
+const upstreamError = (message: string, path: string, mode: Mode): Failure =>
+  ({ status: 502, body: { error: 'upstream_error', message, path, mode } });
 
-async function scrape(config: Config): Promise<string | Failure> {
+async function fetchBounded(base: string, path: string, mode: Mode, config: Config): Promise<string | Failure> {
   try {
-    await checkEndpointSafe(config.monitorTarget, config.blockRfc1918);
+    await checkEndpointSafe(base, config.blockRfc1918);
   } catch (err) {
-    if (err instanceof SsrfError) return { status: 403, body: { error: 'ssrf_denied', message: err.message, path: '/metrics' } };
+    if (err instanceof SsrfError) return { status: 403, body: { error: 'ssrf_denied', message: err.message, path, mode } };
     throw err;
   }
   try {
-    const res = await undiciRequest(`${config.monitorTarget}/metrics`, {
+    const res = await undiciRequest(`${base}${path}`, {
       method: 'GET',
       signal: AbortSignal.timeout(SCRAPE_DEADLINE_MS),
       reset: true,
     });
     if (res.statusCode !== 200) {
       await res.body.dump();
-      return upstreamError(`GET /metrics returned ${res.statusCode}`);
+      return upstreamError(`GET ${path} returned ${res.statusCode}`, path, mode);
     }
     const chunks: Buffer[] = [];
     let size = 0;
@@ -203,49 +269,136 @@ async function scrape(config: Config): Promise<string | Failure> {
       size += buf.length;
       if (size > MAX_METRICS_BYTES) {
         res.body.destroy();
-        return upstreamError(`GET /metrics returned more than ${MAX_METRICS_BYTES / 1024 / 1024} MiB`);
+        return upstreamError(`GET ${path} returned more than ${MAX_METRICS_BYTES / 1024 / 1024} MiB`, path, mode);
       }
       chunks.push(buf);
     }
     return Buffer.concat(chunks).toString('utf-8');
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException).code ?? (err as Error).name;
-    return upstreamError(`GET /metrics failed with ${code}`);
+    return upstreamError(`GET ${path} failed with ${code}`, path, mode);
   }
 }
 
+function appendTo(history: Counters[], cur: Counters): readonly Counters[] {
+  while (history.length && cur.t - history[0].t > HISTORY_MS) history.shift();
+  const last = history[history.length - 1];
+  if (!last || cur.t - last.t >= HISTORY_STEP_MS) history.push(cur);
+  if (history.length > MAX_HISTORY) history.shift();
+  return history[history.length - 1] === cur ? history : [...history, cur];
+}
+
+interface TopologyNode {
+  readonly grpc_address?: string;
+  readonly roles?: readonly string[];
+  readonly labels?: Readonly<Record<string, string>>;
+}
+
+const ROLES: Readonly<Record<string, 'liaison' | 'data'>> = { ROLE_LIAISON: 'liaison', ROLE_DATA: 'data' };
+
 export async function registerMonitor(app: FastifyInstance, config: Config): Promise<void> {
-  const history: Counters[] = [];
-  const id = new URL(config.monitorTarget).host;
+  const standaloneHistory: Counters[] = [];
+  // Per pod, so a pod that stops reporting can still be shown as not reporting for HISTORY_MS.
+  const pods = new Map<string, { role: 'liaison' | 'data'; history: Counters[] }>();
+  let lastPublish: Publish | undefined;
   let latest: { readonly at: number; readonly result: Promise<{ failure?: Failure; snapshot?: object }> } | undefined;
 
-  const collect = async (): Promise<{ failure?: Failure; snapshot?: object }> => {
-    const text = await scrape(config);
+  const standalone = async (): Promise<{ failure?: Failure; snapshot?: object }> => {
+    const text = await fetchBounded(config.monitorTarget, '/metrics', 'standalone', config);
     if (typeof text !== 'string') return { failure: text };
     const samples = parsePrometheusText(text);
     // Every BanyanDB node registers its uptime, so a 200 without it is not a BanyanDB node.
     if (sumOf(samples, 'banyandb_system_up_time') === undefined) {
-      return { failure: upstreamError('GET /metrics returned no BanyanDB metrics') };
+      return { failure: upstreamError('GET /metrics returned no BanyanDB metrics', '/metrics', 'standalone') };
     }
+    const id = new URL(config.monitorTarget).host;
     const cur = readCounters(samples, Date.now());
-    while (history.length && cur.t - history[0].t > HISTORY_MS) history.shift();
-    const last = history[history.length - 1];
-    if (!last || cur.t - last.t >= HISTORY_STEP_MS) history.push(cur);
-    if (history.length > MAX_HISTORY) history.shift();
     return {
       snapshot: {
         mode: 'standalone' as const,
         source: id,
         scrapedAt: cur.t,
-        nodes: [buildStandaloneNode(samples, history[history.length - 1] === cur ? history : [...history, cur], id)],
+        nodes: [buildNode(samples, appendTo(standaloneHistory, cur), { id, role: 'standalone' })],
         groups: groupSizes(samples),
+      },
+    };
+  };
+
+  const cluster = async (fodc: string): Promise<{ failure?: Failure; snapshot?: object }> => {
+    const [metrics, topology] = await Promise.all([
+      fetchBounded(fodc, '/metrics', 'cluster', config),
+      fetchBounded(fodc, '/cluster/topology', 'cluster', config),
+    ]);
+    if (typeof metrics !== 'string') return { failure: metrics };
+    if (typeof topology !== 'string') return { failure: topology };
+    let placed: TopologyNode[];
+    try {
+      placed = (JSON.parse(topology) as { nodes?: TopologyNode[] }).nodes ?? [];
+    } catch {
+      return { failure: upstreamError('GET /cluster/topology returned something other than JSON', '/cluster/topology', 'cluster') };
+    }
+    const t = Date.now();
+    const byPod = new Map<string, Sample[]>();
+    for (const s of parsePrometheusText(metrics)) {
+      const pod = s.labels.pod_name;
+      if (!pod || !ROLES[s.labels.node_role]) continue;
+      const list = byPod.get(pod);
+      if (list) list.push(s);
+      else if (byPod.size < MAX_PODS) byPod.set(pod, [s]);
+    }
+    // FODC drops an agent's metrics as soon as it disconnects, so an empty scrape can still be a
+    // cluster with every node down; only no metrics and no topology at all is not a BanyanDB cluster.
+    if (byPod.size === 0 && placed.length === 0) {
+      return { failure: upstreamError('the FODC proxy reports no BanyanDB nodes', '/metrics', 'cluster') };
+    }
+    // Topology names a pod only when the deployment sets a pod_name label, as Kubernetes does.
+    const where = new Map(placed.filter(n => n.labels?.pod_name).map(n => [n.labels!.pod_name, n]));
+    const identity = (pod: string, role: 'liaison' | 'data') =>
+      ({ id: pod, role, addr: where.get(pod)?.grpc_address, tier: where.get(pod)?.labels?.type });
+    const notReporting = (pod: string, role: 'liaison' | 'data', sinceSeconds?: number) =>
+      ({ ...identity(pod, role), down: { sinceSeconds }, disk: [], write: {}, query: {}, cpuHistory: [] });
+
+    const nodes = [];
+    for (const [pod, samples] of byPod) {
+      const role = ROLES[samples[0].labels.node_role];
+      const entry = pods.get(pod) ?? { role, history: [] };
+      pods.set(pod, entry);
+      const counters = role === 'data' ? readDataCounters(samples, t) : readCounters(samples, t);
+      nodes.push(buildNode(samples, appendTo(entry.history, counters), identity(pod, role)));
+    }
+    for (const [pod, entry] of pods) {
+      if (byPod.has(pod)) continue;
+      const lastSeen = entry.history[entry.history.length - 1]?.t ?? t;
+      if (t - lastSeen > HISTORY_MS) pods.delete(pod);
+      else nodes.push(notReporting(pod, entry.role, (t - lastSeen) / 1000));
+    }
+    // A node topology knows but that never reported since Canopy started.
+    for (const [pod, node] of where) {
+      const role = node.roles?.includes('ROLE_LIAISON') ? 'liaison' : 'data';
+      if (!pods.has(pod)) nodes.push(notReporting(pod, role));
+    }
+
+    const liaisonSamples = [...byPod.values()].filter(list => list[0].labels.node_role === 'ROLE_LIAISON').flat();
+    const publish = readPublish(liaisonSamples, t);
+    const prevPublish = lastPublish && t - lastPublish.t >= MIN_WINDOW_MS ? lastPublish : undefined;
+    if (!lastPublish || t - lastPublish.t >= HISTORY_STEP_MS) lastPublish = publish;
+    return {
+      snapshot: {
+        mode: 'cluster' as const,
+        source: new URL(fodc).host,
+        scrapedAt: t,
+        nodes: nodes.sort((a, b) => a.role.localeCompare(b.role) || a.id.localeCompare(b.id)),
+        groups: groupSizes([...byPod.values()].filter(list => list[0].labels.node_role === 'ROLE_DATA').flat()),
+        publish: buildPublish(prevPublish, publish),
       },
     };
   };
 
   app.get('/monitor/snapshot', { preHandler: [app.canopyAuth.requireAuth, requireMonitorRole(config.monitorRoles)] }, async (_request, reply) => {
     // Concurrent and back-to-back viewers share the scrape that is running or just finished.
-    if (!latest || Date.now() - latest.at > REUSE_MS) latest = { at: Date.now(), result: collect() };
+    if (!latest || Date.now() - latest.at > REUSE_MS) {
+      latest = { at: Date.now(), result: config.fodcTarget ? cluster(config.fodcTarget) : standalone() };
+    }
     const { failure, snapshot } = await latest.result;
     return failure ? reply.status(failure.status).send(failure.body) : snapshot;
   });
