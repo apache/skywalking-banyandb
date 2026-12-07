@@ -37,11 +37,12 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/pipeline/sdk"
 )
 
+const samplingCircuitBreakThreshold = 3
+
 type samplingHostConfig struct {
 	TrustedDirectory string
 	ArtifactRoot     string
 	Timeout          time.Duration
-	CircuitBreakN    int
 	Enabled          bool
 }
 
@@ -165,7 +166,7 @@ func resolveSamplingPolicy(ctx context.Context, group *GroupConfig, md metadata.
 	}
 	digest := sha256.Sum256(encoded)
 	policy.digest = hex.EncodeToString(digest[:])
-	policy.session, err = pipeline.NewSessionChecked(policy.samplers, policy.host.CircuitBreakN)
+	policy.session, err = pipeline.NewSessionChecked(policy.samplers, samplingCircuitBreakThreshold)
 	if err != nil {
 		policy.close()
 		return nil, err
@@ -219,7 +220,7 @@ func (p *pinnedSamplingPolicy) newShardSessionWithLoader(group string, newLoader
 		}
 	}
 	var err error
-	child.session, err = pipeline.NewSessionChecked(child.samplers, p.host.CircuitBreakN)
+	child.session, err = pipeline.NewSessionChecked(child.samplers, samplingCircuitBreakThreshold)
 	if err != nil {
 		child.close()
 		return nil, err

@@ -47,6 +47,13 @@ import (
 // shorten it.
 var schemaWaitTimeout = 2 * time.Minute
 
+// These internal limits bound buffering and checkpoint sync frequency. Tests override them
+// to exercise acknowledgement windows and crash recovery with small fixtures.
+var (
+	writeInflightBatches   = 2
+	checkpointEveryBatches = 64
+)
+
 // Env is what RunImport works with besides the settings: where it prints, what the
 // preflight learned and the liaison connections.
 type Env struct {
@@ -570,7 +577,7 @@ func (r *realImport) run(ctx context.Context, d *decider, wait phaseWaiter, firs
 	defer cancelRun(nil)
 	startTracking := func() error {
 		var startErr error
-		r.track, startErr = startProgress(ctx, r.path, r.state, opts.CheckpointEveryBatches, cancelRun)
+		r.track, startErr = startProgress(ctx, r.path, r.state, checkpointEveryBatches, cancelRun)
 		if startErr == nil {
 			progressFile(env.Log, r.path)
 		}
@@ -1251,7 +1258,7 @@ func pushEntries(ctx context.Context, env Env, art *Artifact, opts config.Import
 	if art.Native() {
 		parallelismNative(env.hints(), workers, reason, opts.PartChunkSize>>10)
 	} else {
-		window := max(1, opts.WriteInflightBatches)
+		window := writeInflightBatches
 		parallelismCSV(env.hints(), workers, reason, window, float64(uint64(window)*opts.WriteBatchBytes)/(1<<20))
 	}
 	logRates(env.hints(), env.Log, &opts, art.Native())

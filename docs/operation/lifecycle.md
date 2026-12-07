@@ -377,7 +377,8 @@ sampling.
 | `--trace-sampling-enabled` | `false` | Enable native sampler hosting |
 | `--trace-sampling-trusted-dir` | empty | Directory containing trusted `.so` files |
 | `--trace-sampling-timeout` | `1s` | Batch decision deadline |
-| `--trace-sampling-circuit-break` | `3` | Consecutive timeouts before retaining all batches |
+
+Three consecutive sampling timeouts open the circuit and retain subsequent batches.
 
 Use the `-plugins` host image for the lifecycle agent and mount the matching
 plugin carrier binaries read-only at the trusted directory. That image builds
@@ -396,7 +397,6 @@ command:
   - --trace-sampling-enabled
   - --trace-sampling-trusted-dir=/plugins
   - --trace-sampling-timeout=1s
-  - --trace-sampling-circuit-break=3
   - --progress-file=/state/lifecycle-progress.json
 volumes:
   - ./plugins:/plugins:ro

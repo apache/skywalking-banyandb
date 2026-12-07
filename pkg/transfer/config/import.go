@@ -32,15 +32,10 @@ const (
 	MaxWriteBatchSize  = 10000
 	MinWriteBatchBytes = 64 << 10
 	MaxWriteBatchBytes = 64 << 20
-	// MinWriteInflightBatches and MaxWriteInflightBatches bound --write-inflight-batches.
-	MinWriteInflightBatches = 1
-	MaxWriteInflightBatches = 8
 	// MinPartChunkSize and MaxPartChunkSize bound --part-chunk-size; the maximum is the wire
 	// limit of ImportPartsRequest.Chunk, which the liaison enforces.
 	MinPartChunkSize = 64 << 10
 	MaxPartChunkSize = nativefmt.MaxChunkSize
-	// MaxCheckpointEveryBatches bounds --checkpoint-every-batches.
-	MaxCheckpointEveryBatches = 10000
 )
 
 // Validate checks the resolved import settings against each other before anything is
@@ -49,9 +44,7 @@ const (
 //   - --write-batch-bytes outside [MinWriteBatchBytes, MaxWriteBatchBytes] (the dry run uses it
 //     for its batch warnings);
 //   - --part-chunk-size outside [MinPartChunkSize, MaxPartChunkSize];
-//   - --write-batch-size outside [MinWriteBatchSize, MaxWriteBatchSize], --write-inflight-batches
-//     outside [MinWriteInflightBatches, MaxWriteInflightBatches] or --checkpoint-every-batches
-//     outside [1, MaxCheckpointEveryBatches] (not checked under --dry-run, which ignores them);
+//   - --write-batch-size outside [MinWriteBatchSize, MaxWriteBatchSize] (not checked under --dry-run);
 //   - --schema-only with --include-schema=false;
 //   - --verify-timeout given explicitly (flag or plan.yaml) with --schema-only (not checked
 //     under --dry-run, which ignores it); with --verify=false it is accepted, because a skip
@@ -74,13 +67,6 @@ func (i *Import) Validate(sources Sources) error {
 	if !i.DryRun {
 		if i.WriteBatchSize < MinWriteBatchSize || i.WriteBatchSize > MaxWriteBatchSize {
 			return fmt.Errorf("%s: %d is outside [%d, %d]", sources.Label(&i.WriteBatchSize), i.WriteBatchSize, MinWriteBatchSize, MaxWriteBatchSize)
-		}
-		if i.CheckpointEveryBatches < 1 || i.CheckpointEveryBatches > MaxCheckpointEveryBatches {
-			return fmt.Errorf("%s: %d is outside [1, %d]", sources.Label(&i.CheckpointEveryBatches), i.CheckpointEveryBatches, MaxCheckpointEveryBatches)
-		}
-		if i.WriteInflightBatches < MinWriteInflightBatches || i.WriteInflightBatches > MaxWriteInflightBatches {
-			return fmt.Errorf("%s: %d is outside [%d, %d]", sources.Label(&i.WriteInflightBatches), i.WriteInflightBatches,
-				MinWriteInflightBatches, MaxWriteInflightBatches)
 		}
 	}
 	if err := CheckSchemaOnly(sources, &i.SchemaOnly, &i.IncludeSchema); err != nil {

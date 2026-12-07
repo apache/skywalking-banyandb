@@ -76,18 +76,16 @@ func TestDataImport_FlagValidation(t *testing.T) {
 		{"--schema-only needs the schema", []string{"--input", in, "--schema-only", "--include-schema=false"}},
 		{"--verify-timeout has no effect", []string{"--input", in, "--schema-only", "--verify-timeout", "1m"}},
 		{"--verify-timeout: 0s must be positive", []string{"--input", in, "--verify-timeout", "0s"}},
-		{"--write-inflight-batches: 9 is outside [1, 8]", []string{"--input", in, "--write-inflight-batches", "9"}},
 		{"--force confirms an overwrite", []string{"--input", in, "--force"}},
 		{"unsupported schema conflict policy", []string{"--input", in, "--on-schema-conflict", "keep"}},
 		{"output-format", []string{"--input", in, "-o", "csv"}},
-		{"--checkpoint-every-batches: 10001 is outside [1, 10000]", []string{"--input", in, "--checkpoint-every-batches", "10001"}},
 		{"the name of a side file of a progress file", []string{"--input", in, "--checkpoint", filepath.Join(in, "p-plan.json")}},
 	} {
 		_, err := preRunImport(t, c.args...)
 		requireUsage(t, err, c.want)
 	}
 	_, err := preRunImport(t, "--input", in, "--force", "--on-schema-conflict", "overwrite", "--write-batch-bytes", "64KiB", "--parallelism", "3",
-		"--verify-timeout", "5s", "--write-inflight-batches", "1")
+		"--verify-timeout", "5s")
 	require.NoError(t, err)
 }
 

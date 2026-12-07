@@ -83,15 +83,14 @@ func TestSourceSamplingChainRejectsAmbiguityAndInvalidSelector(t *testing.T) {
 }
 
 func TestSamplingHostFlagsValidate(t *testing.T) {
-	service := &lifecycleService{orphanPolicyStr: "archive", samplingHost: samplingHostConfig{Enabled: true, Timeout: time.Second, CircuitBreakN: 3}}
+	flags := (&lifecycleService{}).FlagSet()
+	require.Nil(t, flags.Lookup("trace-sampling-circuit-break"))
+	service := &lifecycleService{orphanPolicyStr: "archive", samplingHost: samplingHostConfig{Enabled: true, Timeout: time.Second}}
 	require.ErrorContains(t, service.Validate(), "trusted-dir is required")
 	service.samplingHost.TrustedDirectory = t.TempDir()
 	require.NoError(t, service.Validate())
 	service.samplingHost.Timeout = 0
 	require.ErrorContains(t, service.Validate(), "timeout must be positive")
-	service.samplingHost.Timeout = time.Second
-	service.samplingHost.CircuitBreakN = 0
-	require.ErrorContains(t, service.Validate(), "circuit-break must be positive")
 }
 
 type statefulShardSampler struct {
@@ -124,7 +123,7 @@ func TestSamplingShardSessionsRestartNativeState(t *testing.T) {
 			}},
 		}},
 
-		binaryDigests: []string{digest}, samplers: []sdk.Sampler{preflight}, host: samplingHostConfig{TrustedDirectory: directory, CircuitBreakN: 3},
+		binaryDigests: []string{digest}, samplers: []sdk.Sampler{preflight}, host: samplingHostConfig{TrustedDirectory: directory},
 	}
 	var constructed []*statefulShardSampler
 	newLoader := func() *pipeline.Loader {

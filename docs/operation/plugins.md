@@ -124,7 +124,7 @@ These flags are independent of the data-node `trace-pipeline-*` flags. The
 lifecycle executable and its `.so` files must satisfy the same build compatibility
 requirements described above. Plugin execution defaults to a one-second timeout
 per batch (`--trace-sampling-timeout=1s`); three consecutive timeouts open the
-circuit (`--trace-sampling-circuit-break=3`) and retain subsequent batches.
+circuit and retain subsequent batches.
 
 Configure the group's `pipeline.stages[].plugins` chain for the **source** stage:
 `stage: hot` controls sampling during hot-to-warm migration. The lifecycle agent

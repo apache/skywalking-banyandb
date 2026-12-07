@@ -54,7 +54,8 @@ const streamItemKey = "stream/sw_stream/hot/20261016/shard-0"
 func resumeImport(t *testing.T, dir string) config.Import {
 	t.Helper()
 	opts := defaultImport(t, dir)
-	opts.WriteBatchSize, opts.WriteInflightBatches, opts.Parallelism = 1, 1, 1
+	opts.WriteBatchSize, opts.Parallelism = 1, 1
+	setImportLimits(t, 1, checkpointEveryBatches)
 	opts.VerifyTimeout = 5 * time.Second
 	return opts
 }
@@ -362,7 +363,8 @@ func TestResumeCSV_SeveralWorkersAndBatchesInFlight(t *testing.T) {
 		f := newFakeLiaison()
 		li := f.serve(t)
 		opts := resumeImport(t, writeDataArtifact(t))
-		opts.Parallelism, opts.WriteInflightBatches = 3, 3
+		opts.Parallelism = 3
+		setImportLimits(t, 3, checkpointEveryBatches)
 		ctx, cancel := context.WithCancel(context.Background())
 		first := runImportEnv(ctx, f, li, opts, cancelAt(n, cancel), nil)
 		cancel()
@@ -437,7 +439,7 @@ func TestResumeCSV_CursorSkipsAcknowledgedRows(t *testing.T) {
 	assert.Contains(t, err.Error(), "does not hold")
 }
 
-// With --checkpoint-every-batches above 1 the progress file lags the acknowledged batches: the
+// With the checkpoint interval above 1 the progress file lags the acknowledged batches: the
 // cursors of the batches acknowledged since the last fold are only in the side file. A crash
 // there leaves them out of the progress file, and the resume takes them from the side file, so
 // it neither sends them again nor loses them.
@@ -447,7 +449,7 @@ func TestResumeCSV_AckedButNotFoldedRowsComeFromTheSideFile(t *testing.T) {
 	f := newFakeLiaison()
 	li := f.serve(t)
 	opts := resumeImport(t, writeDataArtifact(t))
-	opts.CheckpointEveryBatches = 4
+	setImportLimits(t, writeInflightBatches, 4)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	hook, restore := crashAt(t, 6, cancel)
