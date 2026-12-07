@@ -74,7 +74,7 @@ setup:
           --set oap.replicas=1 \
           --set ui.enabled=false \
           --set oap.image.tag=${SW_OAP_COMMIT} \
-          --set oap.image.repository=ghcr.io/apache/skywalking/oap \
+          --set oap.image.repository=ghcr.io/hanahmily/skywalking/oap \
           --set oap.storageType=banyandb \
           --set oap.env.SW_HEALTH_CHECKER=default \
           -f test/e2e-v2/cases/rover/process/istio/banyandb/values-banyandb.yaml

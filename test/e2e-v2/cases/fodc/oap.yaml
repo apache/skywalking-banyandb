@@ -53,7 +53,7 @@ spec:
     spec:
       containers:
         - name: oap
-          image: ghcr.io/apache/skywalking/oap:${SW_OAP_COMMIT}
+          image: ghcr.io/hanahmily/skywalking/oap:${SW_OAP_COMMIT}
           imagePullPolicy: IfNotPresent
           env:
             - name: SW_STORAGE
@@ -61,7 +61,7 @@ spec:
             - name: SW_STORAGE_BANYANDB_TARGETS
               value: "liaison:17912"
             - name: SW_STORAGE_BANYANDB_COMPATIBLE_SERVER_API_VERSIONS
-              value: "0.11"
+              value: "0.12"
             - name: SW_HEALTH_CHECKER
               value: default
             - name: SW_TELEMETRY
