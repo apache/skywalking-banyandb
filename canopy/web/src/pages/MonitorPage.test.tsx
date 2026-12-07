@@ -22,7 +22,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { Group, MonitorSnapshot } from 'canopy-shared';
 import { apiDataSource } from '../data/api.js';
-import { MonitorPage, formatBytes, formatRate, formatUptime, nodeHealth, shortPath } from './MonitorPage.js';
+import { MonitorPage, formatBytes, formatRate, formatSince, formatUptime, nodeHealth, shortPath } from './MonitorPage.js';
 
 vi.mock('../data/api.js', () => ({ apiDataSource: { listGroups: vi.fn() } }));
 
@@ -174,5 +174,71 @@ it('formats bytes, rates, uptime and paths', () => {
   expect(formatRate(0)).toBe('0.0/s');
   expect(formatRate(1250)).toBe('1.3k/s');
   expect(formatUptime(90)).toBe('1m');
+  expect(formatSince(36.4)).toBe('36s');
+  expect(formatSince(252)).toBe('4m');
   expect(formatUptime(3 * 86400 + 7200)).toBe('3d 2h');
+});
+
+const clusterNode = (id: string, role: 'liaison' | 'data', addr: string, extra: Partial<MonitorSnapshot['nodes'][number]> = {}) => ({
+  id, role, addr, cpuCores: 8, cpuUsedCores: 2, rssBytes: GiB, memoryUsedRatio: 0.4,
+  disk: [{ path: '/data', usedBytes: 30 * GiB, totalBytes: 100 * GiB }],
+  write: { perSecond: 1600 }, query: { perSecond: 100, latency: { stat: 'p99' as const, ms: 31 } }, errorsPerMinute: 0, cpuHistory: [], ...extra,
+});
+const cluster: MonitorSnapshot = {
+  mode: 'cluster',
+  source: 'banyandb-fodc:17914',
+  scrapedAt: 0,
+  nodes: [
+    clusterNode('data-0', 'data', '10.0.5.21:17912', { tier: 'hot' }),
+    clusterNode('data-1', 'data', '10.0.5.22:17912', { query: { perSecond: 105, latency: { stat: 'p99', ms: 162 } } }),
+    clusterNode('data-2', 'data', '10.0.5.23:17912', { down: { sinceSeconds: 252 }, disk: [], write: {}, query: {} }),
+    clusterNode('data-3', 'data', '10.0.5.24:17912', { down: {}, disk: [], write: {}, query: {} }),
+    clusterNode('liaison-0', 'liaison', '10.0.4.11:18912', { query: { perSecond: 158, latency: { stat: 'p99', ms: 38 } } }),
+  ],
+  groups: [{ name: 'sw_metric', catalog: 'measure', bytes: 3 * GiB }],
+  publish: {
+    targets: [
+      { node: '10.0.5.21:17912', perSecond: 16100, latency: { stat: 'p99', ms: 23 } },
+      { node: '10.0.9.9:17912', perSecond: 5, latency: { stat: 'p99' } },
+    ],
+    errorsPerMinute: 0,
+  },
+};
+
+it('lays out a cluster: liaisons with their publish rows, data nodes, and nodes not reporting', async () => {
+  respond(200, cluster);
+  mount();
+  expect(await screen.findByRole('heading', { name: /Cluster monitor/ })).toHaveTextContent('degraded');
+  expect(screen.getByText('Reporting').nextSibling).toHaveTextContent('3 / 5');
+  const publish = screen.getByRole('group', { name: 'Tier-2 publish' });
+  // Known data-node addresses show as their pod; an unknown one keeps its address.
+  expect(publish).toHaveTextContent('data-016.1k/sp99 23ms');
+  expect(publish).toHaveTextContent('10.0.9.9:17912');
+  expect(screen.getByRole('button', { name: /data-0/ })).toHaveTextContent('data · hot');
+  expect(screen.getByRole('button', { name: /data-1/ })).toHaveTextContent('p99 162ms');
+  expect(screen.getByRole('button', { name: /liaison-0/ })).toHaveTextContent('p99 38ms');
+  expect(screen.getByRole('button', { name: /data-2/ })).toHaveTextContent('Not reporting for 4m');
+  expect(screen.getByRole('button', { name: /data-3/ })).toHaveTextContent('Not reporting since Canopy started');
+  expect(screen.getByText(/2 data nodes are not reporting, so their capacity and group data are missing/)).toBeInTheDocument();
+  expect((await screen.findByRole('cell', { name: 'sw_metric' })).closest('tr')).toHaveTextContent('measure203.0 GiB');
+});
+
+it('marks every cluster card stale after a failed refresh', async () => {
+  vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(JSON.stringify(cluster), { status: 200 }))
+    .mockResolvedValue(new Response(JSON.stringify({ error: 'upstream_error', message: 'GET /metrics failed with ECONNREFUSED', path: '/metrics', mode: 'cluster' }), { status: 502 }));
+  mount();
+  const liaison = await screen.findByRole('button', { name: /liaison-0/ });
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  await waitFor(() => expect(liaison).toHaveTextContent(/Stale · as of/));
+  expect(screen.getByRole('button', { name: /data-2/ })).toHaveTextContent(/Stale · as of/);
+  expect(screen.getByRole('alert')).toHaveTextContent('Cannot reach the FODC proxy');
+});
+
+it('points at CANOPY_FODC_TARGET when the proxy is down on the first load', async () => {
+  respond(502, { error: 'upstream_error', message: 'GET /cluster/topology failed with ECONNREFUSED', path: '/cluster/topology', mode: 'cluster' });
+  mount();
+  const alert = await screen.findByRole('alert');
+  expect(alert).toHaveTextContent('Cannot reach the FODC proxy');
+  expect(alert).toHaveTextContent('CANOPY_FODC_TARGET');
 });

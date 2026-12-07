@@ -79,7 +79,8 @@ function readCounters(samples: readonly Sample[], t: number): Counters {
     // Latency is added when a request finishes, so its average divides by finished requests.
     queryFinished: queries('banyandb_liaison_grpc_total_finished'),
     queryLatencySeconds: queries('banyandb_liaison_grpc_total_latency'),
-    queryCount: sumOf(samples, `${QUERY_HISTOGRAM}_count`),
+    // Created with the first query, so missing means none yet, or a first scrape has no rate after it.
+    queryCount: sumOf(samples, `${QUERY_HISTOGRAM}_count`) ?? 0,
     // The Workload dashboard's p99 leaves out canceled queries, whose latency is not the server's.
     queryBuckets: bucketsOf(samples, QUERY_HISTOGRAM, { status: 'canceled' }),
     errors: total(

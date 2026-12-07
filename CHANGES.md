@@ -6,6 +6,7 @@ Release Notes.
 
 ### Features
 
+- Show a cluster on the Canopy Monitor page when `CANOPY_FODC_TARGET` points at the FODC proxy: liaison and data nodes with their own write and query rates, query p99 from the liaison and data-node histograms, the tier-2 publish to each data node, and nodes that are not reporting.
 - Store trace binary tags (`TAG_TYPE_DATA_BINARY`) only in trace core storage instead of copying them into every secondary index (sidx), and keep sidx queries from loading the binary columns that existing parts still hold. Old sidx parts stay readable and lose the columns as merges rewrite them; query results are unchanged. A trace query condition on a binary tag, including `= null`, is now rejected with "binary tags cannot be filtered". Fixes [apache/skywalking#14282](https://github.com/apache/skywalking/issues/14282).
 
 ## 0.12.0
