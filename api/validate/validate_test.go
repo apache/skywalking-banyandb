@@ -555,12 +555,12 @@ func TestGroupCloudStorage(t *testing.T) {
 
 	t.Run("rejects_invalid_provider", func(t *testing.T) {
 		g := cloudGroup("cold", true, &commonv1.CloudStorage{Provider: "invalid", Target: "banyandb-cold"})
-		assert.ErrorContains(t, Group(g), "unsupported")
+		assert.ErrorContains(t, Group(g), "value must be in list [s3 gcs azure]")
 	})
 
 	t.Run("rejects_empty_target", func(t *testing.T) {
 		g := cloudGroup("cold", true, &commonv1.CloudStorage{Provider: "s3", Target: ""})
-		assert.ErrorContains(t, Group(g), "target is required")
+		assert.ErrorContains(t, Group(g), "value length must be at least 1 runes")
 	})
 }
 
@@ -569,18 +569,32 @@ func TestGroupUpdateCloudStorage(t *testing.T) {
 		Provider: "s3", Target: "banyandb-cold", Identity: "role-a", Prefix: "p1", VerifyOnSave: false,
 	})
 
-	t.Run("allows_non_target_updates", func(t *testing.T) {
+	t.Run("allows_mutable_field_updates", func(t *testing.T) {
 		next := cloudGroup("cold", true, &commonv1.CloudStorage{
-			Provider: "s3", Target: "banyandb-cold", Identity: "role-b", Prefix: "p2", VerifyOnSave: true,
+			Provider: "s3", Target: "banyandb-cold", Identity: "role-b", Prefix: "p1", VerifyOnSave: true,
 		})
 		assert.NoError(t, GroupUpdate(prev, next))
 	})
 
+	t.Run("rejects_provider_mutation", func(t *testing.T) {
+		next := cloudGroup("cold", true, &commonv1.CloudStorage{
+			Provider: "gcs", Target: "banyandb-cold", Prefix: "p1",
+		})
+		assert.ErrorContains(t, GroupUpdate(prev, next), "cloud_storage.provider is immutable")
+	})
+
 	t.Run("rejects_target_mutation", func(t *testing.T) {
 		next := cloudGroup("cold", true, &commonv1.CloudStorage{
-			Provider: "s3", Target: "other-bucket",
+			Provider: "s3", Target: "other-bucket", Prefix: "p1",
 		})
 		assert.ErrorContains(t, GroupUpdate(prev, next), "cloud_storage.target is immutable")
+	})
+
+	t.Run("rejects_prefix_mutation", func(t *testing.T) {
+		next := cloudGroup("cold", true, &commonv1.CloudStorage{
+			Provider: "s3", Target: "banyandb-cold", Prefix: "p2",
+		})
+		assert.ErrorContains(t, GroupUpdate(prev, next), "cloud_storage.prefix is immutable")
 	})
 }
 
@@ -650,11 +664,15 @@ func TestGroupUpdateCloudStorageRegression(t *testing.T) {
 		assert.NoError(t, GroupUpdate(prev, next))
 	})
 
-	t.Run("clear_cloud_storage_or_remove_stage_no_panic", func(t *testing.T) {
+	t.Run("rejects_clearing_cloud_storage_or_removing_renaming_stage", func(t *testing.T) {
 		prev := cloudGroup("cold", true, &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold"})
-		assert.NoError(t, GroupUpdate(prev, cloudGroup("cold", true, nil)))
+		assert.ErrorContains(t, GroupUpdate(prev, cloudGroup("cold", true, nil)), "cloud_storage cannot be cleared")
+
 		noStages := cloudGroup("cold", true, nil)
 		noStages.ResourceOpts.Stages = nil
-		assert.NoError(t, GroupUpdate(prev, noStages))
+		assert.ErrorContains(t, GroupUpdate(prev, noStages), "cannot be removed or renamed")
+
+		renamed := cloudGroup("archive", true, &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold"})
+		assert.ErrorContains(t, GroupUpdate(prev, renamed), "cannot be removed or renamed")
 	})
 }

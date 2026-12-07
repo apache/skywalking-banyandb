@@ -215,15 +215,22 @@ var _ = Describe("Registry", func() {
 
 		By("Rejecting cloud_storage.target mutation on Update")
 		_, err = client.Update(ctx, &databasev1.GroupRegistryServiceUpdateRequest{
-			Group: newCloudGroup(&commonv1.CloudStorage{Provider: "s3", Target: "other-bucket"}),
+			Group: newCloudGroup(&commonv1.CloudStorage{Provider: "s3", Target: "other-bucket", Prefix: "prod"}),
 		})
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("cloud_storage.target is immutable"))
 
-		By("Allowing non-target cloud_storage updates on Update")
+		By("Rejecting cloud_storage.prefix mutation on Update")
+		_, err = client.Update(ctx, &databasev1.GroupRegistryServiceUpdateRequest{
+			Group: newCloudGroup(&commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold", Prefix: "prod-v2"}),
+		})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("cloud_storage.prefix is immutable"))
+
+		By("Allowing mutable cloud_storage updates on Update")
 		_, err = client.Update(ctx, &databasev1.GroupRegistryServiceUpdateRequest{
 			Group: newCloudGroup(&commonv1.CloudStorage{
-				Provider: "s3", Target: "banyandb-cold", Identity: "role-b", Prefix: "prod-v2", VerifyOnSave: true,
+				Provider: "s3", Target: "banyandb-cold", Identity: "role-b", Prefix: "prod", VerifyOnSave: true,
 			}),
 		})
 		Expect(err).NotTo(HaveOccurred())
@@ -232,7 +239,7 @@ var _ = Describe("Registry", func() {
 		Expect(err).NotTo(HaveOccurred())
 		cs := afterUpdate.GetGroup().GetResourceOpts().GetStages()[0].GetCloudStorage()
 		Expect(cs.GetIdentity()).To(Equal("role-b"))
-		Expect(cs.GetPrefix()).To(Equal("prod-v2"))
+		Expect(cs.GetPrefix()).To(Equal("prod"))
 		Expect(cs.GetVerifyOnSave()).To(BeTrue())
 	})
 })

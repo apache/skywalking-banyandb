@@ -156,19 +156,22 @@ To ensure the Cloud Offload Agent never has to traverse the entire catalog or in
 - **Agent Consumption**: On every offload cycle, the agent reads `cloud_groups_index.json` directly. It immediately targets the exact disk directories of marked groups, skipping 100% of non-cloud groups with zero directory traversal overhead.
 
 #### Step 4: Schema Validation Guardrails
-Before accepting a group creation or schema update (`bydbctl group create/apply`), `api/validate` (`validateStageCloudStorage`, `GroupUpdate`) and `banyand/metadata/schema/property/client.go` (`UpdateGroup`) enforce strict policy rules:
+Before accepting a group creation or schema update (`bydbctl group create/apply` or schema import), `api/validate` (`validateStageCloudStorage`, `GroupUpdate`), `banyand/metadata/schema/property/client.go` (`UpdateGroup`), and `pkg/transfer/importer/schemadiff.go` (`updateRejection`) enforce strict policy rules:
 1. **Stage 0 (Hot) Ingestion Guard**: The primary ingestion stage (Root `resource_opts`) **MUST NOT** define `cloud_storage`, and lifecycle stages named `"hot"` (case-insensitive) and `CATALOG_PROPERTY` groups are rejected if `cloud_storage` is set. Cloud offloading is legal strictly on non-hot transition stages.
 2. **Sealed Boundary Mandate**: Any stage carrying `cloud_storage` must set `close = true`, guaranteeing that unsealed, actively mutating segments are never streamed to object storage.
-3. **Immutability of Target Bucket**: Once a stage is active and holds data in S3, updating `target` (bucket) on that stage is blocked to prevent orphaned cloud segments.
+3. **Immutability of Persistent Storage Identity**: Once a stage carries `cloud_storage`, removing/renaming that stage, clearing `cloud_storage`, or mutating `provider`, `target`, or `prefix` via `UpdateGroup` is blocked to prevent orphaned cloud segments (keeping `Group.ResourceOpts.Stages` as the single source of truth; `identity` and `verify_on_save` remain mutable). Destructive cleanup uses `DeleteGroup` (`dry_run`/`force`), and relocating offloaded data belongs in a dedicated future migration workflow.
 
-#### Step 5: Secure Identity Resolution via AWS SDK v2
+#### Step 5: Secure Identity Authorization & Resolution
 At runtime, BanyanDB resolves authentication without storing or exposing static secret keys:
-- Uses official package `github.com/aws/aws-sdk-go-v2/config` via `config.LoadDefaultConfig`.
-- If `cloud_storage.identity` is specified, the driver constructs an AssumeRole provider (`stscreds.NewAssumeRoleProvider`) to request short-lived temporary session tokens in memory.
-- If `identity` is blank, it automatically defaults to the host node's ambient IAM role / Kubernetes ServiceAccount.
+- **Authorization**: Setting/changing `cloud_storage.identity` is protected in depth by cloud-side IAM trust policies on the target role/service account plus operator-side controls (cluster-admin privilege or node-level allowed-identity allowlist in `I-1`) to prevent confused-deputy role assumption across tenants.
+- **Node Scope**: Liaison nodes remain stateless and credential-free. Data Nodes (Range-GET queries + delegated preflight probe), Lifecycle Agent sidecars (segment offload/verify/MPU abort), and Compactor nodes (cross-replica merge + delayed GC) are the storage-tier processes that assume `identity`.
+- **Provider Resolution** (S3 implemented first; GCP/Azure wired when those drivers join lifecycle offloading):
+  - **AWS (`s3`)**: `config.LoadDefaultConfig` + `stscreds.NewAssumeRoleProvider` for IAM Role ARN (defaults to ambient node IAM role / IRSA when blank).
+  - **GCP (`gcs`)**: Service Account impersonation via `impersonate.CredentialsTokenSource` (`TargetPrincipal: identity`, requiring `roles/iam.serviceAccountTokenCreator`, falling back to ambient ADC / GKE Workload Identity).
+  - **Azure (`azure`)**: User-Assigned Managed Identity via `azidentity.NewManagedIdentityCredential` (`ClientID(identity)`) or AKS Workload Identity, scoped via Azure RBAC at storage account/container level.
 
 #### Step 6: Optional Preflight Storage Probe (The "Paytm 1-Rupee Test")
-When enabled (via `--verify-cloud-storage=true` CLI flag or `verify_on_save: true` in schema), the metadata/liaison service runs a lightweight 3-step canary probe before committing the schema to disk:
+When enabled (via `--verify-cloud-storage=true` CLI flag or `verify_on_save: true` in schema), Liaison delegates a lightweight 3-step canary probe to a Data Node before committing the schema (keeping Liaison nodes credential-free and testing the actual storage-tier IAM trust and network path):
 1. **PUT**: `client.PutObject(ctx, "<prefix>/.banyandb_probe", payload)` $\to$ Verifies write permission (`s3:PutObject`).
 2. **GET**: `client.GetObject(ctx, "<prefix>/.banyandb_probe")` $\to$ Verifies read permission (`s3:GetObject`).
 3. **DELETE**: `client.DeleteObject(ctx, "<prefix>/.banyandb_probe")` $\to$ Verifies cleanup permission (`s3:DeleteObject`).
@@ -691,7 +694,7 @@ Subsystem 7 eliminates external metadata dependencies during catastrophic failur
 
 A dedicated automated E2E test suite (gRPC metadata + MinIO-backed data/storage tests) is developed simultaneously alongside subsystem implementation to validate failure boundaries, tune thresholds, and confirm production defaults:
 
-1. **Group Cloud Storage Guardrails (gRPC, `I-0`, Implemented in `banyand/liaison/grpc/registry_test.go`)**: Live `GroupRegistryService` round-trip verifying `Create` persists `CloudStorage`, `Update` rejects `cloud_storage.target` mutation, and non-target field updates (`identity`, `prefix`, `verify_on_save`) succeed.
+1. **Group Cloud Storage Guardrails (gRPC, `I-0`, Implemented in `banyand/liaison/grpc/registry_test.go`)**: Live `GroupRegistryService` round-trip verifying `Create` persists `CloudStorage`, `Update` rejects `cloud_storage.target` and `cloud_storage.prefix` mutations, and mutable field updates (`identity`, `verify_on_save`) succeed.
 2. **Preflight Canary Probe & Cloud Index Sync (MinIO, `I-1`/`I-2`, Pending)**: Verify `CreateGroup`/`UpdateGroup` against MinIO succeeds when `s3:PutObject`/`GetObject`/`DeleteObject` permissions are valid (rejects on denied permissions/missing buckets), and `cloud_groups_index.json` updates atomically and rebuilds from `GroupRegistry` when deleted or corrupted.
 3. **Independent Uploads from Divergent Replicas**: Multiple replicas holding divergent local data (e.g. `{A, B, D}` on node 1 vs `{A, C, D}` on node 2) independently upload to `shard-<id>/replicas/<node_id>/` and safely prune local files upon remote durability confirmation.
 4. **Node Restart under Same Node ID**: Interrupted upload recovers using `cloud_offload_progress.json` and resumes into the same replica namespace without duplicating or corrupting parts.

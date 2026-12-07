@@ -534,39 +534,53 @@ func validateStageCloudStorage(idx int, stage *commonv1.LifecycleStage) error {
 	if !stage.GetClose() {
 		return fmt.Errorf("group stages[%d].close must be true when cloud_storage is set", idx)
 	}
-	switch cs.GetProvider() {
-	case "s3", "gcs", "azure":
-	default:
-		return fmt.Errorf("group stages[%d].cloud_storage.provider %q is unsupported; must be one of s3, gcs, azure", idx, cs.GetProvider())
+	if err := cs.Validate(); err != nil {
+		return fmt.Errorf("group stages[%d].cloud_storage is invalid: %w", idx, err)
 	}
 	if strings.TrimSpace(cs.GetTarget()) == "" {
 		return fmt.Errorf("group stages[%d].cloud_storage.target is required", idx)
 	}
-	if err := cs.Validate(); err != nil {
-		return fmt.Errorf("group stages[%d].cloud_storage is invalid: %w", idx, err)
-	}
 	return nil
 }
 
-// GroupUpdate validates group updates, keeping stage cloud_storage.target immutable to prevent orphaned cloud segments.
+// GroupUpdate validates group updates, keeping cloud-backed stage presence and location fields
+// (provider, target, prefix) immutable so offloaded cloud segments cannot be orphaned.
 func GroupUpdate(prevGroup, newGroup *commonv1.Group) error {
-	prevList := prevGroup.GetResourceOpts().GetStages()
-	newList := newGroup.GetResourceOpts().GetStages()
-	if len(prevList) == 0 || len(newList) == 0 {
+	if prevGroup == nil || newGroup == nil {
 		return nil
 	}
-	prevStages := make(map[string]*commonv1.LifecycleStage, len(prevList))
-	for _, stage := range prevList {
-		prevStages[stage.GetName()] = stage
-	}
-	for _, newStage := range newList {
-		prevStage, exists := prevStages[newStage.GetName()]
-		if !exists || prevStage.GetCloudStorage() == nil || newStage.GetCloudStorage() == nil {
+	var newStages map[string]*commonv1.LifecycleStage
+	for _, prevStage := range prevGroup.GetResourceOpts().GetStages() {
+		prevCS := prevStage.GetCloudStorage()
+		if prevCS == nil {
 			continue
 		}
-		if prevStage.GetCloudStorage().GetTarget() != newStage.GetCloudStorage().GetTarget() {
+		if newStages == nil {
+			newList := newGroup.GetResourceOpts().GetStages()
+			newStages = make(map[string]*commonv1.LifecycleStage, len(newList))
+			for _, stage := range newList {
+				newStages[stage.GetName()] = stage
+			}
+		}
+		newStage, exists := newStages[prevStage.GetName()]
+		if !exists {
+			return fmt.Errorf("group stage %q with cloud_storage cannot be removed or renamed", prevStage.GetName())
+		}
+		newCS := newStage.GetCloudStorage()
+		if newCS == nil {
+			return fmt.Errorf("group stage %q cloud_storage cannot be cleared", prevStage.GetName())
+		}
+		if prevCS.GetProvider() != newCS.GetProvider() {
+			return fmt.Errorf("group stage %q cloud_storage.provider is immutable: %q != %q",
+				prevStage.GetName(), prevCS.GetProvider(), newCS.GetProvider())
+		}
+		if prevCS.GetTarget() != newCS.GetTarget() {
 			return fmt.Errorf("group stage %q cloud_storage.target is immutable: %q != %q",
-				newStage.GetName(), prevStage.GetCloudStorage().GetTarget(), newStage.GetCloudStorage().GetTarget())
+				prevStage.GetName(), prevCS.GetTarget(), newCS.GetTarget())
+		}
+		if prevCS.GetPrefix() != newCS.GetPrefix() {
+			return fmt.Errorf("group stage %q cloud_storage.prefix is immutable: %q != %q",
+				prevStage.GetName(), prevCS.GetPrefix(), newCS.GetPrefix())
 		}
 	}
 	return nil
