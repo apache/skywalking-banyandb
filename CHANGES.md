@@ -7,6 +7,9 @@ Release Notes.
 ### Bug Fixes
 
 - Fix `convert.ParseSize` returning a negative size with no error for sizes beyond int64 (such as `10000PB`), and parse a whole number of bytes exactly so `9223372036854775807` is no longer rounded to a negative value. Fixes [apache/skywalking#14289](https://github.com/apache/skywalking/issues/14289).
+### Features
+
+- Store trace binary tags (`TAG_TYPE_DATA_BINARY`) only in trace core storage instead of copying them into every secondary index (sidx), and keep sidx queries from loading the binary columns that existing parts still hold. Old sidx parts stay readable and lose the columns as merges rewrite them; query results are unchanged. A trace query condition on a binary tag, including `= null`, is now rejected with "binary tags cannot be filtered". Fixes [apache/skywalking#14282](https://github.com/apache/skywalking/issues/14282).
 
 ## 0.12.0
 
