@@ -2151,5 +2151,5 @@ func TestUpdateGroupCloudStorageTargetImmutableRegression(t *testing.T) {
 	missing.Metadata.Name = "missing-cloud-group"
 	_, missingErr := reg.UpdateGroup(ctx, missing)
 	require.Error(t, missingErr)
-	assert.NotContains(t, missingErr.Error(), "cloud_storage.target is immutable")
+	assert.ErrorContains(t, missingErr, "schema /missing-cloud-group not exist")
 }

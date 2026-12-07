@@ -1543,7 +1543,7 @@ TopNResponse is the response for a query to the Query module.
 | target | [string](#string) |  | Storage bucket or container name (e.g., &#34;banyandb-cold&#34;). |
 | identity | [string](#string) |  | Cloud-agnostic IAM identity: - AWS: IAM Role ARN (e.g. &#34;arn:aws:iam::123456789012:role/StorageRole&#34;) - GCP: Service Account email - Azure: Managed Identity Client ID |
 | prefix | [string](#string) |  | Optional root prefix within the bucket (e.g., &#34;prod-cluster&#34;). |
-| verify_on_save | [bool](#bool) |  | Optional toggle to trigger the preflight canary probe on creation/update. |
+| verify_on_save | [bool](#bool) |  | Reserved for a future preflight canary probe on creation/update; currently has no effect. |
 
 
 
@@ -1601,7 +1601,7 @@ IntervalRule is a structured duration
 | node_selector | [string](#string) |  | Node selector specifying target nodes for this stage. Optional; if provided, it must be a non-empty string. |
 | close | [bool](#bool) |  | Indicates whether segments that are no longer live should be closed. |
 | replicas | [uint32](#uint32) |  | replicas is the number of replicas for this stage. This is an optional field and defaults to 0. A value of 0 means no replicas, while a value of 1 means one primary shard and one replica. Higher values indicate more replicas. |
-| cloud_storage | [CloudStorage](#banyandb-common-v1-CloudStorage) |  | Cloud storage configuration for offloading sealed segments to cloud object storage. |
+| cloud_storage | [CloudStorage](#banyandb-common-v1-CloudStorage) |  | Cloud storage configuration for future offloading of sealed segments to cloud object storage. It is allowed only on closed, non-hot stages of non-property groups. Once configured, the stage cannot be removed or renamed, cloud_storage cannot be cleared, and provider, target, and prefix cannot be changed. Identity and verify_on_save remain mutable. |
 
 
 

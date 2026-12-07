@@ -108,12 +108,7 @@ func Group(group *commonv1.Group) error {
 		if group.ResourceOpts.Ttl != nil {
 			return errors.New("ttl should be nil")
 		}
-		for idx, stage := range group.ResourceOpts.Stages {
-			if stage.GetCloudStorage() != nil {
-				return fmt.Errorf("group stages[%d].cloud_storage is not supported for property groups", idx)
-			}
-		}
-		return nil
+		return validatePropertyStages(group.ResourceOpts.Stages)
 	}
 	return GroupForNonProperty(group)
 }
@@ -183,6 +178,9 @@ func validateResourceOptsBounds(opts *commonv1.ResourceOpts) error {
 	}
 	if len(opts.Stages) > 16 {
 		return fmt.Errorf("group stages count %d exceeds maximum 16", len(opts.Stages))
+	}
+	if err := validateCloudStageNames(opts.Stages); err != nil {
+		return err
 	}
 	for idx, stage := range opts.Stages {
 		if nameErr := validateResourceName(fmt.Sprintf("group stages[%d].name", idx), stage.GetName()); nameErr != nil {
@@ -522,6 +520,30 @@ func MeasureUpdate(prevMeasure, newMeasure *databasev1.Measure) error {
 	return nil
 }
 
+func validatePropertyStages(stages []*commonv1.LifecycleStage) error {
+	for idx, stage := range stages {
+		if stage.GetCloudStorage() != nil {
+			return fmt.Errorf("group stages[%d].cloud_storage is not supported for property groups", idx)
+		}
+	}
+	return nil
+}
+
+// Cloud stage names must resolve unambiguously in case-insensitive stage lookups.
+func validateCloudStageNames(stages []*commonv1.LifecycleStage) error {
+	for i, stage := range stages {
+		if stage.GetCloudStorage() == nil {
+			continue
+		}
+		for j, other := range stages {
+			if i != j && strings.EqualFold(stage.GetName(), other.GetName()) {
+				return fmt.Errorf("group stage %q has a duplicate name", stage.GetName())
+			}
+		}
+	}
+	return nil
+}
+
 // Only closed, non-hot stages may offload to cloud storage so live ingestion stays local.
 func validateStageCloudStorage(idx int, stage *commonv1.LifecycleStage) error {
 	cs := stage.GetCloudStorage()
@@ -540,6 +562,21 @@ func validateStageCloudStorage(idx int, stage *commonv1.LifecycleStage) error {
 	if strings.TrimSpace(cs.GetTarget()) == "" {
 		return fmt.Errorf("group stages[%d].cloud_storage.target is required", idx)
 	}
+	if len(cs.GetTarget()) > 1024 || strings.ContainsAny(cs.GetTarget(), `/\`) {
+		return fmt.Errorf("group stages[%d].cloud_storage.target exceeds 1024 bytes or contains a path separator", idx)
+	}
+	if len(cs.GetIdentity()) > 1024 {
+		return fmt.Errorf("group stages[%d].cloud_storage.identity exceeds 1024 bytes", idx)
+	}
+	prefix := cs.GetPrefix()
+	if len(prefix) > 1024 || strings.HasPrefix(prefix, "/") || strings.Contains(prefix, `\`) {
+		return fmt.Errorf("group stages[%d].cloud_storage.prefix is invalid or exceeds 1024 bytes", idx)
+	}
+	for _, part := range strings.Split(prefix, "/") {
+		if part == "." || part == ".." {
+			return fmt.Errorf("group stages[%d].cloud_storage.prefix contains a dot path segment", idx)
+		}
+	}
 	return nil
 }
 
@@ -548,6 +585,9 @@ func validateStageCloudStorage(idx int, stage *commonv1.LifecycleStage) error {
 func GroupUpdate(prevGroup, newGroup *commonv1.Group) error {
 	if prevGroup == nil || newGroup == nil {
 		return nil
+	}
+	if err := validateCloudStageNames(newGroup.GetResourceOpts().GetStages()); err != nil {
+		return err
 	}
 	var newStages map[string]*commonv1.LifecycleStage
 	for _, prevStage := range prevGroup.GetResourceOpts().GetStages() {
