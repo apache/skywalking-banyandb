@@ -65,13 +65,17 @@ const (
 	legacyExternalSegmentTempDirName = "external-segment-temp"
 )
 
+// IndexDB returns the segment's series index, or an untyped nil once the
+// segment is closed.
 func (s *segment[T, O]) IndexDB() IndexDB {
-	// Snapshot s.index into a local: the field can be flipped to nil by a
-	// concurrent reclaim (closeIfIdle / performDelete) at any time, so a second
-	// read could see a different value. Returning the local also avoids boxing a nil *seriesIndex
-	// into a typed-nil IndexDB interface, which would defeat the
-	// `if indexDB == nil` guard on the caller side.
+	// Read s.index under s.mu: a concurrent close (segmentController.close,
+	// closeIfIdle, performDelete) clears it under the write lock, even while
+	// the caller holds a reference. Returning the local also avoids boxing a
+	// nil *seriesIndex into a typed-nil IndexDB interface, which would defeat
+	// the `if indexDB == nil` guard on the caller side.
+	s.mu.RLock()
 	idx := s.index
+	s.mu.RUnlock()
 	if idx == nil {
 		return nil
 	}

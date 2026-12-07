@@ -52,13 +52,11 @@ func BenchmarkQLBPlanReuse(b *testing.B) {
 func benchmarkQLBT05Planning(b *testing.B, shape string, enabled bool) {
 	b.Helper()
 	service, source := qlbT05PlanningService()
-	cacheSize := 0
-	if enabled {
-		cacheSize = 4000
+	cfg := defaultPlanCacheConfig(nil)
+	if !enabled {
+		cfg.MaxEntries = 0
 	}
-	service.planCache = newCompiledPlanCache(planCacheConfig{
-		MaxEntries: cacheSize, MaxBytes: 64 << 20, MaxCompiles: 4, MaxInFlight: 64,
-	}, source, service.transformer, nil)
+	service.planCache = newCompiledPlanCache(cfg, source, service.transformer, nil)
 	b.Cleanup(service.planCache.Close)
 	query, params := qlbT05PlanningQuery(shape)
 	statement, prepareErr := bydbql.Prepare(query)

@@ -30,6 +30,10 @@ type qlbT05MetricsSnapshot struct {
 	cache     liaisongrpc.PlanCacheStats
 }
 
+func qlbT05SetCacheEnabled(enabled bool) (func(), error) {
+	return liaisongrpc.SetBydbQLPlanCacheHooksForTest(liaisongrpc.PlanCacheTestHooks{ForceBypass: !enabled}), nil
+}
+
 func qlbT05CacheSnapshot() liaisongrpc.PlanCacheStats {
 	return liaisongrpc.BydbQLPlanCacheStats()
 }

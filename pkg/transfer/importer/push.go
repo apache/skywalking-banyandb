@@ -172,9 +172,9 @@ type pusher struct {
 // Push sends the rows of every entry to the liaisons with a pool of workers.
 // Worker i uses liaison i % L and lazily opens one ImportRows stream per (catalog, group,
 // target stage), reused across its work items. After the first exchange of a stream, a
-// worker keeps up to --write-inflight-batches batches sent and not yet acknowledged on it:
+// worker keeps up to two batches sent and not yet acknowledged on it:
 // it builds and sends the next batch while the liaison works on the previous ones, so a
-// worker holds at most --write-inflight-batches × --write-batch-bytes of rows. A work item
+// worker holds at most twice --write-batch-bytes of rows. A work item
 // is done once every one of its batches is acknowledged. Only the first exchange of a stream is
 // retried: UNAVAILABLE and load-protection RESOURCE_EXHAUSTED move to the next liaison,
 // SCHEMA_NOT_FOUND (a schema not live yet) waits; each with a back-off within --send-retry-timeout.
@@ -194,7 +194,7 @@ func Push(ctx context.Context, liaisons []*cluster.Liaison, art *Artifact, targe
 		p.progress = newImportProgress(opts.Progress, entries)
 	}
 	p.limiter = ratelimit.NewClient(opts.WriteRateLimit, opts.WriteBatchSize)
-	opts.track.sendWindow(opts.WriteInflightBatches, opts.WriteBatchSize)
+	opts.track.sendWindow(writeInflightBatches, opts.WriteBatchSize)
 	workers, _ := WorkerCount(opts.Parallelism, entries)
 	result := &PushResult{Rows: p.rows}
 	if workers == 0 {
@@ -210,7 +210,7 @@ func Push(ctx context.Context, liaisons []*cluster.Liaison, art *Artifact, targe
 	defer cancel(nil)
 	runWorkers(runCtx, cancel, workers, "import-push-worker", func(ctx context.Context, i int) {
 		w := &worker{
-			p: p, next: i, streams: map[streamKey]*importStream{}, items: map[string]*itemProgress{}, window: max(1, opts.WriteInflightBatches),
+			p: p, next: i, streams: map[streamKey]*importStream{}, items: map[string]*itemProgress{}, window: writeInflightBatches,
 			fail: cancel,
 		}
 		if workerErr := w.run(ctx, entries, work); workerErr != nil {
@@ -528,7 +528,7 @@ func (w *worker) add(ctx context.Context, st *importStream, e *Entry, r row) err
 
 // flush sends the stream's batch. The first batch of a stream is one exchange with the init,
 // retried by open; a later one joins the batches in flight, and flush then waits for the
-// oldest acknowledgements until fewer than --write-inflight-batches are in flight, so the
+// oldest acknowledgements until fewer than two batches are in flight, so the
 // next batch is built while the liaison works on the ones sent.
 func (w *worker) flush(ctx context.Context, st *importStream, e *Entry) error {
 	n := len(st.pending)

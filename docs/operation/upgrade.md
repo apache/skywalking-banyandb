@@ -63,6 +63,22 @@ If you don't have enough resource to perform a rolling upgrade or you have a lar
 
 This section describes breaking changes and important behavioral changes when upgrading to BanyanDB 0.12.0.
 
+### Lifecycle and import tuning flags removed
+
+Deployments using earlier 0.12 development builds must remove these flags:
+
+| Removed flags | Internal behavior |
+| --- | --- |
+| `--stream-lifecycle-receive-mem-wait-timeout`, `--measure-lifecycle-receive-mem-wait-timeout`, `--trace-lifecycle-receive-mem-wait-timeout` | Receivers wait up to five minutes for memory pressure to recover. |
+| `--trace-sampling-circuit-break` | Three consecutive sampling timeouts open the circuit for the shard session; subsequent traces are retained. |
+| `--write-inflight-batches` | CSV import workers keep at most two batches in flight per stream. |
+| `--checkpoint-every-batches` | CSV imports fold acknowledged positions into the synced progress file every 64 batches and when a work item completes. |
+
+Remove `import.writeInflightBatches` and `import.checkpointEveryBatches` from import plan files;
+they are rejected as unknown keys. Remove `BYDBCTL_IMPORT_WRITE_INFLIGHT_BATCHES` and
+`BYDBCTL_IMPORT_CHECKPOINT_EVERY_BATCHES` from the environment; they no longer affect imports.
+The fixed limits match the previous defaults. Existing import progress files remain usable.
+
 ### Rolling and mixed-version upgrades are not supported (breaking)
 
 BanyanDB 0.12.0 does **not** support rolling upgrades. Upgrade the whole cluster at once:
@@ -90,6 +106,17 @@ Trace data written by 0.10 cannot be read by 0.11 or later. Delete the trace dat
 The row-based query execution path is gone. Stream, measure and trace queries all execute through the vectorized columnar pipeline, and a distributed data node always answers with a native columnar frame. There is no runtime switch back to row execution or to the protobuf wire format.
 
 `--stream-vectorized-enabled`, `--trace-vectorized-enabled` and `--measure-vectorized-enabled` are removed. A node started with any of them fails at startup with an unknown-flag error. Drop them from systemd units, Helm values, container arguments and compose files as part of this upgrade. `--stream-vectorized-batch-size`, `--trace-vectorized-batch-size` and the `*-vectorized-query-memory-mib` flags are unchanged.
+
+### Compiled-plan configuration flags removed
+
+The following flags from earlier 0.12 development builds are removed:
+
+- `--bydbql-plan-cache-size`
+- `--bydbql-plan-cache-max-bytes`
+- `--bydbql-plan-max-compiles`
+- `--bydbql-plan-max-in-flight`
+
+A node started with any of these flags fails with an unknown-flag error. Remove them from startup arguments and remove their matching `BYDB_` environment overrides. There are no replacement flags. Compiled-plan reuse is enabled automatically: the liaison derives cache count and byte limits from the memory protector during startup, while compilation limits are internal constants of four active compilations and 64 tracked shared compilations. See [Compiled-plan cache](configuration.md#compiled-plan-cache) for the sizing policy and examples. The prepared-statement cache retains its existing flags.
 
 ### Stream timestamp-order queries with criteria spanning multiple segments
 

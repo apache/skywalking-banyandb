@@ -56,7 +56,7 @@ func cancelOn(prefix, contains string, n int32) (context.Context, func(string)) 
 // the n-th event of prefix; it returns the options a resume reuses.
 func interruptedImport(addr, input, prefix, contains string, n int32, mutate func(o *config.Import)) config.Import {
 	opts := transfertest.DefaultImportOptions(input)
-	opts.Parallelism, opts.WriteInflightBatches = 1, 1
+	opts.Parallelism = 1
 	if mutate != nil {
 		mutate(&opts)
 	}

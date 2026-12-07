@@ -31,7 +31,10 @@ exact-text reparse remains compatible when the separate prepared cache evicts it
 statement. No parameter values, principals, clocks or permission decisions appear
 in compiled keys or retained templates.
 
-Default limits are 4,000 retained templates and 64 MiB of estimated plan bytes.
+The historical measurements below used limits of 4,000 retained templates and
+64 MiB of estimated plan bytes. Current production limits are derived once at
+startup from the memory protector, as described in
+[Compiled-plan cache](../../../operation/configuration.md#compiled-plan-cache).
 Both limits include evicted plans held by active requests. Eviction removes lookup
 eligibility immediately; request handles retain templates through execution.
 When admission cannot fit a candidate, it executes uncached with a held compile
@@ -53,10 +56,10 @@ schema size for clones, maps, recipes and transient capacity. Published plans mo
 to the cache's bounded residency; uncached execution retains its reservation until
 its final handle releases. Existing native query and batch budgets remain active.
 
-Flags are `--bydbql-plan-cache-size` (zero disables reuse),
-`--bydbql-plan-cache-max-bytes`, `--bydbql-plan-max-compiles` and
-`--bydbql-plan-max-in-flight`. Plan outcomes appear separately from parse-cache
-outcomes in QL debug/access logs. Bounded-label metrics report lookup outcomes,
+Production enables compiled-plan reuse automatically and has no public flags for
+cache sizing or compilation limits. Instrumented benchmarks bypass reuse through
+a test-only hook. Plan outcomes appear separately from parse-cache outcomes in
+QL debug/access logs. Bounded-label metrics report lookup outcomes,
 compilation count, validation/compilation/instantiation durations, entries,
 retained/compile/uncached bytes, waiters and shared work. Test hooks and process
 observations are available only in `querymetrics` builds.
