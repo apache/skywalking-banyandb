@@ -22,7 +22,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { Group, MonitorSnapshot } from 'canopy-shared';
 import { apiDataSource } from '../data/api.js';
-import { MonitorPage, formatBytes, formatRate, formatSince, formatUptime, nodeHealth, shortPath } from './MonitorPage.js';
+import { MonitorPage, dataTiers, formatBytes, formatStages, formatRate, formatSince, formatUptime, nodeHealth, shortPath } from './MonitorPage.js';
 
 vi.mock('../data/api.js', () => ({ apiDataSource: { listGroups: vi.fn() } }));
 
@@ -189,7 +189,7 @@ const cluster: MonitorSnapshot = {
   source: 'banyandb-fodc:17914',
   scrapedAt: 0,
   nodes: [
-    clusterNode('data-0', 'data', '10.0.5.21:17912', { tier: 'hot' }),
+    clusterNode('data-0', 'data', '10.0.5.21:17912'),
     clusterNode('data-1', 'data', '10.0.5.22:17912', { query: { perSecond: 105, latency: { stat: 'p99', ms: 162 } } }),
     clusterNode('data-2', 'data', '10.0.5.23:17912', { down: { sinceSeconds: 252 }, disk: [], write: {}, query: {} }),
     clusterNode('data-3', 'data', '10.0.5.24:17912', { down: {}, disk: [], write: {}, query: {} }),
@@ -214,7 +214,7 @@ it('lays out a cluster: liaisons with their publish rows, data nodes, and nodes 
   // Known data-node addresses show as their pod; an unknown one keeps its address.
   expect(publish).toHaveTextContent('data-016.1k/sp99 23ms');
   expect(publish).toHaveTextContent('10.0.9.9:17912');
-  expect(screen.getByRole('button', { name: /data-0/ })).toHaveTextContent('data · hot');
+  expect(screen.getByText(/liaison \+ data$/)).toBeInTheDocument();
   expect(screen.getByRole('button', { name: /data-1/ })).toHaveTextContent('p99 162ms');
   expect(screen.getByRole('button', { name: /liaison-0/ })).toHaveTextContent('p99 38ms');
   expect(screen.getByRole('button', { name: /data-2/ })).toHaveTextContent('Not reporting for 4m');
@@ -241,4 +241,57 @@ it('points at CANOPY_FODC_TARGET when the proxy is down on the first load', asyn
   const alert = await screen.findByRole('alert');
   expect(alert).toHaveTextContent('Cannot reach the FODC proxy');
   expect(alert).toHaveTextContent('CANOPY_FODC_TARGET');
+});
+
+const day = (num: number) => ({ unit: 'UNIT_DAY' as const, num });
+const stagedCluster: MonitorSnapshot = {
+  ...cluster,
+  nodes: [
+    clusterNode('cold-0', 'data', '10.0.7.21:17912', { tier: 'cold', disk: [{ path: '/data', usedBytes: 80 * GiB, totalBytes: 100 * GiB }] }),
+    clusterNode('hot-0', 'data', '10.0.5.21:17912', { tier: 'hot' }),
+    clusterNode('hot-1', 'data', '10.0.5.22:17912', { tier: 'hot', disk: [{ path: '/data', usedBytes: 60 * GiB, totalBytes: 100 * GiB }] }),
+    clusterNode('warm-0', 'data', '10.0.6.21:17912', { tier: 'warm', down: { sinceSeconds: 30 }, disk: [], write: {}, query: {} }),
+    clusterNode('liaison-0', 'liaison', '10.0.4.11:18912'),
+  ],
+};
+const stagedGroup: Group = {
+  name: 'sw_trace',
+  catalog: 'CATALOG_TRACE',
+  resourceOpts: {
+    shardNum: 2,
+    ttl: day(1),
+    stages: [
+      { name: 'warm', shardNum: 1, segmentInterval: day(1), ttl: day(3), nodeSelector: 'type=warm' },
+      { name: 'cold', shardNum: 1, segmentInterval: day(1), ttl: day(7), nodeSelector: 'type=cold' },
+    ],
+  },
+};
+
+it('lays out a staged cluster by tier, with the lifecycle between tiers and storage per tier', async () => {
+  vi.mocked(apiDataSource.listGroups).mockResolvedValue({ groups: [...groups, stagedGroup] });
+  respond(200, stagedCluster);
+  const { container } = mount();
+  expect(await screen.findByText(/liaison \+ staged data/)).toBeInTheDocument();
+  expect(screen.getByText('Data').nextSibling).toHaveTextContent('4 2 hot · 1 warm · 1 cold');
+  const heads = [...container.querySelectorAll('.mon-tier-head[data-tier]')].map((h) => h.textContent);
+  expect(heads).toEqual(['hot · 2', 'warm · 1', 'cold · 1']);
+  // warm-0 is down, so moving data into warm is held up; warm to cold still shows plain.
+  const lifecycle = [...container.querySelectorAll('.mon-lifecycle')];
+  expect(lifecycle.map((l) => l.textContent)).toEqual(['lifecycletarget down', 'lifecycle']);
+  const storage = container.querySelector('.mon-storage')!;
+  expect(storage).toHaveTextContent('hot60%warm—cold80%');
+  expect((await screen.findByRole('cell', { name: 'sw_trace' })).closest('tr')).toHaveTextContent('1d → warm 3d → cold 7d');
+  expect(screen.getByRole('cell', { name: 'sw_metric' }).closest('tr')).toHaveTextContent('—');
+});
+
+it('orders tiers hot, warm, cold, then other labels, then nodes without one', () => {
+  const tiers = dataTiers([
+    clusterNode('a', 'data', '1', { tier: 'archive' }),
+    clusterNode('b', 'data', '2'),
+    clusterNode('c', 'data', '3', { tier: 'cold' }),
+    clusterNode('d', 'data', '4', { tier: 'hot' }),
+    clusterNode('e', 'liaison', '5'),
+  ]);
+  expect(tiers.map((t) => `${t.label}:${t.nodes.map((n) => n.id).join()}`)).toEqual(['hot:d', 'cold:c', 'archive:a', 'data:b']);
+  expect(formatStages({ shardNum: 1 })).toBe('—');
 });
