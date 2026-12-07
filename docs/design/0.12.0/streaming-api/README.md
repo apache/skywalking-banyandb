@@ -240,6 +240,11 @@ Non-goals:
 
 ### 5.1 Shared messages
 
+A refined proposal for the three public query protobuf contracts is in
+[Public streaming query protobuf API](public-query-protobuf.md). It records the
+current implementation boundary and makes event completion, sizing, and the trace
+semantic difference explicit. The sketches below remain the original design.
+
 The stream messages below are for the next milestone (§1.1); `STATUS_SERVER_BUSY` ships in
 0.12.0 with the `Write` rework.
 
