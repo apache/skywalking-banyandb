@@ -57,7 +57,7 @@ interface Counters {
   readonly queryFinished?: number;
   readonly queryLatencySeconds?: number;
   readonly queryCount?: number;
-  readonly queryBuckets?: ReadonlyMap<number, number>;
+  readonly queryBuckets: ReadonlyMap<number, number>;
   readonly errors?: number;
 }
 
@@ -76,7 +76,8 @@ function readCounters(samples: readonly Sample[], t: number): Counters {
     queryFinished: queries('banyandb_liaison_grpc_total_finished'),
     queryLatencySeconds: queries('banyandb_liaison_grpc_total_latency'),
     queryCount: sumOf(samples, `${QUERY_HISTOGRAM}_count`),
-    queryBuckets: bucketsOf(samples, QUERY_HISTOGRAM),
+    // The Workload dashboard's p99 leaves out canceled queries, whose latency is not the server's.
+    queryBuckets: bucketsOf(samples, QUERY_HISTOGRAM, { status: 'canceled' }),
     errors: total(
       'banyandb_liaison_grpc_total_err',
       'banyandb_liaison_grpc_total_registry_err',
@@ -101,13 +102,25 @@ function perSecond(prev: Counters | undefined, cur: Counters, key: CounterKey): 
   return d === undefined ? undefined : d / ((cur.t - prev.t) / 1000);
 }
 
+// The p99 from the histogram, else the average from the counters of a BanyanDB without it.
+function queryPanel(prev: Counters | undefined, cur: Counters) {
+  if (cur.queryBuckets.size > 0) {
+    // A previous sample without the histogram means every observation in it is new.
+    const ms = prev ? toMs(quantileBetween(prev.queryBuckets, cur.queryBuckets, 0.99)) : undefined;
+    return { perSecond: perSecond(prev, cur, 'queryCount'), latency: { stat: 'p99' as const, ms } };
+  }
+  const finished = prev && delta(prev, cur, 'queryFinished');
+  const latencySeconds = prev && delta(prev, cur, 'queryLatencySeconds');
+  return {
+    perSecond: perSecond(prev, cur, 'queryStarted'),
+    latency: { stat: 'avg' as const, ms: finished && latencySeconds !== undefined ? toMs(latencySeconds / finished) : undefined },
+  };
+}
+
 // history is oldest first and ends with cur, the counters read from samples.
 function buildStandaloneNode(samples: readonly Sample[], history: readonly Counters[], id: string) {
   const cur = history[history.length - 1];
   const prev = history.slice(0, -1).reverse().find(h => cur.t - h.t >= MIN_WINDOW_MS);
-  const finished = prev && delta(prev, cur, 'queryFinished');
-  const latency = prev && delta(prev, cur, 'queryLatencySeconds');
-  const histogram = cur.queryBuckets?.size ? cur : undefined;
   const errors = perSecond(prev, cur, 'errors');
   const paths = new Map<string, { used: number; total: number }>();
   for (const s of samples) {
@@ -134,16 +147,7 @@ function buildStandaloneNode(samples: readonly Sample[], history: readonly Count
     heapInuseBytes: sumOf(samples, 'go_memstats_heap_inuse_bytes'),
     disk: [...paths].map(([path, d]) => ({ path, usedBytes: d.used, totalBytes: d.total })),
     write: { perSecond: perSecond(prev, cur, 'written') },
-    query: histogram
-      ? {
-          perSecond: perSecond(prev, cur, 'queryCount'),
-          // A previous sample without the histogram means every observation in it is new.
-          latency: { stat: 'p99' as const, ms: prev ? toMs(quantileBetween(prev.queryBuckets ?? new Map(), histogram.queryBuckets!, 0.99)) : undefined },
-        }
-      : {
-          perSecond: perSecond(prev, cur, 'queryStarted'),
-          latency: { stat: 'avg' as const, ms: finished && latency !== undefined ? (latency / finished) * 1000 : undefined },
-        },
+    query: queryPanel(prev, cur),
     errorsPerMinute: errors === undefined ? undefined : errors * 60,
     cpuHistory,
   };
