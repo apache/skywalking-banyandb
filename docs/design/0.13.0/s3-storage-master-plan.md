@@ -134,8 +134,7 @@ The presence of `cloud_storage` acts as the explicit binary decision fork for th
 - **`cloud_storage != nil`**: Marked cloud stage. The lifecycle agent bypasses data-node gRPC streaming and offloads segment files straight into the designated cloud bucket.
 
 #### Step 3: Local Fast-Lookup Index File (`cloud_groups_index.json`)
-To ensure the Cloud Offload Agent never has to traverse the entire catalog or inspect non-cloud group directories, the metadata service writes and maintains a lightweight local index file on the node:
-`<root-path>/cloud_groups_index.json`
+To ensure the Cloud Offload Agent never has to traverse the entire catalog or inspect non-cloud group directories, `banyand/cloud.IndexService` subscribes to `schema.KindGroup` events on data/standalone nodes and maintains a lightweight local index file (configured via `--cloud-groups-index-path`, default `/tmp/cloud_groups_index.json`):
 
 ```json
 {
@@ -152,7 +151,7 @@ To ensure the Cloud Offload Agent never has to traverse the entire catalog or in
   ]
 }
 ```
-- **Lifecycle**: Written atomically on every `bydbctl group create/apply/delete` where `cloud_storage != nil`.
+- **Lifecycle**: Synced on startup via `GroupRegistry().ListGroup` and rewritten atomically (`tmp` + `Sync` + `os.Rename`) on every cloud-backed group create/update/delete (skipping disk writes for non-cloud groups). Groups with multiple cloud stages emit one deterministically sorted entry per `(group, cloud_stage)`.
 - **Agent Consumption**: On every offload cycle, the agent reads `cloud_groups_index.json` directly. It immediately targets the exact disk directories of marked groups, skipping 100% of non-cloud groups with zero directory traversal overhead.
 
 #### Step 4: Schema Validation Guardrails
