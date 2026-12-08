@@ -82,6 +82,7 @@ func (t *unresolvedTraceDistributed) Analyze(s logical.Schema) (logical.Plan, er
 		Criteria:      t.originalQuery.Criteria,
 		Limit:         uint32(window),
 		OrderBy:       t.originalQuery.OrderBy,
+		ExcludeSpan:   t.originalQuery.ExcludeSpan,
 	}
 	if t.originalQuery.OrderBy == nil {
 		return &distributedPlan{

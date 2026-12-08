@@ -33,6 +33,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
@@ -2111,4 +2112,44 @@ func TestUpdateRejectsDuplicateTagNameAcrossFamilies(t *testing.T) {
 	_, updateStreamErr := reg.UpdateStream(ctx, storedStream)
 	require.Error(t, updateStreamErr)
 	assert.Contains(t, updateStreamErr.Error(), `tag name "service_name" is duplicated`)
+}
+
+func TestUpdateGroupCloudStorageTargetImmutableRegression(t *testing.T) {
+	addr := startTestSchemaServer(t)
+	reg := newTestRegistry(t, addr)
+	ctx := context.Background()
+
+	g := testGroup()
+	g.ResourceOpts.Stages = []*commonv1.LifecycleStage{{
+		Name:            "cold",
+		ShardNum:        1,
+		SegmentInterval: &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 1},
+		Ttl:             &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 30},
+		Close:           true,
+		CloudStorage: &commonv1.CloudStorage{
+			Provider: "s3",
+			Target:   "banyandb-cold",
+			Prefix:   "prod",
+		},
+	}}
+	_, createErr := reg.CreateGroup(ctx, g)
+	require.NoError(t, createErr)
+
+	// Mutating target via UpdateGroup must fail and leave stored target intact.
+	mutated := proto.Clone(g).(*commonv1.Group)
+	mutated.ResourceOpts.Stages[0].CloudStorage.Target = "other-bucket"
+	_, updateErr := reg.UpdateGroup(ctx, mutated)
+	require.Error(t, updateErr)
+	assert.Contains(t, updateErr.Error(), "cloud_storage.target is immutable")
+
+	persisted, getErr := reg.GetGroup(ctx, g.GetMetadata().GetName())
+	require.NoError(t, getErr)
+	assert.Equal(t, "banyandb-cold", persisted.GetResourceOpts().GetStages()[0].GetCloudStorage().GetTarget())
+
+	// Missing group still surfaces not-found rather than failing validation.
+	missing := proto.Clone(mutated).(*commonv1.Group)
+	missing.Metadata.Name = "missing-cloud-group"
+	_, missingErr := reg.UpdateGroup(ctx, missing)
+	require.Error(t, missingErr)
+	assert.ErrorContains(t, missingErr, "schema /missing-cloud-group not exist")
 }

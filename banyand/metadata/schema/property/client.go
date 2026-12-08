@@ -930,7 +930,7 @@ func (r *SchemaRegistry) UpdateTrace(ctx context.Context, trace *databasev1.Trac
 	now := time.Now().UnixNano()
 	trace.Metadata.ModRevision = now
 	trace.UpdatedAt = timestamppb.Now()
-	// The pipeline check runs as an updateResource validator so it executes only
+	// The immutability and pipeline checks run as an updateResource validator so they execute only
 	// after the existing trace has been loaded — a missing trace surfaces as
 	// not-found rather than FailedPrecondition.
 	return updateResource(ctx, r, schema.KindTrace, trace, func(prev *databasev1.Trace) error {
@@ -981,7 +981,10 @@ func (r *SchemaRegistry) UpdateGroup(ctx context.Context, group *commonv1.Group)
 	// The pipeline check runs as an updateResource validator so it executes only
 	// after the existing group has been confirmed — a missing group surfaces as
 	// not-found rather than FailedPrecondition.
-	return updateResource(ctx, r, schema.KindGroup, group, func(_ *commonv1.Group) error {
+	return updateResource(ctx, r, schema.KindGroup, group, func(prev *commonv1.Group) error {
+		if updateErr := validate.GroupUpdate(prev, group); updateErr != nil {
+			return fmt.Errorf("validation failed: %w", updateErr)
+		}
 		return r.checkPipelineAgainstTraces(ctx, group)
 	})
 }

@@ -108,7 +108,7 @@ func Group(group *commonv1.Group) error {
 		if group.ResourceOpts.Ttl != nil {
 			return errors.New("ttl should be nil")
 		}
-		return nil
+		return validatePropertyStages(group.ResourceOpts.Stages)
 	}
 	return GroupForNonProperty(group)
 }
@@ -179,6 +179,9 @@ func validateResourceOptsBounds(opts *commonv1.ResourceOpts) error {
 	if len(opts.Stages) > 16 {
 		return fmt.Errorf("group stages count %d exceeds maximum 16", len(opts.Stages))
 	}
+	if err := validateCloudStageNames(opts.Stages); err != nil {
+		return err
+	}
 	for idx, stage := range opts.Stages {
 		if nameErr := validateResourceName(fmt.Sprintf("group stages[%d].name", idx), stage.GetName()); nameErr != nil {
 			return nameErr
@@ -191,6 +194,9 @@ func validateResourceOptsBounds(opts *commonv1.ResourceOpts) error {
 		}
 		if stage.GetNodeSelector() != "" && len(stage.GetNodeSelector()) > 1024 {
 			return fmt.Errorf("group stages[%d].node_selector exceeds maximum 1024 characters", idx)
+		}
+		if csErr := validateStageCloudStorage(idx, stage); csErr != nil {
+			return csErr
 		}
 	}
 	if len(opts.DefaultStages) > 16 {
@@ -509,6 +515,112 @@ func MeasureUpdate(prevMeasure, newMeasure *databasev1.Measure) error {
 		}
 		if prevField.String() != newField.String() {
 			return fmt.Errorf("field %s is different: %s != %s", prevField.GetName(), prevField.String(), newField.String())
+		}
+	}
+	return nil
+}
+
+func validatePropertyStages(stages []*commonv1.LifecycleStage) error {
+	for idx, stage := range stages {
+		if stage.GetCloudStorage() != nil {
+			return fmt.Errorf("group stages[%d].cloud_storage is not supported for property groups", idx)
+		}
+	}
+	return nil
+}
+
+// Cloud stage names must resolve unambiguously in case-insensitive stage lookups.
+func validateCloudStageNames(stages []*commonv1.LifecycleStage) error {
+	for i, stage := range stages {
+		if stage.GetCloudStorage() == nil {
+			continue
+		}
+		for j, other := range stages {
+			if i != j && strings.EqualFold(stage.GetName(), other.GetName()) {
+				return fmt.Errorf("group stage %q has a duplicate name", stage.GetName())
+			}
+		}
+	}
+	return nil
+}
+
+// Only closed, non-hot stages may offload to cloud storage so live ingestion stays local.
+func validateStageCloudStorage(idx int, stage *commonv1.LifecycleStage) error {
+	cs := stage.GetCloudStorage()
+	if cs == nil {
+		return nil
+	}
+	if strings.EqualFold(stage.GetName(), "hot") {
+		return fmt.Errorf("group stages[%d].cloud_storage is not allowed on hot stage", idx)
+	}
+	if !stage.GetClose() {
+		return fmt.Errorf("group stages[%d].close must be true when cloud_storage is set", idx)
+	}
+	if err := cs.Validate(); err != nil {
+		return fmt.Errorf("group stages[%d].cloud_storage is invalid: %w", idx, err)
+	}
+	if strings.TrimSpace(cs.GetTarget()) == "" {
+		return fmt.Errorf("group stages[%d].cloud_storage.target is required", idx)
+	}
+	if len(cs.GetTarget()) > 1024 || strings.ContainsAny(cs.GetTarget(), `/\`) {
+		return fmt.Errorf("group stages[%d].cloud_storage.target exceeds 1024 bytes or contains a path separator", idx)
+	}
+	if len(cs.GetIdentity()) > 1024 {
+		return fmt.Errorf("group stages[%d].cloud_storage.identity exceeds 1024 bytes", idx)
+	}
+	prefix := cs.GetPrefix()
+	if len(prefix) > 1024 || strings.HasPrefix(prefix, "/") || strings.Contains(prefix, `\`) {
+		return fmt.Errorf("group stages[%d].cloud_storage.prefix is invalid or exceeds 1024 bytes", idx)
+	}
+	for _, part := range strings.Split(prefix, "/") {
+		if part == "." || part == ".." {
+			return fmt.Errorf("group stages[%d].cloud_storage.prefix contains a dot path segment", idx)
+		}
+	}
+	return nil
+}
+
+// GroupUpdate validates group updates, keeping cloud-backed stage presence and location fields
+// (provider, target, prefix) immutable so offloaded cloud segments cannot be orphaned.
+func GroupUpdate(prevGroup, newGroup *commonv1.Group) error {
+	if prevGroup == nil || newGroup == nil {
+		return nil
+	}
+	if err := validateCloudStageNames(newGroup.GetResourceOpts().GetStages()); err != nil {
+		return err
+	}
+	var newStages map[string]*commonv1.LifecycleStage
+	for _, prevStage := range prevGroup.GetResourceOpts().GetStages() {
+		prevCS := prevStage.GetCloudStorage()
+		if prevCS == nil {
+			continue
+		}
+		if newStages == nil {
+			newList := newGroup.GetResourceOpts().GetStages()
+			newStages = make(map[string]*commonv1.LifecycleStage, len(newList))
+			for _, stage := range newList {
+				newStages[stage.GetName()] = stage
+			}
+		}
+		newStage, exists := newStages[prevStage.GetName()]
+		if !exists {
+			return fmt.Errorf("group stage %q with cloud_storage cannot be removed or renamed", prevStage.GetName())
+		}
+		newCS := newStage.GetCloudStorage()
+		if newCS == nil {
+			return fmt.Errorf("group stage %q cloud_storage cannot be cleared", prevStage.GetName())
+		}
+		if prevCS.GetProvider() != newCS.GetProvider() {
+			return fmt.Errorf("group stage %q cloud_storage.provider is immutable: %q != %q",
+				prevStage.GetName(), prevCS.GetProvider(), newCS.GetProvider())
+		}
+		if prevCS.GetTarget() != newCS.GetTarget() {
+			return fmt.Errorf("group stage %q cloud_storage.target is immutable: %q != %q",
+				prevStage.GetName(), prevCS.GetTarget(), newCS.GetTarget())
+		}
+		if prevCS.GetPrefix() != newCS.GetPrefix() {
+			return fmt.Errorf("group stage %q cloud_storage.prefix is immutable: %q != %q",
+				prevStage.GetName(), prevCS.GetPrefix(), newCS.GetPrefix())
 		}
 	}
 	return nil

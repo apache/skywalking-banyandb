@@ -367,6 +367,38 @@ func TestSamplerPipelineUpdateRejection(t *testing.T) {
 	assert.Contains(t, updateRejection(r, art, &target.Schemas, nil), "has an enabled sampler pipeline but would hold 2 traces (other, segment)")
 }
 
+func TestCloudStorageGroupUpdateRejection(t *testing.T) {
+	art := artifactSchemas()
+	target := mirrorTarget(art)
+	stage := func(cs *commonv1.CloudStorage) []*commonv1.LifecycleStage {
+		return []*commonv1.LifecycleStage{{
+			Name:            "cold",
+			ShardNum:        1,
+			SegmentInterval: &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 1},
+			Ttl:             &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 30},
+			Close:           true,
+			CloudStorage:    cs,
+		}}
+	}
+	target.Groups["sw_metric"].ResourceOpts.Stages = stage(&commonv1.CloudStorage{
+		Provider: "s3", Target: "archive-a", Prefix: "cluster-one", Identity: "role-a",
+	})
+
+	next := proto.Clone(target.Groups["sw_metric"]).(*commonv1.Group)
+	next.ResourceOpts.Stages = stage(&commonv1.CloudStorage{
+		Provider: "s3", Target: "archive-a", Prefix: "cluster-one", Identity: "role-b", VerifyOnSave: true,
+	})
+	r := resource{kind: schemasync.KindGroup, group: "sw_metric", artifact: next, target: target.Groups["sw_metric"]}
+	assert.Empty(t, updateRejection(r, art, &target.Schemas, nil))
+
+	nextTarget := proto.Clone(target.Groups["sw_metric"]).(*commonv1.Group)
+	nextTarget.ResourceOpts.Stages = stage(&commonv1.CloudStorage{
+		Provider: "s3", Target: "archive-b", Prefix: "cluster-one",
+	})
+	r.artifact = nextTarget
+	assert.Contains(t, updateRejection(r, art, &target.Schemas, nil), "cloud_storage.target is immutable")
+}
+
 func samplerPipeline() *commonv1.TracePipelineConfig {
 	return &commonv1.TracePipelineConfig{
 		Enabled:       true,

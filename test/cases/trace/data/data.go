@@ -150,14 +150,10 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 	want := &tracev1.QueryResponse{}
 	unmarshalYAMLWithSpanEncoding(ww, want)
 	for i := range want.Traces {
-		slices.SortFunc(want.Traces[i].Spans, func(a, b *tracev1.Span) int {
-			return bytes.Compare(a.Span, b.Span)
-		})
+		slices.SortFunc(want.Traces[i].Spans, compareSpans)
 	}
 	for i := range resp.Traces {
-		slices.SortFunc(resp.Traces[i].Spans, func(a, b *tracev1.Span) int {
-			return bytes.Compare(a.Span, b.Span)
-		})
+		slices.SortFunc(resp.Traces[i].Spans, compareSpans)
 	}
 
 	if args.DisOrder {
@@ -220,6 +216,14 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 	innerGm.Expect(resp.TraceQueryResult.GetSpans()).NotTo(gm.BeEmpty())
 }
 
+// compareSpans orders spans by their bytes, then by span ID, which tells apart spans whose bytes were excluded.
+func compareSpans(a, b *tracev1.Span) int {
+	if c := bytes.Compare(a.Span, b.Span); c != 0 {
+		return c
+	}
+	return strings.Compare(a.SpanId, b.SpanId)
+}
+
 func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev1.QueryRequest, conn *grpclib.ClientConn) {
 	qlContent, err := qlFS.ReadFile("input/" + args.Input + ".ql")
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
@@ -265,7 +269,8 @@ func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev
 
 	equal := cmp.Equal(qlQuery, yamlQuery,
 		protocmp.IgnoreUnknown(),
-		protocmp.IgnoreFields(&tracev1.QueryRequest{}, "time_range", "stages"),
+		// BydbQL has no syntax for exclude_span, so the YAML request alone sets it.
+		protocmp.IgnoreFields(&tracev1.QueryRequest{}, "time_range", "stages", "exclude_span"),
 		protocmp.Transform())
 	if !equal {
 		qlQuery.TimeRange = nil
@@ -382,6 +387,7 @@ func SeedAll(conn *grpclib.ClientConn, baseTime time.Time, interval time.Duratio
 	// without the retention filter that drops fully expired segments.
 	WriteToGroup(conn, "sw", "test-trace-group", "sw", baseTime.AddDate(0, 0, -6), interval)
 	WriteToGroup(conn, "zipkin", "zipkinTrace", "zipkin", baseTime, interval)
+	WriteToGroup(conn, "sw_binary", "binaryTrace", "sw_binary", baseTime, interval)
 	WriteToGroup(conn, "sw", "test-trace-updated", "sw_updated", baseTime.Add(time.Minute), interval)
 	time.Sleep(2 * time.Second)
 	WriteToGroup(conn, "sw", "test-trace-group", "sw_mixed_traces", baseTime.Add(time.Minute), interval)

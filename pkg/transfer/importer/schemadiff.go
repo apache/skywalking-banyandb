@@ -588,6 +588,9 @@ func updateRejection(r resource, art, target *Schemas, groupWrites map[string]bo
 		}
 		return traceSamplerRejection(r, art, target, groupWrites)
 	case *commonv1.Group:
+		if err := validate.GroupUpdate(r.target.(*commonv1.Group), newSpec); err != nil {
+			return err.Error()
+		}
 		if validate.PipelineHasSampler(newSpec.GetPipeline()) {
 			return samplerTraceCount(r.group, art, target)
 		}

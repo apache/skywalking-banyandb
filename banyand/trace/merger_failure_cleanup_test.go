@@ -49,12 +49,12 @@ func TestMergePartsCleansOutputOnFailure(t *testing.T) {
 	fileSystem := fs.NewLocalFileSystem()
 
 	mp1 := generateMemPart()
-	mp1.mustInitFromTraces(ts)
+	mp1.mustInitFromTraces(partTestTraces)
 	mp1.mustFlush(fileSystem, partPath(tmpPath, 1))
 	releaseMemPart(mp1)
 
 	mp2 := generateMemPart()
-	mp2.mustInitFromTraces(ts)
+	mp2.mustInitFromTraces(partTestTraces)
 	mp2.mustFlush(fileSystem, partPath(tmpPath, 2))
 	releaseMemPart(mp2)
 
