@@ -159,7 +159,7 @@ func scanTraceResults(ctx context.Context, resultIterator iter.Iterator[model.Tr
 		if result.TID == "" {
 			continue
 		}
-		spanCount += len(result.Spans)
+		spanCount += len(result.SpanIDs)
 		if builder != nil {
 			result = builder.build(&result)
 		}

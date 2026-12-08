@@ -251,6 +251,12 @@ func (b *block) spanSize() uint64 {
 }
 
 func (b *block) mustReadFrom(decoder *encoding.BytesBlockDecoder, p *part, bm blockMetadata) {
+	b.mustReadFromExcludeSpan(decoder, p, bm, false)
+}
+
+// mustReadFromExcludeSpan reads the block like mustReadFrom. With excludeSpan set, it decodes only the span IDs and leaves
+// one nil span per span ID, so the per-row arrays stay aligned.
+func (b *block) mustReadFromExcludeSpan(decoder *encoding.BytesBlockDecoder, p *part, bm blockMetadata, excludeSpan bool) {
 	b.reset()
 	b.timestampBoundsUnknown = !bm.timestamps.known
 	if bm.timestamps.known {
@@ -258,7 +264,7 @@ func (b *block) mustReadFrom(decoder *encoding.BytesBlockDecoder, p *part, bm bl
 		b.maxTS = bm.timestamps.max
 	}
 
-	b.spans, b.spanIDs = mustReadSpansFrom(decoder, b.spans, b.spanIDs, bm.spans, int(bm.count), p.spans)
+	b.spans, b.spanIDs = mustReadSpanBlockFrom(decoder, b.spans, b.spanIDs, bm.spans, int(bm.count), p.spans, excludeSpan)
 
 	b.resizeTags(len(bm.tagProjection.Names))
 	for i, name := range bm.tagProjection.Names {
@@ -328,6 +334,14 @@ func mustWriteSpansTo(sm *dataBlock, spans [][]byte, spanIDs []string, spanWrite
 }
 
 func mustReadSpansFrom(decoder *encoding.BytesBlockDecoder, spans [][]byte, spanIDs []string, sm *dataBlock, count int, reader fs.Reader) ([][]byte, []string) {
+	return mustReadSpanBlockFrom(decoder, spans, spanIDs, sm, count, reader, false)
+}
+
+// mustReadSpanBlockFrom reads the span data block, which holds the span IDs followed by the span bodies. With excludeSpan
+// it decodes only the span IDs and returns spans as count nil entries.
+func mustReadSpanBlockFrom(decoder *encoding.BytesBlockDecoder, spans [][]byte, spanIDs []string, sm *dataBlock, count int,
+	reader fs.Reader, excludeSpan bool,
+) ([][]byte, []string) {
 	bb := bigValuePool.Generate()
 	defer bigValuePool.Release(bb)
 	bb.Buf = pkgbytes.ResizeExact(bb.Buf, int(sm.size))
@@ -347,6 +361,10 @@ func mustReadSpansFrom(decoder *encoding.BytesBlockDecoder, spans [][]byte, span
 	}
 
 	spans = resizeSpans(spans, count)
+	if excludeSpan {
+		clear(spans)
+		return spans, spanIDs
+	}
 	spans, err = decoder.Decode(spans[:0], tail, uint64(count))
 	if err != nil {
 		logger.Panicf("cannot decode spans: %v", err)

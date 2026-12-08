@@ -671,7 +671,8 @@ describe('/monitor/snapshot', () => {
     const second = (await app.inject({ method: 'GET', url: '/monitor/snapshot', headers: { cookie } })).json();
     expect(second.nodes[0].cpuUsedCores).toBeCloseTo(0.2);
     expect(second.nodes[0].query.perSecond).toBeCloseTo(1);
-    expect(second.nodes[0].query.avgLatencyMs).toBeCloseTo(1000);
+    // No histogram in this scrape, so the panel falls back to the counter average.
+    expect(second.nodes[0].query.latency).toEqual({ stat: 'avg', ms: expect.closeTo(1000) });
     expect(second.nodes[0].cpuHistory).toEqual([{ t: base + 10_000, v: expect.closeTo(0.2) }]);
     // No write or error counter was ever registered, which means none happened.
     expect(second.nodes[0].write.perSecond).toBe(0);
@@ -681,7 +682,55 @@ describe('/monitor/snapshot', () => {
     const third = (await app.inject({ method: 'GET', url: '/monitor/snapshot', headers: { cookie } })).json();
     now.mockRestore();
     expect(third.nodes[0].query.perSecond).toBeCloseTo(0.5);
-    expect(third.nodes[0].query.avgLatencyMs).toBeUndefined();
+    expect(third.nodes[0].query.latency).toEqual({ stat: 'avg', ms: undefined });
+  });
+
+  it('takes query rate and p99 from the query latency histogram when BanyanDB has it', async () => {
+    const histogram = (counts: number[]) => {
+      const bounds = ['0.01', '0.025', '0.05', '0.1', '0.25', '0.5', '1', '+Inf'];
+      return bounds.map((le, i) => `banyandb_liaison_grpc_query_latency_seconds_bucket{service="measure",status="ok",le="${le}"} ${counts[i]}`)
+        .concat(`banyandb_liaison_grpc_query_latency_seconds_count{service="measure",status="ok"} ${counts[counts.length - 1]}`)
+        .join('\n');
+    };
+    const pool = mockAgent.get('http://monitor.test:2121');
+    // The counters move too; the histogram must win over them.
+    pool.intercept({ path: '/metrics', method: 'GET' }).reply(200, `${metrics(10, 100, 2)}${histogram([100, 100, 100, 100, 100, 100, 100, 100])}\n`);
+    // Ten new queries: nine within 50ms, one between 0.5s and 1s.
+    pool.intercept({ path: '/metrics', method: 'GET' }).reply(200, `${metrics(12, 150, 9)}${histogram([100, 100, 109, 109, 109, 109, 110, 110])}\n`);
+    app = await buildTestApp();
+    const cookie = await loginAs(app, 'admin', 'adminpass');
+    const base = Date.now();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(base);
+    const first = (await app.inject({ method: 'GET', url: '/monitor/snapshot', headers: { cookie } })).json();
+    expect(first.nodes[0].query.latency).toEqual({ stat: 'p99' });
+    now.mockReturnValue(base + 10_000);
+    const second = (await app.inject({ method: 'GET', url: '/monitor/snapshot', headers: { cookie } })).json();
+    now.mockRestore();
+    expect(second.nodes[0].query.perSecond).toBeCloseTo(1);
+    // Rank 9.9 of 10 falls 90% into the (0.5s, 1s] bucket.
+    expect(second.nodes[0].query.latency).toEqual({ stat: 'p99', ms: expect.closeTo(950) });
+  });
+
+  it('leaves canceled queries out of the query p99', async () => {
+    const bounds = ['0.01', '0.1', '60', '+Inf'];
+    const series = (status: string, counts: number[]) => bounds
+      .map((le, i) => `banyandb_liaison_grpc_query_latency_seconds_bucket{service="measure",status="${status}",le="${le}"} ${counts[i]}`)
+      .concat(`banyandb_liaison_grpc_query_latency_seconds_count{service="measure",status="${status}"} ${counts[counts.length - 1]}`)
+      .join('\n');
+    const pool = mockAgent.get('http://monitor.test:2121');
+    pool.intercept({ path: '/metrics', method: 'GET' }).reply(200, `${metrics(10, 100, 2)}${series('ok', [0, 0, 0, 0])}\n${series('canceled', [0, 0, 0, 0])}\n`);
+    // 100 new ok queries within 10ms; 5 canceled ones that ran 0.1-60s.
+    pool.intercept({ path: '/metrics', method: 'GET' }).reply(200, `${metrics(12, 150, 9)}${series('ok', [100, 100, 100, 100])}\n${series('canceled', [0, 0, 5, 5])}\n`);
+    app = await buildTestApp();
+    const cookie = await loginAs(app, 'admin', 'adminpass');
+    const base = Date.now();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(base);
+    await app.inject({ method: 'GET', url: '/monitor/snapshot', headers: { cookie } });
+    now.mockReturnValue(base + 10_000);
+    const second = (await app.inject({ method: 'GET', url: '/monitor/snapshot', headers: { cookie } })).json();
+    now.mockRestore();
+    expect(second.nodes[0].query.latency).toEqual({ stat: 'p99', ms: expect.closeTo(9.9, 1) });
+    expect(second.nodes[0].query.perSecond).toBeCloseTo(10.5);
   });
 
   it('does not count a 200 without BanyanDB metrics as a reporting node', async () => {

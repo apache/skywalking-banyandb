@@ -640,14 +640,7 @@ func (s *traceService) Query(ctx context.Context, req *tracev1.QueryRequest) (re
 	}
 	switch d := msg.Data().(type) {
 	case *tracev1.InternalQueryResponse:
-		traces := make([]*tracev1.Trace, 0, len(d.InternalTraces))
-		for _, internalTrace := range d.InternalTraces {
-			trace := &tracev1.Trace{
-				Spans:   internalTrace.Spans,
-				TraceId: internalTrace.TraceId,
-			}
-			traces = append(traces, trace)
-		}
+		traces := buildTracesFromInternal(d.InternalTraces, req.GetExcludeSpan())
 		responseTraceCount = len(traces)
 		queryResp := &tracev1.QueryResponse{
 			Traces:           traces,
@@ -661,6 +654,24 @@ func (s *traceService) Query(ctx context.Context, req *tracev1.QueryRequest) (re
 		return nil, dataNodeQueryError(d)
 	}
 	return nil, nil
+}
+
+// buildTracesFromInternal converts the internal traces of a query response into the client-facing traces. With
+// excludeSpan it clears the raw span bytes, so a data node that ignores the flag cannot leak them into the response.
+func buildTracesFromInternal(internalTraces []*tracev1.InternalTrace, excludeSpan bool) []*tracev1.Trace {
+	traces := make([]*tracev1.Trace, 0, len(internalTraces))
+	for _, internalTrace := range internalTraces {
+		if excludeSpan {
+			for _, span := range internalTrace.Spans {
+				span.Span = nil
+			}
+		}
+		traces = append(traces, &tracev1.Trace{
+			Spans:   internalTrace.Spans,
+			TraceId: internalTrace.TraceId,
+		})
+	}
+	return traces
 }
 
 func (s *traceService) Close() error {
