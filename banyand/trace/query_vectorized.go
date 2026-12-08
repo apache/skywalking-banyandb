@@ -183,7 +183,8 @@ func materializeVectorizedTraceResults(ctx context.Context, batch *scanBatch, qo
 	if qo.TagProjection != nil && len(qo.TagProjection.Names) > 0 {
 		tagCols = append([]string(nil), qo.TagProjection.Names...)
 	}
-	return assembleVectorizedTraceResults(ctx, batch, tagCols, qo.schemaTagTypes, budgetBytes)
+	results, _, err := assembleVectorizedTraceResultsCharged(ctx, batch, tagCols, qo.schemaTagTypes, budgetBytes, qo.ExcludeSpan)
+	return results, err
 }
 
 // assembleVectorizedTraceResults performs the direct block-to-TraceResult
@@ -196,18 +197,22 @@ func assembleVectorizedTraceResults(
 	schemaTagTypes map[string]pbv1.ValueType,
 	budgetBytes int64,
 ) ([]*model.TraceResult, error) {
-	results, _, err := assembleVectorizedTraceResultsCharged(ctx, batch, tagCols, schemaTagTypes, budgetBytes)
+	results, _, err := assembleVectorizedTraceResultsCharged(ctx, batch, tagCols, schemaTagTypes, budgetBytes, false)
 	return results, err
 }
 
 // assembleVectorizedTraceResultsCharged is assembleVectorizedTraceResults that also returns the bytes it charged to the
 // query lease, so a caller that gives the results up can refund them, on failure too.
+//
+// With excludeSpan set, only the span IDs are decoded and every result keeps one nil span per span ID. The budget and the
+// lease are then charged for the decoded span-ID and projected-tag bytes, because the span bodies are never held.
 func assembleVectorizedTraceResultsCharged(
 	ctx context.Context,
 	batch *scanBatch,
 	tagCols []string,
 	schemaTagTypes map[string]pbv1.ValueType,
 	budgetBytes int64,
+	excludeSpan bool,
 ) ([]*model.TraceResult, uint64, error) {
 	var charged uint64
 	known := make(map[string]struct{}, len(batch.traceIDsOrder))
@@ -232,7 +237,8 @@ func assembleVectorizedTraceResultsCharged(
 				return nil, charged, fmt.Errorf("%w: used %d bytes, budget %d bytes", errVectorizedTraceQueryMemoryBudgetExceeded, usedBytes, budgetBytes)
 			}
 			remainingBytes := budgetBytes - usedBytes
-			if usedBytes > 0 && cursor.bm.uncompressedSpanSizeBytes > uint64(remainingBytes) {
+			// The metadata estimate measures the span bodies, which a span-excluded read does not hold.
+			if !excludeSpan && usedBytes > 0 && cursor.bm.uncompressedSpanSizeBytes > uint64(remainingBytes) {
 				releaseRemainingBlockCursors(batch, i)
 				return nil, charged, fmt.Errorf(
 					"%w: used %d bytes, next block estimates %d bytes, budget %d bytes",
@@ -243,26 +249,30 @@ func assembleVectorizedTraceResultsCharged(
 
 		cursor.resolveTagProjection()
 		tmpBlock.reset()
-		if chargeErr := query.Charge(ctx, cursor.bm.uncompressedSpanSizeBytes); chargeErr != nil {
-			releaseRemainingBlockCursors(batch, i)
-			return nil, charged, chargeErr
+		if !excludeSpan {
+			if chargeErr := query.Charge(ctx, cursor.bm.uncompressedSpanSizeBytes); chargeErr != nil {
+				releaseRemainingBlockCursors(batch, i)
+				return nil, charged, chargeErr
+			}
+			charged += cursor.bm.uncompressedSpanSizeBytes
 		}
-		charged += cursor.bm.uncompressedSpanSizeBytes
-		tmpBlock.mustReadFrom(&cursor.tagValuesDecoder, cursor.p, cursor.bm)
-		if len(tmpBlock.spans) == 0 {
+		tmpBlock.mustReadFromExcludeSpan(&cursor.tagValuesDecoder, cursor.p, cursor.bm, excludeSpan)
+		if len(tmpBlock.spanIDs) == 0 {
 			releaseBlockCursor(cursor)
 			continue
 		}
 
-		// Account for the decoded span bytes before applying the known-trace drop
+		// Account for the decoded bytes before applying the known-trace drop
 		// so the budget progression matches the former blockBatchSource, which
 		// counted bytes for every non-empty decoded block (GroupByTraceID dropped
 		// unknown rows afterward without affecting usedBytes).
-		var spanBytes int64
-		for spanIdx := range tmpBlock.spans {
-			spanBytes += int64(len(tmpBlock.spans[spanIdx]))
+		decodedBytes, rowCharged, accountErr := accountDecodedBlock(ctx, tmpBlock, excludeSpan, usedBytes, budgetBytes)
+		charged += rowCharged
+		if accountErr != nil {
+			releaseRemainingBlockCursors(batch, i)
+			return nil, charged, accountErr
 		}
-		usedBytes += spanBytes
+		usedBytes += decodedBytes
 
 		tid := cursor.bm.traceID
 		if _, ok := known[tid]; !ok {
@@ -287,8 +297,12 @@ func assembleVectorizedTraceResultsCharged(
 		}
 
 		for spanIdx := range tmpBlock.spans {
-			// tmpBlock is reused across blocks; the span bytes must be cloned.
-			bucket.spans = append(bucket.spans, bytes.Clone(tmpBlock.spans[spanIdx]))
+			var span []byte
+			if !excludeSpan {
+				// tmpBlock is reused across blocks; the span bytes must be cloned.
+				span = bytes.Clone(tmpBlock.spans[spanIdx])
+			}
+			bucket.spans = append(bucket.spans, span)
 			spanID := ""
 			if spanIdx < len(tmpBlock.spanIDs) {
 				spanID = tmpBlock.spanIDs[spanIdx]
@@ -309,7 +323,7 @@ func assembleVectorizedTraceResultsCharged(
 	results := make([]*model.TraceResult, 0, len(batch.traceIDsOrder))
 	for _, tid := range batch.traceIDsOrder {
 		bucket, ok := buckets[tid]
-		if !ok || len(bucket.spans) == 0 {
+		if !ok || len(bucket.spanIDs) == 0 {
 			continue
 		}
 		// Delete the bucket before emitting so a duplicate entry in traceIDsOrder
@@ -330,6 +344,42 @@ func assembleVectorizedTraceResultsCharged(
 		results = append(results, result)
 	}
 	return results, charged, nil
+}
+
+// accountDecodedBlock returns the bytes a decoded block adds to the threshold and the bytes it charged to the query lease.
+// A full read counts its span bodies, which were charged before the read by their metadata estimate. A span-excluded read
+// charges its span IDs and projected tags, whose size is only known once they are decoded, so the threshold is checked
+// here; as with span bodies, only the first block may exceed it.
+func accountDecodedBlock(ctx context.Context, b *block, excludeSpan bool, usedBytes, budgetBytes int64) (int64, uint64, error) {
+	if !excludeSpan {
+		var spanBytes int64
+		for spanIdx := range b.spans {
+			spanBytes += int64(len(b.spans[spanIdx]))
+		}
+		return spanBytes, 0, nil
+	}
+	rowBytes := spanIDAndTagBytes(b)
+	if chargeErr := query.Charge(ctx, rowBytes); chargeErr != nil {
+		return 0, 0, chargeErr
+	}
+	if total := usedBytes + int64(rowBytes); budgetBytes > 0 && usedBytes > 0 && total > budgetBytes {
+		return 0, rowBytes, fmt.Errorf("%w: used %d bytes, budget %d bytes", errVectorizedTraceQueryMemoryBudgetExceeded, total, budgetBytes)
+	}
+	return int64(rowBytes), rowBytes, nil
+}
+
+// spanIDAndTagBytes is the size of the decoded span IDs and projected tag values of b.
+func spanIDAndTagBytes(b *block) uint64 {
+	var n int
+	for _, spanID := range b.spanIDs {
+		n += len(spanID)
+	}
+	for tagIdx := range b.tags {
+		for _, value := range b.tags[tagIdx].values {
+			n += len(value)
+		}
+	}
+	return uint64(n)
 }
 
 func releaseRemainingBlockCursors(batch *scanBatch, start int) {

@@ -180,7 +180,8 @@ func BuildTracesFromResult(resultIterator iter.Iterator[model.TraceResult], quer
 			Spans:   make([]*tracev1.Span, 0),
 		}
 		traces = append(traces, trace)
-		for i, spanBytes := range result.Spans {
+		// Rows are counted by span ID: the span bytes may be excluded.
+		for i, spanID := range result.SpanIDs {
 			var traceTags []*modelv1.Tag
 			if result.Tags != nil && len(queryCriteria.TagProjection) > 0 {
 				for _, tag := range result.Tags {
@@ -197,8 +198,10 @@ func BuildTracesFromResult(resultIterator iter.Iterator[model.TraceResult], quer
 			}
 			span := &tracev1.Span{
 				Tags:   traceTags,
-				Span:   spanBytes,
-				SpanId: result.SpanIDs[i],
+				SpanId: spanID,
+			}
+			if !queryCriteria.GetExcludeSpan() && i < len(result.Spans) {
+				span.Span = result.Spans[i]
 			}
 			trace.Spans = append(trace.Spans, span)
 		}

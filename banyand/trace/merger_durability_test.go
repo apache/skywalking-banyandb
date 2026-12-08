@@ -44,7 +44,7 @@ func Test_partFlush_atomicMetadata_noTmpLeftover(t *testing.T) {
 
 	mp := generateMemPart()
 	defer releaseMemPart(mp)
-	mp.mustInitFromTraces(ts)
+	mp.mustInitFromTraces(partTestTraces)
 	mp.mustFlush(fileSystem, partPath(tmpPath, epoch))
 
 	require.NoError(t, filepath.Walk(tmpPath, func(p string, info os.FileInfo, err error) error {
@@ -74,7 +74,7 @@ func Test_mustOpenFilePart_removesLeftoverTmp(t *testing.T) {
 			epoch := uint64(1)
 
 			mp := generateMemPart()
-			mp.mustInitFromTraces(ts)
+			mp.mustInitFromTraces(partTestTraces)
 			mp.mustFlush(fileSystem, partPath(tmpPath, epoch))
 			releaseMemPart(mp)
 
@@ -118,12 +118,12 @@ func Test_merger_tornSpansBin_stillPanics(t *testing.T) {
 
 	// Build two healthy parts with multiple blocks.
 	mp1 := generateMemPart()
-	mp1.mustInitFromTraces(ts)
+	mp1.mustInitFromTraces(partTestTraces)
 	mp1.mustFlush(fileSystem, partPath(tmpPath, 1))
 	releaseMemPart(mp1)
 
 	mp2 := generateMemPart()
-	mp2.mustInitFromTraces(ts)
+	mp2.mustInitFromTraces(partTestTraces)
 	mp2.mustFlush(fileSystem, partPath(tmpPath, 2))
 	releaseMemPart(mp2)
 

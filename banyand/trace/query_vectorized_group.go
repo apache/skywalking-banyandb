@@ -19,6 +19,8 @@ package trace
 
 import (
 	"context"
+	"errors"
+	"math"
 
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
@@ -42,12 +44,13 @@ type traceGroupLoader struct {
 	budgetBytes    int64
 	charged        uint64
 	next           int
+	excludeSpan    bool
 }
 
 // newTraceGroupLoader takes the cursors and the snapshots of batch. It keeps the cursors of the traces the batch selects
 // and releases the others.
 func newTraceGroupLoader(batch *scanBatch, qo queryOptions) *traceGroupLoader {
-	loader := &traceGroupLoader{schemaTagTypes: qo.schemaTagTypes}
+	loader := &traceGroupLoader{schemaTagTypes: qo.schemaTagTypes, excludeSpan: qo.ExcludeSpan}
 	if qo.QueryMemoryMiB > 0 {
 		loader.budgetBytes = int64(qo.QueryMemoryMiB) * 1024 * 1024
 	}
@@ -121,6 +124,9 @@ func (l *traceGroupLoader) load(ctx context.Context) ([]*model.TraceResult, erro
 		return nil, nil
 	}
 	limit := l.groupLimit(ctx)
+	if l.excludeSpan {
+		return l.loadByPayload(ctx, limit)
+	}
 	var (
 		ids     []string
 		cursors []*blockCursor
@@ -142,9 +148,145 @@ func (l *traceGroupLoader) load(ctx context.Context) ([]*model.TraceResult, erro
 		l.next++
 	}
 	group := &scanBatch{traceBatch: traceBatch{traceIDsOrder: ids, keys: l.keys}, cursors: cursors}
-	results, charged, err := assembleVectorizedTraceResultsCharged(ctx, group, l.tagCols, l.schemaTagTypes, l.budgetBytes)
+	results, charged, err := assembleVectorizedTraceResultsCharged(ctx, group, l.tagCols, l.schemaTagTypes, l.budgetBytes, l.excludeSpan)
 	l.charged = charged
 	return results, err
+}
+
+// errTraceGroupFull reports that a trace does not fit the room left in the group being loaded.
+var errTraceGroupFull = errors.New("trace does not fit the group")
+
+// loadByPayload loads the next group of a span-excluded query. The block metadata only sizes the span bodies, which such a
+// query does not hold, and the size of the span IDs and projected tags is only known once a block is decoded. So every
+// trace is charged to the lease block by block as it is decoded. The first trace of a group is bounded by the lease and
+// the query threshold only, so a group always holds one trace. A later trace may only use the room the group has left
+// under the group limit and the threshold: if one of its blocks does not fit, or the lease refuses it, what the trace
+// charged is refunded, its decoded data is dropped, and the trace is loaded again as the first trace of the next group.
+func (l *traceGroupLoader) loadByPayload(ctx context.Context, limit uint64) ([]*model.TraceResult, error) {
+	var (
+		results []*model.TraceResult
+		held    uint64
+	)
+	for l.next < len(l.order) {
+		traceCtx := ctx
+		traceID := l.order[l.next]
+		cursors := l.byTrace[traceID]
+		var retry []*blockCursor
+		if len(results) > 0 {
+			room := l.groupRoom(held, limit)
+			if room == 0 {
+				break
+			}
+			base, _ := query.BudgetLeaseFromContext(ctx)
+			traceCtx = query.WithBudgetLease(ctx, &groupRoomLease{base: base, room: room})
+			// The assembly consumes the cursors, so keep copies to load the trace again if it has to wait.
+			retry = cloneBlockCursors(cursors)
+		}
+		delete(l.byTrace, traceID)
+		l.next++
+		group := &scanBatch{traceBatch: traceBatch{traceIDsOrder: []string{traceID}, keys: l.keys}, cursors: cursors}
+		traceResults, charged, err := assembleVectorizedTraceResultsCharged(traceCtx, group, l.tagCols, l.schemaTagTypes, l.budgetBytes, true)
+		if err != nil {
+			if retry != nil && ctx.Err() == nil {
+				query.Refund(ctx, charged)
+				l.byTrace[traceID] = retry
+				l.next--
+				break
+			}
+			releaseBlockCursorList(retry)
+			l.charged += charged
+			return nil, err
+		}
+		releaseBlockCursorList(retry)
+		l.charged += charged
+		held += charged
+		results = append(results, traceResults...)
+	}
+	return results, nil
+}
+
+// groupRoom is how many bytes a group holding held bytes may still take under the group limit and the query threshold.
+func (l *traceGroupLoader) groupRoom(held, limit uint64) uint64 {
+	room := uint64(math.MaxUint64)
+	if limit > 0 {
+		room = min(room, limit)
+	}
+	if l.budgetBytes > 0 {
+		room = min(room, uint64(l.budgetBytes))
+	}
+	if held >= room {
+		return 0
+	}
+	return room - held
+}
+
+// groupRoomLease charges a trace to the query lease, but refuses any charge beyond the room its group has left.
+type groupRoomLease struct {
+	base query.BudgetLease
+	room uint64
+	used uint64
+}
+
+func (r *groupRoomLease) Charge(bytes uint64) error {
+	if r.used+bytes > r.room {
+		return errTraceGroupFull
+	}
+	if r.base != nil {
+		if err := r.base.Charge(bytes); err != nil {
+			return err
+		}
+	}
+	r.used += bytes
+	return nil
+}
+
+func (r *groupRoomLease) Refund(bytes uint64) {
+	bytes = min(bytes, r.used)
+	r.used -= bytes
+	if r.base != nil {
+		r.base.Refund(bytes)
+	}
+}
+
+func (r *groupRoomLease) Limit() uint64 {
+	if r.base != nil {
+		return r.base.Limit()
+	}
+	return r.room
+}
+
+func (r *groupRoomLease) Used() uint64 {
+	if r.base != nil {
+		return r.base.Used()
+	}
+	return r.used
+}
+
+func (r *groupRoomLease) Owner() any {
+	if r.base != nil {
+		return r.base.Owner()
+	}
+	return r
+}
+
+// cloneBlockCursors returns fresh cursors over the same blocks as cursors.
+func cloneBlockCursors(cursors []*blockCursor) []*blockCursor {
+	clones := make([]*blockCursor, 0, len(cursors))
+	for _, cursor := range cursors {
+		clone := generateBlockCursor()
+		clone.init(cursor.p, &cursor.bm, queryOptions{
+			TraceQueryOptions: model.TraceQueryOptions{TagProjection: cursor.tagProjection},
+			schemaTagTypes:    cursor.schemaTagTypes,
+		})
+		clones = append(clones, clone)
+	}
+	return clones
+}
+
+func releaseBlockCursorList(cursors []*blockCursor) {
+	for _, cursor := range cursors {
+		releaseBlockCursor(cursor)
+	}
 }
 
 // refund gives the budget of the group in hand back.

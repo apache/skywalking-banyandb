@@ -1386,16 +1386,18 @@ func (p *traceQueryProcessor) processTraceResults(resultIterator iter.Iterator[m
 		trace := &tracev1.InternalTrace{
 			TraceId: result.TID,
 			Key:     result.Key,
-			Spans:   make([]*tracev1.Span, 0, len(result.Spans)),
+			Spans:   make([]*tracev1.Span, 0, len(result.SpanIDs)),
 		}
-		// Convert each span in the trace result
-		for i, spanBytes := range result.Spans {
+		// Convert each span in the trace result. Rows are counted by span ID: the span bytes may be excluded.
+		for i, spanID := range result.SpanIDs {
 			traceTags := p.buildTraceTags(&result, queryCriteria, execPlan, i, traceIDInclusionMap, spanIDInclusionMap)
 
 			span := &tracev1.Span{
 				Tags:   traceTags,
-				Span:   spanBytes,
-				SpanId: result.SpanIDs[i],
+				SpanId: spanID,
+			}
+			if !queryCriteria.GetExcludeSpan() && i < len(result.Spans) {
+				span.Span = result.Spans[i]
 			}
 			trace.Spans = append(trace.Spans, span)
 		}
@@ -1514,12 +1516,16 @@ func newTraceFrameBuilder(queryCriteria *tracev1.QueryRequest, execPlan *traceEx
 
 func (b *traceFrameBuilder) build(result *model.TraceResult) model.TraceResult {
 	queryCriteria, execPlan := b.queryCriteria, b.execPlan
-	spanCount := len(result.Spans)
+	spanCount := len(result.SpanIDs)
 	frameResult := model.TraceResult{
 		TID:     result.TID,
 		Key:     result.Key,
 		Spans:   result.Spans,
 		SpanIDs: result.SpanIDs,
+	}
+	if queryCriteria.GetExcludeSpan() {
+		// A nil span is encoded as an empty one, so the frame layout does not change.
+		frameResult.Spans = make([][]byte, spanCount)
 	}
 	if result.Tags != nil && len(queryCriteria.TagProjection) > 0 {
 		for _, tag := range result.Tags {
@@ -1562,7 +1568,7 @@ func (p *traceQueryProcessor) logSlowQuery(queryCriteria *tracev1.QueryRequest, 
 func (p *traceQueryProcessor) logSlowFrameQuery(queryCriteria *tracev1.QueryRequest, results []model.TraceResult, startTime time.Time) {
 	spanCount := 0
 	for resultIdx := range results {
-		spanCount += len(results[resultIdx].Spans)
+		spanCount += len(results[resultIdx].SpanIDs)
 	}
 	p.logSlowTraceQuery(queryCriteria, spanCount, startTime)
 }
