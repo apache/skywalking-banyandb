@@ -1,0 +1,16 @@
+{
+    "metadata": {
+        "name": "sw-binary-index-rule-binding",
+        "group": "binaryTrace"
+    },
+    "rules": [
+        "sw-binary-timestamp"
+    ],
+    "subject": {
+        "catalog": "CATALOG_TRACE",
+        "name": "sw_binary"
+    },
+    "begin_at": "2021-04-15T01:30:15.01Z",
+    "expire_at": "2121-04-15T01:30:15.01Z",
+    "updated_at": "2021-04-15T01:30:15.01Z"
+}

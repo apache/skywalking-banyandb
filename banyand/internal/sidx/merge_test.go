@@ -894,3 +894,108 @@ func TestMergePrunedRowsNotUnderflowWhenOutputExceedsInput(t *testing.T) {
 	defer mergeIntroduction.Release()
 	require.Equal(t, uint64(0), mergeIntroduction.PrunedRows())
 }
+
+// TestMergePartsWithAndWithoutBinaryTagColumn merges an old-format part, written while trace
+// binary tags were still copied into the sidx, with a new part that lacks the binary column, both
+// from memory and from flushed file parts. The rows and non-binary tags of both parts must survive,
+// and the merged part must no longer carry the legacy binary column.
+func TestMergePartsWithAndWithoutBinaryTagColumn(t *testing.T) {
+	oldPart := func() *elements {
+		es := generateElements()
+		es.mustAppend(1, 100, []byte("old1"), []Tag{
+			{Name: "service", Value: []byte("svc-old1"), ValueType: pbv1.ValueTypeStr},
+			{Name: "data", Value: []byte{0x01, 0x02}, ValueType: pbv1.ValueTypeBinaryData},
+		})
+		es.mustAppend(1, 300, []byte("old2"), []Tag{
+			{Name: "service", Value: []byte("svc-old2"), ValueType: pbv1.ValueTypeStr},
+			{Name: "data", Value: []byte{0x03, 0x04}, ValueType: pbv1.ValueTypeBinaryData},
+		})
+		return es
+	}
+	newPart := func() *elements {
+		es := generateElements()
+		es.mustAppend(1, 200, []byte("new1"), []Tag{
+			{Name: "service", Value: []byte("svc-new1"), ValueType: pbv1.ValueTypeStr},
+		})
+		es.mustAppend(1, 400, []byte("new2"), []Tag{
+			{Name: "service", Value: []byte("svc-new2"), ValueType: pbv1.ValueTypeStr},
+		})
+		return es
+	}
+
+	verify := func(t *testing.T, pp []*partWrapper, fileSystem fs.FileSystem, root string, partID uint64) {
+		closeCh := make(chan struct{})
+		defer close(closeCh)
+		s := &sidx{pm: protector.Nop{}}
+		p, mergeErr := s.mergeParts(fileSystem, closeCh, pp, partID, root, nil)
+		require.NoError(t, mergeErr)
+		defer p.release()
+
+		pmi := &partMergeIter{}
+		pmi.mustInitFromPart(p.p)
+		reader := &blockReader{}
+		reader.init([]*partMergeIter{pmi})
+		decoder := generateTagValuesDecoder()
+		defer releaseTagValuesDecoder(decoder)
+
+		var userKeys []int64
+		var data, services []string
+		for reader.nextBlockMetadata() {
+			reader.loadBlockData(decoder)
+			b := &reader.block.block
+			userKeys = append(userKeys, b.userKeys...)
+			for i := range b.data {
+				data = append(data, string(b.data[i]))
+			}
+			service, hasService := b.tags["service"]
+			require.True(t, hasService)
+			_, hasBinary := b.tags["data"]
+			require.False(t, hasBinary, "the merge must drop the legacy binary column")
+			for i := range b.userKeys {
+				services = append(services, string(service.values[i].value))
+			}
+		}
+		require.NoError(t, reader.error())
+		require.Equal(t, []int64{100, 200, 300, 400}, userKeys)
+		require.Equal(t, []string{"old1", "new1", "old2", "new2"}, data)
+		require.Equal(t, []string{"svc-old1", "svc-new1", "svc-old2", "svc-new2"}, services)
+	}
+
+	t.Run("memory parts", func(t *testing.T) {
+		var pp []*partWrapper
+		tmpPath, defFn := test.Space(require.New(t))
+		defer func() {
+			for _, pw := range pp {
+				pw.release()
+			}
+			defFn()
+		}()
+		for _, es := range []*elements{oldPart(), newPart()} {
+			mp := GenerateMemPart()
+			mp.mustInitFromElements(es)
+			pp = append(pp, newPartWrapper(mp, openMemPart(mp)))
+		}
+		verify(t, pp, fs.NewLocalFileSystem(), tmpPath, 1)
+	})
+
+	t.Run("file parts", func(t *testing.T) {
+		var fpp []*partWrapper
+		tmpPath, defFn := test.Space(require.New(t))
+		defer func() {
+			for _, pw := range fpp {
+				pw.release()
+			}
+			defFn()
+		}()
+		fileSystem := fs.NewLocalFileSystem()
+		for i, es := range []*elements{oldPart(), newPart()} {
+			mp := GenerateMemPart()
+			mp.mustInitFromElements(es)
+			partPath := filepath.Join(tmpPath, "part_"+string(rune('0'+i)))
+			mp.mustFlush(fileSystem, partPath)
+			fpp = append(fpp, newPartWrapper(nil, mustOpenPart(uint64(i), partPath, fileSystem)))
+			ReleaseMemPart(mp)
+		}
+		verify(t, fpp, fileSystem, tmpPath, 2)
+	})
+}

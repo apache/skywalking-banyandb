@@ -80,7 +80,7 @@ func TestMustInitFromTraces(t *testing.T) {
 		},
 		{
 			name: "Test with multiple items in traces",
-			ts:   ts,
+			ts:   partTestTraces,
 			want: partMetadata{
 				BlocksCount:  3,
 				MinTimestamp: 1,
@@ -165,7 +165,7 @@ func TestMustInitFromTraces(t *testing.T) {
 	}
 }
 
-var ts = &traces{
+var partTestTraces = &traces{
 	traceIDs:   []string{"trace1", "trace1", "trace2", "trace2", "trace3", "trace3"},
 	timestamps: []int64{1, 2, 8, 10, 100, 220},
 	tags: [][]*tagValue{
@@ -214,7 +214,7 @@ var ts = &traces{
 func TestMustInitFromPart(t *testing.T) {
 	// Step 1: Load the global variable "ts" to a memPart
 	originalMemPart := &memPart{}
-	originalMemPart.mustInitFromTraces(ts)
+	originalMemPart.mustInitFromTraces(partTestTraces)
 
 	// Step 2: Flush the memPart
 	tmpPath, defFn := test.Space(require.New(t))
@@ -276,7 +276,7 @@ func TestSeriesMetadataPersistence(t *testing.T) {
 
 	// Create a memPart with traces
 	mp := generateMemPart()
-	mp.mustInitFromTraces(ts)
+	mp.mustInitFromTraces(partTestTraces)
 
 	// Create sample series metadata using NewBytesField
 	field1 := index.NewBytesField(index.FieldKey{
@@ -365,7 +365,7 @@ func TestSeriesMetadataBackwardCompatibility(t *testing.T) {
 
 	// Create a memPart with traces but without series metadata
 	mp := generateMemPart()
-	mp.mustInitFromTraces(ts)
+	mp.mustInitFromTraces(partTestTraces)
 	// Don't set series metadata to simulate old parts
 
 	// Flush to disk

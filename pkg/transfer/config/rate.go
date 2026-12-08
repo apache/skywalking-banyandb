@@ -19,7 +19,6 @@ package config
 
 import (
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 
@@ -108,8 +107,8 @@ func ParseSize(raw string) (uint64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("size %q: %w", raw, err)
 	}
-	// A size beyond int64 converts to a CPU-dependent value, so it is refused before use.
-	if n < 0 || n == math.MaxInt64 {
+	// convert.ParseSize rejects sizes beyond int64, so n is never negative here; keep the guard anyway.
+	if n < 0 {
 		return 0, fmt.Errorf("size %q is out of range", raw)
 	}
 	if n == 0 && strings.ContainsAny(s, "123456789") {
