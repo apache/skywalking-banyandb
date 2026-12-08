@@ -18,6 +18,7 @@
 package rca
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -260,10 +261,10 @@ func AddrSecrets(addr string) []string {
 	}
 	var out []string
 	if u.User != nil {
-		out = append(out, u.User.Username())
-		if p, ok := u.User.Password(); ok {
-			out = append(out, p)
-		}
+		user := u.User.Username()
+		pass, _ := u.User.Password()
+		// net/http turns userinfo into this Basic auth header, which a server may echo back.
+		out = append(out, user, pass, base64.StdEncoding.EncodeToString([]byte(user+":"+pass)))
 	}
 	for _, values := range u.Query() {
 		out = append(out, values...)

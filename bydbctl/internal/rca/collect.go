@@ -33,10 +33,15 @@ import (
 	"github.com/go-resty/resty/v2"
 )
 
-const (
+// The response limits and the manifest writer are variables only so the package tests can
+// lower them or make the write fail; nothing else changes them.
+var (
 	maxSchemaResponseBytes = 1 << 20
 	maxQueryResponseBytes  = 64 << 20
+	writeManifestFile      = writeFileAtomic
+)
 
+const (
 	groupSchemaPath  = "/api/v1/group/schema/" + NativeLogGroup
 	streamSchemaPath = "/api/v1/stream/schema/" + NativeLogGroup + "/" + NativeLogStream
 	streamQueryPath  = "/api/v1/stream/data"
@@ -329,5 +334,5 @@ func (c *collector) writeManifest(m *Manifest) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(c.o.OutputDir, ManifestFile, b)
+	return writeManifestFile(c.o.OutputDir, ManifestFile, b)
 }

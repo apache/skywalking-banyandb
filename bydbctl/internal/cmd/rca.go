@@ -36,6 +36,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/apache/skywalking-banyandb/bydbctl/internal/rca"
+	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/config"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
@@ -47,17 +48,14 @@ const (
 	// hit or a requested node returned no rows. Codes 1 to 7 belong to pkg/transfer/exitcode.
 	exitRCAIncomplete = 8
 
-	rcaSourceNativeLog  = "native-log"
-	rcaDefaultMaxRows   = 900
-	rcaMaxRowsLimit     = 100000
-	rcaDefaultMaxBytes  = "32MiB"
-	rcaMinMaxBytes      = 1 << 10
-	rcaDefaultTimeout   = 2 * time.Minute
-	rcaMaxNodeBytes     = 256
-	rcaMaxORPairs       = 64
-	rcaMinYear          = 1970
-	rcaMaxYear          = 2262
-	rcaMillisecondNanos = int(time.Millisecond)
+	rcaSourceNativeLog = "native-log"
+	rcaDefaultMaxRows  = 900
+	rcaMaxRowsLimit    = 100000
+	rcaDefaultMaxBytes = "32MiB"
+	rcaMinMaxBytes     = 1 << 10
+	rcaDefaultTimeout  = 2 * time.Minute
+	rcaMaxNodeBytes    = 256
+	rcaMaxORPairs      = 64
 )
 
 // rcaLevels are the levels the native log sink stores: zerolog's names, and "none" for an
@@ -242,14 +240,11 @@ func parseRCATime(flag, value string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, fmt.Errorf("%s %q is not an RFC3339 time", flag, value)
 	}
-	if t.Nanosecond()%rcaMillisecondNanos != 0 {
-		return time.Time{}, fmt.Errorf("%s %q is finer than a millisecond; give at most 3 fractional digits", flag, value)
+	// The same check the server applies to a query's time range.
+	if err = timestamp.Check(t); err != nil {
+		return time.Time{}, fmt.Errorf("%s %q: %w; give at most 3 fractional digits, between 1677 and 2262", flag, value, err)
 	}
-	t = t.UTC()
-	if t.Year() < rcaMinYear || t.Year() >= rcaMaxYear {
-		return time.Time{}, fmt.Errorf("%s %q is out of range", flag, value)
-	}
-	return t, nil
+	return t.UTC(), nil
 }
 
 func newRCAClient() (*resty.Client, error) {
