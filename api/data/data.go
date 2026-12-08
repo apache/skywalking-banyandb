@@ -21,6 +21,7 @@ package data
 import (
 	"google.golang.org/protobuf/proto"
 
+	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	propertyv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/property/v1"
@@ -72,6 +73,7 @@ var (
 		TopicMeasureImport.String():             TopicMeasureImport,
 		TopicTraceImport.String():               TopicTraceImport,
 		TopicPropertyImport.String():            TopicPropertyImport,
+		TopicCloudStorageProbe.String():         TopicCloudStorageProbe,
 	}
 
 	// TopicRequestMap is the map of topic name to request message.
@@ -186,6 +188,9 @@ var (
 		TopicMeasureImport:  newImportWrite,
 		TopicTraceImport:    newImportWrite,
 		TopicPropertyImport: newImportWrite,
+		TopicCloudStorageProbe: func() proto.Message {
+			return &commonv1.CloudStorage{}
+		},
 	}
 
 	// TopicResponseMap is the map of topic name to per-topic response codec.
@@ -264,6 +269,9 @@ var (
 		TopicTraceDropGroup: NewProtoCodec(func() proto.Message {
 			return &databasev1.GroupRegistryServiceDeleteRequest{}
 		}),
+		TopicCloudStorageProbe: NewProtoCodec(func() proto.Message {
+			return &commonv1.CloudStorage{}
+		}),
 	}
 
 	// TopicCommon is the common topic for data transmission.
@@ -321,6 +329,7 @@ var operationMap = map[bus.Topic]string{
 	TopicMeasureDropGroup:          OperationControlValue,
 	TopicStreamDropGroup:           OperationControlValue,
 	TopicTraceDropGroup:            OperationControlValue,
+	TopicCloudStorageProbe:         OperationControlValue,
 }
 
 // OperationOf returns the operation label string for the given bus topic.

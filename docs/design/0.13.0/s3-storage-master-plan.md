@@ -163,20 +163,21 @@ Before accepting a group creation or schema update (`bydbctl group create/apply`
 
 #### Step 5: Secure Identity Authorization & Resolution
 At runtime, BanyanDB resolves authentication without storing or exposing static secret keys:
-- **Authorization**: Setting/changing `cloud_storage.identity` is protected in depth by cloud-side IAM trust policies on the target role/service account plus operator-side controls (cluster-admin privilege or node-level allowed-identity allowlist in `I-1`) to prevent confused-deputy role assumption across tenants.
-- **Node Scope**: Liaison nodes remain stateless and credential-free. Data Nodes (Range-GET queries + delegated preflight probe), Lifecycle Agent sidecars (segment offload/verify/MPU abort), and Compactor nodes (cross-replica merge + delayed GC) are the storage-tier processes that assume `identity`.
+- **Authorization**: When RBAC is enabled, creating a group with `cloud_storage` or modifying any stage's `cloud_storage` on `UpdateGroup` requires global `cluster:admin` (`auth.PermissionClusterAdmin`), preventing per-group `schema:write` users from binding arbitrary buckets or assuming another tenant's IAM role; non-cloud updates (e.g., `ttl`, `replicas`) remain allowed for group `schema:write`. When RBAC is disabled, all callers are already cluster-trusted (matching `Snapshot`/`Export`/`Import`), and bucket-to-role isolation is enforced by cloud IAM policies.
+- **Encryption at Rest**: Bucket-level default SSE-S3 and SSE-KMS work transparently without schema fields. On SSE-KMS buckets, the IAM role must also grant `kms:GenerateDataKey` and `kms:Decrypt`, which the preflight probe verifies automatically during `PutObject` and `GetObject`.
+- **Node Scope**: Liaison nodes remain stateless and credential-free. Data Nodes (Range-GET queries + delegated preflight probe via `banyand/cloud.ProbeService`), Lifecycle Agent sidecars (segment offload/verify/MPU abort), and Compactor nodes (cross-replica merge + delayed GC) are the storage-tier processes that assume `identity`.
 - **Provider Resolution** (S3 implemented first; GCP/Azure wired when those drivers join lifecycle offloading):
   - **AWS (`s3`)**: `config.LoadDefaultConfig` + `stscreds.NewAssumeRoleProvider` for IAM Role ARN (defaults to ambient node IAM role / IRSA when blank).
   - **GCP (`gcs`)**: Service Account impersonation via `impersonate.CredentialsTokenSource` (`TargetPrincipal: identity`, requiring `roles/iam.serviceAccountTokenCreator`, falling back to ambient ADC / GKE Workload Identity).
   - **Azure (`azure`)**: User-Assigned Managed Identity via `azidentity.NewManagedIdentityCredential` (`ClientID(identity)`) or AKS Workload Identity, scoped via Azure RBAC at storage account/container level.
 
 #### Step 6: Optional Preflight Storage Probe (The "Paytm 1-Rupee Test")
-When enabled (via `--verify-cloud-storage=true` CLI flag or `verify_on_save: true` in schema), Liaison delegates a lightweight 3-step canary probe to a Data Node before committing the schema (keeping Liaison nodes credential-free and testing the actual storage-tier IAM trust and network path):
-1. **PUT**: `client.PutObject(ctx, "<prefix>/.banyandb_probe", payload)` $\to$ Verifies write permission (`s3:PutObject`).
-2. **GET**: `client.GetObject(ctx, "<prefix>/.banyandb_probe")` $\to$ Verifies read permission (`s3:GetObject`).
-3. **DELETE**: `client.DeleteObject(ctx, "<prefix>/.banyandb_probe")` $\to$ Verifies cleanup permission (`s3:DeleteObject`).
+When enabled (via `--verify-cloud-storage` CLI flag or `verify_on_save: true` in schema; `--skip-verification` disables it client-side), Liaison runs static validation and RBAC checks first, then delegates a lightweight 3-step canary probe over `api/data.TopicCloudStorageProbe` to **1 healthy Data Node** (matching `stage.node_selector`, falling back to the preceding stage's `node_selector`, then to any node in `HealthyNodes()`, or in-process `queue.Local()` in standalone mode) before committing the schema. On `UpdateGroup`, probing is diff-gated to stages where `cloud_storage` was added, `identity` rotated, or `verify_on_save` toggled `false → true`. Currently `"s3"` is supported for live probing (`"gcs"` and `"azure"` return an explicit unsupported-provider error until their drivers are wired):
+1. **PUT**: `client.PutObject(ctx, "<prefix>/.banyandb_probe_<hex>", payload)` $\to$ Verifies write permission (`s3:PutObject`).
+2. **GET**: `client.GetObject(ctx, "<prefix>/.banyandb_probe_<hex>")` $\to$ Verifies read permission (`s3:GetObject`) and payload round-trip (best-effort delete cleanup on failure).
+3. **DELETE**: `client.DeleteObject(ctx, "<prefix>/.banyandb_probe_<hex>")` $\to$ Verifies cleanup permission (`s3:DeleteObject`).
 
-If any operation returns an error (e.g. `403 AccessDenied`), the schema update is rejected with an actionable error before any data movement is scheduled.
+If any operation returns an error (e.g. `403 AccessDenied`, `404 NoSuchBucket`), the schema create/update is rejected with `FailedPrecondition` and nothing is persisted to `SchemaRegistry`.
 
 ### 3. Theoretical Failures & Edge Cases
 
@@ -694,8 +695,8 @@ Subsystem 7 eliminates external metadata dependencies during catastrophic failur
 
 A dedicated automated E2E test suite (gRPC metadata + MinIO-backed data/storage tests) is developed simultaneously alongside subsystem implementation to validate failure boundaries, tune thresholds, and confirm production defaults:
 
-1. **Group Cloud Storage Guardrails (gRPC, `I-0`, Implemented in `banyand/liaison/grpc/registry_test.go`)**: Live `GroupRegistryService` round-trip verifying `Create` persists `CloudStorage`, `Update` rejects `cloud_storage.target` and `cloud_storage.prefix` mutations, and mutable field updates (`identity`, `verify_on_save`) succeed.
-2. **Preflight Canary Probe & Cloud Index Sync (MinIO, `I-1`/`I-2`, Pending)**: Verify `CreateGroup`/`UpdateGroup` against MinIO succeeds when `s3:PutObject`/`GetObject`/`DeleteObject` permissions are valid (rejects on denied permissions/missing buckets), and `cloud_groups_index.json` updates atomically and rebuilds from `GroupRegistry` when deleted or corrupted.
+1. **Group Cloud Storage Guardrails & Preflight Canary Probe (gRPC, `I-0`/`I-1`, Implemented in `banyand/liaison/grpc/registry_test.go`)**: Live `GroupRegistryService` round-trip verifying `Create` persists `CloudStorage`, `Update` rejects `cloud_storage.target` and `cloud_storage.prefix` mutations, mutable field updates (`identity`, `verify_on_save`) succeed against an in-process STS + S3 server, and `AccessDenied`/`NoSuchBucket` failures reject `Create` without persisting the group.
+2. **Cloud Index Sync & Recovery (MinIO, `I-2`, Pending)**: Verify `cloud_groups_index.json` updates atomically on cloud group create/update/delete and rebuilds cleanly from `GroupRegistry` when deleted or corrupted.
 3. **Independent Uploads from Divergent Replicas**: Multiple replicas holding divergent local data (e.g. `{A, B, D}` on node 1 vs `{A, C, D}` on node 2) independently upload to `shard-<id>/replicas/<node_id>/` and safely prune local files upon remote durability confirmation.
 4. **Node Restart under Same Node ID**: Interrupted upload recovers using `cloud_offload_progress.json` and resumes into the same replica namespace without duplicating or corrupting parts.
 5. **Concurrent Uploads and Compaction**: Background compactor merges replica parts A and B while replica C concurrently offloads; verify query reader sees `merged(A, B) + C`.

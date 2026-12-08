@@ -20,6 +20,12 @@ package grpc_test
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -32,6 +38,7 @@ import (
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/banyand/liaison/grpc"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/service"
@@ -241,16 +248,40 @@ var _ = Describe("Registry", func() {
 		Expect(cs.GetIdentity()).To(Equal("role-b"))
 		Expect(cs.GetPrefix()).To(Equal("prod"))
 		Expect(cs.GetVerifyOnSave()).To(BeTrue())
+
+		By("Rejecting Create when preflight S3 probe hits AccessDenied or NoSuchBucket without persisting group")
+		for _, tc := range []struct {
+			groupName  string
+			bucket     string
+			wantErrSub string
+		}{
+			{groupName: "cloud-probe-denied", bucket: "denied-bucket", wantErrSub: "AccessDenied"},
+			{groupName: "cloud-probe-missing", bucket: "missing-bucket", wantErrSub: "NoSuchBucket"},
+		} {
+			g := newCloudGroup(&commonv1.CloudStorage{
+				Provider: "s3", Target: tc.bucket, Prefix: "prod", VerifyOnSave: true,
+			})
+			g.Metadata.Name = tc.groupName
+			_, createErr := client.Create(ctx, &databasev1.GroupRegistryServiceCreateRequest{Group: g})
+			Expect(createErr).To(HaveOccurred())
+			Expect(status.Code(createErr)).To(Equal(codes.FailedPrecondition))
+			Expect(createErr.Error()).To(ContainSubstring(tc.wantErrSub))
+
+			_, getErr := client.Get(ctx, &databasev1.GroupRegistryServiceGetRequest{Group: tc.groupName})
+			Expect(status.Code(getErr)).To(Equal(codes.NotFound))
+		}
 	})
 })
 
 func setupForRegistry() func() {
+	s3Srv, restoreEnv := startFakeCloudS3Server()
 	// Init `Queue` module
 	pipeline := queue.Local()
 	// Init `Metadata` module
 	metaSvc, err := service.NewService()
 	Expect(err).NotTo(HaveOccurred())
 	metricSvc := obsservice.NewMetricService(metaSvc, pipeline, "standalone", nil)
+	cloudProbeSvc := cloud.NewProbeService(pipeline)
 
 	nr := grpc.NewLocalNodeRegistry()
 	tcp := grpc.NewServer(context.TODO(), pipeline, pipeline, pipeline, metaSvc, grpc.NodeRegistries{
@@ -267,11 +298,14 @@ func setupForRegistry() func() {
 		"--schema-server-root-path="+metaPath,
 		fmt.Sprintf("--schema-server-grpc-port=%d", schemaPorts[0]),
 		"--schema-server-grpc-host=127.0.0.1",
+		"--s3-endpoint="+s3Srv.URL,
+		"--s3-use-path-style=true",
 	)
 	deferFunc := test.SetupModules(
 		flags,
 		pipeline,
 		metaSvc,
+		cloudProbeSvc,
 		preloadStreamSvc,
 		tcp,
 	)
@@ -281,7 +315,94 @@ func setupForRegistry() func() {
 	return func() {
 		deferFunc()
 		metaDeferFunc()
+		s3Srv.Close()
+		if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+		restoreEnv()
 	}
+}
+
+func startFakeCloudS3Server() (*httptest.Server, func()) {
+	var (
+		mu      sync.Mutex
+		objects = make(map[string][]byte)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.Header().Set("Content-Type", "text/xml")
+			_, _ = io.WriteString(w, `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleResult>
+    <Credentials>
+      <AccessKeyId>ASIA-TEST</AccessKeyId>
+      <SecretAccessKey>secret-test</SecretAccessKey>
+      <SessionToken>token-test</SessionToken>
+      <Expiration>2099-01-01T00:00:00Z</Expiration>
+    </Credentials>
+  </AssumeRoleResult>
+</AssumeRoleResponse>`)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/denied-bucket/") {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/missing-bucket/") {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>`)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodPut:
+			body, _ := io.ReadAll(r.Body)
+			objects[r.URL.Path] = body
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			data, ok := objects[r.URL.Path]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodDelete:
+			delete(objects, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+
+	envVars := map[string]string{
+		"AWS_REGION":                "us-east-1",
+		"AWS_EC2_METADATA_DISABLED": "true",
+		"AWS_ACCESS_KEY_ID":         "test-ak",
+		"AWS_SECRET_ACCESS_KEY":     "test-sk",
+		"AWS_ENDPOINT_URL_STS":      srv.URL,
+	}
+	prev := make(map[string]*string, len(envVars))
+	for k, v := range envVars {
+		if old, ok := os.LookupEnv(k); ok {
+			oldCopy := old
+			prev[k] = &oldCopy
+		}
+		_ = os.Setenv(k, v)
+	}
+	restore := func() {
+		for k := range envVars {
+			if old, ok := prev[k]; ok && old != nil {
+				_ = os.Setenv(k, *old)
+				continue
+			}
+			_ = os.Unsetenv(k)
+		}
+	}
+	return srv, restore
 }
 
 type preloadStreamService struct {
