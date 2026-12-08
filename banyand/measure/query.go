@@ -1340,43 +1340,8 @@ func (iqr *indexSortResult) Pull() *model.MeasureResult {
 
 func (iqr *indexSortResult) Release() {}
 
-func (iqr *indexSortResult) copyTo(src *segResult) (dest *model.MeasureResult) {
-	index := src.i
-	dest = &model.MeasureResult{
-		SID:        src.SeriesList[index].ID,
-		Timestamps: []int64{src.Timestamps[index]},
-		Versions:   []int64{src.Versions[index]},
-	}
-	for i := range iqr.tfl {
-		tagFamily := model.TagFamily{Name: iqr.tfl[i].Name}
-		peo := iqr.tfl[i].ProjectedEntityOffsets
-		var fr storage.FieldResult
-		if src.Fields != nil {
-			fr = src.Fields[index]
-		}
-		for _, n := range iqr.tfl[i].TagNames {
-			if offset, ok := peo[n]; ok {
-				tagFamily.Tags = append(tagFamily.Tags, model.Tag{
-					Name:   n,
-					Values: []*modelv1.TagValue{src.SeriesList[index].EntityValues[offset]},
-				})
-				continue
-			}
-			if fr == nil {
-				continue
-			}
-			if tnt, ok := iqr.tfl[i].FieldToValueType[n]; ok {
-				tagFamily.Tags = append(tagFamily.Tags, model.Tag{
-					Name:   n,
-					Values: []*modelv1.TagValue{mustDecodeIndexedTagValue(tnt.Type, fr[tnt.FieldName], src.multiValues(index, tnt.FieldName))},
-				})
-			} else {
-				logger.Panicf("unknown field %s not found in fieldToValueType", n)
-			}
-		}
-		dest.TagFamilies = append(dest.TagFamilies, tagFamily)
-	}
-	return dest
+func (iqr *indexSortResult) copyTo(src *segResult) *model.MeasureResult {
+	return document.BuildRow(iqr.tfl, segRow{sr: src, i: src.i}, mustDecodeIndexedTagValue)
 }
 
 type segResult struct {
@@ -1384,6 +1349,23 @@ type segResult struct {
 	storage.SeriesData
 	i int
 }
+
+type segRow struct {
+	sr *segResult
+	i  int
+}
+
+func (r segRow) Series() *pbv1.Series { return r.sr.SeriesList[r.i] }
+
+func (r segRow) Timestamp() int64 { return r.sr.Timestamps[r.i] }
+
+func (r segRow) Version() int64 { return r.sr.Versions[r.i] }
+
+func (r segRow) HasFields() bool { return r.sr.Fields != nil }
+
+func (r segRow) Field(name string) []byte { return r.sr.Fields[r.i][name] }
+
+func (r segRow) MultiValues(name string) [][]byte { return r.sr.multiValues(r.i, name) }
 
 func (sr *segResult) multiValueRow(row int) map[string][][]byte {
 	if sr.MultiValueFields == nil {
