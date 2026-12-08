@@ -19,3 +19,8 @@ Records (window used by the tests: `[2026-11-18T10:00:00Z, 2026-11-18T10:05:00Z)
 
 The secret in L3 (`FAKE-SECRET-not-real`) is fake. It is there to show that the
 collector keeps `data.fields` exactly: the output is private, unsanitized evidence.
+
+`query-wide.json` has five rows (`data-0-wide-1` to `-5`, at 10:00:10, :20, :30, :40 and
+:50) whose messages are about 310 bytes each. With `--max-bytes 1KiB` the header and two
+rows fit and the third does not, so the byte-cap tests expect two records and a
+`covered_until` of 10:00:30.

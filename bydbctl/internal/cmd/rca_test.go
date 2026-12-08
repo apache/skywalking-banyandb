@@ -22,9 +22,11 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,6 +47,24 @@ import (
 // said 6; #1487 has since given 6 to ExitResume, so rca uses the first free code.
 const rcaExitIncomplete = 8
 
+// rcaWideTimes are the timestamps of the rows in testdata/rca/query-wide.json.
+var rcaWideTimes = []time.Time{
+	time.Date(2026, 11, 18, 10, 0, 10, 0, time.UTC),
+	time.Date(2026, 11, 18, 10, 0, 20, 0, time.UTC),
+	time.Date(2026, 11, 18, 10, 0, 30, 0, time.UTC),
+	time.Date(2026, 11, 18, 10, 0, 40, 0, time.UTC),
+	time.Date(2026, 11, 18, 10, 0, 50, 0, time.UTC),
+}
+
+func rcaCoveredUntil(t *testing.T, art map[string]any) time.Time {
+	t.Helper()
+	until, ok := art["covered_until"].(string)
+	require.True(t, ok, "covered_until missing: %v", art)
+	got, err := time.Parse(time.RFC3339Nano, until)
+	require.NoError(t, err)
+	return got
+}
+
 var rcaCSVHeader = []string{
 	"log_id", "timestamp_unix_nano", "node_id", "node_type", "module", "level",
 	"grpc_address", "http_address", "message", "fields", "fields_encoding",
@@ -56,10 +76,14 @@ type rcaFakeLiaison struct {
 	queryStarted chan struct{}
 	queryFile    string
 	queries      [][]byte
+	requests     []string
 	groupStatus  int
 	streamStatus int
 	mu           sync.Mutex
 	stallQuery   bool
+	stallMidBody bool
+	bigSchema    bool
+	echoAuth     bool
 }
 
 func newRCAFakeLiaison(t *testing.T, queryFile string) (*rcaFakeLiaison, *httptest.Server) {
@@ -70,10 +94,21 @@ func newRCAFakeLiaison(t *testing.T, queryFile string) (*rcaFakeLiaison, *httpte
 }
 
 func (f *rcaFakeLiaison) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.requests = append(f.requests, r.Method+" "+r.URL.Path)
+	f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	switch {
+	case f.echoAuth:
+		// A server error that echoes the credentials it received, the worst case for leaks.
+		w.WriteHeader(http.StatusInternalServerError)
+		//nolint:gosec // G705: a test server echoing the request on purpose, to try to leak it.
+		_, _ = fmt.Fprintf(w, `{"code":13,"message":"rejected %s %s with Authorization %q"}`, r.Method, r.URL.String(), r.Header.Get("Authorization"))
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/group/schema/_monitoring_log":
 		f.serveFile(w, f.groupStatus, "group.json")
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/stream/schema/_monitoring_log/log" && f.bigSchema:
+		// Just over the 1 MiB schema response bound.
+		_, _ = w.Write([]byte(`{"stream":{"metadata":{"name":"log","group":"_monitoring_log"},"pad":"` + strings.Repeat("p", 1<<20) + `"}}`))
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/stream/schema/_monitoring_log/log":
 		f.serveFile(w, f.streamStatus, "stream.json")
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/stream/data":
@@ -84,6 +119,16 @@ func (f *rcaFakeLiaison) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		if f.stallQuery {
 			// Hold the query open until the client gives up, so the test can cancel mid-request.
+			close(f.queryStarted)
+			<-r.Context().Done()
+			return
+		}
+		if f.stallMidBody {
+			// Send half a response, then stall: the cancel lands while the body is being read.
+			_, _ = w.Write([]byte(`{"elements":[{"elementId":"e1","timestamp":"2026-11-18T10:01:00Z",`))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
 			close(f.queryStarted)
 			<-r.Context().Done()
 			return
@@ -161,6 +206,13 @@ func runRCAWithCancel(t *testing.T, cancelOn <-chan struct{}, addr string, args 
 			cancel()
 		}()
 	}
+	// An empty home keeps the developer's own ~/.bydbctl.yaml out of the test, and shows that
+	// rca collect never creates one.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Cleanup(func() {
+		assert.NoFileExists(t, filepath.Join(home, ".bydbctl.yaml"), "rca must not create the config file")
+	})
 	ResetFlags()
 	t.Cleanup(ResetFlags)
 	root := &cobra.Command{Use: "root"}
@@ -312,6 +364,11 @@ func TestRCANativeLogCollect(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, string(raw), "BINARY_OP_EQ")
 		assert.NotContains(t, string(raw), "BINARY_OP_IN", "multi-value IN with AND on entity tags fails on the server")
+		assert.Equal(t, []string{
+			"GET /api/v1/group/schema/_monitoring_log",
+			"GET /api/v1/stream/schema/_monitoring_log/log",
+			"POST /api/v1/stream/data",
+		}, fake.requests, "two schema reads and one query: nothing else, and no write to the server")
 	})
 
 	t.Run("requested node without rows is unknown", func(t *testing.T) {
@@ -427,6 +484,111 @@ func TestRCANativeLogCollect(t *testing.T) {
 		assert.Equal(t, "manifest.json", entries[0].Name())
 	})
 
+	t.Run("byte cap writes whole records only", func(t *testing.T) {
+		_, srv := newRCAFakeLiaison(t, "query-wide.json")
+		out := filepath.Join(t.TempDir(), "incident")
+		run := runRCA(t, srv.URL, append(rcaWindowArgs(out), "--node", "data-0", "--level", "error", "--max-bytes", "1KiB")...)
+		require.Equal(t, rcaExitIncomplete, run.exit, run.stderr)
+		assert.Contains(t, run.stderr, "--max-bytes")
+		fi, err := os.Stat(filepath.Join(out, "native-logs.csv"))
+		require.NoError(t, err)
+		assert.LessOrEqual(t, fi.Size(), int64(1024), "the limit includes the header")
+		recs := readRCACSV(t, out)
+		require.Len(t, recs, 2, "header + two 420-byte rows fit in 1 KiB, the third does not")
+		assert.Equal(t, "data-0-wide-1", recs[0]["log_id"])
+		assert.Equal(t, "data-0-wide-2", recs[1]["log_id"])
+		art := rcaArtifact(t, readRCAManifest(t, out))
+		assert.Equal(t, "partial", art["result_coverage"])
+		assert.EqualValues(t, 2, art["records"])
+		assert.EqualValues(t, 5, art["fetched_records"])
+		assert.EqualValues(t, fi.Size(), art["bytes"])
+		assert.True(t, rcaCoveredUntil(t, art).Equal(rcaWideTimes[2]), "covered_until is the first row not written")
+		assert.Equal(t, "observed", rcaNodeStatus(t, art, "data-0"), "a node cut off by the byte cap still answered")
+	})
+
+	t.Run("both caps: the byte cap's earlier time wins", func(t *testing.T) {
+		fake, srv := newRCAFakeLiaison(t, "query-wide.json")
+		out := filepath.Join(t.TempDir(), "incident")
+		run := runRCA(t, srv.URL, append(rcaWindowArgs(out), "--node", "data-0", "--level", "error", "--max-bytes", "1KiB", "--max-rows", "4")...)
+		require.Equal(t, rcaExitIncomplete, run.exit, run.stderr)
+		assert.EqualValues(t, 4, fake.lastQuery()["limit"])
+		assert.Contains(t, run.stderr, "--max-rows 4 was reached too")
+		art := rcaArtifact(t, readRCAManifest(t, out))
+		assert.EqualValues(t, 4, art["fetched_records"])
+		assert.EqualValues(t, 2, art["records"])
+		assert.True(t, rcaCoveredUntil(t, art).Equal(rcaWideTimes[2]), "10:00:30 from the byte cap, not 10:00:40 from the row cap")
+	})
+
+	t.Run("oversized schema response is refused", func(t *testing.T) {
+		fake, srv := newRCAFakeLiaison(t, "query-l1-l3.json")
+		fake.bigSchema = true
+		out := filepath.Join(t.TempDir(), "incident")
+		run := runRCA(t, srv.URL, append(rcaWindowArgs(out), "--node", "data-0", "--level", "error")...)
+		require.Equal(t, exitcode.ExitRuntime, run.exit, run.stderr)
+		m := readRCAManifest(t, out)
+		assert.Equal(t, "response_too_large", m["source_status"])
+		assert.Empty(t, fake.queries, "no query after a refused schema response")
+		assert.NoFileExists(t, filepath.Join(out, "native-logs.csv"))
+	})
+
+	t.Run("timeout ends a stalled query", func(t *testing.T) {
+		fake, srv := newRCAFakeLiaison(t, "query-l1-l3.json")
+		fake.stallQuery = true
+		fake.queryStarted = make(chan struct{})
+		out := filepath.Join(t.TempDir(), "incident")
+		start := time.Now()
+		run := runRCA(t, srv.URL, append(rcaWindowArgs(out), "--node", "data-0", "--level", "error", "--timeout", "300ms")...)
+		require.Equal(t, exitcode.ExitRuntime, run.exit, run.stderr)
+		assert.Less(t, time.Since(start), 5*time.Second)
+		m := readRCAManifest(t, out)
+		assert.Equal(t, "timeout", m["source_status"])
+		assert.Equal(t, "failed", m["collection"])
+		assert.NoFileExists(t, filepath.Join(out, "native-logs.csv"))
+	})
+
+	t.Run("cancel while the body is being read", func(t *testing.T) {
+		fake, srv := newRCAFakeLiaison(t, "query-l1-l3.json")
+		fake.stallMidBody = true
+		fake.queryStarted = make(chan struct{})
+		out := filepath.Join(t.TempDir(), "incident")
+		run := runRCAWithCancel(t, fake.queryStarted, srv.URL, append(rcaWindowArgs(out), "--node", "data-0", "--level", "error")...)
+		require.Equal(t, exitcode.ExitRuntime, run.exit, run.stderr)
+		m := readRCAManifest(t, out)
+		assert.Equal(t, "canceled", m["collection"])
+		entries, err := os.ReadDir(out)
+		require.NoError(t, err)
+		require.Len(t, entries, 1, "only manifest.json")
+	})
+
+	t.Run("credentials never reach stderr or the manifest", func(t *testing.T) {
+		const user, pass, token = "zq-user-41", "zq-pass-77", "zq-token-13" //nolint:gosec // G101: fake credentials.
+		basic := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+		fake, srv := newRCAFakeLiaison(t, "query-l1-l3.json")
+		fake.echoAuth = true
+		check := func(name string, run rcaRun, out string, secrets ...string) {
+			require.Equal(t, exitcode.ExitRuntime, run.exit, "%s: %s", name, run.stderr)
+			raw, err := os.ReadFile(filepath.Join(out, "manifest.json"))
+			require.NoError(t, err, name)
+			for _, secret := range secrets {
+				assert.NotContains(t, run.stderr, secret, name)
+				assert.NotContains(t, string(raw), secret, name)
+			}
+		}
+		u, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+		u.User = url.UserPassword(user, pass)
+		u.RawQuery = "token=" + token
+		out := filepath.Join(t.TempDir(), "incident")
+		check("userinfo and query", runRCA(t, u.String(), append(rcaWindowArgs(out), "--node", "data-0", "--level", "error")...),
+			out, user, pass, token, basic)
+
+		const user2, pass2 = "zq-user-52", "zq-pass-88" //nolint:gosec // G101: fake credentials.
+		basic2 := base64.StdEncoding.EncodeToString([]byte(user2 + ":" + pass2))
+		out = filepath.Join(t.TempDir(), "incident")
+		check("-u/-p", runRCA(t, srv.URL, append(rcaWindowArgs(out), "--node", "data-0", "--level", "error", "-u", user2, "-p", pass2)...),
+			out, user2, pass2, basic2)
+	})
+
 	t.Run("bad flags write nothing", func(t *testing.T) {
 		fake, srv := newRCAFakeLiaison(t, "query-l1-l3.json")
 		for name, extra := range map[string][]string{
@@ -446,6 +608,8 @@ func TestRCANativeLogCollect(t *testing.T) {
 			"start equals end": {"2026-11-18T10:00:00Z", "2026-11-18T10:00:00Z"},
 			"start after end":  {"2026-11-18T10:05:00Z", "2026-11-18T10:00:00Z"},
 			"sub-millisecond":  {"2026-11-18T10:00:00.500123Z", "2026-11-18T10:05:00Z"},
+			"before 1677":      {"1600-01-01T00:00:00Z", "2026-11-18T10:05:00Z"},
+			"after 2262":       {"2026-11-18T10:00:00Z", "2263-01-01T00:00:00Z"},
 		} {
 			out := filepath.Join(t.TempDir(), "incident")
 			run := runRCA(t, srv.URL, "--source", "native-log", "--start", window[0], "--end", window[1],
