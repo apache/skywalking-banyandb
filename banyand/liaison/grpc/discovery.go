@@ -167,6 +167,40 @@ func (s *groupRepo) acquireRequest(groupName string) error {
 	return nil
 }
 
+func (s *groupRepo) acquireGroups(groups []string) (release func(), pendingGroup string, err error) {
+	if len(groups) == 0 {
+		return func() {}, "", nil
+	}
+
+	s.RWMutex.Lock()
+	for _, group := range groups {
+		if item := s.inflight[group]; item != nil && item.done != nil {
+			s.RWMutex.Unlock()
+			return nil, group, fmt.Errorf("%s: %w", group, errGroupPendingDeletion)
+		}
+	}
+
+	acquired := append([]string(nil), groups...)
+	for _, group := range acquired {
+		item := s.inflight[group]
+		if item == nil {
+			item = &groupInflight{}
+			s.inflight[group] = item
+		}
+		item.wg.Add(1)
+	}
+	s.RWMutex.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			for _, group := range acquired {
+				s.releaseRequest(group)
+			}
+		})
+	}, "", nil
+}
+
 func (s *groupRepo) releaseRequest(groupName string) {
 	s.RWMutex.RLock()
 	item, ok := s.inflight[groupName]

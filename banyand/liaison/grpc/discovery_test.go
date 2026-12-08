@@ -261,6 +261,83 @@ func TestGroupRepo_AcquireAndRelease(t *testing.T) {
 	assert.Nil(t, item.done)
 }
 
+func TestGroupRepo_AcquireGroups(t *testing.T) {
+	tests := []struct {
+		name         string
+		groups       []string
+		pendingGroup string
+	}{
+		{name: "multiple groups", groups: []string{"g1", "g2"}},
+		{name: "pending deletion", groups: []string{"first", "deleting"}, pendingGroup: "deleting"},
+		{name: "duplicate group", groups: []string{"g1", "g1"}},
+		{name: "empty groups"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gr := &groupRepo{inflight: make(map[string]*groupInflight)}
+			if tc.pendingGroup != "" {
+				gr.waitInflightRequests(tc.pendingGroup)
+			}
+
+			release, pendingGroup, err := gr.acquireGroups(tc.groups)
+			require.Equal(t, tc.pendingGroup, pendingGroup)
+			if tc.pendingGroup != "" {
+				require.ErrorIs(t, err, errGroupPendingDeletion)
+				require.Nil(t, release)
+				require.NotContains(t, gr.inflight, "first")
+				select {
+				case <-gr.waitInflightRequests("first"):
+				case <-time.After(time.Second):
+					t.Fatal("rejected acquisition blocked deletion of the first group")
+				}
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, release)
+			if tc.groups == nil {
+				release()
+				releaseEmpty, pendingEmpty, emptyErr := gr.acquireGroups([]string{})
+				require.NoError(t, emptyErr)
+				require.Empty(t, pendingEmpty)
+				require.NotNil(t, releaseEmpty)
+				releaseEmpty()
+				return
+			}
+
+			// Check that each occurrence has a reference, then restore the counts for the release checks.
+			for _, group := range tc.groups {
+				require.Contains(t, gr.inflight, group)
+				require.NotPanics(t, func() { gr.releaseRequest(group) }, "missing reference for group %q", group)
+			}
+			for _, group := range tc.groups {
+				require.NoError(t, gr.acquireRequest(group))
+			}
+
+			done := make([]<-chan struct{}, 0, len(tc.groups))
+			for _, group := range tc.groups {
+				ch := gr.waitInflightRequests(group)
+				select {
+				case <-ch:
+					t.Fatalf("deletion of group %q completed before release", group)
+				default:
+				}
+				done = append(done, ch)
+			}
+			clear(tc.groups)
+			release()
+			release()
+			for _, ch := range done {
+				select {
+				case <-ch:
+				case <-time.After(time.Second):
+					t.Fatal("group acquisition was not released")
+				}
+			}
+		})
+	}
+}
+
 func TestGroupRepo_AcquireDuringPendingDeletion(t *testing.T) {
 	gr := &groupRepo{
 		log:          logger.GetLogger("test"),
