@@ -26,15 +26,11 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 
-	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
-	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	propertyv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/property/v1"
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
-	"github.com/apache/skywalking-banyandb/banyand/metadata"
-	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	. "github.com/apache/skywalking-banyandb/pkg/bydbql"
 )
 
@@ -117,6 +113,20 @@ var _ = Describe("WITH clause options (parser)", func() {
 		Entry("unknown option", "SELECT * FROM TRACE t IN g WITH NO_SPAN"),
 	)
 
+	It("parses EXCLUDE_SPAN after an expression WHERE", func() {
+		with := parseWith("SELECT service, value FROM MEASURE svc_metrics IN default TIME > '-30m' WHERE value + 1 > 2 WITH EXCLUDE_SPAN")
+		Expect(with.HasExcludeSpan()).To(BeTrue())
+		with = parseWith("SELECT service, value FROM MEASURE svc_metrics IN default TIME > '-30m' WHERE value * 2 > 4 WITH QUERY_TRACE, EXCLUDE_SPAN")
+		Expect(with.HasQueryTrace()).To(BeTrue())
+		Expect(with.HasExcludeSpan()).To(BeTrue())
+	})
+
+	It("parses EXCLUDE_SPAN after an expression HAVING", func() {
+		with := parseWith("SELECT service, COUNT(value) FROM MEASURE svc_metrics IN default TIME > '-30m' GROUP BY service" +
+			" HAVING COUNT(value) + 1 > 2 WITH EXCLUDE_SPAN")
+		Expect(with.HasExcludeSpan()).To(BeTrue())
+	})
+
 	It("parses EXCLUDE_SPAN with a LIMIT placeholder", func() {
 		with := parseWith("SELECT * FROM TRACE t IN g WITH EXCLUDE_SPAN LIMIT ?")
 		Expect(with.HasExcludeSpan()).To(BeTrue())
@@ -127,45 +137,7 @@ var _ = Describe("WITH clause options (transformer)", func() {
 	var transformer *Transformer
 
 	BeforeEach(func() {
-		ctrl := gomock.NewController(GinkgoT())
-		streamRegistry := schema.NewMockStream(ctrl)
-		streamRegistry.EXPECT().GetStream(gomock.Any(), gomock.Any()).Return(equivalenceStream(), nil).AnyTimes()
-		measureRegistry := schema.NewMockMeasure(ctrl)
-		measureRegistry.EXPECT().GetMeasure(gomock.Any(), gomock.Any()).Return(&databasev1.Measure{
-			Metadata: &commonv1.Metadata{Name: "svc_metrics", Group: "default"},
-			TagFamilies: []*databasev1.TagFamilySpec{{
-				Name: "default",
-				Tags: []*databasev1.TagSpec{{Name: "service", Type: databasev1.TagType_TAG_TYPE_STRING}},
-			}},
-			Fields: []*databasev1.FieldSpec{{Name: "value", FieldType: databasev1.FieldType_FIELD_TYPE_INT}},
-		}, nil).AnyTimes()
-		propertyRegistry := schema.NewMockProperty(ctrl)
-		propertyRegistry.EXPECT().GetProperty(gomock.Any(), gomock.Any()).Return(&databasev1.Property{
-			Metadata: &commonv1.Metadata{Name: "sw_prop", Group: "default"},
-			Tags:     []*databasev1.TagSpec{{Name: "env", Type: databasev1.TagType_TAG_TYPE_STRING}},
-		}, nil).AnyTimes()
-		traceRegistry := schema.NewMockTrace(ctrl)
-		traceRegistry.EXPECT().GetTrace(gomock.Any(), gomock.Any()).Return(&databasev1.Trace{
-			Metadata: &commonv1.Metadata{Name: "sw_trace", Group: "default"},
-			Tags: []*databasev1.TraceTagSpec{
-				{Name: "trace_id", Type: databasev1.TagType_TAG_TYPE_STRING},
-				{Name: "service_id", Type: databasev1.TagType_TAG_TYPE_STRING},
-				{Name: "duration", Type: databasev1.TagType_TAG_TYPE_INT},
-			},
-			TraceIdTagName: "trace_id",
-		}, nil).AnyTimes()
-		topNRegistry := schema.NewMockTopNAggregation(ctrl)
-		topNRegistry.EXPECT().GetTopNAggregation(gomock.Any(), gomock.Any()).Return(&databasev1.TopNAggregation{
-			Metadata:      &commonv1.Metadata{Name: "svc_topn", Group: "default"},
-			SourceMeasure: &commonv1.Metadata{Name: "svc_metrics", Group: "default"},
-		}, nil).AnyTimes()
-		repo := metadata.NewMockRepo(ctrl)
-		repo.EXPECT().StreamRegistry().AnyTimes().Return(streamRegistry)
-		repo.EXPECT().MeasureRegistry().AnyTimes().Return(measureRegistry)
-		repo.EXPECT().PropertyRegistry().AnyTimes().Return(propertyRegistry)
-		repo.EXPECT().TraceRegistry().AnyTimes().Return(traceRegistry)
-		repo.EXPECT().TopNAggregationRegistry().AnyTimes().Return(topNRegistry)
-		transformer = NewTransformer(repo)
+		transformer = newFixtureTransformer(gomock.NewController(GinkgoT()))
 	})
 
 	transformResult := func(query string) (*TransformResult, error) {

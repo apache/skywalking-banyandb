@@ -306,7 +306,7 @@ FROM TRACE <trace_name> IN <group>[, <group>...]
 TIME <time_condition>
 [WHERE <criteria>]
 [ORDER BY <field_or_TIME> [ASC|DESC] | ORDER BY ASC|DESC]
-[WITH QUERY_TRACE | EXCLUDE_SPAN [, ...]]
+[WITH <option>[, <option>]]  -- <option>: QUERY_TRACE or EXCLUDE_SPAN, each at most once
 [LIMIT <n>]
 [OFFSET <n>]
 ```
