@@ -447,6 +447,7 @@ integer_literal ::= [0-9]+
   - **`ORDER BY TIME DESC` / `ORDER BY TIME ASC`**: Shorthand that relies on the timestamps.
 - **`LIMIT`/`OFFSET`**: Maps to `limit` and `offset`.
 - **`WITH QUERY_TRACE`**: Maps to the `trace` field to enable distributed tracing of query execution.
+- **`WITH EXCLUDE_SPAN`**: Not supported for this query type. The parser accepts the keyword, but the query fails at transform time with `EXCLUDE_SPAN is only supported for trace queries`.
 
 ### 4.3. Examples
 
@@ -614,6 +615,7 @@ The `SELECT` clause for measures is highly flexible, allowing for the selection 
 - **`GROUP BY TIME_BUCKET(width), <tag>`**: Maps to `group_by.time_bucket`, setting `group_by.time_bucket.width`. An empty `width` (`TIME_BUCKET()`) defers to the measure's own `interval`; a duration string (e.g. `'5m'`) uses the same units as `Measure.interval` (`ns`, `us`/`µs`, `ms`, `s`, `m`, `h`, plus the custom `d` suffix — see `pkg/timestamp.ParseDuration`). At most one `TIME_BUCKET(...)` is allowed per `GROUP BY` clause. Legacy native results are pre-ordered by bucket ascending, so they need no `ORDER BY` for that purpose; a non-time `ORDER BY DESC` is rejected on a legacy bucketed query. Section 5.13 describes extended bucket projection and execution.
 - **`SELECT TOP N ...`**: Maps to the `top` message. `TOP` can rank by a tag-targeted aggregation's own output column (e.g. `TOP 10 user_id DESC` when `COUNT(DISTINCT user_id)` is projected), not only by a field.
 - **`WITH QUERY_TRACE`**: Maps to the `trace` field to enable distributed tracing of query execution.
+- **`WITH EXCLUDE_SPAN`**: Not supported for this query type. The parser accepts the keyword, but the query fails at transform time with `EXCLUDE_SPAN is only supported for trace queries`.
 
 **Note on `LIMIT` and `TIME_BUCKET`**: Legacy measure queries default to 100 when `LIMIT` is omitted. A bucketed `GROUP BY` returns one row per (bucket, tag-group), so a wide time window with a narrow bucket width can produce far more than 100 rows; without an explicit `LIMIT` sized to the expected row count, the legacy response is silently truncated to the first 100 rows in bucket-ascending order rather than returning an error. Set `LIMIT` explicitly for a legacy bucketed query. Extended raw and grouped queries have different omission and zero-limit behavior, described in sections 5.5 and 5.8.
 
@@ -1227,6 +1229,7 @@ integer_literal    ::= [0-9]+
 - **`AGGREGATE BY FUNC`**: Maps to `agg`.
 - **`ORDER BY DESC`**: Maps to `field_value_sort`.
 - **`WITH QUERY_TRACE`**: Maps to the `trace` field to enable distributed tracing of query execution.
+- **`WITH EXCLUDE_SPAN`**: Not supported for this query type. The parser accepts the keyword, but the query fails at transform time with `EXCLUDE_SPAN is only supported for trace queries`.
 
 ### 6.3. Examples
 
@@ -1339,6 +1342,7 @@ integer_literal     ::= [0-9]+
 - **`ORDER BY tag [ASC|DESC]`**: Maps to `order_by`.
 - **`LIMIT n`**: Maps to `limit`.
 - **`WITH QUERY_TRACE`**: Maps to the `trace` field to enable distributed tracing of query execution.
+- **`WITH EXCLUDE_SPAN`**: Not supported for this query type. The parser accepts the keyword, but the query fails at transform time with `EXCLUDE_SPAN is only supported for trace queries`.
 
 ### 7.3. Examples
 
@@ -1394,7 +1398,9 @@ BydbQL for traces is designed for querying and retrieving trace data with spans.
 ### 8.1. Grammar
 
 ```
-trace_query           ::= SELECT projection from_trace_clause TIME time_condition [WHERE criteria] [ORDER BY order_expression] [WITH QUERY_TRACE] [LIMIT integer] [OFFSET integer]
+trace_query           ::= SELECT projection from_trace_clause TIME time_condition [WHERE criteria] [ORDER BY order_expression] [with_clause] [LIMIT integer] [OFFSET integer]
+with_clause           ::= "WITH" with_option ("," with_option)*
+with_option           ::= "QUERY_TRACE" | "EXCLUDE_SPAN"
 from_trace_clause     ::= "FROM TRACE" identifier "IN" ["("] group_list [")"] [ON ["("] stage_list [")"] STAGES]
 projection            ::= "*" | column_list | "()"
 column_list           ::= identifier ("," identifier)*
@@ -1457,6 +1463,7 @@ BydbQL for traces supports an empty projection syntax `SELECT ()` that allows qu
 - **`ORDER BY field`**: Maps to `order_by` for sorting results.
 - **`LIMIT`/`OFFSET`**: Maps to `limit` and `offset` for pagination.
 - **`WITH QUERY_TRACE`**: Maps to the `trace` field to enable distributed tracing of query execution.
+- **`WITH EXCLUDE_SPAN`**: Maps to `exclude_span`. The response carries each span's `span_id` and the projected tags, but the `span` bytes are empty, so the query skips reading and shipping the raw span bodies. Trace queries only. Options combine with a comma in either order (`WITH QUERY_TRACE, EXCLUDE_SPAN`); repeating an option is a syntax error.
 
 ### 8.3.1. Naming Convention Clarification
 
@@ -1579,6 +1586,21 @@ TIME > '-30m'
 WHERE status = 'error'
 WITH QUERY_TRACE
 LIMIT 100;
+
+-- Return span IDs and a binary tag without the span bytes
+SELECT trace_id, span_id, sw_binary
+FROM TRACE sw_trace IN group1
+TIME > '-30m'
+WHERE service_id = 'webapp'
+WITH EXCLUDE_SPAN
+LIMIT 50;
+
+-- Combine query tracing with excluded span bytes
+SELECT ()
+FROM TRACE sw_trace IN group1
+TIME > '-1h'
+WITH QUERY_TRACE, EXCLUDE_SPAN
+LIMIT 20 OFFSET 10;
 
 -- Query with lifecycle stages
 SELECT trace_id, service_id

@@ -269,8 +269,7 @@ func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev
 
 	equal := cmp.Equal(qlQuery, yamlQuery,
 		protocmp.IgnoreUnknown(),
-		// BydbQL has no syntax for exclude_span, so the YAML request alone sets it.
-		protocmp.IgnoreFields(&tracev1.QueryRequest{}, "time_range", "stages", "exclude_span"),
+		protocmp.IgnoreFields(&tracev1.QueryRequest{}, "time_range", "stages"),
 		protocmp.Transform())
 	if !equal {
 		qlQuery.TimeRange = nil
@@ -286,8 +285,19 @@ func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev
 	})
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
 	innerGm.Expect(bydbqlResp).NotTo(gm.BeNil())
-	_, ok = bydbqlResp.Result.(*bydbqlv1.QueryResponse_TraceResult)
+	traceResult, ok := bydbqlResp.Result.(*bydbqlv1.QueryResponse_TraceResult)
 	innerGm.Expect(ok).To(gm.BeTrue())
+	if yamlQuery.GetExcludeSpan() {
+		// WITH EXCLUDE_SPAN must reach the engine: span bytes are empty while span IDs stay.
+		innerGm.Expect(traceResult.TraceResult.GetTraces()).NotTo(gm.BeEmpty())
+		for _, trace := range traceResult.TraceResult.GetTraces() {
+			innerGm.Expect(trace.GetSpans()).NotTo(gm.BeEmpty())
+			for _, span := range trace.GetSpans() {
+				innerGm.Expect(span.GetSpan()).To(gm.BeEmpty())
+				innerGm.Expect(span.GetSpanId()).NotTo(gm.BeEmpty())
+			}
+		}
+	}
 }
 
 func loadData(stream tracev1.TraceService_WriteClient, metadata *commonv1.Metadata, dataFile string, baseTime time.Time, interval time.Duration, version *uint64) {

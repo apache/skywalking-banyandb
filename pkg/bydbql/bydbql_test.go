@@ -151,7 +151,7 @@ var _ = Describe("Parser", func() {
 					Expect(grammar).NotTo(BeNil())
 
 					stmt := grammar.Select
-					Expect(stmt.WithQueryTrace).NotTo(BeNil())
+					Expect(stmt.With).NotTo(BeNil())
 				})
 
 				// Test cases for optional parentheses in group list
@@ -1944,6 +1944,9 @@ var _ = Describe("Parser", func() {
 				"SELECT * FROM STREAM sw IN default WITH QUERY_TRACE",
 				"SELECT * FROM STREAM sw IN default with query_trace",
 				"SELECT * FROM STREAM sw IN default With Query_Trace",
+				"SELECT * FROM TRACE sw IN default WITH EXCLUDE_SPAN",
+				"SELECT * FROM TRACE sw IN default with exclude_span",
+				"SELECT * FROM TRACE sw IN default With Exclude_Span, Query_Trace",
 
 				// SHOW TOP
 				"SHOW TOP 10 FROM MEASURE m IN default ORDER BY DESC",
@@ -3685,7 +3688,7 @@ var _ = Describe("Parser", func() {
 
 				stmt := grammar.Select
 				Expect(strings.ToUpper(stmt.From.ResourceType)).To(Equal("TRACE"))
-				Expect(stmt.WithQueryTrace).NotTo(BeNil())
+				Expect(stmt.With).NotTo(BeNil())
 
 				// Verify regular projection
 				Expect(stmt.Projection.Empty).To(BeFalse())
@@ -3702,7 +3705,7 @@ var _ = Describe("Parser", func() {
 
 				// Verify both empty projection and query trace
 				Expect(stmt.Projection.Empty).To(BeTrue())
-				Expect(stmt.WithQueryTrace).NotTo(BeNil())
+				Expect(stmt.With).NotTo(BeNil())
 			})
 
 			It("parses Trace query with MATCH operator", func() {
