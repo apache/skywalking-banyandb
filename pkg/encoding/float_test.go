@@ -196,6 +196,32 @@ func TestFloat64ListToDecimalIntListErrorCases(t *testing.T) {
 	}
 }
 
+func TestFloat64ListToDecimalIntListRejectsLossyDecode(t *testing.T) {
+	cases := []struct {
+		name  string
+		input []float64
+	}{
+		{"repeating fraction", []float64{641.0 / 7}},
+		{"another repeating fraction", []float64{243.66666666666666}},
+		{"high precision decimal", []float64{10.890233362143475}},
+		{"mixed batch", []float64{1.5, 641.0 / 7}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, _, err := Float64ListToDecimalIntList(nil, c.input)
+			assert.ErrorIs(t, err, errCannotEncodeLossless)
+		})
+	}
+
+	t.Run("exact values still encode", func(t *testing.T) {
+		ints, exp, err := Float64ListToDecimalIntList(nil, []float64{1.5, 2.5, 91.57})
+		require.NoError(t, err)
+		assert.Equal(t, []int64{150, 250, 9157}, ints)
+		assert.Equal(t, int16(-2), exp)
+	})
+}
+
 func TestFloat64ListToDecimalIntListDstReuse(t *testing.T) {
 	dst := make([]int64, 0, 10)
 	result, exp, err := Float64ListToDecimalIntList(dst, []float64{1.5, 2.5})
