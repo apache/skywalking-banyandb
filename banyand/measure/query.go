@@ -31,6 +31,7 @@ import (
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/banyand/internal/document"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/index"
@@ -326,22 +327,6 @@ func applyTopNOptions(mqo model.MeasureQueryOptions, result *queryResult) {
 	}
 }
 
-func addArrayProjection(projection map[string]struct{}, key index.FieldKey, typ pbv1.ValueType) map[string]struct{} {
-	if typ != pbv1.ValueTypeStrArr && typ != pbv1.ValueTypeInt64Arr {
-		return projection
-	}
-	if projection == nil {
-		projection = make(map[string]struct{})
-	}
-	projection[key.Marshal()] = struct{}{}
-	return projection
-}
-
-type tagNameWithType struct {
-	fieldName string
-	typ       pbv1.ValueType
-}
-
 func (m *measure) searchSeriesList(ctx context.Context, series []*pbv1.Series, mqo model.MeasureQueryOptions,
 	segments []storage.Segment[*tsTable, option],
 ) (sl []common.SeriesID, tables []*tsTable, tableShardIDs []common.ShardID, caches []storage.Cache, storedIndexValue map[common.SeriesID]map[string]*modelv1.TagValue,
@@ -363,7 +348,7 @@ func (m *measure) searchSeriesListLimited(ctx context.Context, series []*pbv1.Se
 ) {
 	var indexProjection []index.FieldKey
 	var multiValueProjection map[string]struct{}
-	fieldToValueType := make(map[string]tagNameWithType)
+	fieldToValueType := make(map[string]document.TagNameWithType)
 	var projectedEntityOffsets map[string]int
 	newTagProjection = make([]model.TagProjection, 0)
 	is := m.indexSchema.Load().(indexSchema)
@@ -384,10 +369,10 @@ func (m *measure) searchSeriesListLimited(ctx context.Context, series []*pbv1.Se
 				if fields, ok := is.fieldIndexLocation[tp.Family]; ok {
 					if field, ok := fields[n]; ok {
 						indexProjection = append(indexProjection, field.Key)
-						multiValueProjection = addArrayProjection(multiValueProjection, field.Key, field.Type)
-						fieldToValueType[field.Key.Marshal()] = tagNameWithType{
-							fieldName: n,
-							typ:       field.Type,
+						multiValueProjection = document.AddArrayProjection(multiValueProjection, field.Key, field.Type)
+						fieldToValueType[field.Key.Marshal()] = document.TagNameWithType{
+							FieldName: n,
+							Type:      field.Type,
 						}
 						continue TAG
 					}
@@ -530,7 +515,7 @@ func (m *measure) buildStoredIndexValue(
 	fieldResult map[string][]byte,
 	multiValues map[string][][]byte,
 	projectedEntityOffsets map[string]int,
-	fieldToValueType map[string]tagNameWithType,
+	fieldToValueType map[string]document.TagNameWithType,
 	storedIndexValue map[common.SeriesID]map[string]*modelv1.TagValue,
 ) map[common.SeriesID]map[string]*modelv1.TagValue {
 	if projectedEntityOffsets == nil && fieldResult == nil {
@@ -554,7 +539,7 @@ func (m *measure) buildStoredIndexValue(
 
 	for f, v := range fieldResult {
 		if tnt, ok := fieldToValueType[f]; ok {
-			tagValues[tnt.fieldName] = mustDecodeIndexedTagValue(tnt.typ, v, multiValues[f])
+			tagValues[tnt.FieldName] = mustDecodeIndexedTagValue(tnt.Type, v, multiValues[f])
 		} else {
 			logger.Panicf("unknown field %s not found in fieldToValueType", f)
 		}
@@ -573,40 +558,25 @@ func (m *measure) buildIndexQueryResult(ctx context.Context, mqo model.MeasureQu
 	}()
 	is := m.indexSchema.Load().(indexSchema)
 	r := &indexSortResult{}
-	var indexProjection []index.FieldKey
-	var multiValueProjection map[string]struct{}
-	for _, tp := range mqo.TagProjection {
-		tagFamilyLocation := tagFamilyLocation{
-			name:                   tp.Family,
-			fieldToValueType:       make(map[string]tagNameWithType),
-			projectedEntityOffsets: make(map[string]int),
-		}
-	TAG:
-		for _, n := range tp.Names {
-			tagFamilyLocation.tagNames = append(tagFamilyLocation.tagNames, n)
-			for i := range m.schema.GetEntity().GetTagNames() {
-				if n == m.schema.GetEntity().GetTagNames()[i] {
-					tagFamilyLocation.projectedEntityOffsets[n] = i
-					continue TAG
-				}
+	projection, projectionErr := document.BuildProjection(m.schema.GetEntity().GetTagNames(), mqo.TagProjection,
+		func(family, tag string) (index.FieldKey, pbv1.ValueType, bool) {
+			if is.fieldIndexLocation == nil {
+				return index.FieldKey{}, 0, false
 			}
-			if is.fieldIndexLocation != nil {
-				if fields, ok := is.fieldIndexLocation[tp.Family]; ok {
-					if field, ok := fields[n]; ok {
-						indexProjection = append(indexProjection, field.Key)
-						multiValueProjection = addArrayProjection(multiValueProjection, field.Key, field.Type)
-						tagFamilyLocation.fieldToValueType[n] = tagNameWithType{
-							fieldName: field.Key.Marshal(),
-							typ:       field.Type,
-						}
-						continue TAG
-					}
-				}
+			fields, ok := is.fieldIndexLocation[family]
+			if !ok {
+				return index.FieldKey{}, 0, false
 			}
-			return nil, fmt.Errorf("tag %s not found in schema", n)
-		}
-		r.tfl = append(r.tfl, tagFamilyLocation)
+			field, ok := fields[tag]
+			if !ok {
+				return index.FieldKey{}, 0, false
+			}
+			return field.Key, field.Type, true
+		})
+	if projectionErr != nil {
+		return nil, projectionErr
 	}
+	r.tfl = projection.TagFamilies
 	opts := storage.IndexSearchOpts{
 		Criteria:             mqo.Criteria,
 		PatternRequests:      mqo.PatternRequests,
@@ -614,8 +584,8 @@ func (m *measure) buildIndexQueryResult(ctx context.Context, mqo model.MeasureQu
 		Subject:              mqo.Name,
 		Order:                mqo.Order,
 		PreloadSize:          preloadSize,
-		Projection:           indexProjection,
-		MultiValueProjection: multiValueProjection,
+		Projection:           projection.IndexProjection,
+		MultiValueProjection: projection.MultiValueProjection,
 		TimeRange:            mqo.TimeRange,
 	}
 	results, searchErr := searchIndexSegments(ctx, segments, mqo, opts)
@@ -1337,7 +1307,7 @@ func (qr *queryResult) merge(storedIndexValue map[common.SeriesID]map[string]*mo
 
 type indexSortResult struct {
 	batchSchema *vectorized.BatchSchema
-	tfl         []tagFamilyLocation
+	tfl         []document.TagFamilyLocation
 	segResults  segResultHeap
 }
 
@@ -1378,13 +1348,13 @@ func (iqr *indexSortResult) copyTo(src *segResult) (dest *model.MeasureResult) {
 		Versions:   []int64{src.Versions[index]},
 	}
 	for i := range iqr.tfl {
-		tagFamily := model.TagFamily{Name: iqr.tfl[i].name}
-		peo := iqr.tfl[i].projectedEntityOffsets
+		tagFamily := model.TagFamily{Name: iqr.tfl[i].Name}
+		peo := iqr.tfl[i].ProjectedEntityOffsets
 		var fr storage.FieldResult
 		if src.Fields != nil {
 			fr = src.Fields[index]
 		}
-		for _, n := range iqr.tfl[i].tagNames {
+		for _, n := range iqr.tfl[i].TagNames {
 			if offset, ok := peo[n]; ok {
 				tagFamily.Tags = append(tagFamily.Tags, model.Tag{
 					Name:   n,
@@ -1395,10 +1365,10 @@ func (iqr *indexSortResult) copyTo(src *segResult) (dest *model.MeasureResult) {
 			if fr == nil {
 				continue
 			}
-			if tnt, ok := iqr.tfl[i].fieldToValueType[n]; ok {
+			if tnt, ok := iqr.tfl[i].FieldToValueType[n]; ok {
 				tagFamily.Tags = append(tagFamily.Tags, model.Tag{
 					Name:   n,
-					Values: []*modelv1.TagValue{mustDecodeIndexedTagValue(tnt.typ, fr[tnt.fieldName], src.multiValues(index, tnt.fieldName))},
+					Values: []*modelv1.TagValue{mustDecodeIndexedTagValue(tnt.Type, fr[tnt.FieldName], src.multiValues(index, tnt.FieldName))},
 				})
 			} else {
 				logger.Panicf("unknown field %s not found in fieldToValueType", n)
@@ -1407,13 +1377,6 @@ func (iqr *indexSortResult) copyTo(src *segResult) (dest *model.MeasureResult) {
 		dest.TagFamilies = append(dest.TagFamilies, tagFamily)
 	}
 	return dest
-}
-
-type tagFamilyLocation struct {
-	fieldToValueType       map[string]tagNameWithType
-	projectedEntityOffsets map[string]int
-	name                   string
-	tagNames               []string
 }
 
 type segResult struct {

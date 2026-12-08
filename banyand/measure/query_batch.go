@@ -363,10 +363,10 @@ func (iqr *indexSortResult) mergeSegResultsBatch(schema *vectorized.BatchSchema,
 // (query.go) and is used by mergeSegResultsBatch when emitting rows.
 //
 // Tag resolution order matches copyTo:
-//  1. If the tag name has an entry in tfl[i].projectedEntityOffsets, the value
+//  1. If the tag name has an entry in tfl[i].ProjectedEntityOffsets, the value
 //     is a pre-decoded *modelv1.TagValue from EntityValues — project via
 //     appendTagValueAt (passthrough) or appendTagValueAsTyped (native).
-//  2. Otherwise, look up the tag name in tfl[i].fieldToValueType to get the
+//  2. Otherwise, look up the tag name in tfl[i].FieldToValueType to get the
 //     raw bytes from the field result and decode via fillTagCell.
 //
 // Schema iteration follows the same tagIdx/fieldIdx convention as
@@ -416,11 +416,11 @@ func (iqr *indexSortResult) fillSegTagCell(col vectorized.Column, def vectorized
 	src *segResult, rowIdx int, fr storage.FieldResult,
 ) {
 	for tfIdx := range iqr.tfl {
-		if iqr.tfl[tfIdx].name != def.TagFamily {
+		if iqr.tfl[tfIdx].Name != def.TagFamily {
 			continue
 		}
 		tfl := &iqr.tfl[tfIdx]
-		if offset, ok := tfl.projectedEntityOffsets[def.Name]; ok {
+		if offset, ok := tfl.ProjectedEntityOffsets[def.Name]; ok {
 			appendTagValueAt(col, def, src.SeriesList[rowIdx].EntityValues[offset])
 			return
 		}
@@ -428,11 +428,11 @@ func (iqr *indexSortResult) fillSegTagCell(col vectorized.Column, def vectorized
 			appendNullTagN(col, def, 1)
 			return
 		}
-		if tnt, ok := tfl.fieldToValueType[def.Name]; ok {
-			if tnt.typ == pbv1.ValueTypeStrArr || tnt.typ == pbv1.ValueTypeInt64Arr {
-				appendTagValueAt(col, def, mustDecodeIndexedTagValue(tnt.typ, fr[tnt.fieldName], src.multiValues(rowIdx, tnt.fieldName)))
+		if tnt, ok := tfl.FieldToValueType[def.Name]; ok {
+			if tnt.Type == pbv1.ValueTypeStrArr || tnt.Type == pbv1.ValueTypeInt64Arr {
+				appendTagValueAt(col, def, mustDecodeIndexedTagValue(tnt.Type, fr[tnt.FieldName], src.multiValues(rowIdx, tnt.FieldName)))
 			} else {
-				fillTagCell(col, def, tnt.typ, fr[tnt.fieldName])
+				fillTagCell(col, def, tnt.Type, fr[tnt.FieldName])
 			}
 			return
 		}
@@ -450,11 +450,11 @@ func (iqr *indexSortResult) fillSegFieldCell(col vectorized.Column, def vectoriz
 		appendNullFieldN(col, def, 1)
 		return
 	}
-	// Fields in the FieldResult are keyed by the marshaled index key (tnt.fieldName).
+	// Fields in the FieldResult are keyed by the marshaled index key (tnt.FieldName).
 	// Walk all tfl entries to find the field's valueType.
 	for tfIdx := range iqr.tfl {
-		if tnt, ok := iqr.tfl[tfIdx].fieldToValueType[def.Name]; ok {
-			fillFieldCell(col, def, tnt.typ, fr[tnt.fieldName])
+		if tnt, ok := iqr.tfl[tfIdx].FieldToValueType[def.Name]; ok {
+			fillFieldCell(col, def, tnt.Type, fr[tnt.FieldName])
 			return
 		}
 	}

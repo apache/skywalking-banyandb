@@ -30,6 +30,7 @@ import (
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/banyand/internal/document"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
@@ -143,12 +144,12 @@ func TestIndexedArrayProjection(t *testing.T) {
 					require.NoError(t, recoveryErr)
 				}
 				sr := &segResult{SeriesData: sd}
-				tfl := tagFamilyLocation{name: "default", tagNames: []string{"labels", "nums", "host"}, fieldToValueType: map[string]tagNameWithType{
-					"labels": {fieldName: projection[0].Marshal(), typ: pbv1.ValueTypeStrArr},
-					"nums":   {fieldName: projection[1].Marshal(), typ: pbv1.ValueTypeInt64Arr},
-					"host":   {fieldName: projection[2].Marshal(), typ: pbv1.ValueTypeStr},
+				tfl := document.TagFamilyLocation{Name: "default", TagNames: []string{"labels", "nums", "host"}, FieldToValueType: map[string]document.TagNameWithType{
+					"labels": {FieldName: projection[0].Marshal(), Type: pbv1.ValueTypeStrArr},
+					"nums":   {FieldName: projection[1].Marshal(), Type: pbv1.ValueTypeInt64Arr},
+					"host":   {FieldName: projection[2].Marshal(), Type: pbv1.ValueTypeStr},
 				}}
-				iqr := &indexSortResult{tfl: []tagFamilyLocation{tfl}}
+				iqr := &indexSortResult{tfl: []document.TagFamilyLocation{tfl}}
 				row := iqr.copyTo(sr)
 				require.Len(t, row.TagFamilies, 1)
 				for _, tag := range row.TagFamilies[0].Tags {

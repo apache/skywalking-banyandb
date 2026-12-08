@@ -31,6 +31,7 @@ import (
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/banyand/internal/document"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	itest "github.com/apache/skywalking-banyandb/banyand/internal/test"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
@@ -1851,7 +1852,7 @@ func TestIndexSortResult_OrderBySortDesc(t *testing.T) {
 
 			// Create index sort result
 			r := &indexSortResult{
-				tfl: []tagFamilyLocation{},
+				tfl: []document.TagFamilyLocation{},
 				segResults: segResultHeap{
 					results:  []*segResult{sr},
 					sortDesc: false, // This should be set by buildIndexQueryResult
