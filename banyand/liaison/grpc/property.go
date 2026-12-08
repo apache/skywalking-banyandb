@@ -453,9 +453,9 @@ func (ps *propertyServer) Query(ctx context.Context, req *propertyv1.QueryReques
 	if len(req.Groups) == 0 {
 		return nil, schema.BadRequest("groups", "groups should not be empty")
 	}
-	releaseGroups, pendingGroup, acquireErr := ps.groupRepo.acquireGroups(req.Groups)
+	releaseGroups, acquireErr := ps.groupRepo.acquireGroups(req.Groups)
 	if acquireErr != nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "group %s is pending deletion", pendingGroup)
+		return nil, acquireErr
 	}
 	defer releaseGroups()
 	ps.metrics.totalStarted.Inc(1, "", "property", "query")

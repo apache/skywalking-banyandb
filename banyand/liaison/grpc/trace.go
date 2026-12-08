@@ -551,9 +551,9 @@ func (s *traceService) Query(ctx context.Context, req *tracev1.QueryRequest) (re
 		}
 		err = queryStatus(err)
 	}()
-	releaseGroups, pendingGroup, acquireErr := s.groupRepo.acquireGroups(req.Groups)
+	releaseGroups, acquireErr := s.groupRepo.acquireGroups(req.Groups)
 	if acquireErr != nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "group %s is pending deletion", pendingGroup)
+		return nil, acquireErr
 	}
 	defer releaseGroups()
 	for _, g := range req.Groups {

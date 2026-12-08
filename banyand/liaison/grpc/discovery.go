@@ -22,6 +22,8 @@ import (
 	"sync"
 
 	"github.com/pkg/errors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
@@ -148,46 +150,57 @@ type groupRepo struct {
 func (s *groupRepo) pendingDeletion(groupName string) bool {
 	s.RWMutex.RLock()
 	defer s.RWMutex.RUnlock()
+	return s.pendingDeletionLocked(groupName)
+}
+
+// pendingDeletionLocked is pendingDeletion for a caller that already holds s.RWMutex.
+func (s *groupRepo) pendingDeletionLocked(groupName string) bool {
 	item, ok := s.inflight[groupName]
 	return ok && item.done != nil
 }
 
-func (s *groupRepo) acquireRequest(groupName string) error {
-	s.RWMutex.Lock()
-	defer s.RWMutex.Unlock()
+// addInflightLocked registers one inflight request on the group. The caller holds
+// s.RWMutex for writing and has checked that the group is not pending deletion.
+func (s *groupRepo) addInflightLocked(groupName string) {
 	item, ok := s.inflight[groupName]
-	if ok && item.done != nil {
-		return fmt.Errorf("%s: %w", groupName, errGroupPendingDeletion)
-	}
 	if !ok {
 		item = &groupInflight{}
 		s.inflight[groupName] = item
 	}
 	item.wg.Add(1)
+}
+
+func (s *groupRepo) acquireRequest(groupName string) error {
+	s.RWMutex.Lock()
+	defer s.RWMutex.Unlock()
+	if s.pendingDeletionLocked(groupName) {
+		return fmt.Errorf("%s: %w", groupName, errGroupPendingDeletion)
+	}
+	s.addInflightLocked(groupName)
 	return nil
 }
 
-func (s *groupRepo) acquireGroups(groups []string) (release func(), pendingGroup string, err error) {
+// acquireGroups registers one inflight request per entry of groups for a query that
+// spans them, all or nothing: if any group is pending deletion, no count changes and
+// err is a FailedPrecondition status naming the first such group in request order.
+// A group listed twice is counted, and released, once per occurrence. release is
+// never nil (a no-op when nothing was acquired), is idempotent, and releases a copy
+// of groups taken at acquisition, so the caller may defer it before checking err.
+func (s *groupRepo) acquireGroups(groups []string) (release func(), err error) {
+	noop := func() {}
 	if len(groups) == 0 {
-		return func() {}, "", nil
+		return noop, nil
 	}
-
 	s.RWMutex.Lock()
 	for _, group := range groups {
-		if item := s.inflight[group]; item != nil && item.done != nil {
+		if s.pendingDeletionLocked(group) {
 			s.RWMutex.Unlock()
-			return nil, group, fmt.Errorf("%s: %w", group, errGroupPendingDeletion)
+			return noop, status.Errorf(codes.FailedPrecondition, "group %s is pending deletion", group)
 		}
 	}
-
 	acquired := append([]string(nil), groups...)
 	for _, group := range acquired {
-		item := s.inflight[group]
-		if item == nil {
-			item = &groupInflight{}
-			s.inflight[group] = item
-		}
-		item.wg.Add(1)
+		s.addInflightLocked(group)
 	}
 	s.RWMutex.Unlock()
 
@@ -198,7 +211,7 @@ func (s *groupRepo) acquireGroups(groups []string) (release func(), pendingGroup
 				s.releaseRequest(group)
 			}
 		})
-	}, "", nil
+	}, nil
 }
 
 func (s *groupRepo) releaseRequest(groupName string) {

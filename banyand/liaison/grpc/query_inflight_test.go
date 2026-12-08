@@ -41,7 +41,7 @@ import (
 )
 
 func TestStreamQueryReleasePartialGroupAcquisition(t *testing.T) {
-	testReleasePartialGroupAcquisition(t, func(ctx context.Context, discovery *discoveryService, groups []string) error {
+	testReleasePartialGroupAcquisition(t, codes.OK, func(ctx context.Context, discovery *discoveryService, groups []string) error {
 		svc := &streamService{
 			discoveryService: discovery,
 			metrics:          newBypassMetrics(),
@@ -53,7 +53,7 @@ func TestStreamQueryReleasePartialGroupAcquisition(t *testing.T) {
 }
 
 func TestTraceQueryReleasePartialGroupAcquisition(t *testing.T) {
-	testReleasePartialGroupAcquisition(t, func(ctx context.Context, discovery *discoveryService, groups []string) error {
+	testReleasePartialGroupAcquisition(t, codes.OK, func(ctx context.Context, discovery *discoveryService, groups []string) error {
 		svc := &traceService{
 			discoveryService: discovery,
 			metrics:          newBypassMetrics(),
@@ -65,16 +65,19 @@ func TestTraceQueryReleasePartialGroupAcquisition(t *testing.T) {
 }
 
 func TestPropertyQueryReleasePartialGroupAcquisition(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	groupRegistry := schema.NewMockGroup(ctrl)
-	groupRegistry.EXPECT().GetGroup(gomock.Any(), "first").Return(&commonv1.Group{Catalog: commonv1.Catalog_CATALOG_PROPERTY}, nil)
-	groupRegistry.EXPECT().GetGroup(gomock.Any(), "second").Return(&commonv1.Group{Catalog: commonv1.Catalog_CATALOG_PROPERTY}, nil)
-	schemaRegistry := metadata.NewMockRepo(ctrl)
-	schemaRegistry.EXPECT().GroupRegistry().Return(groupRegistry).Times(2)
-	pipeline := queue.NewMockClient(ctrl)
-	pipeline.EXPECT().Broadcast(defaultQueryTimeout, data.TopicPropertyQuery, gomock.Any()).Return(nil, nil)
-
-	testReleasePartialGroupAcquisition(t, func(ctx context.Context, discovery *discoveryService, groups []string) error {
+	testReleasePartialGroupAcquisition(t, codes.OK, func(ctx context.Context, discovery *discoveryService, groups []string) error {
+		// The mocks are built per call from the groups the helper passes, so they do not
+		// depend on the helper's group names or on how many scenarios it runs.
+		ctrl := gomock.NewController(t)
+		groupRegistry := schema.NewMockGroup(ctrl)
+		for _, group := range groups {
+			groupRegistry.EXPECT().GetGroup(gomock.Any(), group).
+				Return(&commonv1.Group{Catalog: commonv1.Catalog_CATALOG_PROPERTY}, nil).AnyTimes()
+		}
+		schemaRegistry := metadata.NewMockRepo(ctrl)
+		schemaRegistry.EXPECT().GroupRegistry().Return(groupRegistry).AnyTimes()
+		pipeline := queue.NewMockClient(ctrl)
+		pipeline.EXPECT().Broadcast(defaultQueryTimeout, data.TopicPropertyQuery, gomock.Any()).Return(nil, nil).AnyTimes()
 		svc := &propertyServer{
 			discoveryService: discovery,
 			metrics:          newBypassMetrics(),
@@ -86,8 +89,22 @@ func TestPropertyQueryReleasePartialGroupAcquisition(t *testing.T) {
 	})
 }
 
+func TestMeasureQueryReleasePartialGroupAcquisition(t *testing.T) {
+	for _, batches := range []bool{false, true} {
+		t.Run(map[bool]string{false: "native", true: "ql"}[batches], func(t *testing.T) {
+			// The request carries no time range, so once its groups are acquired the query
+			// exits on the time-range check: release must also run on that later error exit.
+			testReleasePartialGroupAcquisition(t, codes.InvalidArgument, func(ctx context.Context, discovery *discoveryService, groups []string) error {
+				svc := &measureService{discoveryService: discovery, metrics: newBypassMetrics()}
+				_, err := svc.query(ctx, &measurev1.QueryRequest{Groups: groups}, batches)
+				return err
+			})
+		})
+	}
+}
+
 func TestMeasureTopNReleasePartialGroupAcquisition(t *testing.T) {
-	testReleasePartialGroupAcquisition(t, func(ctx context.Context, discovery *discoveryService, groups []string) error {
+	testReleasePartialGroupAcquisition(t, codes.OK, func(ctx context.Context, discovery *discoveryService, groups []string) error {
 		svc := &measureService{
 			discoveryService: discovery,
 			metrics:          newBypassMetrics(),
@@ -98,7 +115,13 @@ func TestMeasureTopNReleasePartialGroupAcquisition(t *testing.T) {
 	})
 }
 
-func testReleasePartialGroupAcquisition(t *testing.T, query func(context.Context, *discoveryService, []string) error) {
+// testReleasePartialGroupAcquisition checks a multi-group handler's inflight accounting.
+// A request naming a group pending deletion is rejected without leaving any earlier
+// group counted. A request whose groups are all available ends with acquiredCode (OK,
+// or the error the handler returns after acquisition) and leaves every group released.
+func testReleasePartialGroupAcquisition(t *testing.T, acquiredCode codes.Code,
+	query func(context.Context, *discoveryService, []string) error,
+) {
 	t.Helper()
 	repo := &groupRepo{inflight: make(map[string]*groupInflight)}
 	repo.waitInflightRequests("deleting")
@@ -109,7 +132,8 @@ func testReleasePartialGroupAcquisition(t *testing.T, query func(context.Context
 
 	availableRepo := &groupRepo{inflight: make(map[string]*groupInflight)}
 	groups := []string{"first", "second"}
-	require.NoError(t, query(t.Context(), &discoveryService{groupRepo: availableRepo}, groups))
+	err = query(t.Context(), &discoveryService{groupRepo: availableRepo}, groups)
+	require.Equal(t, acquiredCode, status.Code(err), "unexpected result after acquisition: %v", err)
 	for _, group := range groups {
 		require.Contains(t, availableRepo.inflight, group)
 		requireGroupRequestsDrained(t, availableRepo, group)

@@ -23,6 +23,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
@@ -261,80 +263,84 @@ func TestGroupRepo_AcquireAndRelease(t *testing.T) {
 	assert.Nil(t, item.done)
 }
 
-func TestGroupRepo_AcquireGroups(t *testing.T) {
-	tests := []struct {
-		name         string
-		groups       []string
-		pendingGroup string
-	}{
-		{name: "multiple groups", groups: []string{"g1", "g2"}},
-		{name: "pending deletion", groups: []string{"first", "deleting"}, pendingGroup: "deleting"},
-		{name: "duplicate group", groups: []string{"g1", "g1"}},
-		{name: "empty groups"},
+func TestGroupRepo_AcquireGroupsRejectsAllOrNothing(t *testing.T) {
+	gr := &groupRepo{inflight: make(map[string]*groupInflight)}
+	gr.waitInflightRequests("deleting")
+
+	release, err := gr.acquireGroups([]string{"first", "deleting"})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Equal(t, "group deleting is pending deletion", status.Convert(err).Message())
+	require.NotNil(t, release)
+	release()
+	require.NotContains(t, gr.inflight, "first", "a rejected request must not count an earlier group")
+	requireGroupRequestsDrained(t, gr, "first")
+}
+
+func TestGroupRepo_AcquireGroupsReleaseDrainsEveryGroup(t *testing.T) {
+	gr := &groupRepo{inflight: make(map[string]*groupInflight)}
+	release, err := gr.acquireGroups([]string{"g1", "g2"})
+	require.NoError(t, err)
+	requireGroupRequestsHeld(t, gr, "g1")
+	requireGroupRequestsHeld(t, gr, "g2")
+
+	release()
+	requireGroupRequestsDrained(t, gr, "g1")
+	requireGroupRequestsDrained(t, gr, "g2")
+}
+
+func TestGroupRepo_AcquireGroupsCountsDuplicatesPerOccurrence(t *testing.T) {
+	gr := &groupRepo{inflight: make(map[string]*groupInflight)}
+	_, err := gr.acquireGroups([]string{"g1", "g1"})
+	require.NoError(t, err)
+
+	gr.releaseRequest("g1")
+	requireGroupRequestsHeld(t, gr, "g1")
+	gr.releaseRequest("g1")
+	requireGroupRequestsDrained(t, gr, "g1")
+}
+
+func TestGroupRepo_AcquireGroupsReleaseIsIdempotent(t *testing.T) {
+	gr := &groupRepo{inflight: make(map[string]*groupInflight)}
+	release, err := gr.acquireGroups([]string{"g1"})
+	require.NoError(t, err)
+
+	release()
+	require.NotPanics(t, release, "a second release must not drive the inflight count negative")
+	requireGroupRequestsDrained(t, gr, "g1")
+}
+
+func TestGroupRepo_AcquireGroupsReleasesItsOwnCopy(t *testing.T) {
+	gr := &groupRepo{inflight: make(map[string]*groupInflight)}
+	groups := []string{"g1", "g2"}
+	release, err := gr.acquireGroups(groups)
+	require.NoError(t, err)
+
+	groups[0], groups[1] = "other", "other"
+	release()
+	requireGroupRequestsDrained(t, gr, "g1")
+	requireGroupRequestsDrained(t, gr, "g2")
+	require.NotContains(t, gr.inflight, "other")
+}
+
+func TestGroupRepo_AcquireGroupsEmptyInput(t *testing.T) {
+	gr := &groupRepo{inflight: make(map[string]*groupInflight)}
+	for _, groups := range [][]string{nil, {}} {
+		release, err := gr.acquireGroups(groups)
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		release()
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			gr := &groupRepo{inflight: make(map[string]*groupInflight)}
-			if tc.pendingGroup != "" {
-				gr.waitInflightRequests(tc.pendingGroup)
-			}
+	require.Empty(t, gr.inflight)
+}
 
-			release, pendingGroup, err := gr.acquireGroups(tc.groups)
-			require.Equal(t, tc.pendingGroup, pendingGroup)
-			if tc.pendingGroup != "" {
-				require.ErrorIs(t, err, errGroupPendingDeletion)
-				require.Nil(t, release)
-				require.NotContains(t, gr.inflight, "first")
-				select {
-				case <-gr.waitInflightRequests("first"):
-				case <-time.After(time.Second):
-					t.Fatal("rejected acquisition blocked deletion of the first group")
-				}
-				return
-			}
-
-			require.NoError(t, err)
-			require.NotNil(t, release)
-			if tc.groups == nil {
-				release()
-				releaseEmpty, pendingEmpty, emptyErr := gr.acquireGroups([]string{})
-				require.NoError(t, emptyErr)
-				require.Empty(t, pendingEmpty)
-				require.NotNil(t, releaseEmpty)
-				releaseEmpty()
-				return
-			}
-
-			// Check that each occurrence has a reference, then restore the counts for the release checks.
-			for _, group := range tc.groups {
-				require.Contains(t, gr.inflight, group)
-				require.NotPanics(t, func() { gr.releaseRequest(group) }, "missing reference for group %q", group)
-			}
-			for _, group := range tc.groups {
-				require.NoError(t, gr.acquireRequest(group))
-			}
-
-			done := make([]<-chan struct{}, 0, len(tc.groups))
-			for _, group := range tc.groups {
-				ch := gr.waitInflightRequests(group)
-				select {
-				case <-ch:
-					t.Fatalf("deletion of group %q completed before release", group)
-				default:
-				}
-				done = append(done, ch)
-			}
-			clear(tc.groups)
-			release()
-			release()
-			for _, ch := range done {
-				select {
-				case <-ch:
-				case <-time.After(time.Second):
-					t.Fatal("group acquisition was not released")
-				}
-			}
-		})
+// requireGroupRequestsHeld fails unless the group still has inflight requests. It marks
+// the group pending deletion, so call it only once acquisition is over.
+func requireGroupRequestsHeld(t *testing.T, repo *groupRepo, group string) {
+	t.Helper()
+	select {
+	case <-repo.waitInflightRequests(group):
+		t.Fatalf("group %q has no inflight requests", group)
+	default:
 	}
 }
 

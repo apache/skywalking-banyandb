@@ -488,9 +488,9 @@ func (ms *measureService) executeQueryWithRawPlan(ctx context.Context, req *meas
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	releaseGroups, pendingGroup, acquireErr := ms.groupRepo.acquireGroups(req.Groups)
+	releaseGroups, acquireErr := ms.groupRepo.acquireGroups(req.Groups)
 	if acquireErr != nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "group %s is pending deletion", pendingGroup)
+		return nil, acquireErr
 	}
 	defer releaseGroups()
 	for _, g := range req.Groups {
@@ -667,9 +667,9 @@ func collectMeasureBatches(ctx context.Context, result vmeasure.BatchQueryResult
 }
 
 func (ms *measureService) TopN(ctx context.Context, topNRequest *measurev1.TopNRequest) (resp *measurev1.TopNResponse, err error) {
-	releaseGroups, pendingGroup, acquireErr := ms.groupRepo.acquireGroups(topNRequest.GetGroups())
+	releaseGroups, acquireErr := ms.groupRepo.acquireGroups(topNRequest.GetGroups())
 	if acquireErr != nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "group %s is pending deletion", pendingGroup)
+		return nil, acquireErr
 	}
 	defer releaseGroups()
 	for _, g := range topNRequest.GetGroups() {
