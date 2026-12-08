@@ -38,7 +38,7 @@ const oneRowQuery = `{"elements":[{"elementId":"e1","timestamp":"2026-11-18T10:0
 	`{"name":"searchable","tags":[{"key":"node_id","value":{"str":{"value":"n1"}}},` +
 	`{"key":"level","value":{"str":{"value":"error"}}},{"key":"log_id","value":{"str":{"value":"n1-1"}}}]}]}]}`
 
-func newCollectServer(t *testing.T, queryBody string) *httptest.Server {
+func newCollectServer(t *testing.T) *httptest.Server {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case groupSchemaPath:
@@ -46,7 +46,7 @@ func newCollectServer(t *testing.T, queryBody string) *httptest.Server {
 		case streamSchemaPath:
 			_, _ = w.Write([]byte(`{"stream":{"metadata":{"group":"_monitoring_log","name":"log","modRevision":"7"}}}`))
 		case streamQueryPath:
-			_, _ = w.Write([]byte(queryBody))
+			_, _ = w.Write([]byte(oneRowQuery))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -75,7 +75,7 @@ func TestCollectRefusesAnOversizedQueryResponse(t *testing.T) {
 	maxQueryResponseBytes = len(oneRowQuery) - 1
 	t.Cleanup(func() { maxQueryResponseBytes = old })
 
-	o := collectOptions(t, newCollectServer(t, oneRowQuery).URL)
+	o := collectOptions(t, newCollectServer(t).URL)
 	res, err := Collect(context.Background(), o)
 	require.NoError(t, err)
 	require.Error(t, res.Err)
@@ -91,7 +91,7 @@ func TestCollectRemovesTheCSVWhenTheManifestFails(t *testing.T) {
 	writeManifestFile = func(string, string, []byte) error { return errors.New("disk full") }
 	t.Cleanup(func() { writeManifestFile = old })
 
-	o := collectOptions(t, newCollectServer(t, oneRowQuery).URL)
+	o := collectOptions(t, newCollectServer(t).URL)
 	res, err := Collect(context.Background(), o)
 	require.NoError(t, err)
 	require.Error(t, res.Err)
@@ -101,8 +101,29 @@ func TestCollectRemovesTheCSVWhenTheManifestFails(t *testing.T) {
 	assert.Empty(t, entries, "no CSV, no manifest, no temp files")
 }
 
+// The rename can succeed and the directory sync after it fail: the manifest is then on disk
+// while the CSV is removed, so the manifest has to go too.
+func TestCollectLeavesNoManifestWhenItsWriteFailsLate(t *testing.T) {
+	old := writeManifestFile
+	writeManifestFile = func(dir, name string, data []byte) error {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			return err
+		}
+		return errors.New("sync directory: input/output error")
+	}
+	t.Cleanup(func() { writeManifestFile = old })
+
+	o := collectOptions(t, newCollectServer(t).URL)
+	res, err := Collect(context.Background(), o)
+	require.NoError(t, err)
+	require.Error(t, res.Err)
+	entries, err := os.ReadDir(o.OutputDir)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "a manifest that names a removed CSV must not stay")
+}
+
 func TestCollectSucceedsOnOneRow(t *testing.T) {
-	o := collectOptions(t, newCollectServer(t, oneRowQuery).URL)
+	o := collectOptions(t, newCollectServer(t).URL)
 	res, err := Collect(context.Background(), o)
 	require.NoError(t, err)
 	require.NoError(t, res.Err)

@@ -75,6 +75,7 @@ type rcaFakeLiaison struct {
 	t            *testing.T
 	queryStarted chan struct{}
 	queryFile    string
+	redirectTo   string
 	queries      [][]byte
 	requests     []string
 	groupStatus  int
@@ -84,6 +85,7 @@ type rcaFakeLiaison struct {
 	stallMidBody bool
 	bigSchema    bool
 	echoAuth     bool
+	ignoreLimit  bool
 }
 
 func newRCAFakeLiaison(t *testing.T, queryFile string) (*rcaFakeLiaison, *httptest.Server) {
@@ -99,6 +101,9 @@ func (f *rcaFakeLiaison) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	switch {
+	case f.redirectTo != "":
+		//nolint:gosec // G710: a test server redirecting on purpose, to check it is not followed.
+		http.Redirect(w, r, f.redirectTo+r.URL.Path, http.StatusTemporaryRedirect)
 	case f.echoAuth:
 		// A server error that echoes the credentials it received, the worst case for leaks.
 		w.WriteHeader(http.StatusInternalServerError)
@@ -162,7 +167,7 @@ func (f *rcaFakeLiaison) serveQuery(w http.ResponseWriter, reqBody []byte) {
 		Elements []json.RawMessage `json:"elements"`
 	}
 	require.NoError(f.t, json.Unmarshal(b, &resp))
-	if req.Limit > 0 && len(resp.Elements) > req.Limit {
+	if !f.ignoreLimit && req.Limit > 0 && len(resp.Elements) > req.Limit {
 		resp.Elements = resp.Elements[:req.Limit]
 	}
 	out, err := json.Marshal(resp)
@@ -504,6 +509,10 @@ func TestRCANativeLogCollect(t *testing.T) {
 		assert.EqualValues(t, fi.Size(), art["bytes"])
 		assert.True(t, rcaCoveredUntil(t, art).Equal(rcaWideTimes[2]), "covered_until is the first row not written")
 		assert.Equal(t, "observed", rcaNodeStatus(t, art, "data-0"), "a node cut off by the byte cap still answered")
+		node, ok := art["node_coverage"].(map[string]any)["data-0"].(map[string]any)
+		require.True(t, ok)
+		assert.EqualValues(t, 5, node["fetched_records"])
+		assert.EqualValues(t, 2, node["records"], "but only two of its rows are in the CSV")
 	})
 
 	t.Run("both caps: the byte cap's earlier time wins", func(t *testing.T) {
@@ -587,6 +596,47 @@ func TestRCANativeLogCollect(t *testing.T) {
 		out = filepath.Join(t.TempDir(), "incident")
 		check("-u/-p", runRCA(t, srv.URL, append(rcaWindowArgs(out), "--node", "data-0", "--level", "error", "-u", user2, "-p", pass2)...),
 			out, user2, pass2, basic2)
+	})
+
+	t.Run("more rows than the limit is a server error", func(t *testing.T) {
+		fake, srv := newRCAFakeLiaison(t, "query-l1-l3.json")
+		fake.ignoreLimit = true
+		out := filepath.Join(t.TempDir(), "incident")
+		run := runRCA(t, srv.URL, append(rcaWindowArgs(out), "--node", "data-0", "--level", "error", "--level", "warn", "--max-rows", "2")...)
+		require.Equal(t, exitcode.ExitRuntime, run.exit, run.stderr)
+		m := readRCAManifest(t, out)
+		assert.Equal(t, "error", m["source_status"])
+		assert.NoFileExists(t, filepath.Join(out, "native-logs.csv"))
+	})
+
+	t.Run("a redirect is not followed", func(t *testing.T) {
+		var hits int
+		var mu sync.Mutex
+		other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			mu.Lock()
+			hits++
+			mu.Unlock()
+		}))
+		t.Cleanup(other.Close)
+		fake, srv := newRCAFakeLiaison(t, "query-l1-l3.json")
+		fake.redirectTo = other.URL
+		out := filepath.Join(t.TempDir(), "incident")
+		run := runRCA(t, srv.URL, append(rcaWindowArgs(out), "--node", "data-0", "--level", "error", "-u", "zq-user", "-p", "zq-pass")...)
+		require.Equal(t, exitcode.ExitRuntime, run.exit, run.stderr)
+		mu.Lock()
+		assert.Zero(t, hits, "the credentials must not travel to the redirect target")
+		mu.Unlock()
+		assert.Equal(t, "error", readRCAManifest(t, out)["source_status"])
+		assert.NotContains(t, run.stderr, other.URL)
+	})
+
+	t.Run("an address that is not http(s) is refused", func(t *testing.T) {
+		for _, addr := range []string{"banyand:17913", "ftp://banyand:17913", "http://"} {
+			out := filepath.Join(t.TempDir(), "incident")
+			run := runRCA(t, addr, append(rcaWindowArgs(out), "--node", "data-0", "--level", "error")...)
+			assert.Equal(t, exitcode.ExitUsage, run.exit, "%s: %s", addr, run.stderr)
+			assert.NoDirExists(t, out, addr)
+		}
 	})
 
 	t.Run("bad flags write nothing", func(t *testing.T) {
