@@ -93,11 +93,7 @@ func (e *statusError) Unwrap() error { return e.err }
 // returns an error only when the directory cannot be created (nothing is written then);
 // every later outcome, including failure, is in the Result and in manifest.json.
 func Collect(ctx context.Context, o Options) (Result, error) {
-	if _, err := os.Lstat(o.OutputDir); err == nil {
-		return Result{}, ErrOutputExists
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return Result{}, err
-	}
+	// Mkdir fails on anything that already exists at the path, a dangling symlink included.
 	if err := os.Mkdir(o.OutputDir, 0o700); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return Result{}, ErrOutputExists
@@ -172,8 +168,11 @@ func (c *collector) run(parent context.Context) Result {
 	m.Collection = CollectionSucceeded
 	m.Artifacts = []Artifact{*art}
 	if werr := c.writeManifest(m); werr != nil {
-		// Without a manifest the CSV would look like evidence nobody vouched for.
+		// Without a manifest the CSV would look like evidence nobody vouched for. The manifest
+		// itself may already be in place (renamed, then the directory sync failed), and without
+		// the CSV it would claim an artifact that is gone, so both go.
 		_ = os.Remove(csvPath)
+		_ = os.Remove(filepath.Join(c.o.OutputDir, ManifestFile))
 		return Result{Manifest: m, Err: fmt.Errorf("write %s: %s", ManifestFile, c.scrub.apply(werr.Error()))}
 	}
 	return Result{Manifest: m, Incomplete: incomplete}
@@ -215,10 +214,19 @@ func (c *collector) collect(ctx context.Context, m *Manifest, tmpCSV, csvPath st
 	if err != nil {
 		return nil, nil, &statusError{status: SourceError, err: err}
 	}
+	if len(recs) > c.o.MaxRows {
+		return nil, nil, &statusError{status: SourceError, err: fmt.Errorf("the server returned %d rows for a limit of %d", len(recs), c.o.MaxRows)}
+	}
 	m.SourceStatus = SourceOK
 
-	written, err := writeCSV(tmpCSV, recs, c.o.MaxBytes)
+	written, err := writeCSV(ctx, tmpCSV, recs, c.o.MaxBytes)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, &statusError{status: SourceTimeout, err: errors.New("--timeout reached while writing the artifact")}
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, nil, err
+		}
 		return nil, nil, fmt.Errorf("write %s: %w", NativeLogFile, err)
 	}
 	if err = os.Rename(tmpCSV, csvPath); err != nil {
@@ -269,9 +277,12 @@ func (c *collector) artifact(recs []record, w csvResult) (*Artifact, []string) {
 	if w.stoppedAt != nil && rowCap {
 		incomplete = append(incomplete, fmt.Sprintf("--max-rows %d was reached too", c.o.MaxRows))
 	}
-	counts := map[string]int{}
+	counts, written := map[string]int{}, map[string]int{}
 	for i := range recs {
 		counts[recs[i].str[tagNodeID]]++
+		if i < w.records {
+			written[recs[i].str[tagNodeID]]++
+		}
 	}
 	var unknown []string
 	for _, n := range c.o.Nodes {
@@ -280,7 +291,7 @@ func (c *collector) artifact(recs []record, w csvResult) (*Artifact, []string) {
 			status = NodeUnknown
 			unknown = append(unknown, n)
 		}
-		art.NodeCoverage[n] = NodeCoverage{Status: status, FetchedRecords: counts[n]}
+		art.NodeCoverage[n] = NodeCoverage{Status: status, FetchedRecords: counts[n], Records: written[n]}
 	}
 	if len(unknown) > 0 {
 		sort.Strings(unknown)
@@ -308,6 +319,9 @@ func (c *collector) do(ctx context.Context, r *resty.Request, method, path strin
 	resp, err := r.Execute(method, c.o.Addr+path)
 	if err != nil {
 		switch {
+		case errors.Is(err, resty.ErrAutoRedirectDisabled):
+			// The redirect target is not named: it is server-supplied text.
+			return nil, &statusError{status: SourceError, err: fmt.Errorf("%s %s: the server answered with a redirect, which rca collect does not follow", method, path)}
 		case errors.Is(err, resty.ErrResponseBodyTooLarge):
 			return nil, &statusError{status: SourceTooLarge, err: fmt.Errorf("%s %s: response over its size limit", method, path)}
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):

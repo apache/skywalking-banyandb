@@ -1174,7 +1174,10 @@ At most 64 (node, level) pairs per run. `-a/--addr`, `-u/-p`, `--enable-tls`, `-
 `--cert` work as for the other commands. The config file is read when it exists and is never
 created or written.
 
-There is no pagination, window splitting or retry. When a cap is hit, `covered_until` in the
+There is no pagination, window splitting or retry, and redirects are not followed. The query
+API does not say whether more rows exist, so a result of exactly `--max-rows` rows is reported
+as `partial` even when nothing was cut. `--max-bytes` limits the CSV on disk, not the memory
+used while the response is read. When a cap is hit, `covered_until` in the
 manifest is the exclusive end of what the evidence fully covers: rows at that millisecond may be
 missing. To continue, run again with that time as `--start` into a new directory; rows of that
 millisecond that were already collected appear again, with the same `log_id`.
@@ -1185,8 +1188,9 @@ millisecond that were already collected appear again, with the same `log_id`.
   (`schema_missing`, `unreachable`, `timeout`, `response_too_large`, `error`).
 - `collection`: `succeeded`, `failed` or `canceled`.
 - `result_coverage`: `complete`, or `partial` when `--max-rows` or `--max-bytes` cut the result.
-- `node_coverage`: per requested node, `observed` when at least one row came back, otherwise
-  `unknown`. Zero rows does not prove the node was reached: it may have nothing to log, or the
+- `node_coverage`: per requested node, `observed` when at least one row came back
+  (`fetched_records`), otherwise `unknown`; `records` is how many of its rows are in the CSV,
+  which is lower when `--max-bytes` stopped the write. Zero rows does not prove the node was reached: it may have nothing to log, or the
   liaison may not have reached it.
 
 ### CSV columns

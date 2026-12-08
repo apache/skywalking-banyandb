@@ -19,6 +19,7 @@ package rca
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/csv"
@@ -214,7 +215,8 @@ func (r record) cells() ([]string, *Warning) {
 }
 
 // fieldsCell keeps the stored data.fields bytes exactly: valid UTF-8 JSON as text, anything
-// else as standard base64 with a warning, empty bytes as "", and no tag as NullCell.
+// else as standard base64 with a warning, empty bytes as "", and no tag as NullCell. "json"
+// means any valid JSON value; the sink writes an object, but that is not checked here.
 func (r record) fieldsCell() (string, string, *Warning) {
 	switch {
 	case !r.hasFields:
@@ -241,7 +243,7 @@ type csvResult struct {
 // writeCSV writes the header and whole records to path, never more than maxBytes in total
 // (header and record separators included). It stops before the first record that would not
 // fit and reports that record's timestamp.
-func writeCSV(path string, recs []record, maxBytes int64) (res csvResult, err error) {
+func writeCSV(ctx context.Context, path string, recs []record, maxBytes int64) (res csvResult, err error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return res, err
@@ -275,6 +277,10 @@ func writeCSV(path string, recs []record, maxBytes int64) (res csvResult, err er
 	}
 	res.bytes = int64(len(header))
 	for i := range recs {
+		// A timeout or Ctrl-C stops the write between records.
+		if err = ctx.Err(); err != nil {
+			return res, err
+		}
 		cells, warn := recs[i].cells()
 		line, encErr := encode(cells)
 		if encErr != nil {

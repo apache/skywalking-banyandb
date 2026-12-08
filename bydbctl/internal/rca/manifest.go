@@ -134,11 +134,14 @@ type Artifact struct {
 	WarningsTruncated int                     `json:"warnings_truncated"`
 }
 
-// NodeCoverage is counted on fetched rows. NodeUnknown means no row came back: the node may
-// have nothing to log in the window, or may not have been reached; the API cannot tell.
+// NodeCoverage says whether a requested node answered. Status is counted on fetched rows, so a
+// node cut off by the byte cap is still observed; Records is how many of its rows are in the
+// artifact. NodeUnknown means no row came back: the node may have nothing to log in the window,
+// or may not have been reached; the API cannot tell.
 type NodeCoverage struct {
 	Status         string `json:"status"`
 	FetchedRecords int    `json:"fetched_records"`
+	Records        int    `json:"records"`
 }
 
 // Warning is a record that was kept but needs attention when it is read back.

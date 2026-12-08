@@ -24,11 +24,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -138,6 +140,9 @@ func runRCACollect(cmd *cobra.Command, f *rcaCollectFlags) error {
 	if err != nil {
 		return exitcode.Exit(exitcode.ExitUsage, "%w", err)
 	}
+	if u, parseErr := url.Parse(viper.GetString("addr")); parseErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return exitcode.Exit(exitcode.ExitUsage, "the address must look like http://host:port or https://host:port")
+	}
 	opts.Addr = rcaBaseAddr(viper.GetString("addr"))
 	opts.AuthHeader = getAuthHeader()
 	opts.Secrets = rcaSecrets(viper.GetString("addr"), opts.AuthHeader)
@@ -147,7 +152,7 @@ func runRCACollect(cmd *cobra.Command, f *rcaCollectFlags) error {
 	if parent == nil {
 		parent = context.Background()
 	}
-	ctx, stop := signal.NotifyContext(parent, os.Interrupt)
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	res, err := rca.Collect(ctx, opts)
 	if err != nil {
@@ -248,7 +253,8 @@ func parseRCATime(flag, value string) (time.Time, error) {
 }
 
 func newRCAClient() (*resty.Client, error) {
-	client := resty.New()
+	// A liaison never redirects; following one could send the credentials somewhere else.
+	client := resty.New().SetRedirectPolicy(resty.NoRedirectPolicy())
 	if !enableTLS {
 		return client, nil
 	}
