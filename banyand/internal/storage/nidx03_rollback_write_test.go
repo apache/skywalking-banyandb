@@ -349,7 +349,7 @@ func writeNIDX03IndexModeCorpus(t *testing.T, dir string) {
 	// Update one row in place.
 	require.NoError(t, si.Update(index.Documents{buildIndexModeDoc("idx_measure", "svc-00", 12345, 4000, 2)}))
 
-	sd, _, err := si.SearchWithoutSeries(ctx, IndexSearchOpts{IndexModeSubject: "idx_measure"})
+	sd, _, err := si.SearchWithoutSeries(ctx, IndexSearchOpts{Subject: "idx_measure"})
 	require.NoError(t, err)
 	results := []nidx03RollbackQueryResult{nidx03RollbackResult(t, "indexmode-idx_measure", sd, nil)}
 	require.NoError(t, si.Close())

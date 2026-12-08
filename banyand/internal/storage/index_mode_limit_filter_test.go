@@ -85,7 +85,7 @@ func TestSeriesIndex_IndexModeLimitWithSelectiveCriteria(t *testing.T) {
 	const count = 6000
 	si := newTaggedIndexModeSegment(t, count)
 	notShadowed := func(context.Context, [][]byte) (map[string]struct{}, error) { return nil, nil }
-	base := IndexSearchOpts{IndexModeSubject: "idx_measure", TimeRange: limitTestAllTime(), Fields: tagResolver{}}
+	base := IndexSearchOpts{Subject: "idx_measure", TimeRange: limitTestAllTime(), Fields: tagResolver{}}
 
 	everything := base
 	_, reservedEverything := searchReserved(t, si, everything)
@@ -192,7 +192,7 @@ func TestSeriesIndex_IndexModeOrderedLimitWithSelectiveCriteria(t *testing.T) {
 	valueOf := ladderValue
 	notShadowed := func(context.Context, [][]byte) (map[string]struct{}, error) { return nil, nil }
 	base := IndexSearchOpts{
-		IndexModeSubject: "idx_measure", TimeRange: limitTestAllTime(), Fields: tagResolver{},
+		Subject: "idx_measure", TimeRange: limitTestAllTime(), Fields: tagResolver{},
 		Order: &index.OrderBy{Type: index.OrderByTypeIndex, Sort: modelv1.Sort_SORT_ASC, Index: &databasev1.IndexRule{Metadata: &commonv1.Metadata{Id: orderRuleID}}},
 	}
 	everything := base
@@ -254,7 +254,7 @@ func TestSeriesIndex_IndexModeLargeLimitStaysProportionalToTheLimit(t *testing.T
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := IndexSearchOpts{IndexModeSubject: "idx_measure", TimeRange: limitTestAllTime(), Fields: tagResolver{}, Order: tc.order}
+			base := IndexSearchOpts{Subject: "idx_measure", TimeRange: limitTestAllTime(), Fields: tagResolver{}, Order: tc.order}
 			_, everything := searchReserved(t, si, base)
 			limited := base
 			limited.Limit, limited.IsShadowed = tc.limit, notShadowed
@@ -292,7 +292,7 @@ func TestSeriesIndex_LimitedSearchSpendsThePatternBudgetOnce(t *testing.T) {
 			// One expansion of the 100 buckets fits the 150 terms the budget allows, and two would not.
 			budget := native.NewWildcardBudget(native.WildcardLimits{MaxTerms: 150})
 			opts := IndexSearchOpts{
-				IndexModeSubject: "idx_measure", TimeRange: limitTestAllTime(), Order: order, Limit: 5, IsShadowed: notShadowed,
+				Subject: "idx_measure", TimeRange: limitTestAllTime(), Order: order, Limit: 5, IsShadowed: notShadowed,
 				PatternRequests: []native.TermSetRequest{{
 					Field:            index.FieldKey{TagName: "bucket"}.Marshal(),
 					WildcardPatterns: []native.WildcardPattern{{Pattern: "t%", Syntax: native.WildcardSyntaxSQL}},

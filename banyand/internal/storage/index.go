@@ -448,15 +448,15 @@ func seriesUniverse(ctx context.Context, view *native.ReadView, series []*pbv1.S
 	return hits, matchers, err
 }
 
-// subjectRequest builds the _im_name MatchTermsSet request of an index-mode search: one literal term, the measure's name.
+// subjectRequest builds the subject MatchTermsSet request of an index-mode search: one literal term, the measure's name.
 func subjectRequest(subject string, timeRange *timestamp.TimeRange) native.TermSetRequest {
 	return native.TermSetRequest{
-		Field: index.IndexModeName, Terms: [][]byte{convert.StringToBytes(subject)},
+		Field: index.SubjectField, Terms: [][]byte{convert.StringToBytes(subject)},
 		Mode: native.MatchAnyTerm, MaxTerms: ^uint64(0), Scope: native.QueryScope{TimeRange: toNativeTimeRange(timeRange)},
 	}
 }
 
-// subjectUniverse builds the _im_name MatchTermsSet universe (NIDX-03 §6.2
+// subjectUniverse builds the subject MatchTermsSet universe (NIDX-03 §6.2
 // step 1, "without series"): index-mode Measure reads scope their universe to
 // one literal term, the measure's name, instead of series matchers. An empty
 // subject deliberately yields an empty (not unbounded) universe.
@@ -1317,7 +1317,7 @@ func (s *seriesIndex) SearchWithoutSeries(ctx context.Context, opts IndexSearchO
 	if s == nil {
 		return SeriesData{}, nil, ErrSegmentClosed
 	}
-	return s.search(ctx, nil, opts.IndexModeSubject, opts)
+	return s.search(ctx, nil, opts.Subject, opts)
 }
 
 // filter is segment.Lookup's narrow entry point: series matchers only, no

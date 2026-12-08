@@ -89,7 +89,7 @@ func searchSegments(t *testing.T, segments []*seriesIndex, order modelv1.Sort, l
 	var all []row
 	for i, si := range segments {
 		opts := IndexSearchOpts{
-			IndexModeSubject: "idx_measure", TimeRange: timeRange,
+			Subject: "idx_measure", TimeRange: timeRange,
 			Order: &index.OrderBy{Type: index.OrderByTypeTime, Sort: order},
 		}
 		if limit > 0 {
@@ -98,7 +98,7 @@ func searchSegments(t *testing.T, segments []*seriesIndex, order modelv1.Sort, l
 			opts.IsShadowed = func(ctx context.Context, identifiers [][]byte) (map[string]struct{}, error) {
 				shadowed := make(map[string]struct{})
 				for _, n := range newer {
-					found, err := n.ExistingIdentifiers(ctx, identifiers, IndexSearchOpts{IndexModeSubject: "idx_measure", TimeRange: timeRange})
+					found, err := n.ExistingIdentifiers(ctx, identifiers, IndexSearchOpts{Subject: "idx_measure", TimeRange: timeRange})
 					if err != nil {
 						return nil, err
 					}
@@ -201,7 +201,7 @@ func TestSeriesIndex_IndexModeLimitProjectsOnlyTheLimit(t *testing.T) {
 	}
 	si := newIndexModeSegment(t, rows)
 	sd, sortedValues, err := si.SearchWithoutSeries(context.Background(), IndexSearchOpts{
-		IndexModeSubject: "idx_measure", Limit: 3, TimeRange: limitTestAllTime(),
+		Subject: "idx_measure", Limit: 3, TimeRange: limitTestAllTime(),
 		IsShadowed: func(context.Context, [][]byte) (map[string]struct{}, error) { return nil, nil },
 		Order:      &index.OrderBy{Type: index.OrderByTypeTime, Sort: modelv1.Sort_SORT_DESC},
 	})
@@ -221,7 +221,7 @@ func TestSeriesIndex_IndexModeLimitWithoutOrder(t *testing.T) {
 	si := newIndexModeSegment(t, rows)
 	asked := false
 	sd, sortedValues, err := si.SearchWithoutSeries(context.Background(), IndexSearchOpts{
-		IndexModeSubject: "idx_measure", Limit: 3, TimeRange: limitTestAllTime(),
+		Subject: "idx_measure", Limit: 3, TimeRange: limitTestAllTime(),
 		IsShadowed: func(context.Context, [][]byte) (map[string]struct{}, error) { asked = true; return nil, nil },
 	})
 	require.NoError(t, err)
@@ -239,7 +239,7 @@ func TestSeriesIndex_IndexModeLimitWithoutOrderSkipsShadowed(t *testing.T) {
 		rows = append(rows, limitTestRow{service: fmt.Sprintf("svc-%04d", i), timestamp: 1000})
 	}
 	si := newIndexModeSegment(t, rows)
-	all, _, err := si.SearchWithoutSeries(context.Background(), IndexSearchOpts{IndexModeSubject: "idx_measure", TimeRange: limitTestAllTime()})
+	all, _, err := si.SearchWithoutSeries(context.Background(), IndexSearchOpts{Subject: "idx_measure", TimeRange: limitTestAllTime()})
 	require.NoError(t, err)
 	require.Len(t, all.SeriesList, 400)
 	// The search lists candidates in this order: shadow the first 300, so a prefix of a few rows holds no survivor.
@@ -261,7 +261,7 @@ func TestSeriesIndex_IndexModeLimitWithoutOrderSkipsShadowed(t *testing.T) {
 		return found, nil
 	}
 	sd, _, err := si.SearchWithoutSeries(context.Background(), IndexSearchOpts{
-		IndexModeSubject: "idx_measure", Limit: 4, TimeRange: limitTestAllTime(), IsShadowed: shadowedBy,
+		Subject: "idx_measure", Limit: 4, TimeRange: limitTestAllTime(), IsShadowed: shadowedBy,
 	})
 	require.NoError(t, err)
 	require.Len(t, sd.SeriesList, 4)
@@ -272,7 +272,7 @@ func TestSeriesIndex_IndexModeLimitWithoutOrderSkipsShadowed(t *testing.T) {
 	}
 
 	sd, _, err = si.SearchWithoutSeries(context.Background(), IndexSearchOpts{
-		IndexModeSubject: "idx_measure", Limit: 1000, TimeRange: limitTestAllTime(), IsShadowed: shadowedBy,
+		Subject: "idx_measure", Limit: 1000, TimeRange: limitTestAllTime(), IsShadowed: shadowedBy,
 	})
 	require.NoError(t, err)
 	require.Len(t, sd.SeriesList, 100, "fewer unshadowed rows than the limit returns them all")
@@ -283,7 +283,7 @@ func TestSeriesIndex_IndexModeLimitIgnoredWithIndexOrderWithoutRule(t *testing.T
 	si := newIndexModeSegment(t, []limitTestRow{{"a", 1000}, {"b", 2000}, {"c", 3000}})
 	asked := false
 	sd, _, err := si.SearchWithoutSeries(context.Background(), IndexSearchOpts{
-		IndexModeSubject: "idx_measure", Limit: 1, Order: &index.OrderBy{Type: index.OrderByTypeIndex},
+		Subject: "idx_measure", Limit: 1, Order: &index.OrderBy{Type: index.OrderByTypeIndex},
 		IsShadowed: func(context.Context, [][]byte) (map[string]struct{}, error) { asked = true; return nil, nil },
 	})
 	require.NoError(t, err)

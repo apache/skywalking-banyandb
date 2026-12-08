@@ -126,7 +126,7 @@ type MeasureQueryOptions struct {
 	// PatternRequests intersect whole-value indexed patterns before row reads.
 	PatternRequests []native.TermSetRequest
 	// Criteria is the filter the series index evaluates after series
-	// matchers/IndexModeSubject narrow the universe (NIDX-03 §5/§6.2); it
+	// matchers/Subject narrow the universe (NIDX-03 §5/§6.2); it
 	// never builds an engine query itself. A nil Criteria matches every
 	// candidate the universe already selected.
 	Criteria *modelv1.Criteria

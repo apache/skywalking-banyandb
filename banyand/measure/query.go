@@ -611,7 +611,7 @@ func (m *measure) buildIndexQueryResult(ctx context.Context, mqo model.MeasureQu
 		Criteria:             mqo.Criteria,
 		PatternRequests:      mqo.PatternRequests,
 		Fields:               mqo.Fields,
-		IndexModeSubject:     mqo.Name,
+		Subject:              mqo.Name,
 		Order:                mqo.Order,
 		PreloadSize:          preloadSize,
 		Projection:           indexProjection,
