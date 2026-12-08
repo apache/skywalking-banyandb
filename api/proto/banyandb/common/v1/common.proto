@@ -74,6 +74,28 @@ message IntervalRule {
   }];
 }
 
+message CloudStorage {
+  // Cloud provider identifier: "s3", "gcs", "azure".
+  string provider = 1 [(validate.rules).string = {
+    in: [
+      "s3",
+      "gcs",
+      "azure"
+    ]
+  }];
+  // Storage bucket or container name (e.g., "banyandb-cold").
+  string target = 2 [(validate.rules).string.min_len = 1];
+  // Cloud-agnostic IAM identity:
+  // - AWS: IAM Role ARN (e.g. "arn:aws:iam::123456789012:role/StorageRole")
+  // - GCP: Service Account email
+  // - Azure: Managed Identity Client ID
+  string identity = 3;
+  // Optional root prefix within the bucket (e.g., "prod-cluster").
+  string prefix = 4;
+  // Reserved for a future preflight canary probe on creation/update; currently has no effect.
+  bool verify_on_save = 5;
+}
+
 message LifecycleStage {
   // The stage name (e.g., "warm", "cold").
   // This should be a non-empty string.
@@ -114,6 +136,12 @@ message LifecycleStage {
   // A value of 0 means no replicas, while a value of 1 means one primary shard and one replica.
   // Higher values indicate more replicas.
   uint32 replicas = 7 [(validate.rules).uint32 = {lte: 16}];
+
+  // Cloud storage configuration for future offloading of sealed segments to cloud object storage.
+  // It is allowed only on closed, non-hot stages of non-property groups.
+  // Once configured, the stage cannot be removed or renamed, cloud_storage cannot be cleared,
+  // and provider, target, and prefix cannot be changed. Identity and verify_on_save remain mutable.
+  CloudStorage cloud_storage = 8;
 }
 
 message ResourceOpts {
