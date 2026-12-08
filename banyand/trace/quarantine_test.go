@@ -76,7 +76,7 @@ func TestUnreadablePartErrorAttribution(t *testing.T) {
 	fileSystem := fs.NewLocalFileSystem()
 
 	const badID, goodID = 1, 2
-	flushFilePart(t, fileSystem, tmpPath, badID, ts)
+	flushFilePart(t, fileSystem, tmpPath, badID, partTestTraces)
 	corruptPrimaryBin(t, tmpPath, badID)
 	// Open after corruption: metadata/tag files are untouched, only primary.bin is
 	// garbage, so mustOpenFilePart still succeeds and the failure surfaces on read.
@@ -84,7 +84,7 @@ func TestUnreadablePartErrorAttribution(t *testing.T) {
 	pBad.partMetadata.ID = badID
 	defer pBad.close()
 
-	pGood := mustCreateFilePart(t, fileSystem, tmpPath, goodID, ts)
+	pGood := mustCreateFilePart(t, fileSystem, tmpPath, goodID, partTestTraces)
 	defer pGood.close()
 
 	tst := &tsTable{pm: protector.Nop{}, fileSystem: fileSystem, root: tmpPath, l: logger.GetLogger("test")}

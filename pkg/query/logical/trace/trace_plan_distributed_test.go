@@ -162,3 +162,37 @@ func strTagValueForDistributedTest(value string) *modelv1.TagValue {
 		},
 	}
 }
+
+// TestMergeTraceResultSpansDedupsWithNilSpans covers span-excluded results: duplicates are still removed by span ID,
+// and the nil span slots stay aligned with the span IDs and tag columns.
+func TestMergeTraceResultSpansDedupsWithNilSpans(t *testing.T) {
+	dst := model.TraceResult{
+		TID:     "t1",
+		Spans:   make([][]byte, 2),
+		SpanIDs: []string{"s1", "s2"},
+		Tags: []model.Tag{
+			{Name: "service_id", Values: []*modelv1.TagValue{strTagValueForDistributedTest("a"), strTagValueForDistributedTest("b")}},
+		},
+	}
+	src := model.TraceResult{
+		TID:     "t1",
+		Spans:   make([][]byte, 3),
+		SpanIDs: []string{"s2", "s3", "s1"},
+		Tags: []model.Tag{
+			{Name: "service_id", Values: []*modelv1.TagValue{
+				strTagValueForDistributedTest("b"), strTagValueForDistributedTest("c"), strTagValueForDistributedTest("a"),
+			}},
+		},
+	}
+
+	mergeTraceResultSpans(&dst, &src)
+
+	require.Equal(t, []string{"s1", "s2", "s3"}, dst.SpanIDs)
+	require.Len(t, dst.Spans, 3)
+	for spanIdx, span := range dst.Spans {
+		require.Nil(t, span, "span %d", spanIdx)
+	}
+	require.Len(t, dst.Tags, 1)
+	require.Len(t, dst.Tags[0].Values, 3)
+	require.Equal(t, "c", dst.Tags[0].Values[2].GetStr().GetValue())
+}

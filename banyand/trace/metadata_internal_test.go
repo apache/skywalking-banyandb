@@ -65,7 +65,7 @@ func TestCollectClosedShardInfo_RealTracePart(t *testing.T) {
 	shardDir := filepath.Join(segDir, "shard-0")
 
 	mp := generateMemPart()
-	mp.mustInitFromTraces(ts)
+	mp.mustInitFromTraces(partTestTraces)
 	wantCount := int64(mp.partMetadata.TotalCount)
 	require.Positive(t, wantCount)
 	const epoch = uint64(1)
@@ -101,13 +101,13 @@ func TestCollectClosedShardInfo_ExcludesOrphanPart(t *testing.T) {
 
 	// Current part (in the manifest).
 	current := generateMemPart()
-	current.mustInitFromTraces(ts)
+	current.mustInitFromTraces(partTestTraces)
 	wantCount := int64(current.partMetadata.TotalCount)
 	current.mustFlush(fileSystem, partPath(shardDir, 1))
 
 	// Orphan part on disk but NOT referenced by the manifest.
 	orphan := generateMemPart()
-	orphan.mustInitFromTraces(ts)
+	orphan.mustInitFromTraces(partTestTraces)
 	orphan.mustFlush(fileSystem, partPath(shardDir, 2))
 
 	tst := &tsTable{root: shardDir, fileSystem: fileSystem}

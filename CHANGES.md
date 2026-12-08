@@ -6,6 +6,7 @@ Release Notes.
 
 ### Features
 
+- Honor `trace.v1.QueryRequest.exclude_span`: a trace query with it set returns span IDs and projected tags without the raw span bytes. Data nodes decode only the span-ID section of each span block, skip cloning and shipping span bodies, and charge the query memory budget for span IDs and projected tags instead of the span bodies, so a query whose spans exceed the budget can succeed; the budget still fails a query whose span IDs and projected tags exceed it, and traces are grouped by the bytes they actually decode. The liaison clears the span bytes too, so data nodes that ignore the field return the same result. The default (false) keeps the current behavior, and the on-disk and wire formats are unchanged. Resolves [apache/skywalking#14288](https://github.com/apache/skywalking/issues/14288).
 - Store trace binary tags (`TAG_TYPE_DATA_BINARY`) only in trace core storage instead of copying them into every secondary index (sidx), and keep sidx queries from loading the binary columns that existing parts still hold. Old sidx parts stay readable and lose the columns as merges rewrite them; query results are unchanged. A trace query condition on a binary tag, including `= null`, is now rejected with "binary tags cannot be filtered". Fixes [apache/skywalking#14282](https://github.com/apache/skywalking/issues/14282).
 
 ## 0.12.0

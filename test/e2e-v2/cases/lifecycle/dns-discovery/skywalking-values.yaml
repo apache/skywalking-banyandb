@@ -42,7 +42,7 @@ oap:
     periodSeconds: 10
   env:
     SW_HEALTH_CHECKER: default
-    SW_STORAGE_BANYANDB_COMPATIBLE_SERVER_API_VERSIONS: "0.11"
+    SW_STORAGE_BANYANDB_COMPATIBLE_SERVER_API_VERSIONS: "0.12"
     # Same warm/cold stage switches as ../file-discovery/docker-compose.yml.
     SW_STORAGE_BANYANDB_METRICS_MINUTE_ENABLE_WARM_STAGE: "true"
     SW_STORAGE_BANYANDB_METRICS_MINUTE_ENABLE_COLD_STAGE: "true"

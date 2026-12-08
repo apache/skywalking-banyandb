@@ -2210,6 +2210,7 @@ QueryRequest is the request contract for query.
 | tag_projection | [string](#string) | repeated | projection can be used to select the names of the tags in the response |
 | trace | [bool](#bool) |  | trace is used to enable trace for the query |
 | stages | [string](#string) | repeated | stage is used to specify the stage of the query in the lifecycle |
+| exclude_span | [bool](#bool) |  | exclude_span omits the raw span bytes from the response; span_id and the projected tags are still returned. Default false keeps the current behavior. |
 | group_mod_revisions | [QueryRequest.GroupModRevisionsEntry](#banyandb-trace-v1-QueryRequest-GroupModRevisionsEntry) | repeated | group_mod_revisions gates the query per group. Keys match entries in `groups`; values are the client&#39;s known mod_revision for that group. Empty map or value 0 means &#34;don&#39;t gate&#34;. A group not listed in the map is not gated. |
 
 
