@@ -277,11 +277,21 @@ it('lays out a staged cluster by tier, with the lifecycle between tiers and stor
   expect(heads).toEqual(['hot · 2', 'warm · 1', 'cold · 1']);
   // warm-0 is down, so moving data into warm is held up; warm to cold still shows plain.
   const lifecycle = [...container.querySelectorAll('.mon-lifecycle')];
-  expect(lifecycle.map((l) => l.textContent)).toEqual(['lifecycletarget down', 'lifecycle']);
+  expect(lifecycle.map((l) => l.textContent)).toEqual(['lifecycle1 warm node down', 'lifecycle']);
   const storage = container.querySelector('.mon-storage')!;
   expect(storage).toHaveTextContent('hot60%warm—cold80%');
   expect((await screen.findByRole('cell', { name: 'sw_trace' })).closest('tr')).toHaveTextContent('1d → warm 3d → cold 7d');
   expect(screen.getByRole('cell', { name: 'sw_metric' }).closest('tr')).toHaveTextContent('—');
+});
+
+it('stops naming down nodes on the lifecycle once the page is stale', async () => {
+  vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(JSON.stringify(stagedCluster), { status: 200 }))
+    .mockResolvedValue(new Response(JSON.stringify({ error: 'upstream_error', message: 'GET /metrics failed with ECONNREFUSED', path: '/metrics', mode: 'cluster' }), { status: 502 }));
+  mount();
+  expect(await screen.findByText('1 warm node down')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  await waitFor(() => expect(screen.queryByText('1 warm node down')).not.toBeInTheDocument());
 });
 
 it('orders tiers hot, warm, cold, then other labels, then nodes without one', () => {

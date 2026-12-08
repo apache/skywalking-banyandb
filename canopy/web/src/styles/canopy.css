@@ -2925,7 +2925,7 @@
   .mon-publish { padding: 10px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); font-size: var(--fs-115); }
   .mon-publish-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 72px; gap: 10px; margin-top: 6px; }
   .mon-publish-row > :last-child { text-align: right; }
-  .mon-stages { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr) 72px; align-items: start; min-width: 0; }
+  .mon-stages { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr) 104px; align-items: start; min-width: 0; }
   .mon-cluster[data-staged] { grid-template-columns: minmax(300px, 1fr) minmax(0, 3fr); }
   .mon-stages .mon-node-id { flex-wrap: wrap; row-gap: 2px; }
   .mon-page [data-tier] { text-transform: uppercase; letter-spacing: .5px; }

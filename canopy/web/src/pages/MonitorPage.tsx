@@ -195,13 +195,15 @@ function NodeDrawer({ node, seen, onClose }: { node: MonitorNode; seen: Observed
   );
 }
 
-// Data moves to the next tier as its stage TTL passes; a down node there holds that up.
-function Lifecycle({ down }: { down: boolean }) {
+// Data moves to the next tier as its stage TTL passes. This only knows node state, not the
+// lifecycle's own progress, so it names the down nodes there rather than calling the move blocked.
+function Lifecycle({ next, stale }: { next: { label: string; nodes: readonly MonitorNode[] }; stale: boolean }) {
+  const down = stale ? 0 : next.nodes.filter((n) => n.down).length;
   return (
     <div className="mon-lifecycle" data-level={down ? 'danger' : undefined}>
       <span>lifecycle</span>
       <span className="mon-lifecycle-line" aria-hidden="true" />
-      {down && <span>target down</span>}
+      {down > 0 && <span>{down} {next.label} {down === 1 ? 'node' : 'nodes'} down</span>}
     </div>
   );
 }
@@ -465,7 +467,7 @@ export function MonitorPage() {
                           <div className="mon-tier-head" data-tier={t.label}>{t.label} <span className="mon-faint">· {t.nodes.length}</span></div>
                           {t.nodes.map(card)}
                         </div>
-                        {i < tiers.length - 1 && <Lifecycle down={tiers[i + 1].nodes.some((n) => n.down)} />}
+                        {i < tiers.length - 1 && <Lifecycle next={tiers[i + 1]} stale={staleSince !== undefined} />}
                       </React.Fragment>
                     ))}
                   </div>
