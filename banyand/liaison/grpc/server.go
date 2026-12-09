@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/recovery"
@@ -56,6 +57,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/observability"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
+	"github.com/apache/skywalking-banyandb/pkg/accesslog"
 	"github.com/apache/skywalking-banyandb/pkg/bydbql"
 	fslib "github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
@@ -154,7 +156,9 @@ type server struct {
 	bydbqlTopKReparseTTL     time.Duration
 	bydbqlCacheSize          int
 	bydbqlCacheMaxBytes      int
+	lifecycleMu              sync.Mutex
 	port                     uint32
+	stopping                 bool
 	tls                      bool
 	enableIngestionAccessLog bool
 	enableQueryAccessLog     bool
@@ -434,7 +438,7 @@ func (s *server) PreRun(ctx context.Context) error {
 		s.bydbQLSVC.planSource, s.bydbQLSVC.transformer, metrics)
 	s.bydbQLSVC.slowThreshold = s.bydbqlSlowThreshold
 	s.bydbQLSVC.paramMode = s.bydbqlParamMode
-	// The dump goroutine lives for the server's lifetime and is stopped by Close(),
+	// The dump goroutine lives for the server's lifetime and is stopped by GracefulStop(),
 	// so it is rooted at a background context rather than PreRun's setup context.
 	s.bydbQLSVC.dumper = newTopKDumper(s.bydbqlTopKLogInterval, s.bydbqlTopKReparseTTL, s.bydbqlTopKSlowTTL, s.bydbQLSVC.l) //nolint:contextcheck
 	s.propertyServer.metrics = metrics
@@ -611,6 +615,16 @@ func (s *server) canRegisterServices() bool {
 }
 
 func (s *server) Serve() run.StopNotify {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.stopCh != nil {
+		return s.stopCh
+	}
+	s.stopCh = make(chan struct{})
+	if s.stopping {
+		close(s.stopCh)
+		return s.stopCh
+	}
 	var opts []grpclib.ServerOption
 	if s.tls {
 		if err := s.tlsReloader.Start(context.Background()); err != nil {
@@ -626,6 +640,9 @@ func (s *server) Serve() run.StopNotify {
 	if s.authConfigFile != "" {
 		if err := s.authReloader.Start(); err != nil {
 			s.log.Error().Err(err).Msg("Failed to start authReloader for gRPC")
+			if s.tls && s.tlsReloader != nil {
+				s.tlsReloader.Stop()
+			}
 			close(s.stopCh)
 			return s.stopCh
 		}
@@ -677,7 +694,6 @@ func (s *server) Serve() run.StopNotify {
 
 	s.registerServices(s.ser)
 
-	s.stopCh = make(chan struct{})
 	s.propertyServer.startRepairQueue(s.stopCh)
 	s.log.Info().Str("addr", s.addr).Msg("Starting gRPC server")
 	go func() {
@@ -843,19 +859,29 @@ func (s *server) GetClusterState(_ context.Context, _ *databasev1.GetClusterStat
 }
 
 func (s *server) GracefulStop() {
-	s.log.Info().Msg("stopping")
+	s.lifecycleMu.Lock()
+	if s.stopping {
+		s.lifecycleMu.Unlock()
+		return
+	}
+	s.stopping = true
+	ser := s.ser
+	s.lifecycleMu.Unlock()
+
+	if s.log != nil {
+		s.log.Info().Msg("stopping")
+	}
 	if s.bydbQLSVC != nil {
 		s.bydbQLSVC.planCache.Close()
 	}
 	if s.tls && s.tlsReloader != nil {
 		s.tlsReloader.Stop()
 	}
-	if s.authConfigFile != "" && s.authReloader != nil {
+	// The auth watcher is only allocated after configuration succeeds.
+	if s.authConfigFile != "" && s.authReloader != nil && s.authReloader.GetUpdateChannel() != nil {
 		s.authReloader.Stop()
 	}
-	stopped := make(chan struct{})
-	go func() {
-		s.ser.GracefulStop()
+	cleanup := func() {
 		// The top-K dumper is independent of the access log, so stop its goroutine
 		// unconditionally (nil-safe when the feature is disabled).
 		if s.bydbQLSVC != nil {
@@ -863,21 +889,31 @@ func (s *server) GracefulStop() {
 		}
 		if s.enableIngestionAccessLog {
 			for _, alr := range s.accessLogRecorders {
-				_ = alr.Close()
+				alr.closeIngestionAccessLog()
 			}
 		}
 		if s.enableQueryAccessLog {
 			for _, qalr := range s.queryAccessLogRecorders {
-				_ = qalr.Close()
+				qalr.closeQueryAccessLog()
 			}
 		}
+	}
+	if ser == nil {
+		cleanup()
+		return
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		ser.GracefulStop()
+		cleanup()
 		close(stopped)
 	}()
 
 	t := time.NewTimer(10 * time.Second)
 	select {
 	case <-t.C:
-		s.ser.Stop()
+		ser.Stop()
 		// Stop cancels active RPCs but does not wait for their handlers.
 		// GracefulStop does, including their in-flight write batches.
 		<-stopped
@@ -890,10 +926,16 @@ func (s *server) GracefulStop() {
 
 type accessLogRecorder interface {
 	activeIngestionAccessLog(root string, sampled bool) error
-	Close() error
+	closeIngestionAccessLog()
 }
 
 type queryAccessLogRecorder interface {
 	activeQueryAccessLog(root string, sampled bool) error
-	Close() error
+	closeQueryAccessLog()
+}
+
+func closeAccessLog(log accesslog.Log) {
+	if log != nil {
+		_ = log.Close()
+	}
 }

@@ -7,6 +7,8 @@ Release Notes.
 ### Bug Fixes
 
 - Fix `convert.ParseSize` returning a negative size with no error for sizes beyond int64 (such as `10000PB`), and parse a whole number of bytes exactly so `9223372036854775807` is no longer rounded to a negative value. Fixes [apache/skywalking#14289](https://github.com/apache/skywalking/issues/14289).
+- Prevent gRPC startup from panicking when a TLS or auth reloader fails, and release resources on early shutdown. Fixes [apache/skywalking#14306](https://github.com/apache/skywalking/issues/14306).
+
 ### Features
 
 - Honor `trace.v1.QueryRequest.exclude_span`: a trace query with it set returns span IDs and projected tags without the raw span bytes. Data nodes decode only the span-ID section of each span block, skip cloning and shipping span bodies, and charge the query memory budget for span IDs and projected tags instead of the span bodies, so a query whose spans exceed the budget can succeed; the budget still fails a query whose span IDs and projected tags exceed it, and traces are grouped by the bytes they actually decode. The liaison clears the span bytes too, so data nodes that ignore the field return the same result. The default (false) keeps the current behavior, and the on-disk and wire formats are unchanged. Resolves [apache/skywalking#14288](https://github.com/apache/skywalking/issues/14288).

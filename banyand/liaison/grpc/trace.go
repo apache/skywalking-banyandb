@@ -674,9 +674,10 @@ func buildTracesFromInternal(internalTraces []*tracev1.InternalTrace, excludeSpa
 	return traces
 }
 
-func (s *traceService) Close() error {
-	if s.ingestionAccessLog != nil {
-		return s.ingestionAccessLog.Close()
-	}
-	return nil
+func (s *traceService) closeIngestionAccessLog() {
+	closeAccessLog(s.ingestionAccessLog)
+}
+
+func (s *traceService) closeQueryAccessLog() {
+	closeAccessLog(s.queryAccessLog)
 }
