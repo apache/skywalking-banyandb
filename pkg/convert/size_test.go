@@ -18,6 +18,7 @@
 package convert_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/apache/skywalking-banyandb/pkg/convert"
@@ -38,6 +39,11 @@ func TestParseSize(t *testing.T) {
 		{"1.5Gi", int64(1.5 * float64(1<<30))},
 		{"1024 M", 1024 * 1000 * 1000},
 		{"42 Ki", 42 * (1 << 10)},
+		{"9223372036854775807", math.MaxInt64},
+		{"9223372036854775807B", math.MaxInt64},
+		{"8191PiB", 8191 * (1 << 50)},
+		{"9007199254740993KB", 9007199254740993 * 1000},
+		{"9223372036854775807 B", math.MaxInt64},
 	}
 
 	for _, test := range tests {
@@ -46,6 +52,15 @@ func TestParseSize(t *testing.T) {
 			t.Errorf("Failed to parse size for input %q: %v", test.input, err)
 		} else if result != test.expected {
 			t.Errorf("Incorrect result for input %q: expected %d, got %d", test.input, test.expected, result)
+		}
+	}
+}
+
+func TestParseSizeTooLarge(t *testing.T) {
+	for _, input := range []string{"9223372036854775808", "8192PiB", "10000PB", "1e30", "9223372036854775807KB", "9223372036854775807KiB"} {
+		result, err := convert.ParseSize(input)
+		if err == nil {
+			t.Errorf("Expected an error for input %q, got %d", input, result)
 		}
 	}
 }

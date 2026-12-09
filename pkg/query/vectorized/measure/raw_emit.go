@@ -107,10 +107,10 @@ func drainPipelineToFrame(ctx context.Context, p *vectorized.Pipeline, schema *v
 		retain(query.RegisterTransportRelease(ctx, release))
 	}()
 	if tracker := p.Tracker(); tracker != nil {
-		if len(schema.Columns) > (math.MaxInt64-1024)/512 {
+		if int64(len(schema.Columns)) > (math.MaxInt64-1024)/512 {
 			return nil, vectorized.ErrMemoryBudgetExceeded
 		}
-		base := int64(1024 + len(schema.Columns)*512)
+		base := 1024 + int64(len(schema.Columns))*512
 		if budgetErr := ctx.Err(); budgetErr != nil {
 			return nil, budgetErr
 		}
@@ -225,10 +225,10 @@ func drainNativePipelineToFrame(
 			retain(query.RegisterTransportRelease(ctx, release))
 		}
 	}()
-	if len(schema.Columns) > (math.MaxInt64-1024)/512 {
+	if int64(len(schema.Columns)) > (math.MaxInt64-1024)/512 {
 		return nil, vectorized.ErrMemoryBudgetExceeded
 	}
-	metadata := int64(1024 + len(schema.Columns)*512)
+	metadata := 1024 + int64(len(schema.Columns))*512
 	for _, def := range schema.Columns {
 		names := uint64(len(def.Name)) + uint64(len(def.TagFamily))
 		if names > uint64(math.MaxInt64-metadata)/2 {
