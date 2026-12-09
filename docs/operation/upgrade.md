@@ -84,16 +84,17 @@ The fixed limits match the previous defaults. Existing import progress files rem
 BanyanDB 0.12.0 does **not** support rolling upgrades. Upgrade the whole cluster at once:
 
 1. Stop all clients and every BanyanDB node, liaison and data.
-2. Replace the binaries with 0.12.
-3. Start the 0.12 data nodes, then the 0.12 liaison nodes.
-4. Verify schema initialization and ingestion before restoring normal traffic.
+2. Take and verify a backup of all data and metadata before upgrading.
+3. Replace the binaries with 0.12.
+4. Start the 0.12 data nodes, then the 0.12 liaison nodes.
+5. Verify schema initialization and ingestion before restoring normal traffic.
 
 A cluster that mixes 0.12 nodes with nodes of an earlier release is not supported, whatever the node order. Two changes make the two sides unable to talk to each other:
 
 - The liaison and the data nodes exchange native columnar frames, and a 0.12 data node always sends them: measure frames are version 4 only, and a 0.12 liaison rejects a measure frame of any other version with an error. A liaison of an earlier release has no frame decoder for it. There is no negotiation and no fallback to protobuf or to the earlier row-oriented measure frame.
 - The series index cutover described in [CHANGES.md](https://raw.githubusercontent.com/apache/skywalking-banyandb/main/CHANGES.md) changes data that all nodes read and write.
 
-**Rollback.** Rollback is a binary downgrade of the whole cluster, not a flag flip: stop every node and follow the [Rollback](#rollback) procedure below. Do not run a mixed cluster during rollback either. The on-disk format of the vectorized query paths is unchanged by this release.
+**Rollback.** A binary downgrade on data written by 0.12 is not supported: 0.12 writes file format version 1.6.0, which 0.11.3 rejects. Stop the whole cluster and restore a verified pre-upgrade backup compatible with the previous release before starting its binaries. Writes made after the backup are not included in that restore. Do not run a mixed-version cluster during rollback.
 
 ### Trace data written by 0.10 is unreadable (breaking)
 
