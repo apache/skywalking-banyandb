@@ -224,6 +224,9 @@ func compareSpans(a, b *tracev1.Span) int {
 	return strings.Compare(a.SpanId, b.SpanId)
 }
 
+// qlExcludeSpanWindow is the relative window of exclude_span.ql.
+const qlExcludeSpanWindow = 15 * time.Minute
+
 func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev1.QueryRequest, conn *grpclib.ClientConn) {
 	qlContent, err := qlFS.ReadFile("input/" + args.Input + ".ql")
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
@@ -288,8 +291,12 @@ func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev
 	traceResult, ok := bydbqlResp.Result.(*bydbqlv1.QueryResponse_TraceResult)
 	innerGm.Expect(ok).To(gm.BeTrue())
 	if yamlQuery.GetExcludeSpan() {
-		// WITH EXCLUDE_SPAN must reach the engine: span bytes are empty while span IDs stay.
-		innerGm.Expect(traceResult.TraceResult.GetTraces()).NotTo(gm.BeEmpty())
+		// WITH EXCLUDE_SPAN must reach the engine: span bytes are empty while span IDs stay. The .ql input fixes its own
+		// relative window (TIME > '-15m'), so rows are required only when this suite's data falls inside it; a suite
+		// that seeds older data (cold stage) legitimately returns none.
+		if yamlQuery.GetTimeRange().GetEnd().AsTime().After(time.Now().Add(-qlExcludeSpanWindow)) {
+			innerGm.Expect(traceResult.TraceResult.GetTraces()).NotTo(gm.BeEmpty())
+		}
 		for _, trace := range traceResult.TraceResult.GetTraces() {
 			innerGm.Expect(trace.GetSpans()).NotTo(gm.BeEmpty())
 			for _, span := range trace.GetSpans() {
