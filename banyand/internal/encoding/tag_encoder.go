@@ -183,7 +183,9 @@ func encodeFloat64TagValues(bb *bytes.Buffer, values [][]byte) (encoding.EncodeT
 
 	intValues, exp, err := encoding.Float64ListToDecimalIntList(intValues[:0], floatValues)
 	if err != nil {
-		logger.Errorf("cannot convert Float64List to DecimalIntList: %v", err)
+		if dl := logger.GetLogger().Debug(); dl.Enabled() {
+			dl.Msgf("float64 tag is not decimal-encodable, using plain encoding: %v", err)
+		}
 		bb.Buf = encoding.EncodeBytesBlock(bb.Buf[:0], values)
 		// Prepend EncodeTypePlain at the head of compressed data
 		bb.Buf = append([]byte{byte(encoding.EncodeTypePlain)}, bb.Buf...)
