@@ -176,6 +176,72 @@ var _ = Describe("Registry", func() {
 		Expect(err).ShouldNot(HaveOccurred())
 		Expect(getResp).NotTo(BeNil())
 	})
+	It("enforces group cloud storage guardrails", func() {
+		client := databasev1.NewGroupRegistryServiceClient(conn)
+		ctx := context.Background()
+		groupName := "cloud-guardrail-e2e"
+
+		newCloudGroup := func(cs *commonv1.CloudStorage) *commonv1.Group {
+			return &commonv1.Group{
+				Metadata: &commonv1.Metadata{Name: groupName},
+				Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+				ResourceOpts: &commonv1.ResourceOpts{
+					ShardNum:        1,
+					SegmentInterval: &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 1},
+					Ttl:             &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 7},
+					Stages: []*commonv1.LifecycleStage{{
+						Name:            "cold",
+						ShardNum:        1,
+						SegmentInterval: &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 1},
+						Ttl:             &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 30},
+						Close:           true,
+						CloudStorage:    cs,
+					}},
+				},
+			}
+		}
+
+		By("Creating a valid cloud stage group and verifying persistence via Get")
+		_, err := client.Create(ctx, &databasev1.GroupRegistryServiceCreateRequest{
+			Group: newCloudGroup(&commonv1.CloudStorage{
+				Provider: "s3", Target: "banyandb-cold", Identity: "role-a", Prefix: "prod",
+			}),
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		got, err := client.Get(ctx, &databasev1.GroupRegistryServiceGetRequest{Group: groupName})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.GetGroup().GetResourceOpts().GetStages()[0].GetCloudStorage().GetTarget()).To(Equal("banyandb-cold"))
+
+		By("Rejecting cloud_storage.target mutation on Update")
+		_, err = client.Update(ctx, &databasev1.GroupRegistryServiceUpdateRequest{
+			Group: newCloudGroup(&commonv1.CloudStorage{Provider: "s3", Target: "other-bucket", Prefix: "prod"}),
+		})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("cloud_storage.target is immutable"))
+
+		By("Rejecting cloud_storage.prefix mutation on Update")
+		_, err = client.Update(ctx, &databasev1.GroupRegistryServiceUpdateRequest{
+			Group: newCloudGroup(&commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold", Prefix: "prod-v2"}),
+		})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("cloud_storage.prefix is immutable"))
+
+		By("Allowing mutable cloud_storage updates on Update")
+		_, err = client.Update(ctx, &databasev1.GroupRegistryServiceUpdateRequest{
+			Group: newCloudGroup(&commonv1.CloudStorage{
+				Provider: "s3", Target: "banyandb-cold", Identity: "role-b", Prefix: "prod", VerifyOnSave: true,
+			}),
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		afterUpdate, err := client.Get(ctx, &databasev1.GroupRegistryServiceGetRequest{Group: groupName})
+		Expect(err).NotTo(HaveOccurred())
+		cs := afterUpdate.GetGroup().GetResourceOpts().GetStages()[0].GetCloudStorage()
+		Expect(cs.GetIdentity()).To(Equal("role-b"))
+		Expect(cs.GetPrefix()).To(Equal("prod"))
+		Expect(cs.GetVerifyOnSave()).To(BeTrue())
+	})
 })
 
 func setupForRegistry() func() {

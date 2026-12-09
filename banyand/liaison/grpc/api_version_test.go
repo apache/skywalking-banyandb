@@ -29,7 +29,7 @@ func TestGetAPIVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAPIVersion returned an error: %v", err)
 	}
-	if response.GetVersion().GetVersion() != "0.11" {
-		t.Fatalf("expected public API version 0.11, got %s", response.GetVersion().GetVersion())
+	if response.GetVersion().GetVersion() != "0.12" {
+		t.Fatalf("expected public API version 0.12, got %s", response.GetVersion().GetVersion())
 	}
 }

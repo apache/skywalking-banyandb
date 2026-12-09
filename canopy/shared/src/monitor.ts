@@ -30,8 +30,8 @@ export interface MonitorDiskPath {
 
 export interface MonitorRate {
   readonly perSecond?: number;
-  // Average latency over the last sample window; BanyanDB exports latency as a counter, not a histogram.
-  readonly avgLatencyMs?: number;
+  // p99 from BanyanDB's query latency histogram; avg over finished requests where it has none.
+  readonly latency?: { readonly stat: 'p99' | 'avg'; readonly ms?: number };
 }
 
 export interface MonitorNode {
