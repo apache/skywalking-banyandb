@@ -150,14 +150,10 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 	want := &tracev1.QueryResponse{}
 	unmarshalYAMLWithSpanEncoding(ww, want)
 	for i := range want.Traces {
-		slices.SortFunc(want.Traces[i].Spans, func(a, b *tracev1.Span) int {
-			return bytes.Compare(a.Span, b.Span)
-		})
+		slices.SortFunc(want.Traces[i].Spans, compareSpans)
 	}
 	for i := range resp.Traces {
-		slices.SortFunc(resp.Traces[i].Spans, func(a, b *tracev1.Span) int {
-			return bytes.Compare(a.Span, b.Span)
-		})
+		slices.SortFunc(resp.Traces[i].Spans, compareSpans)
 	}
 
 	if args.DisOrder {
@@ -220,6 +216,17 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 	innerGm.Expect(resp.TraceQueryResult.GetSpans()).NotTo(gm.BeEmpty())
 }
 
+// compareSpans orders spans by their bytes, then by span ID, which tells apart spans whose bytes were excluded.
+func compareSpans(a, b *tracev1.Span) int {
+	if c := bytes.Compare(a.Span, b.Span); c != 0 {
+		return c
+	}
+	return strings.Compare(a.SpanId, b.SpanId)
+}
+
+// qlExcludeSpanWindow is the relative window of exclude_span.ql.
+const qlExcludeSpanWindow = 15 * time.Minute
+
 func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev1.QueryRequest, conn *grpclib.ClientConn) {
 	qlContent, err := qlFS.ReadFile("input/" + args.Input + ".ql")
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
@@ -281,8 +288,23 @@ func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev
 	})
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
 	innerGm.Expect(bydbqlResp).NotTo(gm.BeNil())
-	_, ok = bydbqlResp.Result.(*bydbqlv1.QueryResponse_TraceResult)
+	traceResult, ok := bydbqlResp.Result.(*bydbqlv1.QueryResponse_TraceResult)
 	innerGm.Expect(ok).To(gm.BeTrue())
+	if yamlQuery.GetExcludeSpan() {
+		// WITH EXCLUDE_SPAN must reach the engine: span bytes are empty while span IDs stay. The .ql input fixes its own
+		// relative window (TIME > '-15m'), so rows are required only when this suite's data falls inside it; a suite
+		// that seeds older data (cold stage) legitimately returns none.
+		if yamlQuery.GetTimeRange().GetEnd().AsTime().After(time.Now().Add(-qlExcludeSpanWindow)) {
+			innerGm.Expect(traceResult.TraceResult.GetTraces()).NotTo(gm.BeEmpty())
+		}
+		for _, trace := range traceResult.TraceResult.GetTraces() {
+			innerGm.Expect(trace.GetSpans()).NotTo(gm.BeEmpty())
+			for _, span := range trace.GetSpans() {
+				innerGm.Expect(span.GetSpan()).To(gm.BeEmpty())
+				innerGm.Expect(span.GetSpanId()).NotTo(gm.BeEmpty())
+			}
+		}
+	}
 }
 
 func loadData(stream tracev1.TraceService_WriteClient, metadata *commonv1.Metadata, dataFile string, baseTime time.Time, interval time.Duration, version *uint64) {
@@ -382,6 +404,7 @@ func SeedAll(conn *grpclib.ClientConn, baseTime time.Time, interval time.Duratio
 	// without the retention filter that drops fully expired segments.
 	WriteToGroup(conn, "sw", "test-trace-group", "sw", baseTime.AddDate(0, 0, -6), interval)
 	WriteToGroup(conn, "zipkin", "zipkinTrace", "zipkin", baseTime, interval)
+	WriteToGroup(conn, "sw_binary", "binaryTrace", "sw_binary", baseTime, interval)
 	WriteToGroup(conn, "sw", "test-trace-updated", "sw_updated", baseTime.Add(time.Minute), interval)
 	time.Sleep(2 * time.Second)
 	WriteToGroup(conn, "sw", "test-trace-group", "sw_mixed_traces", baseTime.Add(time.Minute), interval)

@@ -1,0 +1,56 @@
+[
+    {
+        "tags": [
+            {
+                "str": {
+                    "value": "binary_trace_001"
+                }
+            },
+            {
+                "str": {
+                    "value": "binary_span_001_1"
+                }
+            },
+            {
+                "binaryData": "AAEC/w=="
+            }
+        ],
+        "span": "binary_trace_001_span_1"
+    },
+    {
+        "tags": [
+            {
+                "str": {
+                    "value": "binary_trace_001"
+                }
+            },
+            {
+                "str": {
+                    "value": "binary_span_001_2"
+                }
+            },
+            {
+                "binaryData": "3q2+7w=="
+            }
+        ],
+        "span": "binary_trace_001_span_2"
+    },
+    {
+        "tags": [
+            {
+                "str": {
+                    "value": "binary_trace_002"
+                }
+            },
+            {
+                "str": {
+                    "value": "binary_span_002_1"
+                }
+            },
+            {
+                "binaryData": "yv66vg=="
+            }
+        ],
+        "span": "binary_trace_002_span_1"
+    }
+]

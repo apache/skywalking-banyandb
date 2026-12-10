@@ -128,3 +128,33 @@ func TestTraceResultFrame_BadMagic(t *testing.T) {
 	_, err = DecodeTraceResultFrame([]byte{data.RawFrameMagicLeadingByte, 0x09})
 	require.Error(t, err)
 }
+
+// TestTraceResultFrame_RoundTripNilSpans covers results whose span bytes were excluded: a nil span is encoded as an
+// empty one, so the frame is byte-identical to the empty-span frame and the span IDs and tags survive the round trip.
+func TestTraceResultFrame_RoundTripNilSpans(t *testing.T) {
+	withNilSpans := sampleTraceResults()
+	withEmptySpans := sampleTraceResults()
+	for i := range withNilSpans {
+		withNilSpans[i].Spans = make([][]byte, len(withNilSpans[i].SpanIDs))
+		withEmptySpans[i].Spans = make([][]byte, len(withEmptySpans[i].SpanIDs))
+		for spanIdx := range withEmptySpans[i].Spans {
+			withEmptySpans[i].Spans[spanIdx] = []byte{}
+		}
+	}
+
+	body := EncodeTraceResultFrame(withNilSpans)
+	require.Equal(t, traceFrameSize(withNilSpans), len(body), "traceFrameSize must equal the encoded length")
+	require.Equal(t, EncodeTraceResultFrame(withEmptySpans), body, "a nil span must encode as an empty span")
+
+	got, err := DecodeTraceResultFrame(body)
+	require.NoError(t, err)
+	require.Len(t, got, len(withNilSpans))
+	for i := range got {
+		require.Len(t, got[i].Spans, len(withNilSpans[i].SpanIDs), "trace %d keeps one span slot per span ID", i)
+		for spanIdx := range got[i].Spans {
+			require.Empty(t, got[i].Spans[spanIdx], "trace %d span %d", i, spanIdx)
+		}
+		got[i].Spans = withNilSpans[i].Spans
+	}
+	requireTraceResultsEqual(t, withNilSpans, got)
+}

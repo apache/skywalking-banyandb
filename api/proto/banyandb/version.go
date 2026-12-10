@@ -19,7 +19,7 @@
 package apiversion
 
 // Version is the API version used by external clients and internal node communication.
-const Version = "0.11"
+const Version = "0.12"
 
 // Revision is the revision of the API. Building with -ldflags -X.
 var revision string

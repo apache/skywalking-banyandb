@@ -417,11 +417,46 @@ func (t *trace) prepareSIDXStreaming(
 		req.TimeTagName = t.schema.GetTimestampTagName()
 		req.TimeTagFilter = newTimestampTagFilterMatcher(*tqo.TimeRange, req.TimeTagName, tqo.TagFilter)
 	}
-	if tqo.TagProjection != nil {
-		req.TagProjection = []model.TagProjection{*tqo.TagProjection}
+	if projection := sidxTagProjection(tqo.TagProjection, qo.schemaTagTypes,
+		t.schema.GetTraceIdTagName(), t.schema.GetSpanIdTagName()); projection != nil {
+		req.TagProjection = []model.TagProjection{*projection}
 	}
 
 	return sidxInstances, req, true, nil
+}
+
+// sidxTagProjection returns the tag projection sent to a secondary index. Binary tags are
+// stored only in core storage, so they are removed to keep the sidx from loading the binary
+// columns that legacy parts may still hold. The sidx reads an empty projection as "load every
+// tag", so when nothing is left it lists every non-binary schema tag instead.
+func sidxTagProjection(projection *model.TagProjection, schemaTagTypes map[string]pbv1.ValueType,
+	traceIDTagName, spanIDTagName string,
+) *model.TagProjection {
+	result := &model.TagProjection{Names: make([]string, 0)}
+	if projection != nil {
+		result.Family = projection.Family
+		for _, name := range projection.Names {
+			if schemaTagTypes[name] == pbv1.ValueTypeBinaryData {
+				continue
+			}
+			result.Names = append(result.Names, name)
+		}
+		if len(result.Names) > 0 {
+			return result
+		}
+	}
+	for name, valueType := range schemaTagTypes {
+		if valueType == pbv1.ValueTypeBinaryData || name == traceIDTagName || name == spanIDTagName {
+			continue
+		}
+		result.Names = append(result.Names, name)
+	}
+	if len(result.Names) == 0 {
+		// The schema has no non-binary tag besides the identity tags; nothing can be narrowed.
+		return nil
+	}
+	sort.Strings(result.Names)
+	return result
 }
 
 // selectedIndexRule returns the configured rule for an SIDX name.

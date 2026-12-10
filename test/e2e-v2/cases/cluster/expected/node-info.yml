@@ -37,7 +37,7 @@ routeTables:
             - "1.4.0"
             - "1.5.0"
             - "1.6.0"
-          apiVersion: "0.11"
+          apiVersion: "0.12"
         tzName: {{ notEmpty (index . "routeTables" "tire1" "registered" 0 "tzName") }}
     active:
       - liaison:18912
@@ -66,7 +66,7 @@ routeTables:
             - "1.4.0"
             - "1.5.0"
             - "1.6.0"
-          apiVersion: "0.11"
+          apiVersion: "0.12"
         tzName: {{ notEmpty (index . "routeTables" "tire2" "registered" 0 "tzName") }}
     active:
       - data:17912

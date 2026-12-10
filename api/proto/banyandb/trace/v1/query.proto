@@ -112,6 +112,9 @@ message QueryRequest {
   bool trace = 9;
   // stage is used to specify the stage of the query in the lifecycle
   repeated string stages = 10;
+  // exclude_span omits the raw span bytes from the response; span_id and the
+  // projected tags are still returned. Default false keeps the current behavior.
+  bool exclude_span = 11;
   // group_mod_revisions gates the query per group. Keys match entries in `groups`;
   // values are the client's known mod_revision for that group. Empty map or value 0
   // means "don't gate". A group not listed in the map is not gated.

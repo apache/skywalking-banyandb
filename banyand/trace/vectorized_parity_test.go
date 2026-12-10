@@ -18,8 +18,10 @@
 package trace
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -33,9 +35,11 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 	vtrace "github.com/apache/skywalking-banyandb/pkg/query/vectorized/trace"
+	"github.com/apache/skywalking-banyandb/pkg/run"
 	"github.com/apache/skywalking-banyandb/pkg/test"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
@@ -461,4 +465,124 @@ func TestVectorizedTTLExpired(t *testing.T) {
 	defer pullRes.Release()
 
 	require.Empty(t, collectResults(t, pullRes), "must return no results for TTL-expired (empty) tables")
+}
+
+// setExcludeSpan sets the ExcludeSpan query option. It goes through reflection so that the
+// test reports a missing option as an assertion failure instead of a build failure.
+func setExcludeSpan(t *testing.T, qo *queryOptions, exclude bool) {
+	t.Helper()
+	field := reflect.ValueOf(&qo.TraceQueryOptions).Elem().FieldByName("ExcludeSpan")
+	require.True(t, field.IsValid(), "model.TraceQueryOptions must have an ExcludeSpan option")
+	field.SetBool(exclude)
+}
+
+// TestVectorizedExcludeSpan verifies that a span-excluded read returns the same traces,
+// span IDs and projected tag values as the full read, with one nil span per span ID.
+func TestVectorizedExcludeSpan(t *testing.T) {
+	tst, cleanup := newParityTSTable(t, tsTS1, tsTS2)
+	defer cleanup()
+
+	tr := newParityTrace()
+	ctx := context.Background()
+	tables := []*tsTable{tst}
+	traceIDs := []string{"trace1", "trace2", "trace3"}
+	qo := queryOptions{
+		TraceQueryOptions: model.TraceQueryOptions{TagProjection: allTagProjections},
+		schemaTagTypes:    testSchemaTagTypes,
+	}
+
+	fullRes, fullErr := pullLookupResult(ctx, tr, tables, qo, traceIDs, 0)
+	require.NoError(t, fullErr)
+	defer fullRes.Release()
+	want := collectResults(t, fullRes)
+	require.Len(t, want, len(traceIDs))
+	for _, r := range want {
+		require.NotEmpty(t, r.SpanIDs)
+		for _, span := range r.Spans {
+			require.NotEmpty(t, span, "the full read must return the span bytes")
+		}
+	}
+
+	excludedQO := qo
+	setExcludeSpan(t, &excludedQO, true)
+	excludedRes, excludedErr := pullLookupResult(ctx, tr, tables, excludedQO, traceIDs, 0)
+	require.NoError(t, excludedErr)
+	defer excludedRes.Release()
+	got := collectResults(t, excludedRes)
+
+	require.Len(t, got, len(want))
+	for i := range want {
+		require.Equal(t, want[i].TID, got[i].TID)
+		require.Equal(t, want[i].Key, got[i].Key)
+		require.Equal(t, want[i].SpanIDs, got[i].SpanIDs, "trace %s span IDs", want[i].TID)
+		require.Equal(t, want[i].Tags, got[i].Tags, "trace %s tag values", want[i].TID)
+		require.Len(t, got[i].Spans, len(got[i].SpanIDs), "trace %s must keep one span slot per span ID", want[i].TID)
+		for spanIdx, span := range got[i].Spans {
+			require.Nil(t, span, "trace %s span %d must be excluded", want[i].TID, spanIdx)
+		}
+	}
+}
+
+// TestVectorizedExcludeSpanMemoryBudget verifies that a query whose span bodies exceed the
+// memory budget succeeds when spans are excluded, because only the span IDs and the projected
+// tags are charged.
+func TestVectorizedExcludeSpanMemoryBudget(t *testing.T) {
+	// Each span is larger than a merged block may grow, so the two spans stay in separate blocks even when
+	// their parts merge, and together they exceed the 1 MiB budget below.
+	const spanSize = maxUncompressedSpanSize + 1024
+	bigTraces := func(spanID, strValue string) *traces {
+		return &traces{
+			traceIDs:   []string{"big-trace"},
+			timestamps: []int64{1},
+			tags: [][]*tagValue{{
+				{tag: "strTag", valueType: pbv1.ValueTypeStr, value: []byte(strValue)},
+			}},
+			spans:   [][]byte{bytes.Repeat([]byte{'x'}, spanSize)},
+			spanIDs: []string{spanID},
+		}
+	}
+	// A merge would join the two spans into one block, which the budget lets through as the first block.
+	tmpPath, defFn := test.Space(require.New(t))
+	defer defFn()
+	tst, tsErr := newTSTable(
+		fs.NewLocalFileSystem(), tmpPath, common.Position{},
+		logger.GetLogger("test"), timestamp.TimeRange{},
+		option{flushTimeout: 0, mergePolicy: newMergePolicy(3, 1, run.Bytes(1)), protector: protector.Nop{}},
+		nil,
+	)
+	require.NoError(t, tsErr)
+	defer tst.Close()
+	tst.mustAddTraces(bigTraces("big-span-1", "v1"), nil)
+	time.Sleep(100 * time.Millisecond)
+	tst.mustAddTraces(bigTraces("big-span-2", "v2"), nil)
+	time.Sleep(100 * time.Millisecond)
+
+	tr := newParityTrace()
+	ctx := context.Background()
+	tables := []*tsTable{tst}
+	traceIDs := []string{"big-trace"}
+	qo := queryOptions{
+		TraceQueryOptions: model.TraceQueryOptions{TagProjection: &model.TagProjection{Names: []string{"strTag"}}},
+		schemaTagTypes:    testSchemaTagTypes,
+		QueryMemoryMiB:    1,
+	}
+
+	_, fullErr := pullLookupResult(ctx, tr, tables, qo, traceIDs, 0)
+	require.ErrorIs(t, fullErr, errVectorizedTraceQueryMemoryBudgetExceeded, "the span bodies must exceed the budget")
+
+	setExcludeSpan(t, &qo, true)
+	res, err := pullLookupResult(ctx, tr, tables, qo, traceIDs, 0)
+	require.NoError(t, err, "span IDs and projected tags fit the budget")
+	defer res.Release()
+	got := collectResults(t, res)
+	require.Len(t, got, 1)
+	require.Equal(t, "big-trace", got[0].TID)
+	require.ElementsMatch(t, []string{"big-span-1", "big-span-2"}, got[0].SpanIDs)
+	require.Len(t, got[0].Spans, 2)
+	for _, span := range got[0].Spans {
+		require.Nil(t, span)
+	}
+	require.Len(t, got[0].Tags, 1)
+	require.Equal(t, "strTag", got[0].Tags[0].Name)
+	require.Len(t, got[0].Tags[0].Values, 2)
 }

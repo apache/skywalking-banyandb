@@ -60,6 +60,7 @@ type localScan struct {
 	groupIndex        int
 	hasSpanIDFilter   bool
 	hasTagFilter      bool
+	excludeSpan       bool
 }
 
 func (i *localScan) Close() {
@@ -109,6 +110,7 @@ func (i *localScan) Execute(ctx context.Context) (iter.Iterator[model.TraceResul
 			TraceIDs:       i.traceIDs,
 			MinVal:         i.minVal,
 			MaxVal:         i.maxVal,
+			ExcludeSpan:    i.excludeSpan,
 		}); err != nil {
 			return iter.Empty[model.TraceResult](), err
 		}

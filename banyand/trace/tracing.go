@@ -396,7 +396,7 @@ func startQueryResultSpan(ctx context.Context) (func(*blockCursor), func(*model.
 		resultRecorded++
 		resultTraceStat[res.TID]++
 		if len(resultSamples) < traceIDSampleLimit {
-			resultSamples = append(resultSamples, fmt.Sprintf("%s:%d", res.TID, len(res.Spans)))
+			resultSamples = append(resultSamples, fmt.Sprintf("%s:%d", res.TID, len(res.SpanIDs)))
 		}
 	}
 

@@ -42,7 +42,7 @@ const snapshot: MonitorSnapshot = {
     goroutines: 2610,
     disk: [{ path: '/data/measure', usedBytes: 90 * GiB, totalBytes: 100 * GiB }],
     write: { perSecond: 48200 },
-    query: { perSecond: 312, avgLatencyMs: 41 },
+    query: { perSecond: 312, latency: { stat: 'p99', ms: 41 } },
     errorsPerMinute: 0,
     cpuHistory: [{ t: 1, v: 3 }, { t: 2, v: 4 }],
   }],
@@ -75,12 +75,18 @@ it('shows the standalone node, its storage and group sizes', async () => {
   expect(node).toHaveTextContent('25%'); // 4 of 16 cores
   expect(node).toHaveTextContent('90%');
   expect(node).toHaveTextContent('48.2k/s');
-  expect(node).toHaveTextContent('avg 41ms');
+  expect(node).toHaveTextContent('p99 41ms');
   // The fullest path at 90% is past the 85% warning, so the node and the page read as degraded.
   expect(screen.getByRole('heading', { name: /Node monitor/ })).toHaveTextContent('degraded');
   const row = (await screen.findByRole('cell', { name: 'sw_metric' })).closest('tr')!;
   expect(row).toHaveTextContent('measure22.0 GiB');
   expect(screen.queryByRole('cell', { name: 'sw_props' })).not.toBeInTheDocument();
+});
+
+it('names the latency it shows: the average on a BanyanDB without the histogram', async () => {
+  respond(200, { ...snapshot, nodes: [{ ...snapshot.nodes[0], query: { perSecond: 0, latency: { stat: 'avg' } } }] });
+  mount();
+  expect(await screen.findByRole('button', { name: /banyandb-0:2121/ })).toHaveTextContent('0.0/s · avg n/a');
 });
 
 it('tells a read-only user how to open the page instead of polling', async () => {
