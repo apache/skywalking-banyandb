@@ -1,7 +1,7 @@
 # Public streaming query protobuf API
 
 Status: proposed. Baseline: `origin/main` at `68413fc33`. This document specifies
-public measure, stream, and trace query contracts; it does not implement handlers
+public measure, stream, trace, and BydbQL query contracts; it does not implement handlers
 or change the existing unary APIs. The milestone remains the public API milestone
 described in [the existing design](README.md#11-milestone-scope).
 
@@ -19,8 +19,11 @@ run-scoped deduplication decision. Refine the earlier protobuf sketch by reporti
 effective options and result semantics in the header, sharing one trailer type,
 and defining byte accounting, limits, and transport failure precisely. The older
 sketch is background; these definitions are the proposed public query contract.
-Writes, BydbQL, TopN's separate RPC, live tailing, resumable cursors, and Arrow Flight
-are outside this proposal. A query is a finite scan under the existing query
+BydbQL streaming for measure, stream, and trace is included in 0.13.0. This
+supersedes the BydbQL deferral in README sections 1.1, 5.4 and decision 4: use the
+existing model-specific public result shapes without waiting for a table-result
+API. Writes, property streaming, TopN's separate RPC, live tailing, resumable
+cursors, and Arrow Flight are outside this proposal. A query is a finite scan under the existing query
 consistency model; streaming adds no snapshot isolation guarantee.
 
 ## Public RPCs and message layout
@@ -79,6 +82,109 @@ The existing gateway's `/api` prefix still applies. Reuse public row messages so
 SDKs retain their types and projections. Internal frame formats stay private;
 clients do not receive shard IDs, reducer partials, or internal ordering columns.
 
+## BydbQL streaming
+
+Add `BydbQLService.StreamQuery` in the same milestone as the model APIs. A user
+can submit the same query text and bound parameters as unary BydbQL Query and
+receive model-specific result chunks. Do not run unary Query and split its completed
+response: the BydbQL handler must consume the same incremental executor as the
+corresponding model handler.
+
+Append the following definitions to `banyandb/bydbql/v1/query.proto`, adding an
+import of `banyandb/model/v1/query.proto`. Existing imports already provide the
+three model chunk packages after their proposed additions.
+
+```proto
+message StreamQueryRequest {
+  QueryRequest query = 1 [(validate.rules).message.required = true];
+  model.v1.StreamOptions options = 2;
+}
+
+// StreamQueryResultType identifies the row type even for an empty result.
+enum StreamQueryResultType {
+  STREAM_QUERY_RESULT_TYPE_UNSPECIFIED = 0;
+  STREAM_QUERY_RESULT_TYPE_MEASURE = 1;
+  STREAM_QUERY_RESULT_TYPE_STREAM = 2;
+  STREAM_QUERY_RESULT_TYPE_TRACE = 3;
+}
+
+message StreamQueryHeader {
+  model.v1.StreamHeader header = 1;
+  StreamQueryResultType result_type = 2;
+}
+
+message StreamQueryResponse {
+  oneof event {
+    option (validate.required) = true;
+    StreamQueryHeader header = 1;
+    measure.v1.DataPointChunk measure_chunk = 2;
+    stream.v1.ElementChunk stream_chunk = 3;
+    trace.v1.TraceChunk trace_chunk = 4;
+    model.v1.StreamProgress progress = 5;
+    model.v1.StreamTrailer trailer = 6;
+  }
+}
+```
+
+Add this method to `banyandb/bydbql/v1/rpc.proto`:
+
+```proto
+rpc StreamQuery(StreamQueryRequest) returns (stream StreamQueryResponse) {
+  option (google.api.http) = {
+    post: "/v1/bydbql/query/stream"
+    body: "*"
+  };
+}
+```
+
+The header must contain its shared header and a nonzero supported result type.
+Every chunk matches that type; mixing model types is a protocol error. Empty
+queries still identify their model. Shared event ordering, group statuses, result
+semantics, progress, completion, tracing, cancellation and backpressure apply
+unchanged. Row counts mean points, elements or trace entries according to the
+header. Byte counts and chunk targets use the actual outer BydbQL response size,
+not the model RPC envelope size; choose the adapter before chunk sizing.
+
+The production entry point is `banyand/liaison/grpc/bydbql.go`. Share preparation,
+parameter binding and planning with unary Query, including schema revalidation
+and `AuthorizeTransformedRequest` over all referenced groups before any header or
+scan. Add the streaming method to the method-policy table. Never authorize only
+the original text or only the first group. Parser/binder errors remain
+INVALID_ARGUMENT. Cached plans must not bypass authorization.
+
+Preserve the compiled `ql.RawPlan` returned by `planQueryWithCache` for measure
+queries: passing only its transformed QueryRequest to MeasureService would lose
+language-level operations not represented by that request. Add an incremental
+counterpart to the existing `queryQLMeasure` execution path, preserving its plan
+semantics, budgets, and cache-handle ownership until the stream finishes. Stream
+and trace dispatch likewise preserve transformed request options, including
+trace `WITH EXCLUDE_SPAN`. Keep preparation/executor cleanup on failure, client
+cancellation and early limit completion.
+
+BydbQL's explicit `LIMIT 0` means no rows; a native QueryRequest limit of zero
+selects a default. Preserve `TransformResult.Empty` (or the corresponding compiled
+plan condition) instead of sending a zero limit to a model executor. After normal
+validation and authorization, emit a typed header with `short_circuit=true` and a
+SHORT_CIRCUITED trailer, zero rows/chunks, and gRPC OK, without opening scans.
+This extends the shared short-circuit meaning to a statement known to select no
+rows. Preserve unary BydbQL's handling of omitted LIMIT, bound limits/offsets,
+relative time expressions and other language operators; do not substitute native
+API defaults where the language has different semantics.
+
+Property and dedicated TopN statements return UNIMPLEMENTED before a header or
+scan from this new method, after normal parsing, binding and authorization.
+Their existing unary BydbQL routes stay available. A measure statement's `Top`
+operator remains supported with its normal potentially blocking execution.
+Unsupported statement types must not silently fall back to unary materialization.
+
+Delivery follows the existing three model trackers: trace owns the shared BydbQL
+protobuf/dispatcher plus trace activation; stream and measure add their dispatch
+paths, fixtures and benchmarks with their model implementations. Before a model
+path is implemented it returns UNIMPLEMENTED before output. The parent is complete
+only when all three BydbQL paths work; no fourth tracker is required. A future
+table-result API is separate evolution, not a prerequisite or a reason to change
+these public chunk field types in place.
+
 ## Shared definitions
 
 Append these messages and enums to `banyandb/model/v1/query.proto`, importing
@@ -116,7 +222,7 @@ enum StreamCompletion {
   STREAM_COMPLETION_EXHAUSTED = 1;
   // The effective public limit was satisfied; unread upstream work may remain.
   STREAM_COMPLETION_LIMIT_REACHED = 2;
-  // Existing group gating or time clamping ended execution before scanning.
+  // Group gating, time clamping or an empty BydbQL statement avoided scanning.
   STREAM_COMPLETION_SHORT_CIRCUITED = 3;
 }
 
@@ -385,6 +491,17 @@ Add deterministic behavior tests beyond value comparison:
   send-stall cancellation, and no goroutine/owner/reservation leaks. Test gate
   failures and RBAC before any header. Repeat transport coverage through the gateway.
 
+For every applicable `.ql` fixture, additionally compare unary BydbQL Query with
+BydbQL StreamQuery against the independent expected model result. Compare native
+and BydbQL outputs only when the statements express the same semantics. For
+measure plans that cannot be represented by native QueryRequest, the BydbQL
+fixture remains the oracle; do not drop plan operators to manufacture equivalence.
+Cover literal and parameterized forms, explicit LIMIT 0 versus omitted LIMIT,
+OFFSET, malformed parameters, schema/cache revalidation, denied groups, tracing,
+trace EXCLUDE_SPAN, empty typed headers and mismatched model events. Run with
+prepared/compiled caches cold and warm. Property and dedicated TopN statements
+must fail before output with the specified unsupported status.
+
 ### Benchmark matrix
 
 Extend the Docker-gated `test/integration/distributed/querybench` harness and its
@@ -392,7 +509,9 @@ JSON/Markdown reports. Today `DQB_MODE` accepts only `vec`, and `DQB_ENGINE` acc
 measure and trace. Add the proposed streaming mode and stream engine before using
 them in commands; label report modes `unary` and `streaming` to avoid confusing
 transport selection with the stream data model. Preserve the existing `vec`
-invocation as the unary baseline. BydbQL and writes are outside this comparison.
+invocation as the unary baseline. Add an API dimension for native and BydbQL
+requests and compare unary versus streaming within each API. Writes remain
+outside this comparison.
 
 | Dimension | Required coverage |
 |---|---|
@@ -404,6 +523,11 @@ invocation as the unary baseline. BydbQL and writes are outside this comparison.
 | Parallel load | One query for latency attribution; 4 and 16 clients for throughput, queueing and admission pressure. |
 | Consumption | Fast full drain; a fixed 100 ms delay per chunk with fixed chunk caps; cancellation after first chunk for incremental plans. |
 | Chunk sensitivity | Model defaults, then small and large row/byte settings on representative 100k and 1M cases; record effective settings. |
+
+For representative row scans and bucket/global aggregation, include BydbQL
+unary/streaming pairs, literal and bound forms, and record parse/plan cache state.
+Include compiled measure-plan operations beyond the native request vocabulary.
+Measure end-to-end latency including preparation; report planning cost separately.
 
 Use targeted combinations, not the Cartesian product. Run point/window/full-scan
 size sweeps for every model; add aggregation, multi-group, trace shape, slow-reader
@@ -500,3 +624,7 @@ substituted the three chunk types, appended the shared messages and per-model
 messages, and inserted each RPC in its existing service. `buf format`, `buf build`,
 `buf lint`, and `buf breaking` against the baseline descriptor all passed. No
 production protobuf or generated-code files were modified.
+
+Schema verification on 2026-12-10: the expanded proposal, including BydbQL
+messages and RPC, passed Buf format/build/lint/breaking checks in a temporary
+copy of the current protobuf tree. Production protobufs remain unchanged.

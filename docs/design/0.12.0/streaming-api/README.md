@@ -468,6 +468,12 @@ dominates, an additive repeated-row field on `WriteRequest` is the follow-up, no
 
 ### 5.4 BydbQL
 
+**Scope update:** [the public query contract](public-query-protobuf.md#bydbql-streaming)
+includes BydbQL streaming for measure, stream and trace in 0.13.0 using the existing
+model result shapes. It supersedes the deferral and table-result prerequisite
+below and in decision 4. Property and dedicated TopN streaming remain excluded.
+The following sketch is retained as historical context.
+
 Deferred (§13, decision 4): the BydbQL stream will carry the table result the measure QL-gaps
 work introduces, with the columns in the header and rows in the chunks. The per-model variant
 below is the fallback shape and is kept for reference; it is not implemented in the three model
