@@ -104,6 +104,9 @@ func (t *Transformer) compileMeasure(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := checkExcludeSpanTarget(grammar); err != nil {
+		return nil, invalidMeasure(err)
+	}
 	selectStmt := grammar.Select
 	extended := requiresMeasurePlan(selectStmt)
 	if err := validateGrammarCounts(grammar); err != nil {
@@ -238,7 +241,7 @@ func (m *MeasureTemplate) compileLegacy(run *transformRun, schemas map[string]*d
 }
 
 func baseMeasureRequest(stmt *GrammarSelectStatement) *measurev1.QueryRequest {
-	request := &measurev1.QueryRequest{Name: stmt.From.ResourceName, Groups: slices.Clone(stmt.From.In.Groups), Trace: stmt.WithQueryTrace != nil}
+	request := &measurev1.QueryRequest{Name: stmt.From.ResourceName, Groups: slices.Clone(stmt.From.In.Groups), Trace: stmt.With.HasQueryTrace()}
 	if stmt.From.Stage != nil {
 		request.Stages = slices.Clone(stmt.From.Stage.Stages)
 	}
