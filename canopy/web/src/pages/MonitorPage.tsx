@@ -395,7 +395,10 @@ export function MonitorPage() {
                 <div className="mon-tier">
                   <div className="mon-tier-head">Liaison <span className="mon-faint">· {nodes.filter((n) => n.role === 'liaison').length}</span></div>
                   {nodes.filter((n) => n.role === 'liaison').map(card)}
-                  {data.publish && (
+                </div>
+                {data.publish && (
+                  // The publish panel sits between the tiers, where the liaisons send to the data nodes.
+                  <div className="mon-publish-lane">
                     <div className="mon-publish" role="group" aria-label="Tier-2 publish" data-stale={staleSince !== undefined ? '' : undefined}>
                       <div className="mon-k" title="Writes the liaisons publish to each data node">tier-2 publish</div>
                       {data.publish.targets.map((p) => (
@@ -407,8 +410,9 @@ export function MonitorPage() {
                       ))}
                       <div className="mon-publish-row"><span className="mon-k">error</span><span data-level={data.publish.errorsPerMinute ? 'danger' : undefined}>{formatErrors(data.publish.errorsPerMinute)}</span><span /></div>
                     </div>
-                  )}
-                </div>
+                    <span className="mon-publish-arrow" aria-hidden="true" />
+                  </div>
+                )}
                 <div className="mon-tier">
                   <div className="mon-tier-head">Data <span className="mon-faint">· {nodes.filter((n) => n.role === 'data').length}</span></div>
                   <div className="mon-grid">{nodes.filter((n) => n.role === 'data').map(card)}</div>
