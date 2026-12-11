@@ -306,7 +306,7 @@ FROM TRACE <trace_name> IN <group>[, <group>...]
 TIME <time_condition>
 [WHERE <criteria>]
 [ORDER BY <field_or_TIME> [ASC|DESC] | ORDER BY ASC|DESC]
-[WITH QUERY_TRACE]
+[WITH <option>[, <option>]]  -- <option>: QUERY_TRACE or EXCLUDE_SPAN, each at most once
 [LIMIT <n>]
 [OFFSET <n>]
 ```
@@ -314,6 +314,8 @@ TIME <time_condition>
 A TRACE query needs a scan entry point, and unlike the other resource types this is not optional. Supply either an `ORDER BY` on a sortable index rule (or `TIME`), or an `=`/`IN` filter on the trace ID tag. BanyanDB cannot plan a TRACE scan with neither and rejects the query at execution as an internal error, which surfaces as an opaque HTTP 500 rather than a message naming the missing clause. `WHERE status = 'error'` alone is not an entry point: only the trace ID tag counts.
 
 The trace ID tag is named per schema by `trace_id_tag_name` (`trace_id` in the trace schemas BanyanDB ships), so read it from the schema rather than assuming it. Discover it through MCP before writing the query.
+
+`WITH EXCLUDE_SPAN` (traces only) maps to `exclude_span`: the response keeps span IDs and projected tags but returns empty span bytes. It combines with `QUERY_TRACE` (`WITH QUERY_TRACE, EXCLUDE_SPAN`); repeating an option is a syntax error.
 
 Examples:
 

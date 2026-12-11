@@ -67,11 +67,11 @@ func parseHavingCandidate(query string, tokens []expressionToken, index int) (*G
 	if prefixErr != nil {
 		return nil, errNoExpressionHaving
 	}
-	if grammar.Select.OrderBy != nil || grammar.Select.WithQueryTrace != nil || grammar.Select.Limit != nil || grammar.Select.Offset != nil {
+	if grammar.Select.OrderBy != nil || grammar.Select.With != nil || grammar.Select.Limit != nil || grammar.Select.Offset != nil {
 		// A trailing clause belongs after HAVING, not before it. Reparse
 		// only the prefix to distinguish that case from the suffix above.
 		prefix, prefixOnlyErr := parseSelectSyntax(query[:tokens[index].begin])
-		if prefixOnlyErr == nil && (prefix.Select.OrderBy != nil || prefix.Select.WithQueryTrace != nil ||
+		if prefixOnlyErr == nil && (prefix.Select.OrderBy != nil || prefix.Select.With != nil ||
 			prefix.Select.Limit != nil || prefix.Select.Offset != nil) {
 			return nil, fmt.Errorf("HAVING must precede ORDER BY, WITH, LIMIT and OFFSET")
 		}
