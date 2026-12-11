@@ -420,11 +420,6 @@ func formatTopK(entries []topKSlot, minCount uint64, line func(topKSlot) string)
 	return lines
 }
 
-func (b *bydbQLService) Close() error {
-	if b.queryAccessLog != nil {
-		if err := b.queryAccessLog.Close(); err != nil {
-			return err
-		}
-	}
-	return nil
+func (b *bydbQLService) closeQueryAccessLog() {
+	closeAccessLog(b.queryAccessLog)
 }

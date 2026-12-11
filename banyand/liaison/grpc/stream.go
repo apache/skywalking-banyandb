@@ -568,11 +568,12 @@ func (s *streamService) query(ctx context.Context, req *streamv1.QueryRequest) (
 	return nil, nil
 }
 
-func (s *streamService) Close() error {
-	if s.ingestionAccessLog != nil {
-		return s.ingestionAccessLog.Close()
-	}
-	return nil
+func (s *streamService) closeIngestionAccessLog() {
+	closeAccessLog(s.ingestionAccessLog)
+}
+
+func (s *streamService) closeQueryAccessLog() {
+	closeAccessLog(s.queryAccessLog)
 }
 
 // sameStreamSpec reports whether two tag family specs are identical, so a client

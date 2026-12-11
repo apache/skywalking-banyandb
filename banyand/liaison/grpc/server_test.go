@@ -18,12 +18,17 @@
 package grpc
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	grpclib "google.golang.org/grpc"
@@ -34,15 +39,112 @@ import (
 	"github.com/apache/skywalking-banyandb/api/common"
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	"github.com/apache/skywalking-banyandb/banyand/internal/test"
+	"github.com/apache/skywalking-banyandb/banyand/liaison/pkg/auth"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/service"
 	"github.com/apache/skywalking-banyandb/banyand/observability"
 	obsservice "github.com/apache/skywalking-banyandb/banyand/observability/services"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
+	"github.com/apache/skywalking-banyandb/pkg/accesslog"
 	"github.com/apache/skywalking-banyandb/pkg/grpchelper"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/run"
 	pkgtest "github.com/apache/skywalking-banyandb/pkg/test"
+	pkgtls "github.com/apache/skywalking-banyandb/pkg/tls"
 )
+
+type accessLogCloseCounter struct {
+	accesslog.Log
+	calls int
+}
+
+func (c *accessLogCloseCounter) Close() error {
+	c.calls++
+	return nil
+}
+
+func TestServeReloaderStartupFailure(t *testing.T) {
+	newTLSServer := func(t *testing.T) *server {
+		t.Helper()
+
+		dir := t.TempDir()
+		certFile := filepath.Join(dir, "cert.pem")
+		keyFile := filepath.Join(dir, "key.pem")
+		cert, key, err := pkgtls.GenerateSelfSignedCert("localhost", nil)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(certFile, cert, 0o600))
+		require.NoError(t, os.WriteFile(keyFile, key, 0o600))
+
+		log := logger.GetLogger("grpc-reloader-test")
+		reloader, err := pkgtls.NewReloader(certFile, keyFile, log)
+		require.NoError(t, err)
+		t.Cleanup(reloader.Stop)
+		return &server{tls: true, certFile: certFile, keyFile: keyFile, tlsReloader: reloader, log: log}
+	}
+
+	requireClosedStopChannel := func(t *testing.T, s *server) {
+		t.Helper()
+
+		var stopCh run.StopNotify
+		require.NotPanics(t, func() { stopCh = s.Serve() })
+		require.NotNil(t, stopCh)
+		select {
+		case _, open := <-stopCh:
+			require.False(t, open, "stop channel must be closed")
+		default:
+			t.Fatal("stop channel is still open")
+		}
+	}
+
+	t.Run("TLS reloader startup failure", func(t *testing.T) {
+		s := newTLSServer(t)
+		s.tlsReloader.Stop()
+		queryLog := &accessLogCloseCounter{}
+		s.enableQueryAccessLog = true
+		s.queryAccessLogRecorders = []queryAccessLogRecorder{&measureService{queryAccessLog: queryLog}}
+
+		requireClosedStopChannel(t, s)
+		require.NotPanics(t, s.GracefulStop)
+		require.Equal(t, 1, queryLog.calls)
+	})
+
+	t.Run("auth reloader startup failure rolls back TLS", func(t *testing.T) {
+		s := newTLSServer(t)
+		s.authConfigFile = "auth.yaml"
+		// Start fails because the auth watcher has not been configured.
+		s.authReloader = auth.InitAuthReloader()
+		var logs bytes.Buffer
+		testLog := zerolog.New(&logs).Level(zerolog.InfoLevel)
+		s.log = &logger.Logger{Logger: &testLog}
+		ingestionLog := &accessLogCloseCounter{}
+		queryLog := &accessLogCloseCounter{}
+		stream := &streamService{ingestionAccessLog: ingestionLog, queryAccessLog: queryLog}
+		s.enableIngestionAccessLog = true
+		s.enableQueryAccessLog = true
+		s.accessLogRecorders = []accessLogRecorder{stream}
+		s.queryAccessLogRecorders = []queryAccessLogRecorder{stream}
+
+		requireClosedStopChannel(t, s)
+		require.Contains(t, logs.String(), "Failed to start authReloader for gRPC")
+		require.ErrorIs(t, s.tlsReloader.Start(t.Context()), fsnotify.ErrClosed)
+		require.NotPanics(t, s.GracefulStop)
+		require.Equal(t, 1, ingestionLog.calls)
+		require.Equal(t, 1, queryLog.calls)
+	})
+
+	t.Run("graceful stop before serve", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := &server{bydbQLSVC: &bydbQLService{dumper: &topKDumper{cancel: cancel}}}
+
+		start := time.Now()
+		require.NotPanics(t, s.GracefulStop)
+		require.Less(t, time.Since(start), time.Second)
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		requireClosedStopChannel(t, s)
+		require.Nil(t, s.ser)
+	})
+}
 
 // TestGrpcBufferMemoryRatioFlagDefault verifies default value.
 func TestGrpcBufferMemoryRatioFlagDefault(t *testing.T) {

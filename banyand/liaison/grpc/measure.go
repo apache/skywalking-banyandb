@@ -746,6 +746,10 @@ func (ms *measureService) TopN(ctx context.Context, topNRequest *measurev1.TopNR
 	return nil, nil
 }
 
-func (ms *measureService) Close() error {
-	return ms.ingestionAccessLog.Close()
+func (ms *measureService) closeIngestionAccessLog() {
+	closeAccessLog(ms.ingestionAccessLog)
+}
+
+func (ms *measureService) closeQueryAccessLog() {
+	closeAccessLog(ms.queryAccessLog)
 }
