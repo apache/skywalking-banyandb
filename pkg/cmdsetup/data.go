@@ -24,6 +24,7 @@ import (
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
+	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/banyand/liaison/grpc/route"
 	"github.com/apache/skywalking-banyandb/banyand/measure"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/service"
@@ -91,6 +92,7 @@ func newDataCmd(runners ...run.Unit) *cobra.Command {
 	if err != nil {
 		l.Fatal().Err(err).Msg("failed to initiate query processor")
 	}
+	cloudIndexSvc := cloud.NewIndexService(metaSvc)
 	profSvc := observability.NewProfService()
 
 	var units []run.Unit
@@ -99,6 +101,7 @@ func newDataCmd(runners ...run.Unit) *cobra.Command {
 		metricsPipeline,
 		metricSvc,
 		metaSvc,
+		cloudIndexSvc,
 		pm,
 		logSvc,
 		pipeline,
