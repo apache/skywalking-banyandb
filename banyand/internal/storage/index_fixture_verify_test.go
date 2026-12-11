@@ -274,14 +274,14 @@ func TestSeriesIndex_OpensPreviousReleaseFixture_NormalMode(t *testing.T) {
 // TestSeriesIndex_OpensPreviousReleaseFixture_IndexMode is NIDX-03 §12 item 1
 // (index-mode Measure): the fixture testdata/nidx03_fixture/indexmode/sidx
 // holds two "idx_measure" series and one "other_measure" series;
-// SearchWithoutSeries scoped to IndexModeSubject "idx_measure" must return
+// SearchWithoutSeries scoped to Subject "idx_measure" must return
 // exactly the two, never the third (proving the _im_name universe scoping).
 func TestSeriesIndex_OpensPreviousReleaseFixture_IndexMode(t *testing.T) {
 	si := openNIDX03Fixture(t, "indexmode")
 
 	sd, _, err := si.SearchWithoutSeries(context.Background(), IndexSearchOpts{
-		IndexModeSubject: "idx_measure",
-		Projection:       []index.FieldKey{{TagName: "region"}},
+		Subject:    "idx_measure",
+		Projection: []index.FieldKey{{TagName: "region"}},
 	})
 	require.NoError(t, err)
 	labels := make(map[string]string, len(sd.SeriesList))
@@ -296,9 +296,9 @@ func TestSeriesIndex_OpensPreviousReleaseFixture_IndexMode(t *testing.T) {
 	// though its region matches.
 	t.Run("criteria", func(t *testing.T) {
 		sd, _, err := si.SearchWithoutSeries(context.Background(), IndexSearchOpts{
-			IndexModeSubject: "idx_measure",
-			Criteria:         fixtureCondition("region", modelv1.Condition_BINARY_OP_EQ, fixtureStrTagValue("us")),
-			Fields:           fixtureResolver{},
+			Subject:  "idx_measure",
+			Criteria: fixtureCondition("region", modelv1.Condition_BINARY_OP_EQ, fixtureStrTagValue("us")),
+			Fields:   fixtureResolver{},
 		})
 		require.NoError(t, err)
 		require.Len(t, sd.SeriesList, 1)
@@ -310,7 +310,7 @@ func TestSeriesIndex_OpensPreviousReleaseFixture_IndexMode(t *testing.T) {
 	// excluded from both the result set and the sort.
 	t.Run("sort", func(t *testing.T) {
 		sd, sortedValues, err := si.SearchWithoutSeries(context.Background(), IndexSearchOpts{
-			IndexModeSubject: "idx_measure",
+			Subject: "idx_measure",
 			Order: &index.OrderBy{
 				Type:  index.OrderByTypeIndex,
 				Index: &databasev1.IndexRule{Metadata: &commonv1.Metadata{Id: nidx03ScoreRuleID}},

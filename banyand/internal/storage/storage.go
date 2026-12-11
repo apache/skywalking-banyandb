@@ -87,7 +87,7 @@ type IndexSearchOpts struct {
 	// PatternRequests intersect whole-value indexed patterns before row reads.
 	PatternRequests []native.TermSetRequest
 	// Criteria is the filter the series index evaluates over the universe
-	// (the series matchers for Search, or IndexModeSubject for
+	// (the series matchers for Search, or Subject for
 	// SearchWithoutSeries) via a criteria.FieldResolver-backed
 	// pkg/index/native/criteria.Filter call. A nil Criteria matches every
 	// document the universe already selected.
@@ -96,14 +96,14 @@ type IndexSearchOpts struct {
 	// (and, for MATCH, the analyzer) that carries it. Required whenever
 	// Criteria is non-nil.
 	Fields criteria.FieldResolver
-	// IndexModeSubject is the literal `_im_name` term value SearchWithoutSeries
+	// Subject is the literal `_im_name` term value SearchWithoutSeries
 	// scopes its universe to -- the index-mode measure's name. It is ignored
 	// by Search, which scopes its universe to the supplied series matchers
 	// instead.
-	IndexModeSubject string
-	Order            *index.OrderBy
-	TimeRange        *timestamp.TimeRange
-	Projection       []index.FieldKey
+	Subject    string
+	Order      *index.OrderBy
+	TimeRange  *timestamp.TimeRange
+	Projection []index.FieldKey
 	// MultiValueProjection identifies projected fields whose complete stored
 	// value sequence is also returned in SeriesData.MultiValueFields.
 	// Other projections retain their last-value-wins behavior.

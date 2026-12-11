@@ -49,6 +49,10 @@ const (
 	AnalyzerURL = "url"
 	// IndexModeName is the name in the index mode.
 	IndexModeName = "_im_name"
+	// SubjectField is the generic name of the stored field that scopes a document to its schema.
+	// It aliases IndexModeName so existing index-mode documents stay readable; the literal must
+	// not change while those documents remain in a group.
+	SubjectField = IndexModeName
 	// IndexModeEntityTagPrefix is the entity tag prefix in the index mode.
 	IndexModeEntityTagPrefix = "_im_entity_tag_"
 )

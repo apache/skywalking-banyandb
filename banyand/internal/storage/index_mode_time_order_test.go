@@ -75,7 +75,7 @@ func TestSeriesIndex_IndexModeTimeOrderSortsByTimestamp(t *testing.T) {
 	require.NoError(t, si.Insert(docs))
 
 	search := func(order *index.OrderBy) (SeriesData, [][]byte) {
-		sd, sortedValues, searchErr := si.SearchWithoutSeries(ctx, IndexSearchOpts{IndexModeSubject: "idx_measure", Order: order})
+		sd, sortedValues, searchErr := si.SearchWithoutSeries(ctx, IndexSearchOpts{Subject: "idx_measure", Order: order})
 		require.NoError(t, searchErr)
 		return sd, sortedValues
 	}
@@ -139,7 +139,7 @@ func TestSeriesIndex_IndexModeTimeOrderTiesAreDeterministic(t *testing.T) {
 		{sort: modelv1.Sort_SORT_DESC, want: []string{"t-c", "t-a", "t-b"}},
 	} {
 		sd, _, searchErr := si.SearchWithoutSeries(ctx, IndexSearchOpts{
-			IndexModeSubject: "idx_measure", Order: &index.OrderBy{Type: index.OrderByTypeTime, Sort: tc.sort},
+			Subject: "idx_measure", Order: &index.OrderBy{Type: index.OrderByTypeTime, Sort: tc.sort},
 		})
 		require.NoError(t, searchErr)
 		require.Equal(t, tc.want, indexModeServices(sd), tc.sort.String())
@@ -158,8 +158,8 @@ func TestSeriesIndex_IndexModeTimeOrderOnPreviousReleaseFixture(t *testing.T) {
 	} {
 		t.Run(fmt.Sprint(tc.sort), func(t *testing.T) {
 			sd, sortedValues, err := si.SearchWithoutSeries(context.Background(), IndexSearchOpts{
-				IndexModeSubject: "idx_measure",
-				Order:            &index.OrderBy{Type: index.OrderByTypeTime, Sort: tc.sort},
+				Subject: "idx_measure",
+				Order:   &index.OrderBy{Type: index.OrderByTypeTime, Sort: tc.sort},
 			})
 			require.NoError(t, err)
 			require.Equal(t, tc.want, indexModeServices(sd))
@@ -208,7 +208,7 @@ func TestSeriesIndex_IndexModeTimeOrderReservesSortValues(t *testing.T) {
 			return nil
 		}, func(int64) {})
 		defer func() { require.NoError(t, scope.Close()) }()
-		_, _, searchErr := si.SearchWithoutSeries(scoped, IndexSearchOpts{IndexModeSubject: "idx_measure", Order: order})
+		_, _, searchErr := si.SearchWithoutSeries(scoped, IndexSearchOpts{Subject: "idx_measure", Order: order})
 		return calls, searchErr
 	}
 	timeDesc := &index.OrderBy{Type: index.OrderByTypeTime, Sort: modelv1.Sort_SORT_DESC}
@@ -266,8 +266,8 @@ func TestSeriesIndex_IndexModeTimeOrderWithIndexRuleSortsByTimestamp(t *testing.
 
 	rule := &databasev1.IndexRule{Metadata: &commonv1.Metadata{Id: 7, Name: "unused"}}
 	sd, sortedValues, err := si.SearchWithoutSeries(ctx, IndexSearchOpts{
-		IndexModeSubject: "idx_measure",
-		Order:            &index.OrderBy{Type: index.OrderByTypeTime, Index: rule, Sort: modelv1.Sort_SORT_ASC},
+		Subject: "idx_measure",
+		Order:   &index.OrderBy{Type: index.OrderByTypeTime, Index: rule, Sort: modelv1.Sort_SORT_ASC},
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"svc-1", "svc-2", "svc-0"}, indexModeServices(sd))

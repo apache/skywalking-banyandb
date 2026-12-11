@@ -233,7 +233,7 @@ func TestIndexBatchWorkspaceRejectsBeforeMaterialization(t *testing.T) {
 	defer scope.Close()
 	schema := vectorized.NewBatchSchema([]vectorized.ColumnDef{{Role: vectorized.RoleTimestamp, Type: vectorized.ColumnTypeInt64}})
 	result := &indexSortResult{batchSchema: schema}
-	result.segResults.results = []*segResult{{}}
+	result.segResults.Results = []*segResult{{}}
 	batch, err := result.PullBatch(ctx)
 	if !errors.Is(err, vectorized.ErrMemoryBudgetExceeded) {
 		t.Fatalf("wanted workspace rejection, got %v", err)
@@ -504,8 +504,8 @@ func TestIndexBatchWorkspaceFollowsTheRowsLeft(t *testing.T) {
 	require.False(t, fits, "an overflowing size is reported")
 
 	result := &indexSortResult{}
-	result.segResults.results = []*segResult{
-		{SeriesData: storage.SeriesData{SeriesList: make(pbv1.SeriesList, 7)}, i: 2},
+	result.segResults.Results = []*segResult{
+		{SeriesData: storage.SeriesData{SeriesList: make(pbv1.SeriesList, 7)}, I: 2},
 		{SeriesData: storage.SeriesData{SeriesList: make(pbv1.SeriesList, 4)}},
 	}
 	require.Equal(t, 9, result.remainingRows())
