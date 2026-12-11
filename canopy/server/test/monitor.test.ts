@@ -79,6 +79,14 @@ describe('bucketsOf', () => {
     expect([...bucketsOf(samples, 'lat', { status: 'canceled' })]).toEqual([[0.1, 3], [Infinity, 5]]);
   });
 
+  it('can also keep only the series that match', () => {
+    const samples = text([
+      'q_bucket{operation="query",le="0.1"} 2', 'q_bucket{operation="query",le="+Inf"} 4',
+      'q_bucket{operation="batch-write",le="0.1"} 9', 'q_bucket{operation="batch-write",le="+Inf"} 9',
+    ]);
+    expect([...bucketsOf(samples, 'q', {}, { operation: 'query' })]).toEqual([[0.1, 2], [Infinity, 4]]);
+  });
+
   it('returns nothing for a histogram with more than MAX_BUCKETS bounds', () => {
     const lines = Array.from({ length: MAX_BUCKETS + 1 }, (_, i) => `lat_bucket{le="${i + 0.5}"} 1`);
     expect(bucketsOf(text(lines), 'lat').size).toBe(0);

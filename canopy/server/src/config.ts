@@ -108,6 +108,8 @@ export interface Config {
   readonly sessionSecret: string;
   readonly banyandbTarget: string;
   readonly monitorTarget: string;
+  // FODC proxy of a cluster; when set, the Monitor page shows the cluster instead of MONITOR_TARGET.
+  readonly fodcTarget?: string;
   // Roles allowed to open the Monitor page; the monitor plugin defaults to admin only.
   readonly monitorRoles?: readonly Role[];
   readonly upstreamTimeoutMs: number;
@@ -570,6 +572,7 @@ export function loadConfig(): Config {
     sessionSecret,
     banyandbTarget: process.env.BANYANDB_TARGET || 'http://127.0.0.1:17913',
     monitorTarget: process.env.MONITOR_TARGET || 'http://127.0.0.1:2121',
+    fodcTarget: process.env.CANOPY_FODC_TARGET || undefined,
     monitorRoles: parseMonitorRoles(process.env.CANOPY_MONITOR_ROLES),
     upstreamTimeoutMs: parseInt(process.env.UPSTREAM_TIMEOUT_MS || '120000', 10),
     upstreamUsername: process.env.BANYANDB_UPSTREAM_USERNAME || undefined,
