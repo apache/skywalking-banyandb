@@ -34,6 +34,9 @@ type S3Config struct {
 	S3ProfileName        string
 	S3StorageClass       string
 	S3ChecksumAlgorithm  string
+	Endpoint             string
+	Identity             string
+	UsePathStyle         bool
 }
 
 // AzureConfig represents the configuration for Azure.

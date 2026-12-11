@@ -275,6 +275,7 @@ func NewServer(_ context.Context, tir1Client, tir2Client, broadcaster queue.Clie
 		},
 		groupRegistryServer: &groupRegistryServer{
 			schemaRegistry: schemaRegistry,
+			dataClient:     tir2Client,
 		},
 		topNAggregationRegistryServer: &topNAggregationRegistryServer{
 			schemaRegistry: schemaRegistry,

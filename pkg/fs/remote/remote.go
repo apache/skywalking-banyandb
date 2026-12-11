@@ -21,6 +21,16 @@ package remote
 import (
 	"context"
 	"io"
+	"time"
+)
+
+const (
+	// ProbeTimeout bounds a single preflight cloud storage canary probe.
+	ProbeTimeout = 5 * time.Second
+	// ProbeObjectPrefix prefixes temporary canary probe objects written during preflight verification.
+	ProbeObjectPrefix = ".banyandb_probe_"
+	// ProbePayload is the canonical canary payload written and read back during preflight verification.
+	ProbePayload = "banyandb-cloud-storage-probe"
 )
 
 // FS defines the interface for interacting with various remote file systems

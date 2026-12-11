@@ -25,6 +25,7 @@ import (
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
+	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/banyand/liaison/grpc"
 	"github.com/apache/skywalking-banyandb/banyand/liaison/http"
 	"github.com/apache/skywalking-banyandb/banyand/measure"
@@ -99,6 +100,7 @@ func newStandaloneCmd(runners ...run.Unit) *cobra.Command {
 	if err != nil {
 		l.Fatal().Err(err).Msg("failed to initiate query processor")
 	}
+	cloudProbeSvc := cloud.NewProbeService(dataPipeline)
 	nr := grpc.NewLocalNodeRegistry()
 	grpcServer := grpc.NewServer(ctx, dataPipeline, dataPipeline, dataPipeline, metaSvc, grpc.NodeRegistries{
 		MeasureLiaisonNodeRegistry: nr,
@@ -124,6 +126,7 @@ func newStandaloneCmd(runners ...run.Unit) *cobra.Command {
 		streamSvc,
 		traceSvc,
 		exportSvc,
+		cloudProbeSvc,
 		q,
 		standaloneGRPCSetup{grpcServer.(standaloneGRPCStartup)},
 		httpServer,

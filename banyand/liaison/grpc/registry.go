@@ -31,6 +31,7 @@ import (
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
+	"github.com/apache/skywalking-banyandb/banyand/queue"
 )
 
 // recordRegistryErr counts a failed registry call in total_registry_err. A missing resource is not counted: it is
@@ -597,6 +598,7 @@ func (rs *measureRegistryServer) Exist(ctx context.Context,
 type groupRegistryServer struct {
 	databasev1.UnimplementedGroupRegistryServiceServer
 	schemaRegistry      metadata.Repo
+	dataClient          queue.Client
 	deletionTaskManager *groupDeletionTaskManager
 	metrics             *metrics
 }
@@ -611,6 +613,10 @@ func (rs *groupRegistryServer) Create(ctx context.Context, req *databasev1.Group
 		rs.metrics.totalRegistryFinished.Inc(1, g, "group", "create")
 		rs.metrics.totalRegistryLatency.Inc(time.Since(start).Seconds(), g, "group", "create")
 	}()
+	if verifyErr := rs.verifyCloudStorageCreate(ctx, req.GetGroup()); verifyErr != nil {
+		recordRegistryErr(rs.metrics, verifyErr, g, "group", "create")
+		return nil, verifyErr
+	}
 	modRevision, err := rs.schemaRegistry.GroupRegistry().CreateGroup(ctx, req.GetGroup())
 	if err != nil {
 		recordRegistryErr(rs.metrics, err, g, "group", "create")
@@ -631,6 +637,10 @@ func (rs *groupRegistryServer) Update(ctx context.Context, req *databasev1.Group
 		rs.metrics.totalRegistryFinished.Inc(1, g, "group", "update")
 		rs.metrics.totalRegistryLatency.Inc(time.Since(start).Seconds(), g, "group", "update")
 	}()
+	if verifyErr := rs.verifyCloudStorageUpdate(ctx, req.GetGroup()); verifyErr != nil {
+		recordRegistryErr(rs.metrics, verifyErr, g, "group", "update")
+		return nil, verifyErr
+	}
 	modRevision, err := rs.schemaRegistry.GroupRegistry().UpdateGroup(ctx, req.GetGroup())
 	if err != nil {
 		recordRegistryErr(rs.metrics, err, g, "group", "update")
