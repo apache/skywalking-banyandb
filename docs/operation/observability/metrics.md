@@ -269,7 +269,7 @@ Write operations per second on the liaison, per `group`, for measures, streams a
 
 ### Dropped Writes (reference)
 
-A write listener that cannot store a row of a batch logs it and goes on with the rest; the batch is still acknowledged, because the acknowledgement covers the batch and means the rows were applied, not that each one was (see the [0.12.0 write contract](../../design/0.12.0/streaming-api/README.md)). These counters make that loss visible. Each liaison and data node counts the rows its own write listener skipped, before anything was stored:
+A write listener that cannot store a row of a batch logs it and goes on with the rest; the batch is still acknowledged, because the acknowledgement covers the batch and means the rows were applied, not that each one was (see the [0.12.0 write contract](../../design/0.13.0/streaming-api/README.md)). These counters make that loss visible. Each liaison and data node counts the rows its own write listener skipped, before anything was stored:
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |

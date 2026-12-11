@@ -6,7 +6,8 @@ Status: **accepted, not yet implemented**. Decisions recorded in §13 on 2026-10
 the internal `Scan` transport, chunked emission on data nodes, an incremental merge on the liaison
 that the existing unary `Query` RPCs run on, and the `Write` rework. No query result changes. The
 public streaming *API* (`StreamQuery`, its gateway route, the streaming bydbctl options and BydbQL
-streaming) moves to the next milestone. Implementation order in both milestones: trace, then
+streaming) targets 0.13.0. This directory also retains the 0.12.0 transport and
+write-contract background. Implementation order in both milestones: trace, then
 stream, then measure, one PR per model.
 
 This document analyses the "Frontier Observability Database Streaming APIs" report (an interactive
