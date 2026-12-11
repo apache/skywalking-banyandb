@@ -485,21 +485,14 @@ func finalizeMeasureResponse(ctx context.Context, resp **measurev1.QueryResponse
 func (ms *measureService) executeQueryWithRawPlan(ctx context.Context, req *measurev1.QueryRequest,
 	batches bool, rawPlan *ql.RawPlan, fromQL bool,
 ) (resp *measurev1.QueryResponse, err error) {
-	acquired := make([]string, 0, len(req.Groups))
-	defer func() {
-		for _, group := range acquired {
-			ms.groupRepo.releaseRequest(group)
-		}
-	}()
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	for _, g := range req.Groups {
-		if acquireErr := ms.groupRepo.acquireRequest(g); acquireErr != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "group %s is pending deletion", g)
-		}
-		acquired = append(acquired, g)
+	releaseGroups, acquireErr := ms.groupRepo.acquireGroups(req.Groups)
+	if acquireErr != nil {
+		return nil, acquireErr
 	}
+	defer releaseGroups()
 	for _, g := range req.Groups {
 		ms.metrics.totalStarted.Inc(1, g, "measure", "query")
 	}
@@ -674,16 +667,11 @@ func collectMeasureBatches(ctx context.Context, result vmeasure.BatchQueryResult
 }
 
 func (ms *measureService) TopN(ctx context.Context, topNRequest *measurev1.TopNRequest) (resp *measurev1.TopNResponse, err error) {
-	for _, g := range topNRequest.GetGroups() {
-		if acquireErr := ms.groupRepo.acquireRequest(g); acquireErr != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "group %s is pending deletion", g)
-		}
+	releaseGroups, acquireErr := ms.groupRepo.acquireGroups(topNRequest.GetGroups())
+	if acquireErr != nil {
+		return nil, acquireErr
 	}
-	defer func() {
-		for _, g := range topNRequest.GetGroups() {
-			ms.groupRepo.releaseRequest(g)
-		}
-	}()
+	defer releaseGroups()
 	for _, g := range topNRequest.GetGroups() {
 		ms.metrics.totalStarted.Inc(1, g, "topn", "query")
 	}
