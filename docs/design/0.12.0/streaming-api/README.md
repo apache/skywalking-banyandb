@@ -557,9 +557,12 @@ Next milestone (§1.1). The 0.12.0 unary `Query` keeps today's semantics exactly
   stages (hot and warm) can leave one trace's spans on two nodes, and then with different sort
   keys. For a key-ordered query that resolves to more than one stage, such a trace is emitted as
   two entries, each with the spans its stage holds, when its parts sort apart; no span is lost, and
-  a by-ID query of that trace, which is trace-ID ordered, returns it whole. Stream elements and
-  measure data points deduplicate within the same run scope, as replicas carry identical keys, and
-  have no cross-stage split.
+  a by-ID query of that trace, which is trace-ID ordered, returns it whole. Stream elements
+  retain query-wide element-ID deduplication by default; replicas
+  with identical keys do not establish a same-key invariant for all repeated IDs.
+  The public contract adds an explicit timestamp-window option with distinct
+  semantics. Measure retains its existing row/version and index seen-set rules.
+  See [the public deduplication contract](public-query-protobuf.md#stream-timestamp-window-deduplication).
 
 ## 6. Internal transport
 
@@ -787,6 +790,7 @@ F = nodes × (prefetch × internal_chunk_cap + decoded_chunk)   -- encoded chunk
                                                              -- the one being decoded per node
   + 2 × public_chunk_cap                                      -- the chunk being built and its
                                                              -- protobuf encoding copy
+  + dedup_state                                               -- query-wide or window identity state
   + run_state                                                 -- the current run of equal keys
   + oversized                                                 -- rows or traces above the cap
 ```
@@ -798,8 +802,15 @@ whole trace, larger than the chunk cap, charged at its actual size. With the def
 data nodes the fixed part is about 8 × (8 + 8) + 4 = 132 MiB. The gRPC transport's own send and
 receive buffers sit outside the lease and inside the protector's headroom.
 
-`F` is therefore not "any result size": it is any number of rows, with two explicit bounds. A run
-of equal keys, or an oversized row or trace, that exceeds what is left of the assignment fails the
+`dedup_state` includes stream's default query-wide identity set, the opt-in
+window's identity map and expiry queue, and measure's index-mode seen set as
+applicable. These are charged operator state; backpressure cannot reclaim a set
+that is still needed for correctness. Window memory depends on timestamp density
+and W, not only on chunk size. The public contract's qualified memory gates
+supersede the blanket flat-memory target below for these plans.
+
+`F` is therefore not "any result size": dedup state, a run of equal keys, or an
+oversized row or trace that exceeds what is left of the assignment fails the
 query with `RESOURCE_EXHAUSTED`, which is what the unary path does today for the same input. At the data node, the bytes held are the blocks the current chunk borrows plus the
 chunk being encoded; frames copy every borrowed value, so a block is released when its chunk is
 encoded, and the scan quota bounds concurrently decoded blocks rather than the total scanned.
@@ -885,8 +896,11 @@ by `OpenVectorized(ctx) (BatchIterator, *BatchSchema, error)` where `BatchIterat
 yields one merged, deduplicated, limited batch at a time; the M4 pipeline (sorted merge, distinct,
 limit) already works batch by batch internally, so the change is to stop collecting at the top. The
 data node's `RevStream` encodes one stream frame per batch. The liaison's distributed merge on
-`comparableElement` becomes lazy over node streams with first-seen element-ID dedup scoped to the
-order-key run. `StreamService.StreamQuery` and the `Write` rework reuse the trace chunk loop and
+`comparableElement` becomes lazy over node streams with first-seen element-ID dedup
+across the query by default. Explicit
+timestamp-window mode follows the [public contract](public-query-protobuf.md#stream-timestamp-window-deduplication),
+including global frontier, upstream candidate preservation and charged expiry state.
+`StreamService.StreamQuery` and the `Write` rework reuse the trace chunk loop and
 write session through a small per-model adapter (row type, chunk type, validate and navigate
 functions).
 

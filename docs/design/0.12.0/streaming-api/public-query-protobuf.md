@@ -192,7 +192,14 @@ Append these messages and enums to `banyandb/model/v1/query.proto`, importing
 execution trace and group status types.
 
 ```proto
-// StreamOptions requests chunk sizing and optional liveness events.
+// StreamDeduplicationWindow opts into bounded timestamp-distance deduplication.
+message StreamDeduplicationWindow {
+  // Inclusive timestamp distance from the first retained occurrence, in ns.
+  // Zero deduplicates only items at the same timestamp. Presence enables it.
+  uint64 max_timestamp_distance_ns = 1;
+}
+
+// StreamOptions requests chunk sizing, liveness and optional stream deduplication.
 message StreamOptions {
   // Zero selects the model default. Nonzero values are upper bounds.
   uint32 max_chunk_rows = 1;
@@ -203,6 +210,9 @@ message StreamOptions {
   // Zero disables progress. Otherwise requests the minimum time between
   // progress events when no chunk is being sent; the server may increase it.
   uint32 progress_interval_ms = 3;
+  // Stream-model timestamp order only; absence preserves exact query-wide dedup.
+  // The server accepts this distance exactly or rejects it; it never clamps it.
+  StreamDeduplicationWindow stream_deduplication_window = 4;
 }
 
 // StreamResultSemantics describes how final rows relate to unary Query results.
@@ -213,6 +223,8 @@ enum StreamResultSemantics {
   // Trace IDs are merged only within an equal-sort-key run. A trace ID may recur
   // in a later run when lifecycle stages hold different pieces of the trace.
   STREAM_RESULT_SEMANTICS_TRACE_EQUAL_KEY_RUNS = 2;
+  // Stream IDs are remembered within a timestamp window; an ID may recur later.
+  STREAM_RESULT_SEMANTICS_STREAM_TIMESTAMP_WINDOW = 3;
 }
 
 // StreamCompletion describes successful completion of the requested result.
@@ -233,6 +245,9 @@ message StreamHeader {
   // Nonzero effective row/byte settings, and the negotiated progress interval.
   StreamOptions effective_options = 3;
   StreamResultSemantics result_semantics = 4;
+  // Resolved public result limit after API/language defaults, excluding offset.
+  // Zero means an explicitly empty result, never unlimited.
+  uint64 effective_limit = 5;
 }
 
 // StreamProgress reports cumulative delivery, not a percentage of scan work.
@@ -316,17 +331,26 @@ Reuse the wrapped query's projection, filters, stages, time range, ordering,
 default limit, and offset validation. In particular `limit=0` keeps the model's
 existing interpretation; it does not acquire a new unlimited meaning. Apply the
 global offset and limit after the model's merge/dedup rules. Offset rows are not
-counted in progress or statistics. A trace row is one `Trace` entry, not one span;
+counted in progress or statistics. Report the resolved public result limit in
+`StreamHeader.effective_limit`, independently of chunk row/byte caps. Native
+`limit=0` resolves to 100 for measure and 20 for stream/trace; an explicit positive
+limit is reported as resolved by planning. BydbQL reports its own resolved LIMIT,
+including zero for explicit `LIMIT 0`, without substituting native defaults.
+The field excludes offset and is an upper bound, not a predicted result count;
+Top, filters, exhaustion or group gating may produce fewer rows. A gated/clamped
+query still reports its resolved limit, not zero merely because it emits no rows.
+The value governs LIMIT_REACHED as defined above. The BydbQL typed header carries
+the same shared field. A trace row is one `Trace` entry, not one span;
 the existing trace request's span wording needs clarification when implementing
 this API. Chunk boundaries have no semantic meaning and are not stable across runs.
 
 | Model | Finality and deduplication |
 |---|---|
-| Measure | Emit final public data points, with existing version/replica selection. Raw sorted rows merge lazily. Time-bucket aggregates become final when every participating input passes the bucket or ends. Global aggregate/top/sort plans may need all input before emitting results. Never expose local partial aggregates as final points. |
-| Stream | Emit final elements after the global ordered merge and existing element-ID deduplication. Preserve index-key order as well as timestamp order; retain any hidden keys until merge completion. |
+| Measure | Emit final public data points, with existing version/replica selection. Raw sorted rows merge lazily. Eligible time-bucket aggregates become final when every participating input passes the bucket or ends; see the plan-specific requirements below. Global aggregate/top/sort plans may need all input before emitting results. Never expose local partial aggregates as final points. |
+| Stream | Emit final elements after the global ordered merge. Default to existing query-wide element-ID deduplication. Explicit timestamp-window mode follows the contract below. Preserve index-key order in the default mode; retain hidden merge and identity keys. |
 | Trace | Keep each emitted trace entry intact. Merge trace IDs, span IDs and projected tags within an equal-sort-key run, following the accepted public-stream decision. A large run or whole trace requires its own memory budget. |
 
-Set `QUERY_EQUIVALENT` for measure and stream and for trace plans proven equivalent
+Set `QUERY_EQUIVALENT` for measure, default-mode stream and trace plans proven equivalent
 (e.g. trace-ID ordering or a single resolved lifecycle stage). Set
 `TRACE_EQUAL_KEY_RUNS` for trace key-order plans spanning multiple resolved stages;
 use this conservatively if equivalence cannot be proven. This is an explicit
@@ -339,6 +363,122 @@ use a trace-ID query or the unary API. The stream never sends patches to an earl
 entry. Consequently a blanket promise that concatenating chunks always equals the
 unary response would be incorrect. Even equivalent queries retain the existing
 unspecified ordering among ties and the existing concurrent-write consistency.
+
+### Measure plans and progressive-output requirements
+
+The current `DistributedPlan.streamsBuckets` path reduces bucket by bucket only
+for single-group, non-index-mode time-bucket aggregation without Top. Do not infer
+progressive execution merely from the presence of a time bucket in a query.
+
+| Measure plan | First-chunk requirement |
+|---|---|
+| Raw sorted rows, including index-mode rows | Must emit incrementally once the ordered merge can finalize rows; index-mode identity state is accounted separately. |
+| Single-group time buckets, non-index-mode, no Top | Must emit a completed bucket before the remaining scan finishes when the controlled fixture permits it. |
+| Multi-group time buckets, non-index-mode, no Top | Currently blocking; the extension below must pass the same progressive bucket test once implemented. |
+| Index-mode time buckets or buckets with Top | May block until all required input has been reduced. |
+| Global aggregate, global sort or Top requiring all input | May block; verify final results and liveness without imposing a first-result improvement gate. |
+
+Track the multi-group bucket extension in
+[measure implementation #14298](https://github.com/apache/skywalking/issues/14298).
+Use `planGroupPartialSchema` to establish the target layout before reading rows,
+advance a bucket frontier across every participating group scan, and preserve
+per-group deduplication scope. Emit only after all relevant inputs pass the bucket
+or finish. Validate compatible schema mapping, duplicate identities across groups,
+empty/slow group scans, both supported order directions and cancellation. This is
+an implementation extension, not a claim that today's path already streams. Until
+it lands, report these cases as blocking; once enabled, require the first-chunk
+test and applicable memory/latency gates. This extension does not imply incremental
+index-mode or Top buckets.
+
+### Stream timestamp-window deduplication
+
+For the stream data model, support an explicit `stream_deduplication_window` in
+native StreamQuery and BydbQL StreamQuery options. Absence preserves existing
+query-wide, first-occurrence element-ID deduplication. Presence, including a zero
+distance, selects window semantics and must produce
+`STREAM_TIMESTAMP_WINDOW` in the header. Echo the exact option in
+`effective_options`; never silently shorten the window to save memory. Reject an
+unsupported distance or an incompatible query with INVALID_ARGUMENT before the
+header/scans, including measure/trace queries and stream queries ordered by an
+index key instead of timestamp. This option does not change unary APIs or BydbQL
+syntax. It does not add support for a previously unsupported index execution mode.
+Eligibility depends on the final timestamp order, not simply on whether a filter
+uses an index.
+
+Let W be the inclusive timestamp distance. The algorithm is equivalent to global
+deduplication only if, for every element ID, the largest timestamp minus the
+smallest timestamp among all matching copies is at most W. This is a total-span
+condition, not a maximum gap between consecutive copies. BanyanDB does not
+currently enforce this invariant; existing distinct fixtures include the same ID
+at different timestamps. The option therefore explicitly permits repeat IDs
+outside the window. Never infer a safe W from a sample or from replica arrival
+delays. A future enforced ID/timestamp invariant could enable an equivalent
+optimization, but is not required for this opt-in contract.
+
+For ascending timestamp order:
+
+1. Merge all inputs globally by timestamp, preserving the existing unspecified
+   ordering of ties. Each input supplies its next head, a trustworthy frontier,
+   or completion before the merge advances past it.
+2. Before processing the next candidate at timestamp t, evict remembered entries
+   whose expiry is strictly less than t. Equality remains inside the window.
+3. If the full existing element identity is remembered, discard the candidate.
+   Otherwise remember the identity with expiry t + W and immediately make the
+   element available to offset/limit and chunking. Do not refresh expiry when a
+   duplicate is discarded.
+4. Maintain an exact identity map and an expiry queue ordered by first retained
+   occurrence. Store identity and expiry, not W worth of element payloads. Release
+   both together; do not leave stale queue entries accumulating across the scan.
+
+For descending order, expiry is t - W and an entry is evicted only when the global
+merge moves strictly below it. Use overflow-safe timestamp-distance comparisons
+at both timestamp extremes. W = 0 retains IDs through the complete equal-timestamp
+group. An ID emitted after expiry starts a new window. Offset and limit count the
+retained occurrences, including any repeat ID after expiry; skipped offset rows
+still establish dedup state. Chunk boundaries and progress events never clear it.
+
+For example, W = 60 seconds, ascending:
+
+| Timestamp | ID | Result |
+|---|---|---|
+| 10:00:00 | A | Retain A, expiry 10:01:00. |
+| 10:00:20 | B | Retain B, expiry 10:01:20. |
+| 10:00:40 | A | Discard; do not extend A's expiry. |
+| 10:01:00 | A | Discard; the boundary is inclusive. |
+| 10:01:01 | C | Forget A and retain C. |
+| 10:05:00 | A | Retain A again under the explicitly selected window semantics. |
+
+The frontier is event timestamp order across all nodes, groups and selected
+stages, not elapsed wall-clock time. A stalled node prevents advancing the
+frontier unless its lower/upper bound proves safety. This is a finite query, not
+live tailing, and adds no new snapshot guarantee. Retain existing identity
+representation and collision behavior; do not replace string identities with a
+new lossy hash.
+
+Apply this policy at the final global merge. For window mode, bypass upstream
+query-wide Distinct and any dedup-dependent local limit/pruning unless proven to
+preserve all candidates needed by the global policy. Independent node windows
+can choose different first occurrences and suppress a later globally valid
+occurrence. Local pushdowns must therefore not silently retain the old global
+seen-set or lose candidates. The implementation must audit local vectorized
+Distinct, sorted-merge distinct limits, multi-group execution and distributed
+merge together. No internal wire change is required if inputs provide ordered,
+undeduplicated candidates through an internal execution option.
+
+Memory is proportional to identities in the active timestamp window, approximately
+unique identity rate times W, plus the merge buffers. This bounds retained history,
+not bytes: one timestamp may contain arbitrarily many identities. Charge map and
+queue capacity at both liaison and data nodes, enforce the query budget, and fail
+with RESOURCE_EXHAUSTED when necessary. Default exact mode charges its query-wide
+set and may likewise fail; a temporary exact disk index is a separately evaluated
+implementation option, not a prerequisite of this window feature. Do not switch
+semantics on budget exhaustion. Once an ID has been forgotten, an out-of-window
+copy cannot be reliably detected, so automatic fallback cannot repair the result.
+
+See [deduplication research](deduplication-research.md) for alternatives and primary
+sources. VictoriaLogs live-tail overlap suppression is related but is not a proof
+of exact log-ID window deduplication; its proposed query-time deduplicate pipe uses
+a query-wide set. This design defines its own explicit timestamp-window contract.
 
 ## Sizing, progress, and resource ownership
 
@@ -373,7 +513,8 @@ Internal heartbeats remain independent and are consumed at the liaison.
 One sender serializes chunk/progress/trailer writes. A blocked Send stops pulling
 merge rows; bounded channels and Scan prefetch propagate backpressure to data
 nodes. Charge buffers, decode owners, equal-key runs, reducer state and oversized
-rows to the query budget. Streaming does not bound aggregate cardinality or the
+rows, query-wide seen sets and timestamp-window identity/expiry state to the query
+budget. Streaming does not bound aggregate cardinality or the
 size of one trace. Cancellation, first-node failure, successful early exit and
 send failure all close iterators, cancel scans, and release reservations.
 
@@ -477,11 +618,26 @@ rules cannot establish equality. Include the same data queried in trace-ID order
 which must pass the equivalent-results comparison. Keep these cases out of
 performance ratios that assume identical output size.
 
+Window-mode stream queries require a separate oracle. Assert the new semantics
+value and exact effective distance for native and BydbQL calls. Compare with unary
+only for fixtures satisfying the total-span invariant. Otherwise pin expected
+window output independently, including repeated IDs after expiry and resulting
+offset/limit counts. Cover W = 0, W boundary, just outside W, non-refreshing expiry,
+ascending/descending order, timestamp extremes, duplicates across nodes/chunks/
+groups/stages, large offsets, huge timestamp ties, stalled inputs and cancellation.
+Run with alternate chunk sizes and input batch partitions. Include a case where
+local node dedup would remove an occurrence required by the global window oracle.
+Reject incompatible ordering/models before output; preserve default exact behavior
+for copies arbitrarily far apart. Test charged state release on expiry, completion,
+limit, error and cancellation. An out-of-window repeat is an expected semantic
+difference, not a correctness success against the unary oracle.
+
 Add deterministic behavior tests beyond value comparison:
 
 - Hold a later input batch behind a test barrier; require the first result chunk
   before releasing it for incremental plans. A header or heartbeat does not count.
-  Global aggregate/Top plans may correctly wait for all required input.
+  Apply the measure plan table above; currently blocking bucket plans and global
+  aggregate/Top plans may correctly wait for all required input.
 - Fail a node after visible output; require partial rows followed by non-OK status,
   no successful trailer, cancellation of sibling scans and released resources.
 - Cancel after the first chunk, while awaiting a node head, and while Send is
@@ -518,7 +674,7 @@ outside this comparison.
 | Dataset size | 1k, 10k, 100k, 1M, 2M points/elements; trace cardinality is total spans, with trace count and spans/trace also reported. |
 | Result size | Point lookup, window of 100, larger window crossing several chunks, and full-result scan with an explicit supported limit. Never use limit zero as an assumed unlimited scan. |
 | Measure | Raw scan, selective indexed scan, time-bucket aggregation, global/grouped aggregation and Top. |
-| Stream | Timestamp scan, selective index scan, wide projected elements and multi-group merge. |
+| Stream | Timestamp scan, selective index scan, wide projected elements and multi-group merge. Compare exact and explicit timestamp-window modes separately; sweep W, unique identity rate, duplicate distance and timestamp ties. |
 | Trace | By-ID, tag-filter scan, narrow/wide projection, uniform/heavy-tailed spans per trace, plus an equal-key stress case. |
 | Parallel load | One query for latency attribution; 4 and 16 clients for throughput, queueing and admission pressure. |
 | Consumption | Fast full drain; a fixed 100 ms delay per chunk with fixed chunk caps; cancellation after first chunk for incremental plans. |
@@ -568,9 +724,16 @@ measurement, not a silent pass.
 | First-result latency | Client invocation to first nonempty decoded chunk; unary comparator is invocation to its complete decoded response. Report p50/p95/p99. Require a statistically supported improvement on large incremental full-result scans. Report empty and globally blocking plans as not applicable to this improvement gate. |
 | Completion latency | Invocation through final gRPC status, including draining and checking all output; checksum CPU reported separately. For equivalent successful full-drain workloads, target no more than 10% regression versus unary. Report a ratio and its confidence interval. |
 | Throughput | Successful queries/s, emitted business rows/s and payload bytes/s at each concurrency. Count trace entries and spans separately. Target at least 90% of unary throughput on the same workload/cardinality where both succeed. |
-| Memory | Post-seed idle baseline, absolute and incremental peak RSS/live heap, query-budget high-water, and client peak. For simple incremental plans with fixed nodes, chunks and row/run width, target at most 20% incremental-memory growth from 100k to 1M/2M rows. Also inspect charged buffer high-water; RSS alone can hide retention. Separate global aggregate state, large equal-key runs and oversized rows from this bounded-buffer gate. |
+| Memory | Post-seed idle baseline, absolute and incremental peak RSS/live heap, query-budget high-water, and client peak. For simple incremental plans with fixed nodes, chunks and row/run width, target at most 20% incremental-memory growth from 100k to 1M/2M rows. Also inspect charged buffer high-water; RSS alone can hide retention. Apply the window-mode gate with fixed W and identity density while increasing query duration. Exempt query-wide stream seen sets, measure index-mode seen sets, global aggregate state, large equal-key runs and oversized rows from this bounded-buffer gate; report their state growth and budget failures separately. |
 | Resource cost | Liaison and data-node CPU seconds/query, allocations, GC time, network bytes and rows/blocks scanned; report both absolute values and paired ratios. Profiles are collected in separate runs to avoid distorting primary latency samples. |
 | Cancellation | Client cancel to all scans/leases/owners returning to idle baseline; target under one second in the controlled test environment. For first-chunk cancellation on large incremental scans, target data-node CPU below 10% of a fully drained streaming run. This ratio is a streaming early-exit benefit, not a same-output comparison to unary. |
+
+For stream window benchmarks, report peak remembered identities, charged map/queue
+bytes and expiry reclamation separately from payload buffers at each role. Compare
+unary/exact/window modes with identical output only on fixtures satisfying W.
+Separately increase density or tie-group size at fixed W to verify budget failure
+and cleanup; do not claim constant memory under increasing density. Report
+out-of-window semantic cases without same-output latency/throughput ratios.
 
 The percentages are proposed release targets, consistent with the earlier design,
 not measured claims. Evaluate regression targets using the upper confidence bound
@@ -607,6 +770,9 @@ run validates the harness and cannot establish p99 or release performance gates.
    keys, span/tag merging and its offset/limit counting separately.
 4. Verify row caps and exact encoded-byte accounting, single oversized rows,
    hard-limit failures, progress monotonicity, traced trailers and zero results.
+   Verify effective_limit for all native defaults, positive limits, offsets,
+   exhaustion below the limit, gates/clamps and native/BydbQL explicit-zero
+   differences. Changing chunk caps must not change the reported result limit.
 5. Prove progressive behavior with a controlled slow input, not timing alone:
    observe an output chunk before remaining input is released. For global
    aggregates/top, verify delayed final output with progress and correct results.
@@ -615,6 +781,10 @@ run validates the harness and cannot establish p99 or release performance gates.
    distributed/standalone, gRPC/gateway, and request-aware RBAC tests.
 7. Measure first-chunk latency and peak memory as result size grows; report
    unavoidable equal-key-run, aggregate-state and single-row growth separately.
+
+8. Verify timestamp-window opt-in, effective header, separate semantic oracle,
+   upstream candidate preservation and window-state budget/cleanup, including
+   violations of the assumed timestamp span and density stress tests.
 
 This proposal's descriptor checks validate the schema additions only. They do not
 establish runtime behavior, which requires the implementation tests above.
@@ -628,3 +798,15 @@ production protobuf or generated-code files were modified.
 Schema verification on 2026-12-10: the expanded proposal, including BydbQL
 messages and RPC, passed Buf format/build/lint/breaking checks in a temporary
 copy of the current protobuf tree. Production protobufs remain unchanged.
+
+Schema verification on 2026-12-10 (timestamp-window revision): the expanded
+StreamOptions message and result-semantics enum passed Buf format/build/lint and
+breaking checks against the baseline descriptor in a temporary protobuf copy.
+Production protobufs remain unchanged; window correctness and memory benchmarks
+are implementation requirements, not results of these schema checks.
+
+Schema verification on 2026-12-11 (review revision): the shared header's
+`effective_limit` addition, together with the timestamp-window proposal, passed
+Buf format/build/lint/breaking checks against the baseline descriptor in the
+temporary protobuf copy. Documentation whitespace and fenced-block checks passed.
+No runtime tests or performance measurements are claimed for this design change.
