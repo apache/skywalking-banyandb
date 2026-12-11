@@ -29,6 +29,7 @@ dependency has since been fully removed; see
 ## Next milestone — 0.13.0
 
 - [Document Index: a first-class document model](0.13.0/document-index/README.md)
+- [Batch TopN aggregation for historical data](0.13.0/batch-topn/README.md)
 
 ## Shipped milestones
 
