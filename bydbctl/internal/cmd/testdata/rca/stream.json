@@ -1,0 +1,63 @@
+{
+  "stream": {
+    "metadata": {
+      "group": "_monitoring_log",
+      "name": "log",
+      "modRevision": "1795134849798106000"
+    },
+    "entity": {
+      "tagNames": [
+        "node_id",
+        "level"
+      ]
+    },
+    "tagFamilies": [
+      {
+        "name": "searchable",
+        "tags": [
+          {
+            "name": "node_id",
+            "type": "TAG_TYPE_STRING"
+          },
+          {
+            "name": "node_type",
+            "type": "TAG_TYPE_STRING"
+          },
+          {
+            "name": "module",
+            "type": "TAG_TYPE_STRING"
+          },
+          {
+            "name": "level",
+            "type": "TAG_TYPE_STRING"
+          },
+          {
+            "name": "grpc_address",
+            "type": "TAG_TYPE_STRING"
+          },
+          {
+            "name": "http_address",
+            "type": "TAG_TYPE_STRING"
+          },
+          {
+            "name": "message",
+            "type": "TAG_TYPE_STRING"
+          },
+          {
+            "name": "log_id",
+            "type": "TAG_TYPE_STRING"
+          }
+        ]
+      },
+      {
+        "name": "data",
+        "tags": [
+          {
+            "name": "fields",
+            "type": "TAG_TYPE_DATA_BINARY"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1132,3 +1132,81 @@ With RBAC enabled `data import` needs `cluster:read` (preflight), schema read an
 liaison's `ImportService` and for the session-less `ExportService.Plan` that the baseline, the reconciliation and `--verify` count
 with. `--dry-run` writes nothing. See
 [Permissions](#permissions) for the credentials and TLS.
+
+## RCA evidence collection
+
+`bydbctl rca collect` saves evidence for a root cause analysis into a new local directory. The
+first source is BanyanDB's self-stored logs (the `_monitoring_log` group, `log` stream).
+
+```shell
+bydbctl rca collect --source native-log \
+  --start 2026-11-18T10:00:00Z --end 2026-11-18T10:05:00Z \
+  --node 10.0.0.5:17912 --level error --level warn \
+  --output ./incident
+```
+
+It reads the group and stream schema, sends one query and writes:
+
+```text
+incident/            # 0700
+├── manifest.json    # rca.workspace.v1, written last
+└── native-logs.csv  # rca.native-log.csv.v1, 0600
+```
+
+The files are **private, unsanitized evidence**: log messages and fields can hold query values,
+internal addresses or credentials that were logged by mistake. Nothing uploads them; review and
+sanitize before sharing.
+
+### Collect flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--source` | | Required. Only `native-log`. |
+| `--start`, `--end` | | Required RFC3339 times, any offset (stored as UTC). The window is `[start, end)`. At most millisecond precision. |
+| `--node` | | Required, repeatable. The stored `node_id` (for example `10.0.0.5:17912`), not a pod name. |
+| `--level` | | Required, repeatable: `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic`, `none`. |
+| `--output` | | Required. A directory that does not exist yet. |
+| `--max-rows` | `900` | Rows fetched for the whole query, 1 to 100000. |
+| `--max-bytes` | `32MiB` | Hard total size of `native-logs.csv`, header included, at least `1KiB`. Only whole records are written. |
+| `--timeout` | `2m` | Bound for the whole run: schema reads, query and writing. |
+
+At most 64 (node, level) pairs per run. `-a/--addr`, `-u/-p`, `--enable-tls`, `--insecure` and
+`--cert` work as for the other commands. The config file is read when it exists and is never
+created or written.
+
+There is no pagination, window splitting or retry, and redirects are not followed. The query
+API does not say whether more rows exist, so a result of exactly `--max-rows` rows is reported
+as `partial` even when nothing was cut. `--max-bytes` limits the CSV on disk, not the memory
+used while the response is read. When a cap is hit, `covered_until` in the
+manifest is the exclusive end of what the evidence fully covers: rows at that millisecond may be
+missing. To continue, run again with that time as `--start` into a new directory; rows of that
+millisecond that were already collected appear again, with the same `log_id`.
+
+### Coverage
+
+- `source_status`: whether the server answered validly (`ok`) or what went wrong
+  (`schema_missing`, `unreachable`, `timeout`, `response_too_large`, `error`).
+- `collection`: `succeeded`, `failed` or `canceled`.
+- `result_coverage`: `complete`, or `partial` when `--max-rows` or `--max-bytes` cut the result.
+- `node_coverage`: per requested node, `observed` when at least one row came back
+  (`fetched_records`), otherwise `unknown`; `records` is how many of its rows are in the CSV,
+  which is lower when `--max-bytes` stopped the write. Zero rows does not prove the node was reached: it may have nothing to log, or the
+  liaison may not have reached it.
+
+### CSV columns
+
+`log_id, timestamp_unix_nano, node_id, node_type, module, level, grpc_address, http_address,
+message, fields, fields_encoding`. Cells use the same encoding as `data export --format csv`
+(`\N` for a missing value, `\B` for base64). `fields` keeps the stored `data.fields` bytes:
+`json` when they are valid UTF-8 JSON, otherwise `base64` (with a `fields_not_json` warning),
+`empty`, or `none` when there is no field.
+
+### Collect exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Complete: under both caps and every requested node observed. |
+| 1 | Invalid flags; nothing written. |
+| 2 | `--output` exists; nothing written. |
+| 3 | Failed or canceled; `manifest.json` records why and there is no CSV. |
+| 8 | Finished but incomplete: a cap was hit or a requested node returned no rows. |

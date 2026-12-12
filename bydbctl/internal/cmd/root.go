@@ -108,7 +108,7 @@ func RootCmdFlags(command *cobra.Command) {
 
 	command.AddCommand(newGroupCmd(), newUseCmd(), newStreamCmd(), newMeasureCmd(), newTopnCmd(),
 		newIndexRuleCmd(), newIndexRuleBindingCmd(), newPropertyCmd(), newTraceCmd(), newHealthCheckCmd(), newAnalyzeCmd(), newAgentCmd(), newAgentToolBridgeCmd(),
-		newDataCmd())
+		newDataCmd(), newRCACmd())
 	activeRoot = command
 }
 
@@ -171,6 +171,11 @@ func initConfig() {
 		bindEnvAndFlags()
 		return
 	}
+	// rca reads the config file when there is one but never creates or writes it.
+	if findErr == nil && isRCACommand(command) {
+		readConfigWithoutWriting()
+		return
+	}
 	if cfgFile != "" {
 		if cfgFile == "-" {
 			return
@@ -219,6 +224,28 @@ func initConfig() {
 			cobra.CheckErr(fmt.Errorf("failed to set permissions on config file %s: %w", configFile, err))
 		}
 		cobra.CheckErr(readCfg())
+	}
+}
+
+// readConfigWithoutWriting reads --config or ~/.bydbctl.yaml if it exists. A missing default
+// file is fine; a malformed one, or a missing --config file, keeps its error.
+func readConfigWithoutWriting() {
+	if cfgFile == "-" {
+		bindEnvAndFlags()
+		return
+	}
+	if cfgFile != "" {
+		viper.SetConfigFile(cfgFile)
+	} else {
+		home, err := os.UserHomeDir()
+		cobra.CheckErr(err)
+		viper.AddConfigPath(home)
+		viper.SetConfigType("yaml")
+		viper.SetConfigName(".bydbctl")
+	}
+	bindEnvAndFlags()
+	if err := viper.ReadInConfig(); err != nil && !errors.As(err, &viper.ConfigFileNotFoundError{}) {
+		cobra.CheckErr(err)
 	}
 }
 
