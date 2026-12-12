@@ -101,12 +101,18 @@ var _ = Describe("RCA native-log collect against a running node", func() {
 		}
 	}
 
-	manifestOf := func(dir string) rca.Manifest {
+	// manifestOf returns the only source entry of the workspace in dir.
+	manifestOf := func(dir string) rca.NativeLogSource {
 		raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 		Expect(err).NotTo(HaveOccurred())
 		var m rca.Manifest
 		Expect(json.Unmarshal(raw, &m)).To(Succeed())
-		return m
+		Expect(m.WorkspaceVersion).To(Equal(rca.WorkspaceVersion))
+		Expect(m.Private).To(BeTrue())
+		Expect(m.Sources).To(HaveLen(1))
+		var src rca.NativeLogSource
+		Expect(json.Unmarshal(m.Sources[0], &src)).To(Succeed())
+		return src
 	}
 
 	stamp := func(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z") }
@@ -130,7 +136,7 @@ var _ = Describe("RCA native-log collect against a running node", func() {
 		// The node writes its logs in the background, so retry until a complete run has rows.
 		var (
 			dir        string
-			m          rca.Manifest
+			m          rca.NativeLogSource
 			windowHigh time.Time
 			attempt    int
 		)
@@ -149,9 +155,10 @@ var _ = Describe("RCA native-log collect against a running node", func() {
 		GinkgoWriter.Printf("collected %d records from %s on attempt %d\n", m.Artifacts[0].Records, nodeID, attempt)
 		Expect(m.SourceStatus).To(Equal("ok"))
 		Expect(m.Collection).To(Equal("succeeded"))
-		Expect(m.Private).To(BeTrue())
-		Expect(m.Source.StreamModRevision).NotTo(BeEmpty())
+		Expect(m.Origin.StreamModRevision).NotTo(BeEmpty())
+		Expect(m.Observed).NotTo(BeNil())
 		art := m.Artifacts[0]
+		Expect(art.Private).To(BeTrue())
 		Expect(art.ResultCoverage).To(Equal("complete"))
 		Expect(art.CoveredUntil).To(BeEmpty())
 		Expect(art.NodeCoverage).To(HaveKey(nodeID))
@@ -223,7 +230,7 @@ var _ = Describe("RCA native-log collect against a running node", func() {
 		Expect(m2.Artifacts[0].Records).To(BeNumerically(">=", art.Records))
 
 		// Reading must not touch the schema.
-		Expect(m2.Source.StreamModRevision).To(Equal(m.Source.StreamModRevision))
+		Expect(m2.Origin.StreamModRevision).To(Equal(m.Origin.StreamModRevision))
 		Expect(groupStatus(addr)).To(Equal(http.StatusOK))
 	})
 

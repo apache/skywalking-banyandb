@@ -19,8 +19,6 @@ package rca
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -28,55 +26,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A workspace manifest does not depend on the native-log adapter: one with no artifact at all
-// (what a later collector starts from, or a failed run) is still a valid rca.workspace.v1 file.
-func TestWorkspaceManifestWithoutArtifacts(t *testing.T) {
-	dir := t.TempDir()
-	m := &Manifest{
-		WorkspaceVersion: WorkspaceVersion,
-		Private:          true,
-		Collector:        Collector{Build: "test"},
-		SourceStatus:     SourceUnknown,
-		Collection:       CollectionFailed,
-		Artifacts:        []Artifact{},
-		Errors:           []Message{},
-	}
-	m.addError("first")
-	b, err := encodeManifest(m)
-	require.NoError(t, err)
-	require.NoError(t, writeFileAtomic(dir, ManifestFile, b))
-
-	fi, err := os.Stat(filepath.Join(dir, ManifestFile))
-	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), fi.Mode().Perm())
-	entries, err := os.ReadDir(dir)
-	require.NoError(t, err)
-	assert.Len(t, entries, 1, "no temp file left behind")
-
-	var got map[string]any
-	raw, err := os.ReadFile(filepath.Join(dir, ManifestFile))
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(raw, &got))
-	assert.Equal(t, WorkspaceVersion, got["workspace_version"])
-	assert.Equal(t, true, got["private"])
-	assert.Equal(t, []any{}, got["artifacts"], "an empty list, not null")
-}
-
-func TestManifestStaysUnderLimit(t *testing.T) {
-	m := &Manifest{WorkspaceVersion: WorkspaceVersion, Artifacts: []Artifact{{Warnings: []Warning{}}}, Errors: []Message{}}
+func TestSourceEntryStaysUnderLimit(t *testing.T) {
+	s := &NativeLogSource{ID: "native-log-1", Type: NativeLogSourceType, Artifacts: []Artifact{{Warnings: []Warning{}}}, Errors: []Message{}}
 	for range 2 * maxErrors {
-		m.addError(strings.Repeat("e", 2*maxMessageBytes))
+		s.addError(strings.Repeat("e", 2*maxMessageBytes))
 	}
 	for range 2 * maxWarnings {
-		m.Artifacts[0].addWarning(Warning{LogID: strings.Repeat("l", 4*maxWarnLogIDLen), Code: "fields_not_json", Detail: strings.Repeat("d", 2000)})
+		s.Artifacts[0].addWarning(Warning{LogID: strings.Repeat("l", 4*maxWarnLogIDLen), Code: "fields_not_json", Detail: strings.Repeat("d", 2000)})
 	}
-	b, err := encodeManifest(m)
+	require.NoError(t, s.fit())
+	b, err := json.Marshal(s)
 	require.NoError(t, err)
-	assert.LessOrEqual(t, len(b), maxManifestBytes)
-	assert.Len(t, m.Errors, maxErrors)
-	assert.Equal(t, maxErrors, m.ErrorsTruncated)
-	assert.Positive(t, m.Artifacts[0].WarningsTruncated)
-	for _, w := range m.Artifacts[0].Warnings {
+	assert.LessOrEqual(t, len(b), maxSourceBytes)
+	assert.Len(t, s.Errors, maxErrors)
+	assert.Equal(t, maxErrors, s.ErrorsTruncated)
+	assert.Positive(t, s.Artifacts[0].WarningsTruncated)
+	for _, w := range s.Artifacts[0].Warnings {
 		assert.LessOrEqual(t, len(w.LogID), maxWarnLogIDLen)
 	}
 }

@@ -252,13 +252,25 @@ func rcaWindowArgs(out string) []string {
 	}
 }
 
+// readRCAManifest checks the workspace part of manifest.json and returns its only source
+// entry, which is what a collection records.
 func readRCAManifest(t *testing.T, dir string) map[string]any {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	require.NoError(t, err)
 	var m map[string]any
 	require.NoError(t, json.Unmarshal(b, &m))
-	return m
+	assert.Equal(t, "rca.workspace.v1", m["workspace_version"])
+	assert.Equal(t, true, m["private"])
+	assert.NotEmpty(t, m["created_at"])
+	sources, ok := m["sources"].([]any)
+	require.True(t, ok, "manifest has no sources list: %v", m)
+	require.Len(t, sources, 1)
+	src, ok := sources[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "native-log-1", src["id"])
+	assert.Equal(t, "native-log", src["source"])
+	return src
 }
 
 func rcaArtifact(t *testing.T, m map[string]any) map[string]any {
@@ -334,11 +346,13 @@ func TestRCANativeLogCollect(t *testing.T) {
 			t.Logf("manifest.json from the fixtures:\n%s", raw)
 		}
 		m := readRCAManifest(t, out)
-		assert.Equal(t, "rca.workspace.v1", m["workspace_version"])
-		assert.Equal(t, true, m["private"])
 		assert.Equal(t, "ok", m["source_status"])
 		assert.Equal(t, "succeeded", m["collection"])
+		assert.Equal(t, map[string]any{"first": "2026-11-18T10:01:00.000Z", "last": "2026-11-18T10:02:30.000Z"}, m["observed"],
+			"the time of the first and the last record, not the requested window")
 		art := rcaArtifact(t, m)
+		assert.Equal(t, "native-log-1/native-logs.csv", art["id"])
+		assert.Equal(t, true, art["private"])
 		assert.Equal(t, "rca.native-log.csv.v1", art["format_version"])
 		assert.EqualValues(t, 3, art["records"])
 		assert.EqualValues(t, 3, art["fetched_records"])
