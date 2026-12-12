@@ -22,43 +22,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 )
 
-// Workspace layout and versions. The CSV column order is part of NativeLogVersion.
+// The native-log source and its artifact. The CSV column order is part of NativeLogVersion.
 const (
-	WorkspaceVersion = "rca.workspace.v1"
-	NativeLogVersion = "rca.native-log.csv.v1"
-	ManifestFile     = "manifest.json"
-	NativeLogFile    = "native-logs.csv"
+	NativeLogSourceType = "native-log"
+	NativeLogVersion    = "rca.native-log.csv.v1"
+	NativeLogFile       = "native-logs.csv"
 
-	maxManifestBytes = 64 << 10
-	maxErrors        = 20
-	maxWarnings      = 100
-	maxMessageBytes  = 512
-	maxWarnLogIDLen  = 128
-)
-
-// Values of Manifest.SourceStatus: whether the server gave valid answers, or what went wrong.
-// SourceOK says nothing about which nodes were reached.
-const (
-	SourceOK            = "ok"
-	SourceUnknown       = "unknown"
-	SourceSchemaMissing = "schema_missing"
-	SourceUnreachable   = "unreachable"
-	SourceTimeout       = "timeout"
-	SourceTooLarge      = "response_too_large"
-	SourceError         = "error"
-)
-
-// Values of Manifest.Collection: did the run finish.
-const (
-	CollectionSucceeded = "succeeded"
-	CollectionFailed    = "failed"
-	CollectionCanceled  = "canceled"
+	maxErrors       = 20
+	maxWarnings     = 100
+	maxMessageBytes = 512
+	maxWarnLogIDLen = 128
 )
 
 // Values of Artifact.ResultCoverage and NodeCoverage.Status.
@@ -69,31 +46,35 @@ const (
 	NodeUnknown      = "unknown"
 )
 
-// Manifest describes one collection: what was asked, what the source answered and how much
-// of it the artifacts cover. It is written last, so a workspace without it is incomplete.
-type Manifest struct {
-	Collector        Collector  `json:"collector"`
-	Source           Source     `json:"source"`
-	WorkspaceVersion string     `json:"workspace_version"`
-	StartedAt        string     `json:"started_at"`
-	FinishedAt       string     `json:"finished_at"`
-	SourceStatus     string     `json:"source_status"`
-	Collection       string     `json:"collection"`
-	Request          Request    `json:"request"`
-	Artifacts        []Artifact `json:"artifacts"`
-	Errors           []Message  `json:"errors"`
-	Limits           Limits     `json:"limits"`
-	ErrorsTruncated  int        `json:"errors_truncated"`
-	Private          bool       `json:"private"`
+// NativeLogSource is the manifest entry of one native-log collection: what was asked, what
+// the source answered and how much of it the artifact covers. ID, Type, SourceStatus,
+// Collection and the first fields of each artifact are the SourceHeader every collector
+// shares; the rest is specific to native logs.
+type NativeLogSource struct {
+	Observed        *TimeRange `json:"observed,omitempty"`
+	ID              string     `json:"id"`
+	Type            string     `json:"source"`
+	StartedAt       string     `json:"started_at"`
+	FinishedAt      string     `json:"finished_at"`
+	SourceStatus    string     `json:"source_status"`
+	Collection      string     `json:"collection"`
+	Origin          Origin     `json:"origin"`
+	Request         Request    `json:"request"`
+	Artifacts       []Artifact `json:"artifacts"`
+	Errors          []Message  `json:"errors"`
+	Limits          Limits     `json:"limits"`
+	ErrorsTruncated int        `json:"errors_truncated"`
 }
 
-// Collector identifies the build that wrote the workspace.
-type Collector struct {
-	Build string `json:"build"`
+// TimeRange is the time of the first and the last record in the artifact, both inclusive.
+// It is what was observed, as opposed to the requested window.
+type TimeRange struct {
+	First string `json:"first"`
+	Last  string `json:"last"`
 }
 
-// Source is where the evidence came from. Addr never carries userinfo or a query string.
-type Source struct {
+// Origin is where the evidence came from. Addr never carries userinfo or a query string.
+type Origin struct {
 	Addr              string `json:"addr"`
 	Group             string `json:"group"`
 	Stream            string `json:"stream"`
@@ -103,7 +84,6 @@ type Source struct {
 // Request is the scope that was asked for, after normalization: UTC times, sorted and
 // deduplicated nodes and levels. The window is [Start, End).
 type Request struct {
-	Source string   `json:"source"`
 	Start  string   `json:"start"`
 	End    string   `json:"end"`
 	Nodes  []string `json:"nodes"`
@@ -118,9 +98,10 @@ type Limits struct {
 	MaxORPairs int    `json:"max_or_pairs"`
 }
 
-// Artifact is one evidence file in the workspace.
+// Artifact is the native-log evidence file. ID is "<source id>/<file>".
 type Artifact struct {
 	NodeCoverage      map[string]NodeCoverage `json:"node_coverage"`
+	ID                string                  `json:"id"`
 	Type              string                  `json:"type"`
 	FormatVersion     string                  `json:"format_version"`
 	File              string                  `json:"file"`
@@ -132,6 +113,7 @@ type Artifact struct {
 	Records           int                     `json:"records"`
 	FetchedRecords    int                     `json:"fetched_records"`
 	WarningsTruncated int                     `json:"warnings_truncated"`
+	Private           bool                    `json:"private"`
 }
 
 // NodeCoverage says whether a requested node answered. Status is counted on fetched rows, so a
@@ -156,12 +138,12 @@ type Message struct {
 	Message string `json:"message"`
 }
 
-func (m *Manifest) addError(text string) {
-	if len(m.Errors) >= maxErrors {
-		m.ErrorsTruncated++
+func (s *NativeLogSource) addError(text string) {
+	if len(s.Errors) >= maxErrors {
+		s.ErrorsTruncated++
 		return
 	}
-	m.Errors = append(m.Errors, Message{Message: truncate(text, maxMessageBytes)})
+	s.Errors = append(s.Errors, Message{Message: truncate(text, maxMessageBytes)})
 }
 
 func (a *Artifact) addWarning(w Warning) {
@@ -180,66 +162,29 @@ func truncate(s string, n int) string {
 	return s[:n]
 }
 
-// encodeManifest keeps the manifest under maxManifestBytes by dropping trailing warnings,
-// then errors, and counting what was dropped.
-func encodeManifest(m *Manifest) ([]byte, error) {
+// fit keeps the entry under maxSourceBytes by dropping trailing warnings, then errors, and
+// counting what was dropped.
+func (s *NativeLogSource) fit() error {
 	for {
-		b, err := json.MarshalIndent(m, "", "  ")
+		b, err := json.Marshal(s)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if len(b) <= maxManifestBytes {
-			return append(b, '\n'), nil
+		if len(b) <= maxSourceBytes {
+			return nil
 		}
 		switch {
-		case len(m.Artifacts) > 0 && len(m.Artifacts[0].Warnings) > 0:
-			a := &m.Artifacts[0]
+		case len(s.Artifacts) > 0 && len(s.Artifacts[0].Warnings) > 0:
+			a := &s.Artifacts[0]
 			a.Warnings = a.Warnings[:len(a.Warnings)-1]
 			a.WarningsTruncated++
-		case len(m.Errors) > 0:
-			m.Errors = m.Errors[:len(m.Errors)-1]
-			m.ErrorsTruncated++
+		case len(s.Errors) > 0:
+			s.Errors = s.Errors[:len(s.Errors)-1]
+			s.ErrorsTruncated++
 		default:
-			return nil, fmt.Errorf("manifest is %d bytes, over the %d byte limit", len(b), maxManifestBytes)
+			return fmt.Errorf("source entry is %d bytes, over the %d byte limit", len(b), maxSourceBytes)
 		}
 	}
-}
-
-// writeFileAtomic writes data to dir/name through a temporary file: 0600, fsync, rename, then
-// fsync of the directory, so a reader sees either no file or the whole file.
-func writeFileAtomic(dir, name string, data []byte) error {
-	tmp := filepath.Join(dir, "."+name+".tmp")
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err = os.Rename(tmp, filepath.Join(dir, name)); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return syncDir(dir)
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	syncErr := d.Sync()
-	if closeErr := d.Close(); syncErr == nil {
-		syncErr = closeErr
-	}
-	return syncErr
 }
 
 // DisplayAddr returns addr without userinfo, query string or fragment, for the manifest and

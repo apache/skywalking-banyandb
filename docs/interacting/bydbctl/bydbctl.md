@@ -1153,6 +1153,49 @@ incident/            # 0700
 └── native-logs.csv  # rca.native-log.csv.v1, 0600
 ```
 
+`manifest.json` holds a `sources` list with one entry per collected source, so that other
+evidence types can later sit next to the logs without changing what an earlier source
+recorded. A native-log collection writes one entry, `native-log-1`:
+
+```json
+{
+  "workspace_version": "rca.workspace.v1",
+  "private": true,
+  "collector": {"build": "..."},
+  "created_at": "2026-11-18T10:06:00Z",
+  "sources": [
+    {
+      "id": "native-log-1",
+      "source": "native-log",
+      "source_status": "ok",
+      "collection": "succeeded",
+      "origin": {"addr": "http://banyand:17913", "group": "_monitoring_log", "stream": "log"},
+      "request": {"start": "...", "end": "...", "nodes": ["..."], "levels": ["..."]},
+      "limits": {"max_rows": 900, "max_bytes": 33554432, "timeout": "2m0s", "max_or_pairs": 64},
+      "observed": {"first": "...", "last": "..."},
+      "artifacts": [
+        {
+          "id": "native-log-1/native-logs.csv",
+          "type": "native-log",
+          "format_version": "rca.native-log.csv.v1",
+          "file": "native-logs.csv",
+          "sha256": "...",
+          "bytes": 638,
+          "private": true,
+          "result_coverage": "complete",
+          "node_coverage": {"...": {"status": "observed", "fetched_records": 3, "records": 3}}
+        }
+      ]
+    }
+  ]
+}
+```
+
+`id`, `source`, `source_status`, `collection` and, per artifact, `id`, `type`,
+`format_version`, `file`, `sha256`, `bytes` and `private` mean the same for every source. The
+other fields belong to the source type. `observed` is the time of the first and the last
+record in the CSV, as opposed to the requested window.
+
 The files are **private, unsanitized evidence**: log messages and fields can hold query values,
 internal addresses or credentials that were logged by mistake. Nothing uploads them; review and
 sanitize before sharing.
@@ -1183,6 +1226,8 @@ missing. To continue, run again with that time as `--start` into a new directory
 millisecond that were already collected appear again, with the same `log_id`.
 
 ### Coverage
+
+These fields are in the source entry and its artifact.
 
 - `source_status`: whether the server answered validly (`ok`) or what went wrong
   (`schema_missing`, `unreachable`, `timeout`, `response_too_large`, `error`).

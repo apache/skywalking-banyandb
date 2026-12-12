@@ -163,9 +163,9 @@ func runRCACollect(cmd *cobra.Command, f *rcaCollectFlags) error {
 	}
 	manifest := filepath.Join(opts.OutputDir, rca.ManifestFile)
 	if res.Err != nil {
-		return exitcode.Exit(exitcode.ExitRuntime, "collection %s (%s): %v; see %s", res.Manifest.Collection, res.Manifest.SourceStatus, res.Err, manifest)
+		return exitcode.Exit(exitcode.ExitRuntime, "collection %s (%s): %v; see %s", res.Source.Collection, res.Source.SourceStatus, res.Err, manifest)
 	}
-	art := res.Manifest.Artifacts[0]
+	art := res.Source.Artifacts[0]
 	fmt.Fprintf(cmd.OutOrStdout(), "wrote %d of %d fetched rows to %s (private, unsanitized)\n",
 		art.Records, art.FetchedRecords, filepath.Join(opts.OutputDir, art.File))
 	if len(res.Incomplete) > 0 {

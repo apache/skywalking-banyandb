@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,12 +32,11 @@ import (
 	"github.com/go-resty/resty/v2"
 )
 
-// The response limits and the manifest writer are variables only so the package tests can
-// lower them or make the write fail; nothing else changes them.
+// The response limits are variables only so the package tests can lower them; nothing else
+// changes them.
 var (
 	maxSchemaResponseBytes = 1 << 20
 	maxQueryResponseBytes  = 64 << 20
-	writeManifestFile      = writeFileAtomic
 )
 
 const (
@@ -48,9 +46,6 @@ const (
 
 	coveredUntilLayout = "2006-01-02T15:04:05.000Z07:00"
 )
-
-// ErrOutputExists is returned, before anything is written, when the output path exists.
-var ErrOutputExists = errors.New("output path already exists")
 
 // Options is a validated collection request. Nodes and Levels are deduplicated and sorted.
 type Options struct {
@@ -71,11 +66,12 @@ type Options struct {
 	MaxORPairs int
 }
 
-// Result is a finished collection. Err is set when it failed or was canceled; Incomplete
-// lists why a successful collection is not complete evidence (empty when it is).
+// Result is a finished collection. Source is the entry that went into the manifest. Err is
+// set when it failed or was canceled; Incomplete lists why a successful collection is not
+// complete evidence (empty when it is).
 type Result struct {
 	Err        error
-	Manifest   *Manifest
+	Source     *NativeLogSource
 	Incomplete []string
 }
 
@@ -89,42 +85,32 @@ func (e *statusError) Error() string { return e.err.Error() }
 
 func (e *statusError) Unwrap() error { return e.err }
 
-// Collect runs one bounded native log collection into the new directory o.OutputDir. It
+// Collect runs one bounded native log collection into the new workspace o.OutputDir. It
 // returns an error only when the directory cannot be created (nothing is written then);
 // every later outcome, including failure, is in the Result and in manifest.json.
 func Collect(ctx context.Context, o Options) (Result, error) {
-	// Mkdir fails on anything that already exists at the path, a dangling symlink included.
-	if err := os.Mkdir(o.OutputDir, 0o700); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return Result{}, ErrOutputExists
-		}
-		return Result{}, err
-	}
-	// Mkdir is subject to the umask; the workspace must be 0700 whatever it is.
-	if err := os.Chmod(o.OutputDir, 0o700); err != nil {
-		_ = os.Remove(o.OutputDir)
-		return Result{}, err
-	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	c := &collector{o: o, scrub: newScrubber(o.Secrets)}
+	ws, err := Create(o.OutputDir, o.Build, o.Now())
+	if err != nil {
+		return Result{}, err
+	}
+	c := &collector{o: o, ws: ws, scrub: newScrubber(o.Secrets)}
 	return c.run(ctx), nil
 }
 
 type collector struct {
+	ws    *Workspace
 	scrub scrubber
 	o     Options
 }
 
 func (c *collector) run(parent context.Context) Result {
-	m := &Manifest{
-		WorkspaceVersion: WorkspaceVersion,
-		Private:          true,
-		Collector:        Collector{Build: c.o.Build},
-		Source:           Source{Addr: DisplayAddr(c.o.Addr), Group: NativeLogGroup, Stream: NativeLogStream},
+	s := &NativeLogSource{
+		Type:   NativeLogSourceType,
+		Origin: Origin{Addr: DisplayAddr(c.o.Addr), Group: NativeLogGroup, Stream: NativeLogStream},
 		Request: Request{
-			Source: "native-log",
 			Start:  c.o.Start.UTC().Format(time.RFC3339Nano),
 			End:    c.o.End.UTC().Format(time.RFC3339Nano),
 			Nodes:  c.o.Nodes,
@@ -139,46 +125,53 @@ func (c *collector) run(parent context.Context) Result {
 		Artifacts:    []Artifact{},
 		Errors:       []Message{},
 	}
+	id, err := c.ws.NewSourceID(NativeLogSourceType)
+	if err != nil {
+		return Result{Source: s, Err: errors.New(c.scrub.apply(err.Error()))}
+	}
+	s.ID = id
 	ctx, cancel := context.WithTimeout(parent, c.o.Timeout)
 	defer cancel()
 
-	csvPath := filepath.Join(c.o.OutputDir, NativeLogFile)
-	tmpCSV := filepath.Join(c.o.OutputDir, "."+NativeLogFile+".tmp")
-	art, incomplete, err := c.collect(ctx, m, tmpCSV, csvPath)
-	m.FinishedAt = c.o.Now().UTC().Format(time.RFC3339Nano)
+	dir := c.ws.Dir()
+	csvPath := filepath.Join(dir, NativeLogFile)
+	tmpCSV := filepath.Join(dir, "."+NativeLogFile+".tmp")
+	art, incomplete, err := c.collect(ctx, s, tmpCSV, csvPath)
+	s.FinishedAt = c.o.Now().UTC().Format(time.RFC3339Nano)
 	if err != nil {
 		_ = os.Remove(tmpCSV)
 		_ = os.Remove(csvPath)
-		m.Collection = CollectionFailed
+		s.Observed = nil
+		s.Collection = CollectionFailed
 		if errors.Is(err, context.Canceled) || errors.Is(parent.Err(), context.Canceled) {
-			m.Collection = CollectionCanceled
+			s.Collection = CollectionCanceled
 		}
 		var se *statusError
 		if errors.As(err, &se) {
-			m.SourceStatus = se.status
+			s.SourceStatus = se.status
 		}
 		msg := c.scrub.apply(err.Error())
-		m.addError(msg)
+		s.addError(msg)
 		err = errors.New(msg)
-		if werr := c.writeManifest(m); werr != nil {
+		if werr := c.writeManifest(s); werr != nil {
 			err = fmt.Errorf("%w; writing manifest.json also failed: %s", err, c.scrub.apply(werr.Error()))
 		}
-		return Result{Manifest: m, Err: err}
+		return Result{Source: s, Err: err}
 	}
-	m.Collection = CollectionSucceeded
-	m.Artifacts = []Artifact{*art}
-	if werr := c.writeManifest(m); werr != nil {
-		// Without a manifest the CSV would look like evidence nobody vouched for. The manifest
-		// itself may already be in place (renamed, then the directory sync failed), and without
-		// the CSV it would claim an artifact that is gone, so both go.
+	s.Collection = CollectionSucceeded
+	art.ID = s.ID + "/" + art.File
+	art.Private = true
+	s.Artifacts = []Artifact{*art}
+	if werr := c.writeManifest(s); werr != nil {
+		// Without its manifest entry the CSV would look like evidence nobody vouched for. The
+		// workspace has already put manifest.json back to what it was before this source.
 		_ = os.Remove(csvPath)
-		_ = os.Remove(filepath.Join(c.o.OutputDir, ManifestFile))
-		return Result{Manifest: m, Err: fmt.Errorf("write %s: %s", ManifestFile, c.scrub.apply(werr.Error()))}
+		return Result{Source: s, Err: fmt.Errorf("write %s: %s", ManifestFile, c.scrub.apply(werr.Error()))}
 	}
-	return Result{Manifest: m, Incomplete: incomplete}
+	return Result{Source: s, Incomplete: incomplete}
 }
 
-func (c *collector) collect(ctx context.Context, m *Manifest, tmpCSV, csvPath string) (*Artifact, []string, error) {
+func (c *collector) collect(ctx context.Context, s *NativeLogSource, tmpCSV, csvPath string) (*Artifact, []string, error) {
 	if _, err := c.get(ctx, groupSchemaPath); err != nil {
 		return nil, nil, err
 	}
@@ -198,7 +191,7 @@ func (c *collector) collect(ctx context.Context, m *Manifest, tmpCSV, csvPath st
 	}
 	// protojson writes an int64 as a JSON string; accept a bare number too.
 	if rev := strings.Trim(string(stream.Stream.Metadata.ModRevision), `"`); rev != "null" {
-		m.Source.StreamModRevision = rev
+		s.Origin.StreamModRevision = rev
 	}
 
 	// MaxRows is at most 100000, checked by the caller.
@@ -217,7 +210,7 @@ func (c *collector) collect(ctx context.Context, m *Manifest, tmpCSV, csvPath st
 	if len(recs) > c.o.MaxRows {
 		return nil, nil, &statusError{status: SourceError, err: fmt.Errorf("the server returned %d rows for a limit of %d", len(recs), c.o.MaxRows)}
 	}
-	m.SourceStatus = SourceOK
+	s.SourceStatus = SourceOK
 
 	written, err := writeCSV(ctx, tmpCSV, recs, c.o.MaxBytes)
 	if err != nil {
@@ -238,6 +231,12 @@ func (c *collector) collect(ctx context.Context, m *Manifest, tmpCSV, csvPath st
 		}
 		return nil, nil, err
 	}
+	if written.records > 0 {
+		s.Observed = &TimeRange{
+			First: recs[0].ts.UTC().Format(coveredUntilLayout),
+			Last:  recs[written.records-1].ts.UTC().Format(coveredUntilLayout),
+		}
+	}
 	art, incomplete := c.artifact(recs, written)
 	return art, incomplete, nil
 }
@@ -246,7 +245,7 @@ func (c *collector) collect(ctx context.Context, m *Manifest, tmpCSV, csvPath st
 // missing, because ties are common and the cut can fall between them.
 func (c *collector) artifact(recs []record, w csvResult) (*Artifact, []string) {
 	art := &Artifact{
-		Type:           "native-log",
+		Type:           NativeLogSourceType,
 		FormatVersion:  NativeLogVersion,
 		File:           NativeLogFile,
 		Bytes:          w.bytes,
@@ -343,10 +342,11 @@ func (c *collector) do(ctx context.Context, r *resty.Request, method, path strin
 	return nil, &statusError{status: SourceError, err: fmt.Errorf("%s %s: HTTP %d: %s", method, path, resp.StatusCode(), truncate(string(resp.Body()), maxMessageBytes))}
 }
 
-func (c *collector) writeManifest(m *Manifest) error {
-	b, err := encodeManifest(m)
-	if err != nil {
+// writeManifest adds the entry to the workspace, which rewrites manifest.json; it is the last
+// thing a collection does.
+func (c *collector) writeManifest(s *NativeLogSource) error {
+	if err := s.fit(); err != nil {
 		return err
 	}
-	return writeManifestFile(c.o.OutputDir, ManifestFile, b)
+	return c.ws.AddSource(s)
 }
