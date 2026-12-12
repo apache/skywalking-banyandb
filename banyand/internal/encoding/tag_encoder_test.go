@@ -203,3 +203,30 @@ func TestEncodeDecodeTagValues_Int64_EmptyInput(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, decoded)
 }
+
+func TestEncodeDecodeTagValues_Float64_RoundTripExact(t *testing.T) {
+	cases := map[string][]float64{
+		"short decimals":           {1.5, 2.5, 91.57},
+		"repeating fraction":       {641.0 / 7},
+		"mixed lossy and lossless": {1.5, 641.0 / 7, 243.66666666666666},
+	}
+	for name, floats := range cases {
+		t.Run(name, func(t *testing.T) {
+			values := make([][]byte, len(floats))
+			for i, f := range floats {
+				values[i] = convert.Float64ToBytes(f)
+			}
+			bb := &bytes.Buffer{}
+			_, err := EncodeTagValues(bb, values, pbv1.ValueTypeFloat64)
+			require.NoError(t, err)
+
+			decoder := &pkgencoding.BytesBlockDecoder{}
+			decoded, err := DecodeTagValues(nil, decoder, bb, pbv1.ValueTypeFloat64, len(values))
+			require.NoError(t, err)
+			require.Len(t, decoded, len(values))
+			for i, f := range floats {
+				assert.Equal(t, f, convert.BytesToFloat64(decoded[i]), "float64 must round trip bit-exactly")
+			}
+		})
+	}
+}

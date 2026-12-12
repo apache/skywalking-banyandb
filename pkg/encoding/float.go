@@ -51,16 +51,26 @@ func Float64ListToDecimalIntList(dst []int64, src []float64) ([]int64, int16, er
 			minExp = e
 		}
 	}
+	var divisorsBuf [4]float64
+	var scale float64
+	var divisors []float64
+	if minExp < 0 {
+		divisors = computeDivisors(int(-minExp), divisorsBuf[:0])
+	} else {
+		scale = math.Pow10(int(minExp))
+	}
 	for i := range decimals {
 		diff := exps[i] - minExp
-		if diff == 0 {
-			continue
+		if diff != 0 {
+			scaled, ok := mulPow10Fast(decimals[i], diff)
+			if !ok {
+				return nil, 0, errCannotEncodeLossless
+			}
+			decimals[i] = scaled
 		}
-		scaled, ok := mulPow10Fast(decimals[i], diff)
-		if !ok {
+		if decodeDecimalInt(decimals[i], minExp, scale, divisors) != src[i] {
 			return nil, 0, errCannotEncodeLossless
 		}
-		decimals[i] = scaled
 	}
 	return decimals, minExp, nil
 }
@@ -75,20 +85,29 @@ func DecimalIntListToFloat64List(dst []float64, values []int64, exponent int16, 
 	if exponent >= 0 {
 		scale := math.Pow10(int(exponent))
 		for _, v := range values {
-			dst = append(dst, float64(v)*scale)
+			dst = append(dst, decodeDecimalInt(v, exponent, scale, nil))
 		}
 	} else {
 		var divisorsBuf [4]float64
 		divisors := computeDivisors(int(-exponent), divisorsBuf[:0])
 		for _, v := range values {
-			result := float64(v)
-			for _, d := range divisors {
-				result /= d
-			}
-			dst = append(dst, result)
+			dst = append(dst, decodeDecimalInt(v, exponent, 0, divisors))
 		}
 	}
 	return dst, nil
+}
+
+// decodeDecimalInt restores one scaled int64 to float64 using the scale or divisors
+// that correspond to exponent.
+func decodeDecimalInt(v int64, exponent int16, scale float64, divisors []float64) float64 {
+	if exponent >= 0 {
+		return float64(v) * scale
+	}
+	result := float64(v)
+	for _, d := range divisors {
+		result /= d
+	}
+	return result
 }
 
 // computeDivisors splits 10^negExp into chunked float64 divisors to avoid Pow10 overflow.

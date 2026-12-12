@@ -411,7 +411,9 @@ func (c *column) encodeFloat64Column(bb *bytes.Buffer) {
 	var encodeType encoding.EncodeType
 	intValues, exp, err := encoding.Float64ListToDecimalIntList(intValues[:0], floatValues)
 	if err != nil {
-		logger.Errorf("cannot convert Float64List to DecimalIntList : %v", err)
+		if dl := logger.GetLogger().Debug(); dl.Enabled() {
+			dl.Msgf("float64 column is not decimal-encodable, using plain encoding: %v", err)
+		}
 		doEncodeDefault()
 		return
 	}
