@@ -159,6 +159,9 @@ func runRCACollect(cmd *cobra.Command, f *rcaCollectFlags) error {
 		if errors.Is(err, rca.ErrOutputExists) {
 			return exitcode.Exit(exitcode.ExitPreflight, "--output %s already exists; rca collect only writes into a new directory", opts.OutputDir)
 		}
+		if errors.Is(err, rca.ErrInvalidOptions) {
+			return exitcode.Exit(exitcode.ExitUsage, "%w", err)
+		}
 		return exitcode.Exit(exitcode.ExitPreflight, "--output %s: %w", opts.OutputDir, err)
 	}
 	manifest := filepath.Join(opts.OutputDir, rca.ManifestFile)
@@ -278,9 +281,12 @@ func newRCAClient() (*resty.Client, error) {
 }
 
 // rcaBaseAddr is the address requests are sent to: userinfo kept (net/http turns it into
-// Basic auth), query string and trailing slash dropped so paths can be appended.
+// Basic auth), query string, fragment and trailing slash dropped so paths can be appended.
 func rcaBaseAddr(addr string) string {
-	return strings.TrimRight(strings.SplitN(addr, "?", 2)[0], "/")
+	if i := strings.IndexAny(addr, "?#"); i >= 0 {
+		addr = addr[:i]
+	}
+	return strings.TrimRight(addr, "/")
 }
 
 // rcaSecrets lists every form of a credential that must not reach stderr or the manifest.

@@ -1196,6 +1196,9 @@ recorded. A native-log collection writes one entry, `native-log-1`:
 other fields belong to the source type. `observed` is the time of the first and the last
 record in the CSV, as opposed to the requested window.
 
+A workspace has one writer at a time. Source IDs are unique within one workspace only, and an
+artifact file name is lower-case ASCII and belongs to exactly one source.
+
 The files are **private, unsanitized evidence**: log messages and fields can hold query values,
 internal addresses or credentials that were logged by mistake. Nothing uploads them; review and
 sanitize before sharing.
@@ -1252,6 +1255,6 @@ message, fields, fields_encoding`. Cells use the same encoding as `data export -
 |---|---|
 | 0 | Complete: under both caps and every requested node observed. |
 | 1 | Invalid flags; nothing written. |
-| 2 | `--output` exists; nothing written. |
-| 3 | Failed or canceled; `manifest.json` records why and there is no CSV. |
+| 2 | `--output` exists or cannot be created; nothing written. |
+| 3 | Failed or canceled; `manifest.json` records why and there is no CSV. The directory stays, so run again with another `--output`. |
 | 8 | Finished but incomplete: a cap was hit or a requested node returned no rows. |

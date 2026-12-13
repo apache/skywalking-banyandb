@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // The native-log source and its artifact. The CSV column order is part of NativeLogVersion.
@@ -155,9 +156,13 @@ func (a *Artifact) addWarning(w Warning) {
 	a.Warnings = append(a.Warnings, w)
 }
 
+// truncate cuts s to at most n bytes without splitting a character.
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n]
 }

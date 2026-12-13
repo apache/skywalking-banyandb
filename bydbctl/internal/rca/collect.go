@@ -45,7 +45,14 @@ const (
 	streamQueryPath  = "/api/v1/stream/data"
 
 	coveredUntilLayout = "2006-01-02T15:04:05.000Z07:00"
+
+	// maxRows is the largest row limit a request may carry.
+	maxRows = 100000
 )
+
+// ErrInvalidOptions is returned by Collect, before anything is written, for a request it
+// cannot run.
+var ErrInvalidOptions = errors.New("invalid rca options")
 
 // Options is a validated collection request. Nodes and Levels are deduplicated and sorted.
 type Options struct {
@@ -75,6 +82,37 @@ type Result struct {
 	Incomplete []string
 }
 
+// validate refuses what Collect cannot run. A CLI checks the same things first to name the
+// flag; this is for every other caller.
+func (o *Options) validate() error {
+	var reason string
+	switch {
+	case o.Client == nil:
+		reason = "no HTTP client"
+	case !o.Start.Before(o.End):
+		reason = "start must be before end"
+	case len(o.Nodes) == 0 || len(o.Levels) == 0:
+		reason = "at least one node and one level are needed"
+	case o.MaxRows < 1 || o.MaxRows > maxRows:
+		reason = fmt.Sprintf("max rows must be 1 to %d", maxRows)
+	case o.MaxBytes < 1 || o.Timeout <= 0:
+		reason = "max bytes and timeout must be greater than 0"
+	case o.MaxORPairs > 0 && len(o.Nodes)*len(o.Levels) > o.MaxORPairs:
+		reason = fmt.Sprintf("more than %d (node, level) pairs", o.MaxORPairs)
+	default:
+		// The node names go into the manifest entry twice (request and node_coverage) and are
+		// the one part of it that cannot be trimmed, so they must leave room for the rest.
+		names, err := json.Marshal(o.Nodes)
+		if err != nil || len(names) > maxSourceBytes/3 {
+			reason = "the node names are too long for the manifest"
+		}
+	}
+	if reason == "" {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrInvalidOptions, reason)
+}
+
 // statusError carries the source status an error maps to.
 type statusError struct {
 	err    error
@@ -86,9 +124,13 @@ func (e *statusError) Error() string { return e.err.Error() }
 func (e *statusError) Unwrap() error { return e.err }
 
 // Collect runs one bounded native log collection into the new workspace o.OutputDir. It
-// returns an error only when the directory cannot be created (nothing is written then);
-// every later outcome, including failure, is in the Result and in manifest.json.
+// returns an error only for an invalid request (ErrInvalidOptions) or when the directory
+// cannot be created; nothing is written then. Every later outcome, including failure, is in
+// the Result and in manifest.json.
 func Collect(ctx context.Context, o Options) (Result, error) {
+	if err := o.validate(); err != nil {
+		return Result{}, err
+	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
@@ -163,9 +205,12 @@ func (c *collector) run(parent context.Context) Result {
 	art.Private = true
 	s.Artifacts = []Artifact{*art}
 	if werr := c.writeManifest(s); werr != nil {
-		// Without its manifest entry the CSV would look like evidence nobody vouched for. The
-		// workspace has already put manifest.json back to what it was before this source.
-		_ = os.Remove(csvPath)
+		// Without its manifest entry the CSV would look like evidence nobody vouched for, and
+		// the workspace has put manifest.json back to what it was before this source. Only when
+		// it could not (ErrManifestUnknown) the entry may still be there, and the CSV stays.
+		if !errors.Is(werr, ErrManifestUnknown) {
+			_ = os.Remove(csvPath)
+		}
 		return Result{Source: s, Err: fmt.Errorf("write %s: %s", ManifestFile, c.scrub.apply(werr.Error()))}
 	}
 	return Result{Source: s, Incomplete: incomplete}
@@ -194,7 +239,7 @@ func (c *collector) collect(ctx context.Context, s *NativeLogSource, tmpCSV, csv
 		s.Origin.StreamModRevision = rev
 	}
 
-	// MaxRows is at most 100000, checked by the caller.
+	// MaxRows is at most maxRows, checked by validate.
 	query, err := buildQuery(c.o.Start, c.o.End, c.o.Nodes, c.o.Levels, uint32(c.o.MaxRows)) // #nosec G115
 	if err != nil {
 		return nil, nil, &statusError{status: SourceError, err: fmt.Errorf("build query: %w", err)}
@@ -339,7 +384,13 @@ func (c *collector) do(ctx context.Context, r *resty.Request, method, path strin
 			return nil, &statusError{status: SourceSchemaMissing, err: fmt.Errorf("%s %s: not found; native logs are not stored on this cluster", method, path)}
 		}
 	}
-	return nil, &statusError{status: SourceError, err: fmt.Errorf("%s %s: HTTP %d: %s", method, path, resp.StatusCode(), truncate(string(resp.Body()), maxMessageBytes))}
+	return nil, &statusError{status: SourceError, err: fmt.Errorf("%s %s: HTTP %d: %s", method, path, resp.StatusCode(), c.errorBody(resp.Body()))}
+}
+
+// errorBody is the start of an error response, for a message. It is scrubbed before it is cut:
+// cut first, a credential lying across the cut would leave a prefix the scrubber cannot match.
+func (c *collector) errorBody(body []byte) string {
+	return truncate(c.scrub.apply(string(body)), maxMessageBytes)
 }
 
 // writeManifest adds the entry to the workspace, which rewrites manifest.json; it is the last
