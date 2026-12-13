@@ -56,7 +56,7 @@ func parseExpressionOrder(query string) (*Grammar, error) {
 	if prefixErr != nil {
 		return nil, prefixErr
 	}
-	if prefix.Select.WithQueryTrace != nil || prefix.Select.Limit != nil || prefix.Select.Offset != nil {
+	if prefix.Select.With != nil || prefix.Select.Limit != nil || prefix.Select.Offset != nil {
 		return nil, fmt.Errorf("ORDER BY must precede WITH, LIMIT and OFFSET")
 	}
 	nesting = expressionNesting{}

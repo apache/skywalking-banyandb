@@ -85,7 +85,7 @@ jobs:
     uses: ./.github/workflows/test.yml
     with:
       test-name: Flaky Tests ${{ matrix.lane }}
-      options:  --vv --repeat 0 --label-filter '(integration&&!slow)||banyand'
+      options:  --vv --repeat 0 --tags querymetrics --label-filter '(integration&&!slow)||banyand'
       # ./test/integration/load/... is deliberately absent from every lane, as
       # ./test/load/... was from the single set it replaced: those packages are
       # gated behind build tags (e.g. //go:build loadtest) and trip Ginkgo's

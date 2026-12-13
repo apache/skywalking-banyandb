@@ -96,7 +96,7 @@ func expressionClauseToken(tokens []expressionToken, index int) bool {
 	case "GROUP", "ORDER":
 		return next == "BY"
 	case "WITH":
-		return next == "QUERY_TRACE"
+		return next == withOptionQueryTrace || next == withOptionExcludeSpan
 	case "LIMIT", "OFFSET":
 		return tokens[index+1].kind == "number" || next == "?" || next == "-" || next == "+"
 	default:
