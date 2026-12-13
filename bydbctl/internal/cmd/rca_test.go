@@ -644,6 +644,14 @@ func TestRCANativeLogCollect(t *testing.T) {
 		assert.NotContains(t, run.stderr, other.URL)
 	})
 
+	t.Run("a fragment in the address is not sent as a path", func(t *testing.T) {
+		fake, srv := newRCAFakeLiaison(t, "query-l1-l3.json")
+		out := filepath.Join(t.TempDir(), "incident")
+		run := runRCA(t, srv.URL+"/#section", append(rcaWindowArgs(out), "--node", "data-0", "--level", "error", "--level", "warn")...)
+		require.Equal(t, 0, run.exit, run.stderr)
+		assert.Equal(t, "GET /api/v1/group/schema/_monitoring_log", fake.requests[0])
+	})
+
 	t.Run("an address that is not http(s) is refused", func(t *testing.T) {
 		for _, addr := range []string{"banyand:17913", "ftp://banyand:17913", "http://"} {
 			out := filepath.Join(t.TempDir(), "incident")

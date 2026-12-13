@@ -63,17 +63,19 @@ var _ = Describe("RCA native-log collect against a running node", func() {
 		windowLow = time.Now().Add(-time.Minute).UTC().Truncate(time.Millisecond)
 	})
 
-	// configState describes ~/.bydbctl.yaml. The node under test runs in this process and its
-	// start-up goes through bydbctl's config initializer, as in every spec of this suite, so the
-	// file may exist; what matters here is that a collect leaves it exactly as it found it.
+	// configState identifies the content of ~/.bydbctl.yaml. The node under test runs in this
+	// process and its start-up goes through bydbctl's config initializer, as in every spec of
+	// this suite, so the file may exist; what matters here is that a collect leaves it exactly
+	// as it found it.
 	configState := func() string {
 		home, err := os.UserHomeDir()
 		Expect(err).NotTo(HaveOccurred())
-		info, err := os.Stat(filepath.Join(home, ".bydbctl.yaml"))
+		content, err := os.ReadFile(filepath.Join(home, ".bydbctl.yaml"))
 		if err != nil {
 			return "absent"
 		}
-		return fmt.Sprintf("%d bytes, modified %d", info.Size(), info.ModTime().UnixNano())
+		sum := sha256.Sum256(content)
+		return hex.EncodeToString(sum[:])
 	}
 
 	// collect runs the CLI once and returns its exit code and what it printed.
@@ -228,6 +230,23 @@ var _ = Describe("RCA native-log collect against a running node", func() {
 		Expect(m2.Artifacts[0].NodeCoverage[ghostNode].Status).To(Equal("unknown"))
 		Expect(m2.Artifacts[0].NodeCoverage[nodeID].Status).To(Equal("observed"))
 		Expect(m2.Artifacts[0].Records).To(BeNumerically(">=", art.Records))
+
+		// The largest request the CLI allows: 8 nodes and 8 levels, 64 OR pairs in one query.
+		widest := filepath.Join(workDir, "widest")
+		wide := []string{"--start", stamp(windowLow), "--end", stamp(windowHigh), "--output", widest, "--node", nodeID}
+		for i := 1; i <= 7; i++ {
+			wide = append(wide, "--node", fmt.Sprintf("10.255.255.%d:17912", i))
+		}
+		for _, level := range []string{"trace", "debug", "info", "warn", "error", "fatal", "panic", "none"} {
+			wide = append(wide, "--level", level)
+		}
+		code, out = collect(addr, wide...)
+		Expect(code).To(Equal(rcaIncomplete), out)
+		m3 := manifestOf(widest)
+		Expect(m3.SourceStatus).To(Equal("ok"))
+		Expect(m3.Artifacts).To(HaveLen(1))
+		Expect(m3.Artifacts[0].NodeCoverage).To(HaveLen(8))
+		Expect(m3.Artifacts[0].NodeCoverage[nodeID].Status).To(Equal("observed"))
 
 		// Reading must not touch the schema.
 		Expect(m2.Origin.StreamModRevision).To(Equal(m.Origin.StreamModRevision))

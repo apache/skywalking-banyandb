@@ -88,7 +88,7 @@ func TestCollectRefusesAnOversizedQueryResponse(t *testing.T) {
 // If manifest.json cannot be written, the CSV must not stay behind looking like evidence.
 func TestCollectRemovesTheCSVWhenTheManifestFails(t *testing.T) {
 	old := writeManifestFile
-	writeManifestFile = func(string, string, []byte) error { return errors.New("disk full") }
+	writeManifestFile = func(string, string, []byte) (bool, error) { return false, errors.New("disk full") }
 	t.Cleanup(func() { writeManifestFile = old })
 
 	o := collectOptions(t, newCollectServer(t).URL)
@@ -105,11 +105,11 @@ func TestCollectRemovesTheCSVWhenTheManifestFails(t *testing.T) {
 // while the CSV is removed, so the manifest has to go too.
 func TestCollectLeavesNoManifestWhenItsWriteFailsLate(t *testing.T) {
 	old := writeManifestFile
-	writeManifestFile = func(dir, name string, data []byte) error {
+	writeManifestFile = func(dir, name string, data []byte) (bool, error) {
 		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
-			return err
+			return false, err
 		}
-		return errors.New("sync directory: input/output error")
+		return true, errors.New("sync directory: input/output error")
 	}
 	t.Cleanup(func() { writeManifestFile = old })
 
@@ -140,4 +140,50 @@ func TestCollectSucceedsOnOneRow(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(string(raw), "log_id,timestamp_unix_nano,"))
 	assert.Contains(t, string(raw), "n1-1,1794996060000000000,n1,")
+}
+
+// The error body is cut to 512 bytes for the message. A credential lying across that cut must
+// not leave its first half behind.
+func TestCollectScrubsACredentialAcrossTheBodyCut(t *testing.T) {
+	const secret = "hunter2-canary-token"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(strings.Repeat("x", maxMessageBytes-7) + secret + " and more"))
+	}))
+	t.Cleanup(srv.Close)
+
+	o := collectOptions(t, srv.URL)
+	o.Secrets = []string{secret}
+	res, err := Collect(context.Background(), o)
+	require.NoError(t, err)
+	require.Error(t, res.Err)
+	assert.Equal(t, SourceError, res.Source.SourceStatus)
+	raw, err := os.ReadFile(filepath.Join(o.OutputDir, ManifestFile))
+	require.NoError(t, err)
+	for _, text := range []string{res.Err.Error(), string(raw)} {
+		assert.NotContains(t, text, "hunter2")
+		assert.Contains(t, text, "HTTP 500")
+	}
+}
+
+func TestCollectRefusesInvalidOptionsBeforeWriting(t *testing.T) {
+	long := make([]string, 64)
+	for i := range long {
+		long[i] = strings.Repeat("<", 250) + string(rune('a'+i%26)) + string(rune('a'+i/26))
+	}
+	for name, change := range map[string]func(*Options){
+		"no client":           func(o *Options) { o.Client = nil },
+		"end before start":    func(o *Options) { o.End = o.Start },
+		"no node":             func(o *Options) { o.Nodes = nil },
+		"rows over the limit": func(o *Options) { o.MaxRows = maxRows + 1 },
+		"no timeout":          func(o *Options) { o.Timeout = 0 },
+		"too many pairs":      func(o *Options) { o.MaxORPairs = 1; o.Levels = []string{"error", "warn"} },
+		"node names too long": func(o *Options) { o.Nodes = long },
+	} {
+		o := collectOptions(t, "http://127.0.0.1:1")
+		change(&o)
+		_, err := Collect(context.Background(), o)
+		require.ErrorIs(t, err, ErrInvalidOptions, name)
+		assert.NoDirExists(t, o.OutputDir, name)
+	}
 }
