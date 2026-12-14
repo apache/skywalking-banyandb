@@ -82,8 +82,28 @@ func (s *segment[T, O]) IndexDB() IndexDB {
 	return idx
 }
 
+// IndexDBSegment is the minimal segment surface needed to access a segment's
+// series index and report its time range when closed.
+type IndexDBSegment interface {
+	IndexDB() IndexDB
+	GetTimeRange() timestamp.TimeRange
+}
+
+// SegmentIndexDB returns the segment's series index, or an error wrapping
+// ErrSegmentClosed when the segment was closed under a held reference,
+// as a shutdown does.
+func SegmentIndexDB(s IndexDBSegment) (IndexDB, error) {
+	indexDB := s.IndexDB()
+	if indexDB == nil {
+		return nil, fmt.Errorf("series index of segment %s: %w", s.GetTimeRange(), ErrSegmentClosed)
+	}
+	return indexDB, nil
+}
+
 func (s *segment[T, O]) Lookup(ctx context.Context, series []*pbv1.Series) (pbv1.SeriesList, error) {
+	s.mu.RLock()
 	idx := s.index
+	s.mu.RUnlock()
 	if idx == nil {
 		return nil, ErrSegmentClosed
 	}

@@ -38,6 +38,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/run"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
@@ -1788,5 +1789,49 @@ func TestSegmentIndexDBConcurrentWithControllerClose(t *testing.T) {
 	<-writerDone
 
 	require.True(t, seg.IndexDB() == nil, "IndexDB() must return untyped nil after the controller is closed")
+	seg.DecRef()
+}
+
+// TestSegmentIndexDBAndLookupAfterControllerClose verifies that SegmentIndexDB
+// returns ErrSegmentClosed once the segment is closed under a held reference,
+// and that Lookup synchronizes with a concurrent controller close without
+// racing or panicking.
+func TestSegmentIndexDBAndLookupAfterControllerClose(t *testing.T) {
+	sc, _, cleanup := newAlignmentTestController(t, IntervalRule{Unit: DAY, Num: 1})
+	defer cleanup()
+	l := logger.GetLogger("test-lookup-close")
+
+	seg, err := sc.createSegment(time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC))
+	require.NoError(t, err)
+
+	indexDB, err := SegmentIndexDB(seg)
+	require.NoError(t, err)
+	require.NotNil(t, indexDB)
+
+	// Race Lookup against segmentController.close.
+	stop := make(chan struct{})
+	readerDone := make(chan struct{})
+	run.Go(t.Context(), "lookup-during-close", l, func(ctx context.Context) {
+		defer close(readerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_, _ = seg.Lookup(ctx, []*pbv1.Series{{Subject: "s"}})
+		}
+	})
+	time.Sleep(50 * time.Millisecond)
+	sc.close()
+	close(stop)
+	<-readerDone
+
+	closedDB, err := SegmentIndexDB(seg)
+	require.ErrorIs(t, err, ErrSegmentClosed)
+	require.Nil(t, closedDB)
+
+	_, lookupErr := seg.Lookup(t.Context(), []*pbv1.Series{{Subject: "s"}})
+	require.ErrorIs(t, lookupErr, ErrSegmentClosed)
 	seg.DecRef()
 }
