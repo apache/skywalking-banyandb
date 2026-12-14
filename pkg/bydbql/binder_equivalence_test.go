@@ -58,6 +58,48 @@ type equivalenceCase struct {
 	expectError bool
 }
 
+// newFixtureTransformer builds a Transformer over mock stream, measure, property, trace and TopN registries shared by the transformer suites.
+func newFixtureTransformer(ctrl *gomock.Controller) *Transformer {
+	streamRegistry := schema.NewMockStream(ctrl)
+	streamRegistry.EXPECT().GetStream(gomock.Any(), gomock.Any()).Return(equivalenceStream(), nil).AnyTimes()
+	measureRegistry := schema.NewMockMeasure(ctrl)
+	measureRegistry.EXPECT().GetMeasure(gomock.Any(), gomock.Any()).Return(&databasev1.Measure{
+		Metadata: &commonv1.Metadata{Name: "svc_metrics", Group: "default"},
+		TagFamilies: []*databasev1.TagFamilySpec{{
+			Name: "default",
+			Tags: []*databasev1.TagSpec{{Name: "service", Type: databasev1.TagType_TAG_TYPE_STRING}},
+		}},
+		Fields: []*databasev1.FieldSpec{{Name: "value", FieldType: databasev1.FieldType_FIELD_TYPE_INT}},
+	}, nil).AnyTimes()
+	propertyRegistry := schema.NewMockProperty(ctrl)
+	propertyRegistry.EXPECT().GetProperty(gomock.Any(), gomock.Any()).Return(&databasev1.Property{
+		Metadata: &commonv1.Metadata{Name: "sw_prop", Group: "default"},
+		Tags:     []*databasev1.TagSpec{{Name: "env", Type: databasev1.TagType_TAG_TYPE_STRING}},
+	}, nil).AnyTimes()
+	traceRegistry := schema.NewMockTrace(ctrl)
+	traceRegistry.EXPECT().GetTrace(gomock.Any(), gomock.Any()).Return(&databasev1.Trace{
+		Metadata: &commonv1.Metadata{Name: "sw_trace", Group: "default"},
+		Tags: []*databasev1.TraceTagSpec{
+			{Name: "trace_id", Type: databasev1.TagType_TAG_TYPE_STRING},
+			{Name: "service_id", Type: databasev1.TagType_TAG_TYPE_STRING},
+			{Name: "duration", Type: databasev1.TagType_TAG_TYPE_INT},
+		},
+		TraceIdTagName: "trace_id",
+	}, nil).AnyTimes()
+	topNRegistry := schema.NewMockTopNAggregation(ctrl)
+	topNRegistry.EXPECT().GetTopNAggregation(gomock.Any(), gomock.Any()).Return(&databasev1.TopNAggregation{
+		Metadata:      &commonv1.Metadata{Name: "svc_topn", Group: "default"},
+		SourceMeasure: &commonv1.Metadata{Name: "svc_metrics", Group: "default"},
+	}, nil).AnyTimes()
+	repo := metadata.NewMockRepo(ctrl)
+	repo.EXPECT().StreamRegistry().AnyTimes().Return(streamRegistry)
+	repo.EXPECT().MeasureRegistry().AnyTimes().Return(measureRegistry)
+	repo.EXPECT().PropertyRegistry().AnyTimes().Return(propertyRegistry)
+	repo.EXPECT().TraceRegistry().AnyTimes().Return(traceRegistry)
+	repo.EXPECT().TopNAggregationRegistry().AnyTimes().Return(topNRegistry)
+	return NewTransformer(repo)
+}
+
 func equivalenceStream() *databasev1.Stream {
 	return &databasev1.Stream{
 		Metadata: &commonv1.Metadata{Name: "sw", Group: "default"},

@@ -19,3 +19,4 @@
 SELECT data_binary FROM TRACE sw_binary IN binaryTrace
 TIME > '-15m'
 WHERE trace_id = 'binary_trace_001'
+WITH EXCLUDE_SPAN
