@@ -449,16 +449,11 @@ func (s *streamService) Query(ctx context.Context, req *streamv1.QueryRequest) (
 }
 
 func (s *streamService) query(ctx context.Context, req *streamv1.QueryRequest) (resp *streamv1.QueryResponse, err error) {
-	for _, g := range req.Groups {
-		if acquireErr := s.groupRepo.acquireRequest(g); acquireErr != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "group %s is pending deletion", g)
-		}
+	releaseGroups, acquireErr := s.groupRepo.acquireGroups(req.Groups)
+	if acquireErr != nil {
+		return nil, acquireErr
 	}
-	defer func() {
-		for _, g := range req.Groups {
-			s.groupRepo.releaseRequest(g)
-		}
-	}()
+	defer releaseGroups()
 	for _, g := range req.Groups {
 		s.metrics.totalStarted.Inc(1, g, "stream", "query")
 	}

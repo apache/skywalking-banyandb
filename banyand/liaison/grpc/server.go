@@ -280,6 +280,8 @@ func NewServer(_ context.Context, tir1Client, tir2Client, broadcaster queue.Clie
 		},
 		groupRegistryServer: &groupRegistryServer{
 			schemaRegistry: schemaRegistry,
+			dataClient:     tir2Client,
+			standalone:     routeProviders["tire2"] == nil,
 		},
 		topNAggregationRegistryServer: &topNAggregationRegistryServer{
 			schemaRegistry: schemaRegistry,

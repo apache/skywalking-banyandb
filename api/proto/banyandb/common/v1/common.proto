@@ -92,7 +92,7 @@ message CloudStorage {
   string identity = 3;
   // Optional root prefix within the bucket (e.g., "prod-cluster").
   string prefix = 4;
-  // Reserved for a future preflight canary probe on creation/update; currently has no effect.
+  // Optional toggle to run a preflight canary probe (Put/Get/Delete) on creation/update before saving.
   bool verify_on_save = 5;
 }
 

@@ -127,6 +127,8 @@ type MethodPolicy struct {
 	FullMethod string
 	// Permission is the capability a principal must hold to invoke the method.
 	Permission auth.Permission
+	// ConditionalPermission is additionally required for sensitive request fields.
+	ConditionalPermission auth.Permission
 	// Access identifies authentication-only, health-policy, or RBAC permission checks.
 	Access MethodAccess
 	// Scope names the typed extractor that resolves the method's group scopes from its
@@ -268,8 +270,8 @@ func GlobalMethodPolicies() MethodPolicyTable {
 		permissionPolicy("/banyandb.database.v1.GroupRegistryService/Get", auth.PermissionSchemaRead, ScopeDirectGroup),
 		permissionPolicy("/banyandb.database.v1.GroupRegistryService/List", auth.PermissionSchemaRead, ScopeVisibleGroups),
 		permissionPolicy("/banyandb.database.v1.GroupRegistryService/Exist", auth.PermissionSchemaRead, ScopeDirectGroup),
-		permissionPolicy("/banyandb.database.v1.GroupRegistryService/Create", auth.PermissionSchemaWrite, ScopeGroupBodyName),
-		permissionPolicy("/banyandb.database.v1.GroupRegistryService/Update", auth.PermissionSchemaWrite, ScopeGroupBodyName),
+		cloudStoragePolicy("/banyandb.database.v1.GroupRegistryService/Create"),
+		cloudStoragePolicy("/banyandb.database.v1.GroupRegistryService/Update"),
 		permissionPolicy("/banyandb.database.v1.GroupRegistryService/Delete", auth.PermissionSchemaWrite, ScopeDirectGroup),
 		permissionPolicy("/banyandb.stream.v1.StreamService/Query", auth.PermissionDataRead, ScopeRepeatedGroups),
 		permissionPolicy("/banyandb.stream.v1.StreamService/Write", auth.PermissionDataWrite, ScopeFrameGroups),
@@ -302,6 +304,12 @@ func GlobalMethodPolicies() MethodPolicyTable {
 
 func permissionPolicy(method string, permission auth.Permission, scope ScopeFamily) MethodPolicy {
 	return MethodPolicy{FullMethod: method, Permission: permission, Access: MethodAccessPermission, Scope: scope, Activated: true}
+}
+
+func cloudStoragePolicy(method string) MethodPolicy {
+	policy := permissionPolicy(method, auth.PermissionSchemaWrite, ScopeGroupBodyName)
+	policy.ConditionalPermission = auth.PermissionClusterAdmin
+	return policy
 }
 
 func authenticatedPolicy(method string) MethodPolicy {
@@ -470,14 +478,14 @@ func NewAuthorizationInterceptor(reloader *auth.Reloader, table MethodPolicyTabl
 		}
 
 		decision, reason := table.Authorize(snapshot, principal, info.FullMethod, request)
-		if classified && (policy.Scope != ScopePostTransform || decision != DecisionAllow) {
+		if classified && ((policy.Scope != ScopePostTransform && policy.ConditionalPermission == "") || decision != DecisionAllow) {
 			observeDecision(observer, snapshot, policy, decision, reason)
 		}
 		if decision != DecisionAllow {
 			return nil, decisionError(decision)
 		}
 		var postTransformDecision *postTransformDecisionSlot
-		if classified && policy.Scope == ScopePostTransform {
+		if classified && (policy.Scope == ScopePostTransform || policy.ConditionalPermission != "") {
 			handlerContext, postTransformDecision = contextWithPostTransformDecision(handlerContext)
 		}
 		reply, handlerErr := handler(handlerContext, request)
