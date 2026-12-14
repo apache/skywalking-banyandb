@@ -34,8 +34,8 @@ import (
 // DefaultCloudGroupsIndexFile is the default filename for the local fast-lookup index.
 const DefaultCloudGroupsIndexFile = "cloud_groups_index.json"
 
-// CloudGroupEntry identifies one cloud-backed lifecycle stage of a group.
-type CloudGroupEntry struct {
+// GroupEntry identifies one cloud-backed lifecycle stage of a group.
+type GroupEntry struct {
 	Name       string `json:"name"`
 	Catalog    string `json:"catalog"`
 	CloudStage string `json:"cloud_stage"`
@@ -44,10 +44,10 @@ type CloudGroupEntry struct {
 	Prefix     string `json:"prefix,omitempty"`
 }
 
-// CloudGroupsIndex is the on-disk fast-lookup registry consumed by the cloud offload agent.
-type CloudGroupsIndex struct {
-	Groups         []CloudGroupEntry `json:"groups"`
-	UpdatedAtNanos int64             `json:"updated_at_nanos"`
+// GroupsIndex is the on-disk fast-lookup registry consumed by the cloud offload agent.
+type GroupsIndex struct {
+	Groups         []GroupEntry `json:"groups"`
+	UpdatedAtNanos int64        `json:"updated_at_nanos"`
 }
 
 // GroupLister lists groups from BanyanDB's metadata registry for fallback index rebuilds.
@@ -55,18 +55,18 @@ type GroupLister interface {
 	ListGroup(ctx context.Context) ([]*commonv1.Group, error)
 }
 
-// ExtractCloudEntries returns sorted CloudGroupEntry items for all cloud-backed stages of group.
-func ExtractCloudEntries(group *commonv1.Group) []CloudGroupEntry {
+// ExtractCloudEntries returns sorted GroupEntry items for all cloud-backed stages of group.
+func ExtractCloudEntries(group *commonv1.Group) []GroupEntry {
 	if group == nil || group.GetMetadata().GetName() == "" {
 		return nil
 	}
-	var entries []CloudGroupEntry
+	var entries []GroupEntry
 	for _, stage := range group.GetResourceOpts().GetStages() {
 		cs := stage.GetCloudStorage()
 		if cs == nil {
 			continue
 		}
-		entries = append(entries, CloudGroupEntry{
+		entries = append(entries, GroupEntry{
 			Name:       group.GetMetadata().GetName(),
 			Catalog:    group.GetCatalog().String(),
 			CloudStage: stage.GetName(),
@@ -79,25 +79,25 @@ func ExtractCloudEntries(group *commonv1.Group) []CloudGroupEntry {
 	return entries
 }
 
-// BuildIndex constructs a deterministically sorted CloudGroupsIndex from a full group list.
-func BuildIndex(groups []*commonv1.Group, now time.Time) *CloudGroupsIndex {
-	entries := make([]CloudGroupEntry, 0)
+// BuildIndex constructs a deterministically sorted GroupsIndex from a full group list.
+func BuildIndex(groups []*commonv1.Group, now time.Time) *GroupsIndex {
+	entries := make([]GroupEntry, 0)
 	for _, g := range groups {
 		entries = append(entries, ExtractCloudEntries(g)...)
 	}
 	return newIndex(entries, now)
 }
 
-func newIndex(entries []CloudGroupEntry, now time.Time) *CloudGroupsIndex {
+func newIndex(entries []GroupEntry, now time.Time) *GroupsIndex {
 	sortEntries(entries)
-	return &CloudGroupsIndex{
+	return &GroupsIndex{
 		UpdatedAtNanos: now.UnixNano(),
 		Groups:         entries,
 	}
 }
 
 // WriteIndex atomically writes idx to path using a same-directory temp file and rename.
-func WriteIndex(path string, idx *CloudGroupsIndex) error {
+func WriteIndex(path string, idx *GroupsIndex) error {
 	if path == "" {
 		return fmt.Errorf("cloud groups index path is empty")
 	}
@@ -106,7 +106,7 @@ func WriteIndex(path string, idx *CloudGroupsIndex) error {
 	}
 	value := *idx
 	if value.Groups == nil {
-		value.Groups = []CloudGroupEntry{}
+		value.Groups = []GroupEntry{}
 	}
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
@@ -124,8 +124,8 @@ func WriteIndex(path string, idx *CloudGroupsIndex) error {
 	return nil
 }
 
-// ReadIndex reads and validates a CloudGroupsIndex JSON file from path.
-func ReadIndex(path string) (*CloudGroupsIndex, error) {
+// ReadIndex reads and validates a GroupsIndex JSON file from path.
+func ReadIndex(path string) (*GroupsIndex, error) {
 	if path == "" {
 		return nil, fmt.Errorf("cloud groups index path is empty")
 	}
@@ -133,7 +133,7 @@ func ReadIndex(path string) (*CloudGroupsIndex, error) {
 	if err != nil {
 		return nil, err
 	}
-	var idx CloudGroupsIndex
+	var idx GroupsIndex
 	if unmarshalErr := json.Unmarshal(raw, &idx); unmarshalErr != nil {
 		return nil, fmt.Errorf("parse cloud groups index %q: %w", path, unmarshalErr)
 	}
@@ -143,8 +143,8 @@ func ReadIndex(path string) (*CloudGroupsIndex, error) {
 	return &idx, nil
 }
 
-// RebuildIndex lists groups from lister, builds a fresh CloudGroupsIndex, and writes it atomically to path.
-func RebuildIndex(ctx context.Context, path string, lister GroupLister) (*CloudGroupsIndex, error) {
+// RebuildIndex lists groups from lister, builds a fresh GroupsIndex, and writes it atomically to path.
+func RebuildIndex(ctx context.Context, path string, lister GroupLister) (*GroupsIndex, error) {
 	if lister == nil {
 		return nil, fmt.Errorf("rebuild cloud groups index %q: group lister is nil", path)
 	}
@@ -159,7 +159,7 @@ func RebuildIndex(ctx context.Context, path string, lister GroupLister) (*CloudG
 	return idx, nil
 }
 
-func sortEntries(entries []CloudGroupEntry) {
+func sortEntries(entries []GroupEntry) {
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].Name != entries[j].Name {
 			return entries[i].Name < entries[j].Name

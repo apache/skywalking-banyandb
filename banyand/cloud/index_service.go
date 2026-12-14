@@ -36,7 +36,7 @@ type IndexService struct {
 	dataPath  func() string
 	meta      metadata.Repo
 	l         *logger.Logger
-	groups    map[string][]CloudGroupEntry
+	groups    map[string][]GroupEntry
 	indexPath string
 	mu        sync.Mutex
 }
@@ -46,7 +46,7 @@ type IndexService struct {
 func NewIndexService(meta metadata.Repo, dataPath func() string) *IndexService {
 	return &IndexService{
 		meta:     meta,
-		groups:   make(map[string][]CloudGroupEntry),
+		groups:   make(map[string][]GroupEntry),
 		dataPath: dataPath,
 	}
 }
@@ -95,7 +95,7 @@ func (s *IndexService) PreRun(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.groups = make(map[string][]CloudGroupEntry)
+	s.groups = make(map[string][]GroupEntry)
 	for _, entry := range idx.Groups {
 		s.groups[entry.Name] = append(s.groups[entry.Name], entry)
 	}
@@ -134,7 +134,7 @@ func (s *IndexService) OnDelete(md schema.Metadata) {
 	s.applyGroupChange(name, nil)
 }
 
-func (s *IndexService) applyGroupChange(name string, entries []CloudGroupEntry) {
+func (s *IndexService) applyGroupChange(name string, entries []GroupEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(entries) == 0 {
@@ -152,7 +152,7 @@ func (s *IndexService) applyGroupChange(name string, entries []CloudGroupEntry) 
 }
 
 func (s *IndexService) flushLocked() error {
-	all := make([]CloudGroupEntry, 0, len(s.groups))
+	all := make([]GroupEntry, 0, len(s.groups))
 	for _, entries := range s.groups {
 		all = append(all, entries...)
 	}

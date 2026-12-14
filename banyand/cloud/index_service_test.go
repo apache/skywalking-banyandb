@@ -37,8 +37,8 @@ import (
 
 type stubIndexGroupRegistry struct {
 	schema.Group
-	groups []*commonv1.Group
 	list   func() ([]*commonv1.Group, error)
+	groups []*commonv1.Group
 }
 
 func (g *stubIndexGroupRegistry) ListGroup(_ context.Context) ([]*commonv1.Group, error) {

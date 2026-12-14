@@ -101,6 +101,7 @@ func newStandaloneCmd(runners ...run.Unit) *cobra.Command {
 		l.Fatal().Err(err).Msg("failed to initiate query processor")
 	}
 	cloudIndexSvc := cloud.NewIndexService(metaSvc, export.MustBackend(propertySvc, "property").GetDataPath)
+	cloudProbeSvc := cloud.NewProbeService(dataPipeline)
 	nr := grpc.NewLocalNodeRegistry()
 	grpcServer := grpc.NewServer(ctx, dataPipeline, dataPipeline, dataPipeline, metaSvc, grpc.NodeRegistries{
 		MeasureLiaisonNodeRegistry: nr,
@@ -127,6 +128,7 @@ func newStandaloneCmd(runners ...run.Unit) *cobra.Command {
 		streamSvc,
 		traceSvc,
 		exportSvc,
+		cloudProbeSvc,
 		q,
 		standaloneGRPCSetup{grpcServer.(standaloneGRPCStartup)},
 		httpServer,

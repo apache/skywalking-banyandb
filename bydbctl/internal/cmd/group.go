@@ -37,6 +37,7 @@ func newGroupCmd() *cobra.Command {
 		Short:   "Group operation",
 	}
 
+	var createVerify, createSkip bool
 	createCmd := &cobra.Command{
 		Use:     "create -f [file|dir|-]",
 		Version: version.Build(),
@@ -49,6 +50,7 @@ func newGroupCmd() *cobra.Command {
 					if err != nil {
 						return nil, err
 					}
+					applyCloudVerifyOverride(cmd, g, createVerify, createSkip)
 					cr := &databasev1.GroupRegistryServiceCreateRequest{
 						Group: g,
 					}
@@ -64,7 +66,9 @@ func newGroupCmd() *cobra.Command {
 				}, enableTLS, insecure, cert)
 		},
 	}
+	bindCloudVerifyFlags(createCmd, &createVerify, &createSkip)
 
+	var updateVerify, updateSkip bool
 	updateCmd := &cobra.Command{
 		Use:     "update -f [file|dir|-]",
 		Version: version.Build(),
@@ -77,6 +81,7 @@ func newGroupCmd() *cobra.Command {
 					if err != nil {
 						return nil, err
 					}
+					applyCloudVerifyOverride(cmd, g, updateVerify, updateSkip)
 					cr := &databasev1.GroupRegistryServiceUpdateRequest{
 						Group: g,
 					}
@@ -92,6 +97,7 @@ func newGroupCmd() *cobra.Command {
 				}, enableTLS, insecure, cert)
 		},
 	}
+	bindCloudVerifyFlags(updateCmd, &updateVerify, &updateSkip)
 	bindFileFlag(createCmd, updateCmd)
 
 	getCmd := &cobra.Command{
@@ -147,4 +153,22 @@ func newGroupCmd() *cobra.Command {
 	bindTLSRelatedFlag(createCmd, updateCmd, listCmd, getCmd, deleteCmd)
 	groupCmd.AddCommand(createCmd, updateCmd, listCmd, getCmd, deleteCmd)
 	return groupCmd
+}
+
+func bindCloudVerifyFlags(cmd *cobra.Command, verifyFlag, skipFlag *bool) {
+	cmd.Flags().BoolVar(verifyFlag, "verify-cloud-storage", false, "run preflight cloud storage verification probe before saving")
+	cmd.Flags().BoolVar(skipFlag, "skip-verification", false, "skip preflight cloud storage verification probe even if verify_on_save is set")
+	cmd.MarkFlagsMutuallyExclusive("verify-cloud-storage", "skip-verification")
+}
+
+func applyCloudVerifyOverride(cmd *cobra.Command, g *commonv1.Group, verify, skip bool) {
+	if !cmd.Flags().Changed("verify-cloud-storage") && !skip {
+		return
+	}
+	want := verify && !skip
+	for _, st := range g.GetResourceOpts().GetStages() {
+		if cs := st.GetCloudStorage(); cs != nil {
+			cs.VerifyOnSave = want
+		}
+	}
 }

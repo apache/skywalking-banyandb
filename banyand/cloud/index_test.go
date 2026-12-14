@@ -65,7 +65,7 @@ func TestBuildIndex(t *testing.T) {
 
 	idx := BuildIndex([]*commonv1.Group{nil, {}, localOnly, multiStage, traceCloud}, now)
 	require.Equal(t, now.UnixNano(), idx.UpdatedAtNanos)
-	require.Equal(t, []CloudGroupEntry{
+	require.Equal(t, []GroupEntry{
 		{Name: "alpha_trace", Catalog: "CATALOG_TRACE", CloudStage: "archive", Provider: "gcs", Target: "g-arch"},
 		{Name: "sw_metric", Catalog: "CATALOG_MEASURE", CloudStage: "cold", Provider: "s3", Target: "b-cold", Prefix: "prod"},
 		{Name: "sw_metric", Catalog: "CATALOG_MEASURE", CloudStage: "warm", Provider: "s3", Target: "b-warm"},
@@ -77,9 +77,9 @@ func TestWriteAndReadIndex(t *testing.T) {
 	path := filepath.Join(dir, "nested", DefaultCloudGroupsIndexFile)
 
 	t.Run("atomic_round_trip_and_no_leftover_tmp", func(t *testing.T) {
-		want := &CloudGroupsIndex{
+		want := &GroupsIndex{
 			UpdatedAtNanos: 12345,
-			Groups: []CloudGroupEntry{
+			Groups: []GroupEntry{
 				{Name: "sw_metric", Catalog: "CATALOG_MEASURE", CloudStage: "cold", Provider: "s3", Target: "banyandb-cold", Prefix: "prod"},
 			},
 		}
@@ -102,7 +102,7 @@ func TestWriteAndReadIndex(t *testing.T) {
 
 	t.Run("empty_groups_serializes_non_null", func(t *testing.T) {
 		emptyPath := filepath.Join(dir, "empty.json")
-		original := &CloudGroupsIndex{UpdatedAtNanos: 1}
+		original := &GroupsIndex{UpdatedAtNanos: 1}
 		require.NoError(t, WriteIndex(emptyPath, original))
 		require.Nil(t, original.Groups)
 		got, err := ReadIndex(emptyPath)
@@ -112,7 +112,7 @@ func TestWriteAndReadIndex(t *testing.T) {
 	})
 
 	t.Run("guard_clauses_and_corrupt_files", func(t *testing.T) {
-		require.ErrorContains(t, WriteIndex("", &CloudGroupsIndex{}), "path is empty")
+		require.ErrorContains(t, WriteIndex("", &GroupsIndex{}), "path is empty")
 		require.ErrorContains(t, WriteIndex(path, nil), "index is nil")
 		_, err := ReadIndex("")
 		require.ErrorContains(t, err, "path is empty")

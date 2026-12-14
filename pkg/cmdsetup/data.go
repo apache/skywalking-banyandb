@@ -93,6 +93,7 @@ func newDataCmd(runners ...run.Unit) *cobra.Command {
 		l.Fatal().Err(err).Msg("failed to initiate query processor")
 	}
 	cloudIndexSvc := cloud.NewIndexService(metaSvc, export.MustBackend(propertySvc, "property").GetDataPath)
+	cloudProbeSvc := cloud.NewProbeService(pipeline)
 	profSvc := observability.NewProfService()
 
 	var units []run.Unit
@@ -111,6 +112,7 @@ func newDataCmd(runners ...run.Unit) *cobra.Command {
 		streamSvc,
 		traceSvc,
 		exportSvc,
+		cloudProbeSvc,
 		q,
 		profSvc,
 	)

@@ -1543,7 +1543,7 @@ TopNResponse is the response for a query to the Query module.
 | target | [string](#string) |  | Storage bucket or container name (e.g., &#34;banyandb-cold&#34;). |
 | identity | [string](#string) |  | Cloud-agnostic IAM identity: - AWS: IAM Role ARN (e.g. &#34;arn:aws:iam::123456789012:role/StorageRole&#34;) - GCP: Service Account email - Azure: Managed Identity Client ID |
 | prefix | [string](#string) |  | Optional root prefix within the bucket (e.g., &#34;prod-cluster&#34;). |
-| verify_on_save | [bool](#bool) |  | Reserved for a future preflight canary probe on creation/update; currently has no effect. |
+| verify_on_save | [bool](#bool) |  | Optional toggle to run a preflight canary probe (Put/Get/Delete) on creation/update before saving. |
 
 
 
