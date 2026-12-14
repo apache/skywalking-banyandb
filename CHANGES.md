@@ -7,6 +7,7 @@ Release Notes.
 ### Bug Fixes
 
 - Fix `convert.ParseSize` returning a negative size with no error for sizes beyond int64 (such as `10000PB`), and parse a whole number of bytes exactly so `9223372036854775807` is no longer rounded to a negative value. Fixes [apache/skywalking#14289](https://github.com/apache/skywalking/issues/14289).
+- Upgrade the Go toolchain to 1.26.12 and `golang.org/x/net` to v0.64.0 to clear GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039 and GO-2026-7037.
 ### Features
 
 - Show a cluster on the Canopy Monitor page when `CANOPY_FODC_TARGET` points at the FODC proxy: liaison and data nodes with their own write and query rates, query p99 from the liaison and data-node histograms, the tier-2 publish to each data node, and nodes that are not reporting.
@@ -16,6 +17,9 @@ Release Notes.
 ### Chores
 
 - Run the Flaky Test sweep every four hours instead of hourly. `main` gets a commit or two a day, so the hourly sweep re-tested the same commit a dozen or more times at about 3.5 runner-hours each. Fixes [apache/skywalking#14312](https://github.com/apache/skywalking/issues/14312).
+### Bug Fixes
+
+- Fix multi-group queries (stream, trace, property, and measure top-N) leaking inflight request counts when a later group is pending deletion. Fixes [apache/skywalking#14300](https://github.com/apache/skywalking/issues/14300).
 
 ## 0.12.0
 
