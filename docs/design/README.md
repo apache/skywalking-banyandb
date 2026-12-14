@@ -19,7 +19,6 @@ milestone it targets. When a milestone ships, its directory moves into
 - [Proto-free BydbQL measure planning with a reusable plan cache](0.12.0/bydbql-plan-cache/README.md)
 - [Measure QL: remaining gaps and order of work](0.12.0/measure-ql-gaps/README.md)
 - [Aggregating measures and materialized views](0.12.0/measure-aggregation-mv/README.md)
-- [Streaming API: progressive queries and acknowledged write streams](0.12.0/streaming-api/README.md)
 
 The native inverted-index replacement design shipped and its legacy engine
 dependency has since been fully removed; see
@@ -27,6 +26,8 @@ dependency has since been fully removed; see
 (archived ahead of the rest of 0.12.0, which has not shipped yet).
 
 ## Next milestone — 0.13.0
+
+- [Streaming API: progressive queries and acknowledged write streams](0.13.0/streaming-api/README.md)
 
 - [Document Index: a first-class document model](0.13.0/document-index/README.md)
 

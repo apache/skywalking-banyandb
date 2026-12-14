@@ -215,6 +215,9 @@ func (r *transformRun) transform(ctx context.Context, grammar *Grammar) (*Transf
 	if err := validateGrammarCounts(grammar); err != nil {
 		return nil, err
 	}
+	if err := checkExcludeSpanTarget(grammar); err != nil {
+		return nil, err
+	}
 	if grammar.Select != nil {
 		if requiresMeasurePlan(grammar.Select) {
 			return nil, fmt.Errorf("extended SELECT constructs require typed measure planning")
@@ -242,6 +245,24 @@ func (r *transformRun) transform(ctx context.Context, grammar *Grammar) (*Transf
 		return nil, fmt.Errorf("unsupported resource type in topn statement: %s", resourceType)
 	}
 	return nil, errors.New("grammar must contain either Select or TopN statement")
+}
+
+// errExcludeSpanNotTrace reports EXCLUDE_SPAN on a non-trace query.
+var errExcludeSpanNotTrace = errors.New("EXCLUDE_SPAN is only supported for trace queries")
+
+// checkExcludeSpanTarget rejects EXCLUDE_SPAN unless the statement is a trace SELECT.
+func checkExcludeSpanTarget(grammar *Grammar) error {
+	switch {
+	case grammar.Select != nil:
+		if grammar.Select.With.HasExcludeSpan() && !strings.EqualFold(grammar.Select.From.ResourceType, "TRACE") {
+			return errExcludeSpanNotTrace
+		}
+	case grammar.TopN != nil:
+		if grammar.TopN.With.HasExcludeSpan() {
+			return errExcludeSpanNotTrace
+		}
+	}
+	return nil
 }
 
 func (r *transformRun) transformStreamQuery(ctx context.Context, grammar *Grammar) (*TransformResult, error) {
@@ -318,7 +339,7 @@ func (r *transformRun) transformStreamQuery(ctx context.Context, grammar *Gramma
 			OrderBy:    orderBy,
 			Criteria:   criteria,
 			Projection: projection,
-			Trace:      statement.WithQueryTrace != nil,
+			Trace:      statement.With.HasQueryTrace(),
 			Stages:     stages,
 		},
 	}, nil
@@ -429,7 +450,7 @@ func (r *transformRun) transformMeasureQuery(ctx context.Context, grammar *Gramm
 			Offset:          offset,
 			Limit:           limit,
 			OrderBy:         orderBy,
-			Trace:           statement.WithQueryTrace != nil,
+			Trace:           statement.With.HasQueryTrace(),
 			Stages:          stages,
 		},
 	}, nil
@@ -532,7 +553,8 @@ func (r *transformRun) transformTraceQuery(ctx context.Context, grammar *Grammar
 			OrderBy:       orderBy,
 			Criteria:      criteria,
 			TagProjection: tagProjection,
-			Trace:         statement.WithQueryTrace != nil,
+			Trace:         statement.With.HasQueryTrace(),
+			ExcludeSpan:   statement.With.HasExcludeSpan(),
 			Stages:        stages,
 		},
 	}, nil
@@ -655,7 +677,7 @@ func (r *transformRun) transformPropertyQuery(ctx context.Context, grammar *Gram
 			TagProjection: tagProjection,
 			Limit:         limit,
 			OrderBy:       orderBy,
-			Trace:         statement.WithQueryTrace != nil,
+			Trace:         statement.With.HasQueryTrace(),
 		},
 	}, nil
 }
@@ -720,7 +742,7 @@ func (r *transformRun) transformTopNMeasureQuery(ctx context.Context, grammar *G
 			Agg:            aggFunc,
 			Conditions:     conditions,
 			FieldValueSort: sort,
-			Trace:          statement.WithQueryTrace != nil,
+			Trace:          statement.With.HasQueryTrace(),
 			Stages:         stages,
 		},
 	}, nil

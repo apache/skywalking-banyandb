@@ -17,13 +17,13 @@
  * under the License.
  */
 
-import type { MonitorSnapshot } from 'canopy-shared';
+import type { MonitorMode, MonitorSnapshot } from 'canopy-shared';
 import { canopyPath } from '../runtime-config.js';
 import { SESSION_EXPIRED_EVENT } from '../auth/session-events.js';
 
 // Keeps the status, unlike apiFetch: the Monitor page shows a 403 and an unreachable endpoint differently.
 export class MonitorError extends Error {
-  constructor(message: string, readonly status: number, readonly path?: string) {
+  constructor(message: string, readonly status: number, readonly path?: string, readonly mode?: MonitorMode) {
     super(message);
   }
 }
@@ -31,12 +31,12 @@ export class MonitorError extends Error {
 export async function fetchMonitorSnapshot(): Promise<MonitorSnapshot> {
   const res = await fetch(canopyPath('/monitor/snapshot'));
   if (res.ok) return res.json() as Promise<MonitorSnapshot>;
-  let body: { error?: string; message?: string; path?: string } = {};
+  let body: { error?: string; message?: string; path?: string; mode?: MonitorMode } = {};
   try {
     body = await res.json();
   } catch { /* not JSON */ }
   if (res.status === 401 && body.error === 'unauthenticated') {
     window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
   }
-  throw new MonitorError(body.message ?? `${res.status} ${res.statusText}`, res.status, body.path);
+  throw new MonitorError(body.message ?? `${res.status} ${res.statusText}`, res.status, body.path, body.mode);
 }

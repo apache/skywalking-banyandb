@@ -20,7 +20,7 @@
 // GET /monitor/snapshot. Ratios are 0..1 and rates are per second; a rate is
 // undefined until the BFF has two samples to compute it from.
 
-export type MonitorMode = 'standalone';
+export type MonitorMode = 'standalone' | 'cluster';
 
 export interface MonitorDiskPath {
   readonly path: string;
@@ -30,13 +30,18 @@ export interface MonitorDiskPath {
 
 export interface MonitorRate {
   readonly perSecond?: number;
-  // p99 from BanyanDB's query latency histogram; avg over finished requests where it has none.
+  // p99 from a latency histogram; avg over finished requests where BanyanDB has none.
   readonly latency?: { readonly stat: 'p99' | 'avg'; readonly ms?: number };
 }
 
 export interface MonitorNode {
   readonly id: string;
-  readonly role: 'standalone';
+  readonly role: 'standalone' | 'liaison' | 'data';
+  readonly addr?: string;
+  // The node's `type` label in a staged cluster: hot, warm or cold.
+  readonly tier?: string;
+  // Set for a node that is not reporting: since how long, when it reported earlier.
+  readonly down?: { readonly sinceSeconds?: number };
   readonly uptimeSeconds?: number;
   readonly cpuCores?: number;
   readonly cpuUsedCores?: number;
@@ -69,4 +74,11 @@ export interface MonitorSnapshot {
   readonly scrapedAt: number;
   readonly nodes: readonly MonitorNode[];
   readonly groups: readonly MonitorGroupSize[];
+  // Cluster mode only: what the liaisons publish to each data node, by its address.
+  readonly publish?: MonitorPublish;
+}
+
+export interface MonitorPublish {
+  readonly targets: readonly ({ readonly node: string } & MonitorRate)[];
+  readonly errorsPerMinute?: number;
 }

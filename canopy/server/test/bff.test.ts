@@ -39,6 +39,7 @@ vi.mock('node:dns/promises', () => ({
       'upstream-a.test': '93.184.216.10',
       'upstream-b.test': '93.184.216.11',
       'monitor.test': '93.184.216.12',
+      'fodc.test': '93.184.216.13',
     };
     const addr = safeMap[hostname] || '93.184.216.34';
     return { address: addr, family: 4 };
@@ -733,6 +734,26 @@ describe('/monitor/snapshot', () => {
     expect(second.nodes[0].query.perSecond).toBeCloseTo(10.5);
   });
 
+  it('counts the first queries after a scrape that had no query histogram yet', async () => {
+    const pool = mockAgent.get('http://monitor.test:2121');
+    pool.intercept({ path: '/metrics', method: 'GET' }).reply(200, metrics(10, 0, 0));
+    pool.intercept({ path: '/metrics', method: 'GET' }).reply(200, `${metrics(11, 0, 0)}${[
+      'banyandb_liaison_grpc_query_latency_seconds_bucket{service="measure",status="ok",le="0.01"} 20',
+      'banyandb_liaison_grpc_query_latency_seconds_bucket{service="measure",status="ok",le="+Inf"} 20',
+      'banyandb_liaison_grpc_query_latency_seconds_count{service="measure",status="ok"} 20',
+    ].join('\n')}\n`);
+    app = await buildTestApp();
+    const cookie = await loginAs(app, 'admin', 'adminpass');
+    const base = Date.now();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(base);
+    await app.inject({ method: 'GET', url: '/monitor/snapshot', headers: { cookie } });
+    now.mockReturnValue(base + 10_000);
+    const second = (await app.inject({ method: 'GET', url: '/monitor/snapshot', headers: { cookie } })).json();
+    now.mockRestore();
+    expect(second.nodes[0].query.perSecond).toBeCloseTo(2);
+    expect(second.nodes[0].query.latency).toEqual({ stat: 'p99', ms: expect.closeTo(9.9) });
+  });
+
   it('does not count a 200 without BanyanDB metrics as a reporting node', async () => {
     mockAgent.get('http://monitor.test:2121').intercept({ path: '/metrics', method: 'GET' }).reply(200, 'up 1\n');
     app = await buildTestApp();
@@ -800,6 +821,151 @@ describe('/monitor/snapshot', () => {
     const res = await app.inject({ method: 'GET', url: '/monitor/snapshot', headers: { cookie } });
     expect(res.statusCode).toBe(502);
     expect(res.json().message).toContain('503');
+  });
+});
+
+describe('/monitor/snapshot in cluster mode', () => {
+  let app: FastifyInstance;
+  let mockAgent: MockAgent;
+  let previousDispatcher: ReturnType<typeof getGlobalDispatcher>;
+
+  // Label sets as a real FODC proxy reports them; counters grow between scrapes.
+  const metrics = (step: number, pods: string[] = ['liaison-0', 'data-0']) => {
+    const l = 'container_name="banyandb",node_role="ROLE_LIAISON",pod_name="liaison-0"';
+    const d = 'container_name="banyandb",node_role="ROLE_DATA",pod_name="data-0"';
+    const pub = `${l},group="g",operation="batch-write",remote_node="10.0.5.21:17912",remote_role="data"`;
+    const sub = `${d},group="g",operation="query",remote_node="10.0.4.11:18912",remote_role="liaison"`;
+    const lq = `${l},service="measure",status="ok"`;
+    const lines: Record<string, string[]> = {
+      'liaison-0': [
+        `banyandb_system_up_time{${l}} 100`,
+        `process_cpu_seconds_total{${l}} ${1 + step}`,
+        `banyandb_measure_total_written{${l},group="g"} ${100 * (1 + step)}`,
+        `banyandb_liaison_grpc_query_latency_seconds_bucket{${lq},le="0.01"} ${10 * (1 + step)}`,
+        `banyandb_liaison_grpc_query_latency_seconds_bucket{${lq},le="+Inf"} ${10 * (1 + step)}`,
+        `banyandb_liaison_grpc_query_latency_seconds_count{${lq}} ${10 * (1 + step)}`,
+        `banyandb_queue_pub_total_started{${pub}} ${10 * (1 + step)}`,
+        `banyandb_queue_pub_total_latency_bucket{${pub},le="0.01"} ${10 * (1 + step)}`,
+        `banyandb_queue_pub_total_latency_bucket{${pub},le="+Inf"} ${10 * (1 + step)}`,
+        `banyandb_measure_total_file_part_bytes{${l},group="g",seg="s",shard="0"} 999`,
+      ],
+      'data-0': [
+        `banyandb_system_up_time{${d}} 100`,
+        `process_cpu_seconds_total{${d}} ${2 + 3 * step}`,
+        `banyandb_system_disk{${d},kind="used",path="/data"} 40`,
+        `banyandb_system_disk{${d},kind="total",path="/data"} 100`,
+        `banyandb_queue_sub_total_message_finished{${d},group="g",operation="batch-write",remote_node="x",remote_role="liaison"} ${50 * (1 + step)}`,
+        `banyandb_queue_sub_total_latency_bucket{${sub},le="0.1"} ${20 * (1 + step)}`,
+        `banyandb_queue_sub_total_latency_bucket{${sub},le="+Inf"} ${20 * (1 + step)}`,
+        `banyandb_queue_sub_total_latency_count{${sub}} ${20 * (1 + step)}`,
+        `banyandb_measure_total_file_part_bytes{${d},group="g",seg="s",shard="0"} 300`,
+      ],
+    };
+    return pods.flatMap(p => lines[p]).join('\n') + '\n';
+  };
+  const topology = (extra: object[] = []) => JSON.stringify({
+    nodes: [
+      { grpc_address: '10.0.4.11:18912', roles: ['ROLE_LIAISON'], labels: { pod_name: 'liaison-0' } },
+      { grpc_address: '10.0.5.21:17912', roles: ['ROLE_DATA'], labels: { pod_name: 'data-0', type: 'hot' } },
+      ...extra,
+    ],
+  });
+  const scrapes = (...bodies: [string, string][]) => {
+    const pool = mockAgent.get('http://fodc.test:17914');
+    for (const [m, t] of bodies) {
+      pool.intercept({ path: '/metrics', method: 'GET' }).reply(200, m);
+      pool.intercept({ path: '/cluster/topology', method: 'GET' }).reply(200, t);
+    }
+  };
+  const snapshotsAt = async (...offsets: number[]) => {
+    app = await buildTestApp({ fodcTarget: 'http://fodc.test:17914' });
+    const cookie = await loginAs(app, 'admin', 'adminpass');
+    const base = Date.now();
+    const now = vi.spyOn(Date, 'now');
+    const out = [];
+    for (const offset of offsets) {
+      now.mockReturnValue(base + offset);
+      out.push(await app.inject({ method: 'GET', url: '/monitor/snapshot', headers: { cookie } }));
+    }
+    now.mockRestore();
+    return out;
+  };
+
+  beforeEach(async () => {
+    previousDispatcher = getGlobalDispatcher();
+    mockAgent = new MockAgent();
+    mockAgent.disableNetConnect();
+    setGlobalDispatcher(mockAgent);
+  });
+
+  afterEach(async () => {
+    await app.close();
+    await mockAgent.close();
+    setGlobalDispatcher(previousDispatcher);
+  });
+
+  it('builds a node per pod with role-specific rates, p99s, publish rows and data-node group sizes', async () => {
+    scrapes([metrics(0), topology()], [metrics(1), topology()]);
+    const [, res] = await snapshotsAt(0, 10_000);
+    expect(res.statusCode).toBe(200);
+    const snap = res.json();
+    expect(snap).toMatchObject({ mode: 'cluster', source: 'fodc.test:17914' });
+    expect(snap.groups).toEqual([{ name: 'g', catalog: 'measure', bytes: 300 }]);
+    const [data, liaison] = snap.nodes;
+    expect(data).toMatchObject({ id: 'data-0', role: 'data', addr: '10.0.5.21:17912', tier: 'hot' });
+    expect(data.cpuUsedCores).toBeCloseTo(0.3);
+    expect(data.write.perSecond).toBeCloseTo(5);
+    expect(data.query.perSecond).toBeCloseTo(2);
+    expect(data.query.latency).toEqual({ stat: 'p99', ms: expect.closeTo(99) });
+    expect(liaison).toMatchObject({ id: 'liaison-0', role: 'liaison', addr: '10.0.4.11:18912' });
+    expect(liaison.write.perSecond).toBeCloseTo(10);
+    expect(liaison.query.perSecond).toBeCloseTo(1);
+    expect(liaison.query.latency).toEqual({ stat: 'p99', ms: expect.closeTo(9.9) });
+    expect(snap.publish.targets).toEqual([
+      { node: '10.0.5.21:17912', perSecond: expect.closeTo(1), latency: { stat: 'p99', ms: expect.closeTo(9.9) } },
+    ]);
+    expect(snap.publish.errorsPerMinute).toBe(0);
+  });
+
+  it('labels a data node p99 even before its first query', async () => {
+    const idle = metrics(0).split('\n').filter(l => !l.includes('queue_sub_total_latency')).join('\n');
+    scrapes([idle, topology()]);
+    const [res] = await snapshotsAt(0);
+    expect(res.json().nodes[0].query.latency).toEqual({ stat: 'p99' });
+  });
+
+  it('keeps a pod that stopped reporting, and lists a known pod that never reported', async () => {
+    const neverSeen = { grpc_address: '10.0.5.22:17912', roles: ['ROLE_META', 'ROLE_DATA'], labels: { pod_name: 'data-1', type: 'warm' } };
+    scrapes([metrics(0), topology([neverSeen])], [metrics(1, ['liaison-0']), topology([neverSeen])]);
+    const [, res] = await snapshotsAt(0, 30_000);
+    const nodes = res.json().nodes;
+    expect(nodes.find((n: { id: string }) => n.id === 'data-0')).toMatchObject({ role: 'data', tier: 'hot', down: { sinceSeconds: 30 } });
+    expect(nodes.find((n: { id: string }) => n.id === 'data-1')).toMatchObject({ role: 'data', tier: 'warm', addr: '10.0.5.22:17912', down: {} });
+  });
+
+  it('is an error only when the proxy reports no nodes at all', async () => {
+    scrapes(['', JSON.stringify({ nodes: [] })]);
+    const [res] = await snapshotsAt(0);
+    expect(res.statusCode).toBe(502);
+    expect(res.json()).toMatchObject({ error: 'upstream_error', mode: 'cluster', message: expect.stringContaining('no BanyanDB nodes') });
+  });
+
+  it('names /cluster/topology when the topology call fails or is not JSON', async () => {
+    const pool = mockAgent.get('http://fodc.test:17914');
+    pool.intercept({ path: '/metrics', method: 'GET' }).reply(200, metrics(0)).times(2);
+    pool.intercept({ path: '/cluster/topology', method: 'GET' }).reply(503, 'collector not available');
+    pool.intercept({ path: '/cluster/topology', method: 'GET' }).reply(200, '<html>');
+    const [failed, garbled] = await snapshotsAt(0, 10_000);
+    expect(failed.statusCode).toBe(502);
+    expect(failed.json()).toMatchObject({ error: 'upstream_error', path: '/cluster/topology', mode: 'cluster' });
+    expect(garbled.json()).toMatchObject({ path: '/cluster/topology', message: expect.stringContaining('JSON') });
+  });
+
+  it('is gated by CANOPY_MONITOR_ROLES like standalone', async () => {
+    app = await buildTestApp({ fodcTarget: 'http://fodc.test:17914' });
+    const cookie = await loginAs(app, 'reader', 'readpass');
+    const res = await app.inject({ method: 'GET', url: '/monitor/snapshot', headers: { cookie } });
+    expect(res.statusCode).toBe(403);
   });
 });
 
