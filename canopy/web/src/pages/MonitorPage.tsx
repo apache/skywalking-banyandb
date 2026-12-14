@@ -85,6 +85,16 @@ function diskUsage(node: MonitorNode) {
   return { used, total, fullest };
 }
 
+// The summed use and the fullest path over several nodes.
+function diskOf(nodes: readonly MonitorNode[]) {
+  const usage = nodes.map(diskUsage);
+  return {
+    used: usage.reduce((a, d) => a + d.used, 0),
+    total: usage.reduce((a, d) => a + d.total, 0),
+    fullest: usage.some((d) => d.fullest !== undefined) ? Math.max(...usage.map((d) => d.fullest ?? 0)) : undefined,
+  };
+}
+
 const STATUS_LABELS: Record<Status, string> = {
   ok: 'Healthy', warn: 'Degraded', danger: 'Critical', unknown: 'Unknown', stale: 'Stale', down: 'Not reporting',
 };
@@ -208,6 +218,23 @@ function Lifecycle({ next, stale }: { next: { label: string; nodes: readonly Mon
   );
 }
 
+// The tier columns of a staged cluster in lifecycle order, with the lifecycle between them.
+function StagedTiers({ tiers, stale, card }: { tiers: ReturnType<typeof dataTiers>; stale: boolean; card: (node: MonitorNode) => React.ReactNode }) {
+  return (
+    <div className="mon-stages">
+      {tiers.map((t, i) => (
+        <React.Fragment key={t.labeled ? t.label : ''}>
+          <div className="mon-tier">
+            <div className="mon-tier-head" data-tier={t.label}>{t.label} <span className="mon-faint">· {t.nodes.length}</span></div>
+            {t.nodes.map(card)}
+          </div>
+          {i < tiers.length - 1 && <Lifecycle next={tiers[i + 1]} stale={stale} />}
+        </React.Fragment>
+      ))}
+    </div>
+  );
+}
+
 const formatErrors = (perMinute: number | undefined) =>
   (perMinute === undefined ? '—' : `${perMinute.toFixed(perMinute >= 10 || perMinute === 0 ? 0 : 1)}/min`);
 
@@ -262,6 +289,12 @@ export function dataTiers(nodes: readonly MonitorNode[]) {
   return [...tiers]
     .sort(([a], [b]) => rank(a) - rank(b) || (a ?? '').localeCompare(b ?? ''))
     .map(([tier, members]) => ({ label: tier ?? 'data', labeled: tier !== undefined, nodes: members }));
+}
+
+// A bar per tier of a staged cluster, from the nodes that report, or one bar for the fullest path.
+function storageRowsOf(tiers: ReturnType<typeof dataTiers> | undefined, disk: ReturnType<typeof diskOf>) {
+  if (!tiers) return [{ key: 'fullest path', label: 'fullest path', ...disk }];
+  return tiers.map((t) => ({ key: t.labeled ? t.label : '', label: t.label, ...diskOf(t.nodes.filter((n) => !n.down)) }));
 }
 
 // Each node id without the prefix they all share (a release name, say), cut at a dash. The full id
@@ -344,20 +377,10 @@ export function MonitorPage() {
   const badge = unreachable ? 'unknown' : worst ? BADGE[worst] : undefined;
   const up = nodes.filter((n) => !n.down);
   const storageNodes = data?.mode === 'cluster' ? up.filter((n) => n.role === 'data') : up;
-  const diskOf = (ns: readonly MonitorNode[]) => {
-    const usage = ns.map(diskUsage);
-    return {
-      used: usage.reduce((a, d) => a + d.used, 0),
-      total: usage.reduce((a, d) => a + d.total, 0),
-      fullest: usage.some((d) => d.fullest !== undefined) ? Math.max(...usage.map((d) => d.fullest ?? 0)) : undefined,
-    };
-  };
   const disk = diskOf(storageNodes);
   const tiers = dataTiers(nodes);
   const staged = tiers.some((t) => t.labeled);
-  const storageRows = staged
-    ? tiers.map((t) => ({ key: t.labeled ? t.label : '', label: t.label, ...diskOf(t.nodes.filter((n) => !n.down)) }))
-    : [{ key: 'fullest path', label: 'fullest path', ...disk }];
+  const storageRows = storageRowsOf(staged ? tiers : undefined, disk);
   const paths = storageNodes.reduce((a, n) => a + n.disk.length, 0);
   const missingStorage = nodes.filter((n) => n.down && n.role !== 'liaison').length;
   const sum = (pick: (n: MonitorNode) => number | undefined) => up.reduce((a, n) => a + (pick(n) ?? 0), 0);
@@ -476,17 +499,7 @@ export function MonitorPage() {
                   </div>
                 )}
                 {staged ? (
-                  <div className="mon-stages">
-                    {tiers.map((t, i) => (
-                      <React.Fragment key={t.labeled ? t.label : ''}>
-                        <div className="mon-tier">
-                          <div className="mon-tier-head" data-tier={t.label}>{t.label} <span className="mon-faint">· {t.nodes.length}</span></div>
-                          {t.nodes.map(card)}
-                        </div>
-                        {i < tiers.length - 1 && <Lifecycle next={tiers[i + 1]} stale={staleSince !== undefined} />}
-                      </React.Fragment>
-                    ))}
-                  </div>
+                  <StagedTiers tiers={tiers} stale={staleSince !== undefined} card={card} />
                 ) : (
                   <div className="mon-tier">
                     <div className="mon-tier-head">Data <span className="mon-faint">· {nodes.filter((n) => n.role === 'data').length}</span></div>
