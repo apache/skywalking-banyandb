@@ -20,12 +20,7 @@ package grpc_test
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"strings"
-	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -46,6 +41,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/grpchelper"
 	"github.com/apache/skywalking-banyandb/pkg/test"
+	"github.com/apache/skywalking-banyandb/pkg/test/fakes3"
 	testflags "github.com/apache/skywalking-banyandb/pkg/test/flags"
 	"github.com/apache/skywalking-banyandb/pkg/test/helpers"
 	teststream "github.com/apache/skywalking-banyandb/pkg/test/stream"
@@ -274,7 +270,8 @@ var _ = Describe("Registry", func() {
 })
 
 func setupForRegistry() func() {
-	s3Srv, restoreEnv := startFakeCloudS3Server()
+	s3Srv := fakes3.New(map[string]string{"denied-bucket": "AccessDenied", "missing-bucket": "NoSuchBucket"})
+	s3Srv.SetEnv(GinkgoT().Setenv)
 	// Init `Queue` module
 	pipeline := queue.Local()
 	// Init `Metadata` module
@@ -319,90 +316,7 @@ func setupForRegistry() func() {
 		if tr, ok := http.DefaultTransport.(*http.Transport); ok {
 			tr.CloseIdleConnections()
 		}
-		restoreEnv()
 	}
-}
-
-func startFakeCloudS3Server() (*httptest.Server, func()) {
-	var (
-		mu      sync.Mutex
-		objects = make(map[string][]byte)
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			w.Header().Set("Content-Type", "text/xml")
-			_, _ = io.WriteString(w, `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
-  <AssumeRoleResult>
-    <Credentials>
-      <AccessKeyId>ASIA-TEST</AccessKeyId>
-      <SecretAccessKey>secret-test</SecretAccessKey>
-      <SessionToken>token-test</SessionToken>
-      <Expiration>2099-01-01T00:00:00Z</Expiration>
-    </Credentials>
-  </AssumeRoleResult>
-</AssumeRoleResponse>`)
-			return
-		}
-		if strings.HasPrefix(r.URL.Path, "/denied-bucket/") {
-			w.Header().Set("Content-Type", "application/xml")
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = io.WriteString(w, `<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`)
-			return
-		}
-		if strings.HasPrefix(r.URL.Path, "/missing-bucket/") {
-			w.Header().Set("Content-Type", "application/xml")
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = io.WriteString(w, `<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>`)
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		switch r.Method {
-		case http.MethodPut:
-			body, _ := io.ReadAll(r.Body)
-			objects[r.URL.Path] = body
-			w.WriteHeader(http.StatusOK)
-		case http.MethodGet:
-			data, ok := objects[r.URL.Path]
-			if !ok {
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(data)
-		case http.MethodDelete:
-			delete(objects, r.URL.Path)
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		}
-	}))
-
-	envVars := map[string]string{
-		"AWS_REGION":                "us-east-1",
-		"AWS_EC2_METADATA_DISABLED": "true",
-		"AWS_ACCESS_KEY_ID":         "test-ak",
-		"AWS_SECRET_ACCESS_KEY":     "test-sk",
-		"AWS_ENDPOINT_URL_STS":      srv.URL,
-	}
-	prev := make(map[string]*string, len(envVars))
-	for k, v := range envVars {
-		if old, ok := os.LookupEnv(k); ok {
-			oldCopy := old
-			prev[k] = &oldCopy
-		}
-		_ = os.Setenv(k, v)
-	}
-	restore := func() {
-		for k := range envVars {
-			if old, ok := prev[k]; ok && old != nil {
-				_ = os.Setenv(k, *old)
-				continue
-			}
-			_ = os.Unsetenv(k)
-		}
-	}
-	return srv, restore
 }
 
 type preloadStreamService struct {

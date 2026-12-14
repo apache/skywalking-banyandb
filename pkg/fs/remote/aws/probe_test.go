@@ -22,18 +22,15 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
 	config2 "github.com/apache/skywalking-banyandb/pkg/fs/remote/config"
+	"github.com/apache/skywalking-banyandb/pkg/test/fakes3"
 )
 
 type fakeProbeClient struct {
@@ -46,41 +43,37 @@ type fakeProbeClient struct {
 	calls     []string
 }
 
-func (f *fakeProbeClient) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
-	f.calls = append(f.calls, "put:"+aws.ToString(in.Key))
+func (f *fakeProbeClient) Upload(_ context.Context, key string, data io.Reader) error {
+	f.calls = append(f.calls, "put:"+key)
 	if f.putErr != nil {
-		return nil, f.putErr
+		return f.putErr
 	}
-	b, err := io.ReadAll(in.Body)
-	if err != nil {
-		return nil, err
-	}
+	b, err := io.ReadAll(data)
 	f.stored = string(b)
-	return &s3.PutObjectOutput{}, nil
+	return err
 }
 
-func (f *fakeProbeClient) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
-	f.calls = append(f.calls, "get:"+aws.ToString(in.Key))
+func (f *fakeProbeClient) Download(_ context.Context, key string) (io.ReadCloser, error) {
+	f.calls = append(f.calls, "get:"+key)
 	if f.getErr != nil {
 		return nil, f.getErr
 	}
 	if f.getBody != nil {
-		return &s3.GetObjectOutput{Body: f.getBody}, nil
+		return f.getBody, nil
 	}
 	body := f.stored
 	if f.override != nil {
 		body = *f.override
 	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(strings.NewReader(body))}, nil
+	return io.NopCloser(strings.NewReader(body)), nil
 }
 
-func (f *fakeProbeClient) DeleteObject(_ context.Context, in *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
-	f.calls = append(f.calls, "delete:"+aws.ToString(in.Key))
-	if f.deleteErr != nil {
-		return nil, f.deleteErr
-	}
-	return &s3.DeleteObjectOutput{}, nil
+func (f *fakeProbeClient) Delete(_ context.Context, key string) error {
+	f.calls = append(f.calls, "delete:"+key)
+	return f.deleteErr
 }
+func (*fakeProbeClient) List(context.Context, string) ([]string, error) { return nil, nil }
+func (*fakeProbeClient) Close() error                                   { return nil }
 
 type failingReadCloser struct {
 	err error
@@ -92,28 +85,6 @@ func (f failingReadCloser) Read(_ []byte) (int, error) {
 
 func (failingReadCloser) Close() error {
 	return nil
-}
-
-func TestBuildProbeKey(t *testing.T) {
-	cases := []struct {
-		name   string
-		prefix string
-		want   string
-	}{
-		{name: "empty", prefix: "", want: remote.ProbeObjectPrefix + "abc"},
-		{name: "simple", prefix: "prod", want: "prod/" + remote.ProbeObjectPrefix + "abc"},
-		{name: "trailing_slash", prefix: "prod/", want: "prod/" + remote.ProbeObjectPrefix + "abc"},
-		{name: "duplicate_slashes", prefix: "a//b/", want: "a/b/" + remote.ProbeObjectPrefix + "abc"},
-		{name: "slashes_only", prefix: "///", want: remote.ProbeObjectPrefix + "abc"},
-		{name: "dot_only", prefix: ".", want: remote.ProbeObjectPrefix + "abc"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := buildProbeKey(tc.prefix, "abc"); got != tc.want {
-				t.Fatalf("buildProbeKey(%q) = %q, want %q", tc.prefix, got, tc.want)
-			}
-		})
-	}
 }
 
 func TestNewProbeSuffix(t *testing.T) {
@@ -279,41 +250,9 @@ func TestProbeGuardClauses(t *testing.T) {
 }
 
 func TestProbeHTTPRoundTrip(t *testing.T) {
-	var (
-		mu      sync.Mutex
-		objects = make(map[string][]byte)
-		methods []string
-	)
-	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		methods = append(methods, r.Method)
-		switch r.Method {
-		case http.MethodPut:
-			body, _ := io.ReadAll(r.Body)
-			objects[r.URL.Path] = body
-			w.WriteHeader(http.StatusOK)
-		case http.MethodGet:
-			data, ok := objects[r.URL.Path]
-			if !ok {
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(data)
-		case http.MethodDelete:
-			delete(objects, r.URL.Path)
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		}
-	}))
+	s3Srv := fakes3.New(nil)
 	defer s3Srv.Close()
-
-	t.Setenv("AWS_REGION", "us-east-1")
-	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
-	t.Setenv("AWS_ACCESS_KEY_ID", "test-ak")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-sk")
+	s3Srv.SetEnv(t.Setenv)
 
 	err := Probe(context.Background(), "test-bucket", "cluster/", &config2.FsConfig{
 		S3: &config2.S3Config{
@@ -324,12 +263,11 @@ func TestProbeHTTPRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Probe failed: %v", err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
+	methods, objects := s3Srv.Snapshot()
 	if !reflect.DeepEqual(methods, []string{http.MethodPut, http.MethodGet, http.MethodDelete}) {
 		t.Fatalf("HTTP methods = %v, want [PUT GET DELETE]", methods)
 	}
-	if len(objects) != 0 {
-		t.Fatalf("expected temporary probe object cleaned up, remaining = %d", len(objects))
+	if objects != 0 {
+		t.Fatalf("expected temporary probe object cleaned up, remaining = %d", objects)
 	}
 }

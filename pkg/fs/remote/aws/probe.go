@@ -28,8 +28,6 @@ import (
 	"path"
 	"strings"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
@@ -38,12 +36,7 @@ import (
 
 const maxProbeReadBytes = int64(len(remote.ProbePayload) + 64)
 
-type probeAPI interface {
-	PutObject(ctx context.Context, params *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error)
-	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
-	DeleteObject(ctx context.Context, params *s3.DeleteObjectInput, optFns ...func(*s3.Options)) (*s3.DeleteObjectOutput, error)
-}
-
+// Probe verifies that the configured S3 identity can write, read, and delete an object.
 func Probe(ctx context.Context, bucket, prefix string, userConfig *config2.FsConfig) error {
 	if strings.TrimSpace(bucket) == "" {
 		return fmt.Errorf("bucket name not provided")
@@ -55,50 +48,38 @@ func Probe(ctx context.Context, bucket, prefix string, userConfig *config2.FsCon
 	probeCtx, cancel := context.WithTimeout(ctx, remote.ProbeTimeout)
 	defer cancel()
 
-	awsCfg, err := loadAWSConfig(probeCtx, userConfig.S3)
+	fs, err := NewFSWithContext(probeCtx, bucket+"/"+strings.Trim(prefix, "/"), userConfig)
 	if err != nil {
 		return err
 	}
+	defer fs.Close()
 	suffix, err := newProbeSuffix()
 	if err != nil {
 		return fmt.Errorf("generate probe key suffix: %w", err)
 	}
-	return runProbe(probeCtx, newS3Client(awsCfg, userConfig.S3), bucket, buildProbeKey(prefix, suffix))
+	key := remote.ProbeObjectPrefix + suffix
+	return runProbe(probeCtx, fs, path.Join(bucket, prefix), key)
 }
 
-func runProbe(ctx context.Context, client probeAPI, bucket, key string) error {
-	_, err := client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
-		Body:   strings.NewReader(remote.ProbePayload),
-	})
-	if err != nil {
+func runProbe(ctx context.Context, fs remote.FS, bucket, key string) error {
+	if err := fs.Upload(ctx, key, strings.NewReader(remote.ProbePayload)); err != nil {
 		return formatProbeErr("s3:PutObject", bucket, key, err)
 	}
-
-	getOut, err := client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
-	})
+	body, err := fs.Download(ctx, key)
 	if err != nil {
-		cleanupProbeObject(ctx, client, bucket, key)
+		cleanupProbeObject(ctx, fs, key)
 		return formatProbeErr("s3:GetObject", bucket, key, err)
 	}
-	data, readErr := readProbeBody(getOut.Body)
+	data, readErr := readProbeBody(body)
 	if readErr != nil {
-		cleanupProbeObject(ctx, client, bucket, key)
+		cleanupProbeObject(ctx, fs, key)
 		return fmt.Errorf("cloud storage probe s3:GetObject read failed for s3://%s/%s: %w", bucket, key, readErr)
 	}
 	if !bytes.Equal(data, []byte(remote.ProbePayload)) {
-		cleanupProbeObject(ctx, client, bucket, key)
+		cleanupProbeObject(ctx, fs, key)
 		return fmt.Errorf("cloud storage probe payload mismatch for s3://%s/%s", bucket, key)
 	}
-
-	_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
-	})
-	if err != nil {
+	if err := fs.Delete(ctx, key); err != nil {
 		return formatProbeErr("s3:DeleteObject", bucket, key, err)
 	}
 	return nil
@@ -109,26 +90,10 @@ func readProbeBody(body io.ReadCloser) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(body, maxProbeReadBytes))
 }
 
-func cleanupProbeObject(ctx context.Context, client probeAPI, bucket, key string) {
-	if ctx.Err() != nil {
-		return
+func cleanupProbeObject(ctx context.Context, fs remote.FS, key string) {
+	if ctx.Err() == nil {
+		_ = fs.Delete(ctx, key)
 	}
-	_, _ = client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
-	})
-}
-
-func buildProbeKey(prefix, suffix string) string {
-	trimmed := strings.Trim(prefix, "/")
-	if trimmed == "" {
-		return remote.ProbeObjectPrefix + suffix
-	}
-	cleaned := path.Clean(trimmed)
-	if cleaned == "." || cleaned == "/" {
-		return remote.ProbeObjectPrefix + suffix
-	}
-	return path.Join(cleaned, remote.ProbeObjectPrefix+suffix)
 }
 
 func newProbeSuffix() (string, error) {

@@ -19,6 +19,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -344,7 +345,7 @@ func TestCloudStorageProbeCreateGate(t *testing.T) {
 			},
 		}))
 		groups := &stubGroupRegistry{stored: map[string]*commonv1.Group{}}
-		srv := &groupRegistryServer{schemaRegistry: &stubMetadataRepo{groups: groups}, dataClient: localPipe, metrics: newBypassMetrics()}
+		srv := &groupRegistryServer{schemaRegistry: &stubMetadataRepo{groups: groups}, dataClient: localPipe, standalone: true, metrics: newBypassMetrics()}
 
 		_, err := srv.Create(buildTestRBACContext(t, "ops-admin"), &databasev1.GroupRegistryServiceCreateRequest{Group: group})
 		require.NoError(t, err)
@@ -400,6 +401,51 @@ func TestCloudStorageProbeUpdateDiffGate(t *testing.T) {
 		require.Equal(t, "role-b", dc.published[0].payload.GetIdentity())
 		require.Equal(t, 1, groups.updateCalls)
 	})
+}
+
+func TestCloudStorageProbeAdditionalGates(t *testing.T) {
+	cs := &commonv1.CloudStorage{Provider: "s3", Target: "bucket", Identity: "role", VerifyOnSave: true}
+	existing := sampleCloudGroup("team_a", sampleStage("cold", "", cs))
+	t.Run("update triggers", func(t *testing.T) {
+		previous := proto.Clone(existing).(*commonv1.Group)
+		previous.ResourceOpts.Stages[0].CloudStorage.VerifyOnSave = false
+		require.Equal(t, []int{0}, stagesToProbeOnUpdate(previous, existing))
+		withoutStage := sampleCloudGroup("team_a")
+		require.Equal(t, []int{0}, stagesToProbeOnUpdate(withoutStage, existing))
+		require.Empty(t, stagesToProbeOnUpdate(existing, previous))
+	})
+	t.Run("non-admin toggle denied", func(t *testing.T) {
+		previous := proto.Clone(existing).(*commonv1.Group)
+		previous.ResourceOpts.Stages[0].CloudStorage.VerifyOnSave = false
+		groups := &stubGroupRegistry{stored: map[string]*commonv1.Group{"team_a": previous}}
+		dc := &stubProbeDataClient{healthy: []string{"node"}}
+		srv := &groupRegistryServer{schemaRegistry: &stubMetadataRepo{groups: groups}, dataClient: dc, metrics: newBypassMetrics()}
+		_, err := srv.Update(buildTestRBACContext(t, "team-writer"), &databasev1.GroupRegistryServiceUpdateRequest{Group: existing})
+		require.Equal(t, codes.PermissionDenied, status.Code(err))
+		require.Empty(t, dc.published)
+	})
+	t.Run("disabled create skips dispatch", func(t *testing.T) {
+		group := proto.Clone(existing).(*commonv1.Group)
+		group.ResourceOpts.Stages[0].CloudStorage.VerifyOnSave = false
+		groups := &stubGroupRegistry{stored: map[string]*commonv1.Group{}}
+		dc := &stubProbeDataClient{}
+		srv := &groupRegistryServer{schemaRegistry: &stubMetadataRepo{groups: groups}, dataClient: dc, metrics: newBypassMetrics()}
+		_, err := srv.Create(buildTestRBACContext(t, "ops-admin"), &databasev1.GroupRegistryServiceCreateRequest{Group: group})
+		require.NoError(t, err)
+		require.Empty(t, dc.published)
+	})
+	for _, tc := range []struct {
+		name   string
+		client queue.Client
+	}{
+		{name: "missing client"},
+		{name: "publish error", client: &stubProbeDataClient{healthy: []string{"node"}, publishErr: errors.New("dispatch failed")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &groupRegistryServer{dataClient: tc.client}
+			require.Equal(t, codes.Unavailable, status.Code(srv.probeCloudStage(context.Background(), existing, 0)))
+		})
+	}
 }
 
 type localProbeStubListener struct {

@@ -19,6 +19,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -94,6 +95,10 @@ func requireCloudStorageAdmin(ctx context.Context) error {
 	}
 	principal, hasPrincipal := PrincipalFromContext(ctx)
 	if !hasPrincipal || !snapshot.Allows(principal, auth.PermissionClusterAdmin) {
+		if decision, exists := postTransformDecisionFromContext(ctx); exists {
+			decision.decision = DecisionDeny
+			decision.reason = DecisionReasonPermissionMissing
+		}
 		return status.Error(codes.PermissionDenied, "configuring cloud_storage on a group requires cluster:admin permission")
 	}
 	return nil
@@ -106,7 +111,7 @@ func (rs *groupRegistryServer) probeCloudStage(ctx context.Context, group *commo
 		return status.Errorf(codes.Unavailable, "cloud storage verification unavailable for stage %q: no data pipeline configured", stage.GetName())
 	}
 
-	msg, err := buildProbeMessage(rs.dataClient, stages, stageIdx)
+	msg, err := buildProbeMessage(rs.dataClient, rs.standalone, stages, stageIdx)
 	if err != nil {
 		return err
 	}
@@ -116,6 +121,10 @@ func (rs *groupRegistryServer) probeCloudStage(ctx context.Context, group *commo
 	}
 	reply, err := fut.Get()
 	if err != nil {
+		var remoteErr *pub.RemoteResponseError
+		if errors.As(err, &remoteErr) {
+			return status.Errorf(codes.FailedPrecondition, "cloud storage verification failed for stage %q: %v", stage.GetName(), err)
+		}
 		return status.Errorf(codes.Unavailable, "cloud storage verification failed for stage %q: %v", stage.GetName(), err)
 	}
 	if busErr, ok := reply.Data().(*common.Error); ok {
@@ -124,10 +133,10 @@ func (rs *groupRegistryServer) probeCloudStage(ctx context.Context, group *commo
 	return nil
 }
 
-func buildProbeMessage(dataClient queue.Client, stages []*commonv1.LifecycleStage, stageIdx int) (bus.Message, error) {
+func buildProbeMessage(dataClient queue.Client, standalone bool, stages []*commonv1.LifecycleStage, stageIdx int) (bus.Message, error) {
 	msgID := bus.MessageID(time.Now().UnixNano())
 	cs := stages[stageIdx].GetCloudStorage()
-	if _, isLocal := dataClient.(queue.Server); isLocal {
+	if standalone {
 		return bus.NewMessage(msgID, cs), nil
 	}
 	targetNode, err := pickProbeTargetNode(dataClient, stages, stageIdx)

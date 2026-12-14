@@ -31,6 +31,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	config2 "github.com/apache/skywalking-banyandb/pkg/fs/remote/config"
+	"github.com/apache/skywalking-banyandb/pkg/test/fakes3"
 )
 
 func TestExtractBucketAndBase(t *testing.T) {
@@ -152,30 +153,15 @@ func TestLoadAWSConfig(t *testing.T) {
 
 	t.Run("sts_assume_role_exchange", func(t *testing.T) {
 		var gotAction, gotRoleARN string
-		stsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stsSrv := fakes3.New(nil)
+		defer stsSrv.Close()
+		stsSrv.OnSTS = func(r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			vals, _ := url.ParseQuery(string(body))
 			gotAction = vals.Get("Action")
 			gotRoleARN = vals.Get("RoleArn")
-			w.Header().Set("Content-Type", "text/xml")
-			_, _ = io.WriteString(w, `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
-  <AssumeRoleResult>
-    <Credentials>
-      <AccessKeyId>ASIA-ASSUMED-KEY</AccessKeyId>
-      <SecretAccessKey>assumed-secret</SecretAccessKey>
-      <SessionToken>assumed-token</SessionToken>
-      <Expiration>2099-01-01T00:00:00Z</Expiration>
-    </Credentials>
-  </AssumeRoleResult>
-</AssumeRoleResponse>`)
-		}))
-		defer stsSrv.Close()
-
-		t.Setenv("AWS_REGION", "us-east-1")
-		t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
-		t.Setenv("AWS_ACCESS_KEY_ID", "base-ak")
-		t.Setenv("AWS_SECRET_ACCESS_KEY", "base-sk")
-		t.Setenv("AWS_ENDPOINT_URL_STS", stsSrv.URL)
+		}
+		stsSrv.SetEnv(t.Setenv)
 
 		const roleARN = "arn:aws:iam::123456789012:role/StorageRole"
 		cfg, err := loadAWSConfig(context.Background(), &config2.S3Config{Identity: roleARN})
@@ -281,6 +267,10 @@ func TestNewFS(t *testing.T) {
 		s3fs := fs.(*s3FS)
 		if s3fs.bucket != "my-bucket" || s3fs.basePath != "cluster-a" {
 			t.Fatalf("got bucket=%q basePath=%q, want my-bucket / cluster-a", s3fs.bucket, s3fs.basePath)
+		}
+		opts := s3fs.client.Options()
+		if opts.BaseEndpoint == nil || *opts.BaseEndpoint != "http://127.0.0.1:9000" || !opts.UsePathStyle {
+			t.Fatalf("client options = (%v, %v), want endpoint http://127.0.0.1:9000 with path style", opts.BaseEndpoint, opts.UsePathStyle)
 		}
 	})
 }
