@@ -2925,9 +2925,11 @@
   .mon-publish { padding: 10px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); font-size: var(--fs-115); }
   .mon-publish-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 72px; gap: 10px; margin-top: 6px; }
   .mon-publish-row > :last-child { text-align: right; }
-  .mon-stages { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr) 104px; align-items: start; min-width: 0; }
-  .mon-cluster[data-staged] { grid-template-columns: minmax(260px, 1fr) minmax(200px, 260px) minmax(0, 3fr); }
-  .mon-stages .mon-node-id { flex-wrap: wrap; row-gap: 2px; }
+  .mon-cluster[data-staged] .mon-publish-row { grid-template-columns: minmax(0, 1fr) auto 64px; gap: 8px; }
+  .mon-publish-row > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mon-stages { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr) 72px; align-items: start; min-width: 0; }
+  .mon-cluster[data-staged] { grid-template-columns: minmax(260px, 1fr) minmax(200px, 240px) minmax(0, 3fr); }
+  .mon-stages .mon-node-id { flex-wrap: wrap; row-gap: 2px; font-size: var(--fs-115); }
   .mon-stages .mon-node-id .mon-faint { white-space: normal; }
   .mon-page [data-tier] { text-transform: uppercase; letter-spacing: .5px; }
   .mon-page [data-tier="hot"] { color: var(--warn); }

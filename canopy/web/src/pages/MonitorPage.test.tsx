@@ -22,7 +22,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { Group, MonitorSnapshot } from 'canopy-shared';
 import { apiDataSource } from '../data/api.js';
-import { MonitorPage, dataTiers, formatBytes, formatStages, formatRate, formatSince, formatUptime, nodeHealth, shortPath } from './MonitorPage.js';
+import { MonitorPage, dataTiers, formatBytes, formatStages, formatRate, formatSince, formatUptime, nodeHealth, shortNames, shortPath } from './MonitorPage.js';
 
 vi.mock('../data/api.js', () => ({ apiDataSource: { listGroups: vi.fn() } }));
 
@@ -280,7 +280,7 @@ it('lays out a staged cluster by tier, with the lifecycle between tiers and stor
   expect(lifecycle.map((l) => l.textContent)).toEqual(['lifecycle1 warm node down', 'lifecycle']);
   const storage = container.querySelector('.mon-storage')!;
   expect(storage).toHaveTextContent('hot60%warm—cold80%');
-  expect((await screen.findByRole('cell', { name: 'sw_trace' })).closest('tr')).toHaveTextContent('1d → warm 3d → cold 7d');
+  expect((await screen.findByRole('cell', { name: 'sw_trace' })).closest('tr')).toHaveTextContent('hot 1d · warm 3d · cold 7d');
   expect(screen.getByRole('cell', { name: 'sw_metric' }).closest('tr')).toHaveTextContent('—');
 });
 
@@ -304,4 +304,11 @@ it('orders tiers hot, warm, cold, then other labels, then nodes without one', ()
   ]);
   expect(tiers.map((t) => `${t.label}:${t.nodes.map((n) => n.id).join()}`)).toEqual(['hot:d', 'cold:c', 'archive:a', 'data:b']);
   expect(formatStages({ shardNum: 1 })).toBe('—');
+});
+
+it('shows each node by the part of its id that is not shared, and keeps a lone id whole', () => {
+  const ids = ['demo-banyandb-data-hot-0', 'demo-banyandb-data-warm-1', 'demo-banyandb-liaison-0'];
+  expect([...shortNames(ids).values()]).toEqual(['data-hot-0', 'data-warm-1', 'liaison-0']);
+  expect([...shortNames(['data-0', 'data-1', 'liaison-0']).values()]).toEqual(['data-0', 'data-1', 'liaison-0']);
+  expect([...shortNames(['banyandb-0']).values()]).toEqual(['banyandb-0']);
 });

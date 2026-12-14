@@ -211,13 +211,13 @@ function Lifecycle({ next, stale }: { next: { label: string; nodes: readonly Mon
 const formatErrors = (perMinute: number | undefined) =>
   (perMinute === undefined ? '—' : `${perMinute.toFixed(perMinute >= 10 || perMinute === 0 ? 0 : 1)}/min`);
 
-function NodeCard({ node, seen, stale, onOpen }: { node: MonitorNode; seen: Observed; stale: boolean; onOpen: (from: HTMLElement) => void }) {
+function NodeCard({ node, name, seen, stale, onOpen }: { node: MonitorNode; name: string; seen: Observed; stale: boolean; onOpen: (from: HTMLElement) => void }) {
   const health = nodeHealth(node);
   const dot = dotLevel(seen.status);
   return (
     <button className="mon-node" data-level={dot} data-stale={stale ? '' : undefined} data-down={node.down ? '' : undefined} onClick={(e) => onOpen(e.currentTarget)}>
       <span className="mon-node-id">
-        <span className="mon-dot" data-level={dot} />{node.id}<span className="mon-role">{roleLabel(node)}</span>
+        <span className="mon-dot" data-level={dot} /><span className="mon-node-name" title={node.id}>{name}</span><span className="mon-role">{roleLabel(node)}</span>
         <span className="mon-faint">{seen.label}</span>
       </span>
       {!node.down && (
@@ -259,10 +259,20 @@ export function dataTiers(nodes: readonly MonitorNode[]) {
   return [...tiers].sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b)).map(([label, members]) => ({ label, nodes: members }));
 }
 
-// The group's own TTL comes first, then each stage the data moves to.
+// Each node id without the prefix they all share (a release name, say), cut at a dash. The full id
+// stays in the drawer and the tooltip; one node keeps its whole id.
+export function shortNames(ids: readonly string[]): Map<string, string> {
+  let prefix = ids.length > 1 ? ids[0] : '';
+  for (const id of ids) while (!id.startsWith(prefix)) prefix = prefix.slice(0, -1);
+  prefix = prefix.slice(0, prefix.lastIndexOf('-') + 1);
+  return new Map(ids.map((id) => [id, id.slice(prefix.length) || id]));
+}
+
+// The group's own TTL is its hot stage, then each stage the data moves to.
 export function formatStages(opts: Group['resourceOpts']): string {
   if (!opts.stages?.length) return '—';
-  return [formatInterval(opts.ttl), ...opts.stages.map((s) => `${s.name} ${formatInterval(s.ttl)}`)].filter(Boolean).join(' → ');
+  const hot = formatInterval(opts.ttl);
+  return [hot && `hot ${hot}`, ...opts.stages.map((s) => `${s.name} ${formatInterval(s.ttl)}`)].filter(Boolean).join(' · ');
 }
 
 function groupRows(snapshot: MonitorSnapshot, groups: readonly Group[]) {
@@ -346,11 +356,12 @@ export function MonitorPage() {
   const paths = storageNodes.reduce((a, n) => a + n.disk.length, 0);
   const missingStorage = nodes.filter((n) => n.down && n.role !== 'liaison').length;
   const sum = (pick: (n: MonitorNode) => number | undefined) => up.reduce((a, n) => a + (pick(n) ?? 0), 0);
+  const names = shortNames(nodes.map((n) => n.id));
   const byAddr = new Map(nodes.filter((n) => n.addr).map((n) => [n.addr, n.id]));
   const selectedNode = nodes.find((n) => n.id === selected);
   const ago = data ? Math.max(0, Math.round((now - snapshot.dataUpdatedAt) / 1000)) : undefined;
   const card = (n: MonitorNode) => (
-    <NodeCard key={n.id} node={n} seen={seenById.get(n.id)!} stale={staleSince !== undefined} onOpen={(from) => openDrawer(n.id, from)} />
+    <NodeCard key={n.id} node={n} name={names.get(n.id)!} seen={seenById.get(n.id)!} stale={staleSince !== undefined} onOpen={(from) => openDrawer(n.id, from)} />
   );
 
   return (
@@ -449,7 +460,7 @@ export function MonitorPage() {
                       <div className="mon-k" title="Writes the liaisons publish to each data node">tier-2 publish</div>
                       {data.publish.targets.map((p) => (
                         <div key={p.node} className="mon-publish-row">
-                          <span className="mon-mono">{byAddr.get(p.node) ?? p.node}</span>
+                          <span className="mon-mono" title={p.node}>{names.get(byAddr.get(p.node) ?? '') ?? p.node}</span>
                           <span>{formatRate(p.perSecond)}</span>
                           <QueryLatency latency={p.latency} />
                         </div>
