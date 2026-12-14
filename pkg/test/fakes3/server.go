@@ -29,12 +29,12 @@ import (
 // Server provides a fake S3 and STS endpoint.
 type Server struct {
 	*httptest.Server
-	mu      sync.Mutex
 	objects map[string][]byte
-	methods []string
 	errors  map[string]string
 	// OnSTS observes an STS request before the response is sent.
-	OnSTS func(*http.Request)
+	OnSTS   func(*http.Request)
+	methods []string
+	mu      sync.Mutex
 }
 
 // New starts a fake server with optional bucket error codes.
@@ -50,7 +50,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			s.OnSTS(r)
 		}
 		w.Header().Set("Content-Type", "text/xml")
-		_, _ = io.WriteString(w, `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials><AccessKeyId>ASIA-ASSUMED-KEY</AccessKeyId><SecretAccessKey>assumed-secret</SecretAccessKey><SessionToken>assumed-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>`)
+		_, _ = io.WriteString(w, `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">`+
+			`<AssumeRoleResult><Credentials><AccessKeyId>ASIA-ASSUMED-KEY</AccessKeyId>`+
+			`<SecretAccessKey>assumed-secret</SecretAccessKey><SessionToken>assumed-token</SessionToken>`+
+			`<Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>`)
 		return
 	}
 	bucket := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 2)[0]
@@ -96,7 +99,13 @@ func (s *Server) Snapshot() ([]string, int) {
 
 // SetEnv configures AWS credentials and the STS endpoint using a test's Setenv method.
 func (s *Server) SetEnv(setenv func(string, string)) {
-	for k, v := range map[string]string{"AWS_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "true", "AWS_ACCESS_KEY_ID": "test-ak", "AWS_SECRET_ACCESS_KEY": "test-sk", "AWS_ENDPOINT_URL_STS": s.URL} {
+	for k, v := range map[string]string{
+		"AWS_REGION":                "us-east-1",
+		"AWS_EC2_METADATA_DISABLED": "true",
+		"AWS_ACCESS_KEY_ID":         "test-ak",
+		"AWS_SECRET_ACCESS_KEY":     "test-sk",
+		"AWS_ENDPOINT_URL_STS":      s.URL,
+	} {
 		setenv(k, v)
 	}
 }
