@@ -39,7 +39,7 @@ const REFRESH = [
 ] as const;
 
 type Level = 'ok' | 'warn' | 'danger';
-type Status = Level | 'unknown' | 'stale';
+type Status = Level | 'unknown' | 'stale' | 'down';
 
 const level = (pct: number | undefined, [warn, danger]: readonly [number, number]): Level =>
   pct === undefined ? 'ok' : pct >= danger ? 'danger' : pct >= warn ? 'warn' : 'ok';
@@ -68,6 +68,9 @@ export function formatUptime(seconds: number | undefined): string {
   return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
 }
 
+// How long ago, for spans that can be seconds: uptime rounds those down to 0m.
+export const formatSince = (seconds: number) => (seconds < 60 ? `${Math.round(seconds)}s` : formatUptime(seconds));
+
 const formatMs = (ms: number | undefined) => (ms === undefined ? '—' : `${ms >= 10 ? Math.round(ms) : ms.toFixed(1)}ms`);
 
 // Paths can share a filesystem and nothing in the metrics says which do, so sums over paths
@@ -82,7 +85,7 @@ function diskUsage(node: MonitorNode) {
 }
 
 const STATUS_LABELS: Record<Status, string> = {
-  ok: 'Healthy', warn: 'Degraded', danger: 'Critical', unknown: 'Unknown', stale: 'Stale',
+  ok: 'Healthy', warn: 'Degraded', danger: 'Critical', unknown: 'Unknown', stale: 'Stale', down: 'Not reporting',
 };
 
 export function nodeHealth(node: MonitorNode) {
@@ -97,7 +100,9 @@ export function nodeHealth(node: MonitorNode) {
   return { cpu, memory, disk, status };
 }
 
-const dotLevel = (status: Status) => (status === 'unknown' || status === 'stale' ? 'faint' : status);
+const dotLevel = (status: Status) => (status === 'unknown' || status === 'stale' ? 'faint' : status === 'down' ? 'danger' : status);
+
+const roleLabel = (node: MonitorNode) => (node.tier ? `${node.role} · ${node.tier}` : node.role);
 
 function Bar({ label, value, title }: { label: string; value: number | undefined; title?: string }) {
   return (
@@ -142,6 +147,10 @@ interface Observed {
 
 function observed(node: MonitorNode, staleSince: number | undefined): Observed {
   if (staleSince !== undefined) return { status: 'stale', label: `Stale · as of ${new Date(staleSince).toLocaleTimeString()}` };
+  if (node.down) {
+    const since = node.down.sinceSeconds;
+    return { status: 'down', label: since === undefined ? 'Not reporting since Canopy started' : `Not reporting for ${formatSince(since)}` };
+  }
   const { status } = nodeHealth(node);
   return { status, label: STATUS_LABELS[status] };
 }
@@ -155,7 +164,7 @@ function NodeDrawer({ node, seen, onClose }: { node: MonitorNode; seen: Observed
       <div className="mon-drawer-head">
         <div>
           <div className="mon-drawer-title"><span className="mon-dot" data-level={dotLevel(seen.status)} />{node.id}</div>
-          <div className="mon-faint">standalone · {seen.label}</div>
+          <div className="mon-faint">{roleLabel(node)} · {seen.label}{node.addr ? ` · ${node.addr}` : ''}</div>
         </div>
         <button className="btn btn-ghost" onClick={onClose} aria-label="Close node details">✕</button>
       </div>
@@ -185,6 +194,37 @@ function NodeDrawer({ node, seen, onClose }: { node: MonitorNode; seen: Observed
   );
 }
 
+const formatErrors = (perMinute: number | undefined) =>
+  (perMinute === undefined ? '—' : `${perMinute.toFixed(perMinute >= 10 || perMinute === 0 ? 0 : 1)}/min`);
+
+function NodeCard({ node, seen, stale, onOpen }: { node: MonitorNode; seen: Observed; stale: boolean; onOpen: (from: HTMLElement) => void }) {
+  const health = nodeHealth(node);
+  const dot = dotLevel(seen.status);
+  return (
+    <button className="mon-node" data-level={dot} data-stale={stale ? '' : undefined} data-down={node.down ? '' : undefined} onClick={(e) => onOpen(e.currentTarget)}>
+      <span className="mon-node-id">
+        <span className="mon-dot" data-level={dot} />{node.id}<span className="mon-role">{roleLabel(node)}</span>
+        <span className="mon-faint">{seen.label}</span>
+      </span>
+      {!node.down && (
+        <>
+          <span className="mon-bars">
+            <Bar label="cpu" value={health.cpu} />
+            <Bar label="memory" value={health.memory} />
+            <Bar label="disk" value={health.disk} title="Fullest path" />
+          </span>
+          <span className="mon-work">
+            <span className="mon-k">write</span><span>{formatRate(node.write.perSecond)}</span>
+            <span className="mon-k" title={node.role === 'data' ? 'Queries the liaisons ran on this node' : 'Queries this node served for clients'}>query</span>
+            <span>{formatRate(node.query.perSecond)} · <QueryLatency latency={node.query.latency} /></span>
+            <span className="mon-k">error</span><span data-level={node.errorsPerMinute ? 'danger' : undefined}>{formatErrors(node.errorsPerMinute)}</span>
+          </span>
+        </>
+      )}
+    </button>
+  );
+}
+
 // Data paths share long prefixes, so keep the end, which is where they differ.
 export function shortPath(path: string): string {
   const parts = path.split('/').filter(Boolean);
@@ -192,6 +232,7 @@ export function shortPath(path: string): string {
 }
 
 function groupRows(snapshot: MonitorSnapshot, groups: readonly Group[]) {
+  // Sizes come from data nodes only in a cluster; a group with replicas is counted once per copy.
   const sizes = new Map(snapshot.groups.map((g) => [g.name, g.bytes]));
   return groups
     .filter((g) => g.catalog !== 'CATALOG_PROPERTY')
@@ -199,11 +240,21 @@ function groupRows(snapshot: MonitorSnapshot, groups: readonly Group[]) {
       name: g.name,
       catalog: g.catalog.replace('CATALOG_', '').toLowerCase(),
       shards: g.resourceOpts.shardNum,
+      replicas: g.resourceOpts.replicas ?? 0,
       size: sizes.get(g.name),
     }));
 }
 
-const BADGE: Record<Status, string> = { ok: 'healthy', warn: 'degraded', danger: 'critical', unknown: 'unknown', stale: 'unknown' };
+const BADGE: Record<Status, string> = {
+  ok: 'healthy', warn: 'degraded', danger: 'critical', unknown: 'unknown', stale: 'unknown', down: 'degraded',
+};
+const BADGE_ORDER: readonly Status[] = ['stale', 'danger', 'down', 'warn', 'unknown', 'ok'];
+
+// The design's error banner names what to check for each source.
+const SOURCES = {
+  standalone: { kind: 'the node\'s metrics endpoint', env: 'MONITOR_TARGET and the BanyanDB process', title: 'Node monitor', crumb: 'Standalone' },
+  cluster: { kind: 'the FODC proxy', env: 'CANOPY_FODC_TARGET and the proxy', title: 'Cluster monitor', crumb: 'Cluster' },
+} as const;
 
 export function MonitorPage() {
   const [refresh, setRefresh] = useState<(typeof REFRESH)[number]>(REFRESH[0]);
@@ -236,13 +287,28 @@ export function MonitorPage() {
   const blocked = error?.status === 403;
   const unreachable = !!error && !blocked;
   const staleSince = unreachable && data ? snapshot.dataUpdatedAt : undefined;
-  const node = data?.nodes[0];
-  const seen = node && observed(node, staleSince);
-  const health = node && nodeHealth(node);
-  const badge = unreachable ? 'unknown' : seen ? BADGE[seen.status] : undefined;
-  const disk = node && diskUsage(node);
-  const selectedNode = data?.nodes.find((n) => n.id === selected);
+  const source = SOURCES[data?.mode ?? error?.mode ?? 'standalone'];
+  const nodes = data?.nodes ?? [];
+  const seenById = new Map(nodes.map((n) => [n.id, observed(n, staleSince)]));
+  const worst = BADGE_ORDER.find((status) => [...seenById.values()].some((seen) => seen.status === status));
+  const badge = unreachable ? 'unknown' : worst ? BADGE[worst] : undefined;
+  const up = nodes.filter((n) => !n.down);
+  const storageNodes = data?.mode === 'cluster' ? up.filter((n) => n.role === 'data') : up;
+  const usage = storageNodes.map(diskUsage);
+  const disk = {
+    used: usage.reduce((a, d) => a + d.used, 0),
+    total: usage.reduce((a, d) => a + d.total, 0),
+    fullest: usage.some((d) => d.fullest !== undefined) ? Math.max(...usage.map((d) => d.fullest ?? 0)) : undefined,
+  };
+  const paths = storageNodes.reduce((a, n) => a + n.disk.length, 0);
+  const missingStorage = nodes.filter((n) => n.down && n.role !== 'liaison').length;
+  const sum = (pick: (n: MonitorNode) => number | undefined) => up.reduce((a, n) => a + (pick(n) ?? 0), 0);
+  const byAddr = new Map(nodes.filter((n) => n.addr).map((n) => [n.addr, n.id]));
+  const selectedNode = nodes.find((n) => n.id === selected);
   const ago = data ? Math.max(0, Math.round((now - snapshot.dataUpdatedAt) / 1000)) : undefined;
+  const card = (n: MonitorNode) => (
+    <NodeCard key={n.id} node={n} seen={seenById.get(n.id)!} stale={staleSince !== undefined} onOpen={(from) => openDrawer(n.id, from)} />
+  );
 
   return (
     <div className="page-body mon-page">
@@ -250,11 +316,11 @@ export function MonitorPage() {
         <div className="crumbs">
           <span className="crumb">Monitor</span>
           <span className="crumb-sep">/</span>
-          <span className="crumb is-last">Standalone</span>
+          <span className="crumb is-last">{source.crumb}</span>
         </div>
         <div className="page-title-row">
           <h1 className="page-title">
-            Node monitor
+            {source.title}
             {badge && <span className="mon-badge" data-level={badge === 'healthy' ? 'ok' : badge === 'degraded' ? 'warn' : badge === 'critical' ? 'danger' : 'faint'}>{badge}</span>}
           </h1>
           {!blocked && (
@@ -269,10 +335,10 @@ export function MonitorPage() {
             </div>
           )}
         </div>
-        <p className="page-meta">Node health and storage, scraped from the node&apos;s metrics endpoint{data && <> <span className="mon-mono">{data.source}</span></>}</p>
+        <p className="page-meta">Node health and storage, scraped from {source.kind}{data && <> <span className="mon-mono">{data.source}</span></>}</p>
       </header>
 
-      {snapshot.isPending && <p className="mon-faint" role="status">Loading node metrics…</p>}
+      {snapshot.isPending && <p className="mon-faint" role="status">Loading metrics…</p>}
 
       {blocked && (
         <div className="mon-notice" role="alert">
@@ -284,21 +350,28 @@ export function MonitorPage() {
       {unreachable && (
         <div className="mon-notice" data-level="danger" role="alert">
           <div>
-            <div className="mon-notice-title">Cannot reach the node&apos;s metrics endpoint</div>
-            <p>{error.message}. Schema and query pages are unaffected. Check <span className="mon-mono">MONITOR_TARGET</span> and the BanyanDB process.{refresh.ms ? ` Retrying every ${refresh.label}.` : ''}</p>
+            <div className="mon-notice-title">Cannot reach {source.kind}</div>
+            <p>{error.message}. Schema and query pages are unaffected. Check <span className="mon-mono">{source.env}</span>.{refresh.ms ? ` Retrying every ${refresh.label}.` : ''}</p>
             {data && <p className="mon-faint">The values below are from the last successful scrape at {new Date(snapshot.dataUpdatedAt).toLocaleTimeString()}.</p>}
           </div>
           <button className="btn" onClick={() => void snapshot.refetch()}>Retry now</button>
         </div>
       )}
 
-      {node && health && disk && seen && !blocked && (
+      {data && nodes.length > 0 && !blocked && (
         <>
           <div className="mon-fleet" data-stale={staleSince !== undefined ? '' : undefined}>
-            <div><span className="mon-k">Reporting</span><span className="mon-v">{unreachable ? '0' : '1'} / 1</span></div>
-            <div><span className="mon-k">Mode</span><span className="mon-v">standalone</span></div>
-            <div><span className="mon-k">CPU</span><span className="mon-v">{node.cpuUsedCores?.toFixed(1) ?? '—'}<small> / {node.cpuCores ?? '—'} cores</small></span></div>
-            <div><span className="mon-k">Memory (RSS)</span><span className="mon-v">{formatBytes(node.rssBytes)}</span></div>
+            <div><span className="mon-k">Reporting</span><span className="mon-v">{unreachable ? 0 : up.length} / {nodes.length}</span></div>
+            {data.mode === 'standalone' ? (
+              <div><span className="mon-k">Mode</span><span className="mon-v">standalone</span></div>
+            ) : (
+              <>
+                <div><span className="mon-k">Liaison</span><span className="mon-v">{nodes.filter((n) => n.role === 'liaison').length}</span></div>
+                <div><span className="mon-k">Data</span><span className="mon-v">{nodes.filter((n) => n.role === 'data').length}</span></div>
+              </>
+            )}
+            <div><span className="mon-k">CPU</span><span className="mon-v">{up.some((n) => n.cpuUsedCores !== undefined) ? sum((n) => n.cpuUsedCores).toFixed(1) : '—'}<small> / {sum((n) => n.cpuCores) || '—'} cores</small></span></div>
+            <div><span className="mon-k">Memory (RSS)</span><span className="mon-v">{formatBytes(sum((n) => n.rssBytes))}</span></div>
             <div>
               <span className="mon-k" title="Paths on one filesystem are each counted, so this can overlap">Disk, sum of paths</span>
               <span className="mon-v">{formatBytes(disk.used)}<small> / {formatBytes(disk.total)}</small></span>
@@ -307,34 +380,50 @@ export function MonitorPage() {
 
           <section className="mon-section">
             <div className="mon-section-head">
-              <span className="mon-section-title">Topology <span className="mon-faint">· standalone</span></span>
-              <span className="mon-faint">click the node for details</span>
+              <span className="mon-section-title">Topology <span className="mon-faint">· {data.mode === 'standalone' ? 'standalone' : 'liaison + data'}</span></span>
+              <span className="mon-faint">click a node for details</span>
             </div>
-            <button className="mon-node" data-level={dotLevel(seen.status)} data-stale={staleSince !== undefined ? '' : undefined} onClick={(e) => openDrawer(node.id, e.currentTarget)}>
-              <span className="mon-node-id">
-                <span className="mon-dot" data-level={dotLevel(seen.status)} />{node.id}<span className="mon-role">standalone</span>
-                <span className="mon-faint">{seen.label}</span>
-              </span>
-              <span className="mon-bars">
-                <Bar label="cpu" value={health.cpu} />
-                <Bar label="memory" value={health.memory} />
-                <Bar label="disk" value={health.disk} title="Fullest path" />
-              </span>
-              <span className="mon-work">
-                <span className="mon-k">write</span><span>{formatRate(node.write.perSecond)}</span>
-                <span className="mon-k" title="Queries this node served for clients">query</span>
-                <span>{formatRate(node.query.perSecond)} · <QueryLatency latency={node.query.latency} /></span>
-                <span className="mon-k">error</span><span data-level={node.errorsPerMinute ? 'danger' : undefined}>{node.errorsPerMinute === undefined ? '—' : `${node.errorsPerMinute.toFixed(node.errorsPerMinute >= 10 ? 0 : 1)}/min`}</span>
-              </span>
-            </button>
-            <p className="mon-faint">
-              Liaison and data roles run in one process. There is no tier-2 publish and no shard distribution to watch; storage and workload come from this node&apos;s own <span className="mon-mono">/metrics</span>. Uptime {formatUptime(node.uptimeSeconds)}.
-            </p>
+            {data.mode === 'standalone' ? (
+              <>
+                {card(nodes[0])}
+                <p className="mon-faint">
+                  Liaison and data roles run in one process. There is no tier-2 publish and no shard distribution to watch; storage and workload come from this node&apos;s own <span className="mon-mono">/metrics</span>. Uptime {formatUptime(nodes[0].uptimeSeconds)}.
+                </p>
+              </>
+            ) : (
+              <div className="mon-cluster">
+                <div className="mon-tier">
+                  <div className="mon-tier-head">Liaison <span className="mon-faint">· {nodes.filter((n) => n.role === 'liaison').length}</span></div>
+                  {nodes.filter((n) => n.role === 'liaison').map(card)}
+                </div>
+                {data.publish && (
+                  // The publish panel sits between the tiers, where the liaisons send to the data nodes.
+                  <div className="mon-publish-lane">
+                    <div className="mon-publish" role="group" aria-label="Tier-2 publish" data-stale={staleSince !== undefined ? '' : undefined}>
+                      <div className="mon-k" title="Writes the liaisons publish to each data node">tier-2 publish</div>
+                      {data.publish.targets.map((p) => (
+                        <div key={p.node} className="mon-publish-row">
+                          <span className="mon-mono">{byAddr.get(p.node) ?? p.node}</span>
+                          <span>{formatRate(p.perSecond)}</span>
+                          <QueryLatency latency={p.latency} />
+                        </div>
+                      ))}
+                      <div className="mon-publish-row"><span className="mon-k">error</span><span data-level={data.publish.errorsPerMinute ? 'danger' : undefined}>{formatErrors(data.publish.errorsPerMinute)}</span><span /></div>
+                    </div>
+                    <span className="mon-publish-arrow" aria-hidden="true" />
+                  </div>
+                )}
+                <div className="mon-tier">
+                  <div className="mon-tier-head">Data <span className="mon-faint">· {nodes.filter((n) => n.role === 'data').length}</span></div>
+                  <div className="mon-grid">{nodes.filter((n) => n.role === 'data').map(card)}</div>
+                </div>
+              </div>
+            )}
           </section>
 
           <section className="mon-section">
             <div className="mon-section-head">
-              <span className="mon-section-title">Storage <span className="mon-faint">· single node</span></span>
+              <span className="mon-section-title">Storage <span className="mon-faint">· {data.mode === 'standalone' ? 'single node' : 'data nodes'}</span></span>
               <span className="mon-faint">writes are rejected with STATUS_DISK_FULL at 95%</span>
             </div>
             <div className="mon-storage">
@@ -342,16 +431,34 @@ export function MonitorPage() {
               <span className="mon-bar" aria-hidden="true"><span className="mon-bar-fill" data-level={level(disk.fullest, DISK)} style={{ width: `${disk.fullest ?? 0}%` }} /></span>
               <span>{disk.fullest ?? '—'}%</span>
             </div>
-            <p className="mon-faint">{node.disk.length} {node.disk.length === 1 ? 'path' : 'paths'}, {formatBytes(disk.used)} of {formatBytes(disk.total)} summed; paths on one filesystem are each counted.</p>
+            <p className="mon-faint">
+              {data.mode === 'cluster' && `${storageNodes.length} data ${storageNodes.length === 1 ? 'node' : 'nodes'}, `}
+              {paths} {paths === 1 ? 'path' : 'paths'}, {formatBytes(disk.used)} of {formatBytes(disk.total)} summed; paths on one filesystem are each counted.
+            </p>
+            {missingStorage > 0 && (
+              <p className="mon-faint" data-level="danger">
+                {missingStorage === 1 ? '1 data node is not reporting, so its' : `${missingStorage} data nodes are not reporting, so their`} capacity and group data are missing from these numbers.
+              </p>
+            )}
             {groups.error && (
               <p className="mon-notice" data-level="warn" role="status">Group details are unavailable: {groups.error.message}. Node metrics above are unaffected.</p>
             )}
             {groups.data && (
               <table className="mon-table">
-                <thead><tr><th>Group</th><th>Catalog</th><th>Shards</th><th className="num">Size</th></tr></thead>
+                <thead>
+                  <tr>
+                    <th>Group</th><th>Catalog</th><th>Shards</th>
+                    {data.mode === 'cluster' && <th>Replicas</th>}
+                    <th className="num">{data.mode === 'cluster' ? 'Size, all copies' : 'Size'}</th>
+                  </tr>
+                </thead>
                 <tbody>
                   {groupRows(data, groups.data.groups).map((g) => (
-                    <tr key={g.name}><td>{g.name}</td><td>{g.catalog}</td><td>{g.shards}</td><td className="num">{formatBytes(g.size)}</td></tr>
+                    <tr key={g.name}>
+                      <td>{g.name}</td><td>{g.catalog}</td><td>{g.shards}</td>
+                      {data.mode === 'cluster' && <td>{g.replicas}</td>}
+                      <td className="num">{formatBytes(g.size)}</td>
+                    </tr>
                   ))}
                 </tbody>
               </table>
@@ -360,7 +467,7 @@ export function MonitorPage() {
         </>
       )}
 
-      {selectedNode && seen && <NodeDrawer node={selectedNode} seen={seen} onClose={closeDrawer} />}
+      {selectedNode && <NodeDrawer node={selectedNode} seen={seenById.get(selectedNode.id)!} onClose={closeDrawer} />}
     </div>
   );
 }

@@ -42,19 +42,19 @@ type Grammar struct {
 
 // GrammarSelectStatement represents a SELECT statement in Participle grammar.
 type GrammarSelectStatement struct {
-	Pos            lexer.Position
-	Select         string                    `parser:"@'SELECT'"`
-	Distinct       bool                      `parser:"@'DISTINCT'?"`
-	Projection     *GrammarProjection        `parser:"@@"`
-	From           *GrammarFromClause        `parser:"@@"`
-	Time           *GrammarTimeClause        `parser:"@@?"`
-	Where          *GrammarSelectWhereClause `parser:"@@?"`
-	GroupBy        *GrammarGroupByClause     `parser:"@@?"`
-	Having         *GrammarHavingClause
-	OrderBy        *GrammarSelectOrderByClause `parser:"@@?"`
-	WithQueryTrace *GrammarWithTraceClause     `parser:"@@?"`
-	Limit          *GrammarLimitClause         `parser:"@@?"`
-	Offset         *GrammarOffsetClause        `parser:"@@?"`
+	Pos        lexer.Position
+	Select     string                    `parser:"@'SELECT'"`
+	Distinct   bool                      `parser:"@'DISTINCT'?"`
+	Projection *GrammarProjection        `parser:"@@"`
+	From       *GrammarFromClause        `parser:"@@"`
+	Time       *GrammarTimeClause        `parser:"@@?"`
+	Where      *GrammarSelectWhereClause `parser:"@@?"`
+	GroupBy    *GrammarGroupByClause     `parser:"@@?"`
+	Having     *GrammarHavingClause
+	OrderBy    *GrammarSelectOrderByClause `parser:"@@?"`
+	With       *GrammarWithClause          `parser:"@@?"`
+	Limit      *GrammarLimitClause         `parser:"@@?"`
+	Offset     *GrammarOffsetClause        `parser:"@@?"`
 }
 
 // GrammarHavingClause filters completed measure groups.
@@ -64,18 +64,18 @@ type GrammarHavingClause struct {
 
 // GrammarTopNStatement represents a SHOW TOP N statement.
 type GrammarTopNStatement struct {
-	Pos            lexer.Position
-	Show           string `parser:"@'SHOW'"`
-	Top            string `parser:"@'TOP'"`
-	N              int    `parser:"( @Int"`
-	NParam         bool   `parser:"| @Param )"`
-	NParamIndex    int
-	From           *GrammarFromClause            `parser:"@@"`
-	Time           *GrammarTimeClause            `parser:"@@?"`
-	Where          *GrammarTopNWhereClause       `parser:"@@?"`
-	AggregateBy    *GrammarTopNAggregateByClause `parser:"@@?"`
-	OrderBy        *GrammarTopNOrderByClause     `parser:"@@?"`
-	WithQueryTrace *GrammarWithTraceClause       `parser:"@@?"`
+	Pos         lexer.Position
+	Show        string `parser:"@'SHOW'"`
+	Top         string `parser:"@'TOP'"`
+	N           int    `parser:"( @Int"`
+	NParam      bool   `parser:"| @Param )"`
+	NParamIndex int
+	From        *GrammarFromClause            `parser:"@@"`
+	Time        *GrammarTimeClause            `parser:"@@?"`
+	Where       *GrammarTopNWhereClause       `parser:"@@?"`
+	AggregateBy *GrammarTopNAggregateByClause `parser:"@@?"`
+	OrderBy     *GrammarTopNOrderByClause     `parser:"@@?"`
+	With        *GrammarWithClause            `parser:"@@?"`
 }
 
 // GrammarProjection represents projection in SELECT.
@@ -411,10 +411,50 @@ type GrammarOffsetClause struct {
 	ParamIndex int
 }
 
-// GrammarWithTraceClause represents WITH QUERY_TRACE clause.
-type GrammarWithTraceClause struct {
-	With       string `parser:"@'WITH'"`
-	QueryTrace string `parser:"@'QUERY_TRACE'"`
+// WITH clause option keywords.
+const (
+	withOptionQueryTrace  = "QUERY_TRACE"
+	withOptionExcludeSpan = "EXCLUDE_SPAN"
+)
+
+// GrammarWithClause represents a WITH clause: WITH option ("," option)*.
+type GrammarWithClause struct {
+	With    string   `parser:"@'WITH'"`
+	Options []string `parser:"@( 'QUERY_TRACE' | 'EXCLUDE_SPAN' ) ( ',' @( 'QUERY_TRACE' | 'EXCLUDE_SPAN' ) )*"`
+}
+
+func (c *GrammarWithClause) has(option string) bool {
+	if c == nil {
+		return false
+	}
+	for _, o := range c.Options {
+		if strings.EqualFold(o, option) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasQueryTrace reports whether the clause enables QUERY_TRACE. It is safe on a nil clause.
+func (c *GrammarWithClause) HasQueryTrace() bool { return c.has(withOptionQueryTrace) }
+
+// HasExcludeSpan reports whether the clause enables EXCLUDE_SPAN. It is safe on a nil clause.
+func (c *GrammarWithClause) HasExcludeSpan() bool { return c.has(withOptionExcludeSpan) }
+
+// duplicateOption returns the first option that appears more than once.
+func (c *GrammarWithClause) duplicateOption() (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	seen := make(map[string]struct{}, len(c.Options))
+	for _, o := range c.Options {
+		key := strings.ToUpper(o)
+		if _, dup := seen[key]; dup {
+			return key, true
+		}
+		seen[key] = struct{}{}
+	}
+	return "", false
 }
 
 // GrammarTopNAggregateByClause represents AGGREGATE BY clause.
