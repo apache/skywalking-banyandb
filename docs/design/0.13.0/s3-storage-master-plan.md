@@ -134,7 +134,7 @@ The presence of `cloud_storage` acts as the explicit binary decision fork for th
 - **`cloud_storage != nil`**: Marked cloud stage. The lifecycle agent bypasses data-node gRPC streaming and offloads segment files straight into the designated cloud bucket.
 
 #### Step 3: Local Fast-Lookup Index File (`cloud_groups_index.json`)
-To ensure the Cloud Offload Agent never has to traverse the entire catalog or inspect non-cloud group directories, `banyand/cloud.IndexService` subscribes to `schema.KindGroup` events on data/standalone nodes and maintains a lightweight local index file (configured via `--cloud-groups-index-path`, default `/tmp/cloud_groups_index.json`):
+To ensure the Cloud Offload Agent never has to traverse the entire catalog or inspect non-cloud group directories, `banyand/cloud.IndexService` subscribes to `schema.KindGroup` events on data/standalone nodes and maintains a lightweight local index file (configured via `--cloud-groups-index-path`, default `<property-root-path>/property/cloud/cloud_groups_index.json`). Each node must use its own property root, as for its property database; the index directory is created with mode `0700`.
 
 ```json
 {
@@ -151,7 +151,7 @@ To ensure the Cloud Offload Agent never has to traverse the entire catalog or in
   ]
 }
 ```
-- **Lifecycle**: Synced on startup via `GroupRegistry().ListGroup` and rewritten atomically (`tmp` + `Sync` + `os.Rename`) on every cloud-backed group create/update/delete (skipping disk writes for non-cloud groups). Groups with multiple cloud stages emit one deterministically sorted entry per `(group, cloud_stage)`.
+- **Lifecycle**: Synced on startup via `GroupRegistry().ListGroup` and rewritten atomically using `pkg/fs.FileSystem.WriteAtomic` (temporary file, file sync, rename, parent-directory sync) on every cloud-backed group create/update/delete (skipping disk writes for non-cloud groups). Groups with multiple cloud stages emit one deterministically sorted entry per `(group, cloud_stage)`.
 - **Agent Consumption**: On every offload cycle, the agent reads `cloud_groups_index.json` directly. It immediately targets the exact disk directories of marked groups, skipping 100% of non-cloud groups with zero directory traversal overhead.
 
 #### Step 4: Schema Validation Guardrails
@@ -181,7 +181,7 @@ If any operation returns an error (e.g. `403 AccessDenied`), the schema update i
 
 | Failure Mode / Edge Case | System Impact | Mitigation & Recovery |
 | :--- | :--- | :--- |
-| **`cloud_groups_index.json` Corruption or Deletion** | Agent cannot read local index on startup. | Fail-safe: If the file is missing or corrupt, the agent falls back to querying the in-memory `metadata.GroupRegistry()`, rebuilds `cloud_groups_index.json`, and resumes without interruption. |
+| **`cloud_groups_index.json` Corruption or Deletion** | Agent cannot read local index. | `IndexService` always rebuilds from `GroupRegistry().ListGroup` at data-node startup, including when the file is missing, corrupt, or stale. Runtime recovery by the offload agent is future consumer work; deleting the file does not itself trigger a rebuild. |
 | **Invalid IAM Role / Missing Permissions** | Offloader or Query engine fails with 403 Access Denied. | Optional preflight probe catches permission gaps at schema creation. If probe is disabled, offloader fails fast during startup and logs exact missing IAM action (`s3:PutObject`, `s3:GetObject`, or `s3:DeleteObject`). |
 | **Transient Network Outage During Preflight Probe** | Schema creation could hang or fail intermittently. | Preflight probe has a strict 5-second context timeout with full-jitter retry; if network is unreachable, operator can pass `--skip-verification` or set `verify_on_save=false` to unblock offline deployments. |
 | **Operator Attempts Hot Stage Offloading** | Violates staged offload architectural boundary. | Protobuf schema omits `cloud_storage` from root `resource_opts`, and `api/validate` rejects `cloud_storage` on stages named `hot` (case-insensitive). |
@@ -200,7 +200,7 @@ The Agent for Cloud Offloading is the **one-way data migration engine** embedded
 ### 2. How the Design Actually Works
 
 #### Step 1: Stage Resolution via Fast-Lookup Index
-1. The lifecycle agent reads `<root-path>/cloud_groups_index.json` on startup and on every scheduled cycle.
+1. The lifecycle agent reads the index at the same configured `--cloud-groups-index-path` (default `<property-root-path>/property/cloud/cloud_groups_index.json`) on startup and on every scheduled cycle.
 2. It immediately targets only the groups marked with `cloud_storage != nil`, bypassing all non-cloud groups with zero directory traversal overhead.
 3. For each marked group, it inspects local closed segments (`seg-YYYYMMDD`). When a segment's time boundary exceeds its current stage TTL, the agent branches to the **Agent for Cloud Offloading**.
 
@@ -694,7 +694,7 @@ Subsystem 7 eliminates external metadata dependencies during catastrophic failur
 A dedicated automated E2E test suite (gRPC metadata + MinIO-backed data/storage tests) is developed simultaneously alongside subsystem implementation to validate failure boundaries, tune thresholds, and confirm production defaults:
 
 1. **Group Cloud Storage Guardrails (gRPC, `I-0`, Implemented in `banyand/liaison/grpc/registry_test.go`)**: Live `GroupRegistryService` round-trip verifying `Create` persists `CloudStorage`, `Update` rejects `cloud_storage.target` and `cloud_storage.prefix` mutations, and mutable field updates (`identity`, `verify_on_save`) succeed.
-2. **Preflight Canary Probe & Cloud Index Sync (MinIO, `I-1`/`I-2`, Pending)**: Verify `CreateGroup`/`UpdateGroup` against MinIO succeeds when `s3:PutObject`/`GetObject`/`DeleteObject` permissions are valid (rejects on denied permissions/missing buckets), and `cloud_groups_index.json` updates atomically and rebuilds from `GroupRegistry` when deleted or corrupted.
+2. **Preflight Canary Probe & Cloud Index Sync (MinIO, `I-1`/`I-2`, Pending)**: Verify `CreateGroup`/`UpdateGroup` against MinIO succeeds when `s3:PutObject`/`GetObject`/`DeleteObject` permissions are valid (rejects on denied permissions/missing buckets), and `cloud_groups_index.json` updates atomically and rebuilds from `GroupRegistry` on node startup when deleted, corrupted, or stale.
 3. **Independent Uploads from Divergent Replicas**: Multiple replicas holding divergent local data (e.g. `{A, B, D}` on node 1 vs `{A, C, D}` on node 2) independently upload to `shard-<id>/replicas/<node_id>/` and safely prune local files upon remote durability confirmation.
 4. **Node Restart under Same Node ID**: Interrupted upload recovers using `cloud_offload_progress.json` and resumes into the same replica namespace without duplicating or corrupting parts.
 5. **Concurrent Uploads and Compaction**: Background compactor merges replica parts A and B while replica C concurrently offloads; verify query reader sees `merged(A, B) + C`.

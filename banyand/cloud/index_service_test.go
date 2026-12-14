@@ -38,9 +38,13 @@ import (
 type stubIndexGroupRegistry struct {
 	schema.Group
 	groups []*commonv1.Group
+	list   func() ([]*commonv1.Group, error)
 }
 
 func (g *stubIndexGroupRegistry) ListGroup(_ context.Context) ([]*commonv1.Group, error) {
+	if g.list != nil {
+		return g.list()
+	}
 	return g.groups, nil
 }
 
@@ -60,7 +64,7 @@ func (r *stubIndexRepo) RegisterHandler(_ string, kind schema.Kind, _ schema.Eve
 
 func TestIndexServiceLifecycleAndEvents(t *testing.T) {
 	t.Run("guard_clauses", func(t *testing.T) {
-		svc := NewIndexService(nil)
+		svc := NewIndexService(nil, nil)
 		require.ErrorContains(t, svc.PreRun(context.Background()), "metadata repo is nil")
 		svc.indexPath = ""
 		require.ErrorContains(t, svc.Validate(), "cannot be empty")
@@ -73,7 +77,7 @@ func TestIndexServiceLifecycleAndEvents(t *testing.T) {
 		)
 		repo := &stubIndexRepo{groups: &stubIndexGroupRegistry{groups: []*commonv1.Group{initial}}}
 
-		svc := NewIndexService(repo)
+		svc := NewIndexService(repo, nil)
 		require.NoError(t, svc.FlagSet().Parse([]string{"--cloud-groups-index-path=" + indexPath}))
 		require.NoError(t, svc.Validate())
 		require.NoError(t, svc.PreRun(context.Background()))
@@ -110,11 +114,11 @@ func TestIndexServiceLifecycleAndEvents(t *testing.T) {
 	})
 }
 
-func TestIndexServiceLiveMetadataSyncAndRecovery(t *testing.T) {
+func TestIndexServiceLiveMetadataSync(t *testing.T) {
 	gomega.RegisterTestingT(t)
 	metaSvc, err := service.NewService()
 	require.NoError(t, err)
-	indexSvc := NewIndexService(metaSvc)
+	indexSvc := NewIndexService(metaSvc, nil)
 
 	metaPath, metaCleanup, err := test.NewSpace()
 	require.NoError(t, err)
@@ -192,11 +196,6 @@ func TestIndexServiceLiveMetadataSyncAndRecovery(t *testing.T) {
 		return readErr == nil && len(idx.Groups) == 2 && idx.Groups[0].CloudStage == "archive" && idx.Groups[1].CloudStage == "cold"
 	}, 5*time.Second, 20*time.Millisecond)
 
-	require.NoError(t, os.Remove(indexPath))
-	rebuilt, err := LoadOrRebuildIndex(ctx, indexPath, metaSvc.GroupRegistry())
-	require.NoError(t, err)
-	require.Len(t, rebuilt.Groups, 2)
-
 	deleted, _, err := metaSvc.GroupRegistry().DeleteGroup(ctx, "cloud-group")
 	require.NoError(t, err)
 	require.True(t, deleted)
@@ -205,4 +204,102 @@ func TestIndexServiceLiveMetadataSyncAndRecovery(t *testing.T) {
 		idx, readErr := ReadIndex(indexPath)
 		return readErr == nil && len(idx.Groups) == 0
 	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func TestIndexServiceStartupRecovery(t *testing.T) {
+	group := makeTestGroup("cloud", commonv1.Catalog_CATALOG_STREAM,
+		&commonv1.LifecycleStage{Name: "cold", CloudStorage: &commonv1.CloudStorage{Provider: "s3", Target: "bucket"}})
+	for _, initial := range []string{"missing", "corrupt", "stale"} {
+		t.Run(initial, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
+			switch initial {
+			case "corrupt":
+				require.NoError(t, os.WriteFile(path, []byte("{broken"), 0o600))
+			case "stale":
+				require.NoError(t, WriteIndex(path, BuildIndex(nil, time.Now())))
+			}
+			svc := NewIndexService(&stubIndexRepo{groups: &stubIndexGroupRegistry{groups: []*commonv1.Group{group}}}, nil)
+			svc.indexPath = path
+			require.NoError(t, svc.PreRun(context.Background()))
+			got, err := ReadIndex(path)
+			require.NoError(t, err)
+			require.Equal(t, ExtractCloudEntries(group), got.Groups)
+		})
+	}
+}
+
+func TestIndexServiceDefaultPath(t *testing.T) {
+	root := t.TempDir()
+	dataPath := filepath.Join(root, "initial", "property", "data")
+	repo := &stubIndexRepo{groups: &stubIndexGroupRegistry{}}
+	svc := NewIndexService(repo, func() string { return dataPath })
+	require.NoError(t, svc.FlagSet().Parse(nil))
+	dataPath = filepath.Join(root, "configured", "property", "data")
+	require.NoError(t, svc.Validate())
+	require.NoError(t, svc.PreRun(context.Background()))
+	require.Equal(t, filepath.Join(root, "configured", "property", "cloud", DefaultCloudGroupsIndexFile), svc.indexPath)
+	_, err := ReadIndex(svc.indexPath)
+	require.NoError(t, err)
+	override := filepath.Join(root, "override", "index.json")
+	svc = NewIndexService(repo, func() string { return dataPath })
+	require.NoError(t, svc.FlagSet().Parse([]string{"--cloud-groups-index-path=" + override}))
+	require.NoError(t, svc.PreRun(context.Background()))
+	require.Equal(t, override, svc.indexPath)
+	_, err = ReadIndex(override)
+	require.NoError(t, err)
+}
+
+func TestIndexServiceStartupSerializesWatchEvents(t *testing.T) {
+	old := makeTestGroup("cloud", commonv1.Catalog_CATALOG_STREAM,
+		&commonv1.LifecycleStage{Name: "cold", CloudStorage: &commonv1.CloudStorage{Provider: "s3", Target: "old"}})
+	updated := makeTestGroup("cloud", commonv1.Catalog_CATALOG_STREAM,
+		&commonv1.LifecycleStage{Name: "cold", CloudStorage: &commonv1.CloudStorage{Provider: "s3", Target: "new"}})
+	for _, change := range []string{"create", "update", "delete"} {
+		t.Run(change, func(t *testing.T) {
+			snapshotTaken := make(chan struct{})
+			releaseSnapshot := make(chan struct{})
+			var initial []*commonv1.Group
+			if change != "create" {
+				initial = []*commonv1.Group{old}
+			}
+			repo := &stubIndexRepo{groups: &stubIndexGroupRegistry{list: func() ([]*commonv1.Group, error) {
+				close(snapshotTaken)
+				<-releaseSnapshot
+				return initial, nil
+			}}}
+			svc := NewIndexService(repo, nil)
+			svc.indexPath = filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
+			startupDone := make(chan error, 1)
+			go func() { startupDone <- svc.PreRun(context.Background()) }()
+			<-snapshotTaken
+			eventStarted := make(chan struct{})
+			eventDone := make(chan struct{})
+			go func() {
+				close(eventStarted)
+				md := schema.Metadata{TypeMeta: schema.TypeMeta{Kind: schema.KindGroup, Name: "cloud"}, Spec: updated}
+				if change == "delete" {
+					svc.OnDelete(md)
+				} else {
+					svc.OnAddOrUpdate(md)
+				}
+				close(eventDone)
+			}()
+			<-eventStarted
+			select {
+			case <-eventDone:
+				t.Error("watch event published before startup snapshot was seeded")
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(releaseSnapshot)
+			require.NoError(t, <-startupDone)
+			<-eventDone
+			got, err := ReadIndex(svc.indexPath)
+			require.NoError(t, err)
+			if change == "delete" {
+				require.Empty(t, got.Groups)
+			} else {
+				require.Equal(t, ExtractCloudEntries(updated), got.Groups)
+			}
+		})
+	}
 }

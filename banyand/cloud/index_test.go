@@ -87,6 +87,12 @@ func TestWriteAndReadIndex(t *testing.T) {
 		got, err := ReadIndex(path)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
+		fileInfo, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm())
+		dirInfo, err := os.Stat(filepath.Dir(path))
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
 
 		entries, err := os.ReadDir(filepath.Dir(path))
 		require.NoError(t, err)
@@ -96,7 +102,9 @@ func TestWriteAndReadIndex(t *testing.T) {
 
 	t.Run("empty_groups_serializes_non_null", func(t *testing.T) {
 		emptyPath := filepath.Join(dir, "empty.json")
-		require.NoError(t, WriteIndex(emptyPath, &CloudGroupsIndex{UpdatedAtNanos: 1}))
+		original := &CloudGroupsIndex{UpdatedAtNanos: 1}
+		require.NoError(t, WriteIndex(emptyPath, original))
+		require.Nil(t, original.Groups)
 		got, err := ReadIndex(emptyPath)
 		require.NoError(t, err)
 		require.NotNil(t, got.Groups)
@@ -121,48 +129,10 @@ func TestWriteAndReadIndex(t *testing.T) {
 	})
 }
 
-func TestLoadOrRebuildIndex(t *testing.T) {
-	cloudGroup := makeTestGroup("sw_metric", commonv1.Catalog_CATALOG_MEASURE,
-		&commonv1.LifecycleStage{Name: "cold", CloudStorage: &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold", Prefix: "prod"}},
-	)
-
-	t.Run("uses_valid_file_without_listing", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
-		require.NoError(t, WriteIndex(path, BuildIndex([]*commonv1.Group{cloudGroup}, time.Unix(10, 0))))
-		lister := &stubGroupLister{groups: []*commonv1.Group{cloudGroup}}
-
-		got, err := LoadOrRebuildIndex(context.Background(), path, lister)
-		require.NoError(t, err)
-		require.Zero(t, lister.calls)
-		require.Len(t, got.Groups, 1)
-	})
-
-	t.Run("rebuilds_when_missing_or_corrupt", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
-		lister := &stubGroupLister{groups: []*commonv1.Group{cloudGroup}}
-
-		got, err := LoadOrRebuildIndex(context.Background(), path, lister)
-		require.NoError(t, err)
-		require.Equal(t, 1, lister.calls)
-		require.Len(t, got.Groups, 1)
-
-		require.NoError(t, os.WriteFile(path, []byte("corrupted-json"), 0o600))
-		rebuilt, err := LoadOrRebuildIndex(context.Background(), path, lister)
-		require.NoError(t, err)
-		require.Equal(t, 2, lister.calls)
-		require.Equal(t, got.Groups, rebuilt.Groups)
-
-		onDisk, err := ReadIndex(path)
-		require.NoError(t, err)
-		require.Equal(t, rebuilt.Groups, onDisk.Groups)
-	})
-
-	t.Run("errors_without_lister_or_on_list_failure", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
-		_, err := LoadOrRebuildIndex(context.Background(), path, nil)
-		require.ErrorContains(t, err, "no group lister configured")
-
-		_, err = LoadOrRebuildIndex(context.Background(), path, &stubGroupLister{err: errors.New("registry down")})
-		require.ErrorContains(t, err, "registry down")
-	})
+func TestRebuildIndexErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
+	_, err := RebuildIndex(context.Background(), path, nil)
+	require.ErrorContains(t, err, "group lister is nil")
+	_, err = RebuildIndex(context.Background(), path, &stubGroupLister{err: errors.New("registry down")})
+	require.ErrorContains(t, err, "registry down")
 }

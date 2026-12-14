@@ -28,6 +28,7 @@ import (
 	"time"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
+	"github.com/apache/skywalking-banyandb/pkg/fs"
 )
 
 // DefaultCloudGroupsIndexFile is the default filename for the local fast-lookup index.
@@ -84,6 +85,10 @@ func BuildIndex(groups []*commonv1.Group, now time.Time) *CloudGroupsIndex {
 	for _, g := range groups {
 		entries = append(entries, ExtractCloudEntries(g)...)
 	}
+	return newIndex(entries, now)
+}
+
+func newIndex(entries []CloudGroupEntry, now time.Time) *CloudGroupsIndex {
 	sortEntries(entries)
 	return &CloudGroupsIndex{
 		UpdatedAtNanos: now.UnixNano(),
@@ -99,46 +104,23 @@ func WriteIndex(path string, idx *CloudGroupsIndex) error {
 	if idx == nil {
 		return fmt.Errorf("cloud groups index is nil")
 	}
-	if idx.Groups == nil {
-		idx.Groups = []CloudGroupEntry{}
+	value := *idx
+	if value.Groups == nil {
+		value.Groups = []CloudGroupEntry{}
 	}
-	data, err := json.MarshalIndent(idx, "", "  ")
+	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal cloud groups index: %w", err)
 	}
 	data = append(data, '\n')
 
 	dir := filepath.Dir(path)
-	if mkdirErr := os.MkdirAll(dir, 0o755); mkdirErr != nil {
+	if mkdirErr := os.MkdirAll(dir, 0o700); mkdirErr != nil {
 		return fmt.Errorf("create cloud groups index dir %q: %w", dir, mkdirErr)
 	}
-	tmp, err := os.CreateTemp(dir, ".cloud_groups_index.*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp cloud groups index: %w", err)
+	if _, writeErr := fs.NewLocalFileSystem().WriteAtomic(data, path, 0o600); writeErr != nil {
+		return fmt.Errorf("write cloud groups index %q: %w", path, writeErr)
 	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, writeErr := tmp.Write(data); writeErr != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp cloud groups index: %w", writeErr)
-	}
-	if syncErr := tmp.Sync(); syncErr != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync temp cloud groups index: %w", syncErr)
-	}
-	if closeErr := tmp.Close(); closeErr != nil {
-		return fmt.Errorf("close temp cloud groups index: %w", closeErr)
-	}
-	if renameErr := os.Rename(tmpName, path); renameErr != nil {
-		return fmt.Errorf("rename temp cloud groups index to %q: %w", path, renameErr)
-	}
-	cleanup = false
 	return nil
 }
 
@@ -175,18 +157,6 @@ func RebuildIndex(ctx context.Context, path string, lister GroupLister) (*CloudG
 		return nil, writeErr
 	}
 	return idx, nil
-}
-
-// LoadOrRebuildIndex reads path, falling back to rebuilding from lister if the file is missing or corrupt.
-func LoadOrRebuildIndex(ctx context.Context, path string, lister GroupLister) (*CloudGroupsIndex, error) {
-	idx, err := ReadIndex(path)
-	if err == nil {
-		return idx, nil
-	}
-	if lister == nil {
-		return nil, fmt.Errorf("load cloud groups index %q failed (%w) and no group lister configured for rebuild", path, err)
-	}
-	return RebuildIndex(ctx, path, lister)
 }
 
 func sortEntries(entries []CloudGroupEntry) {

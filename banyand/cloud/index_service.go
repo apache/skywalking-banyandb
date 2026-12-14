@@ -33,6 +33,7 @@ import (
 
 // IndexService subscribes to KindGroup metadata events and maintains cloud_groups_index.json atomically.
 type IndexService struct {
+	dataPath  func() string
 	meta      metadata.Repo
 	l         *logger.Logger
 	groups    map[string][]CloudGroupEntry
@@ -41,11 +42,12 @@ type IndexService struct {
 }
 
 // NewIndexService returns an IndexService backed by meta.
-func NewIndexService(meta metadata.Repo) *IndexService {
+// dataPath supplies the node-local property data directory after flags are parsed.
+func NewIndexService(meta metadata.Repo, dataPath func() string) *IndexService {
 	return &IndexService{
-		meta:      meta,
-		groups:    make(map[string][]CloudGroupEntry),
-		indexPath: filepath.Join("/tmp", DefaultCloudGroupsIndexFile),
+		meta:     meta,
+		groups:   make(map[string][]CloudGroupEntry),
+		dataPath: dataPath,
 	}
 }
 
@@ -57,14 +59,14 @@ func (*IndexService) Name() string {
 // FlagSet exposes the path flag for cloud_groups_index.json.
 func (s *IndexService) FlagSet() *run.FlagSet {
 	fs := run.NewFlagSet("cloud-groups-index")
-	fs.StringVar(&s.indexPath, "cloud-groups-index-path", s.indexPath, "path to the local cloud_groups_index.json fast-lookup file")
+	fs.StringVar(&s.indexPath, "cloud-groups-index-path", s.indexPath, "path to the local index (default: <property-root-path>/property/cloud/cloud_groups_index.json)")
 	return fs
 }
 
 // Validate checks flag configuration.
 func (s *IndexService) Validate() error {
-	if s.indexPath == "" {
-		return fmt.Errorf("cloud-groups-index-path cannot be empty")
+	if s.indexPath == "" && s.dataPath == nil {
+		return fmt.Errorf("cloud-groups-index-path cannot be empty without a node data path")
 	}
 	return nil
 }
@@ -74,14 +76,25 @@ func (s *IndexService) PreRun(ctx context.Context) error {
 	if s.meta == nil {
 		return fmt.Errorf("cloud groups index metadata repo is nil")
 	}
+	if s.indexPath == "" {
+		var dataPath string
+		if s.dataPath != nil {
+			dataPath = s.dataPath()
+		}
+		if dataPath == "" {
+			return fmt.Errorf("cloud groups index node data path is empty")
+		}
+		s.indexPath = filepath.Join(filepath.Dir(dataPath), "cloud", DefaultCloudGroupsIndexFile)
+	}
+	// Watch callbacks must not publish changes until the initial snapshot is seeded.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.l = logger.GetLogger(s.Name())
 	s.meta.RegisterHandler(s.Name(), schema.KindGroup, s)
 	idx, err := RebuildIndex(ctx, s.indexPath, s.meta.GroupRegistry())
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.groups = make(map[string][]CloudGroupEntry)
 	for _, entry := range idx.Groups {
 		s.groups[entry.Name] = append(s.groups[entry.Name], entry)
@@ -143,9 +156,5 @@ func (s *IndexService) flushLocked() error {
 	for _, entries := range s.groups {
 		all = append(all, entries...)
 	}
-	sortEntries(all)
-	return WriteIndex(s.indexPath, &CloudGroupsIndex{
-		UpdatedAtNanos: time.Now().UnixNano(),
-		Groups:         all,
-	})
+	return WriteIndex(s.indexPath, newIndex(all, time.Now()))
 }
