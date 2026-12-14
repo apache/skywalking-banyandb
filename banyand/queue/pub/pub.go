@@ -770,7 +770,7 @@ func (l *future) Get() (msg bus.Message, err error) {
 		if l.receiveGuarded {
 			remoteErr = guardedNativeReceiveError(remoteErr)
 		}
-		return bus.Message{}, remoteErr
+		return bus.Message{}, &RemoteResponseError{Err: remoteErr}
 	}
 	if resp.Body == nil {
 		return bus.NewMessageWithNode(bus.MessageID(resp.MessageId), n, nil), nil
@@ -801,6 +801,18 @@ func (e *remoteResourceExhaustedError) Error() string { return e.msg }
 func (*remoteResourceExhaustedError) Is(target error) bool {
 	return target == protector.ErrQueryResourceExhausted
 }
+
+// RemoteResponseError identifies an error reported by a remote node, as opposed
+// to a transport failure while receiving its response.
+type RemoteResponseError struct {
+	Err error
+}
+
+// Error returns the remote node's error message.
+func (e *RemoteResponseError) Error() string { return e.Err.Error() }
+
+// Unwrap preserves the remote error's identity.
+func (e *RemoteResponseError) Unwrap() error { return e.Err }
 
 // remoteError rebuilds the error a data node reported, keeping the identity its
 // status carries.
