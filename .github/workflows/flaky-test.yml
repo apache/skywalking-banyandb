@@ -18,17 +18,20 @@ name: Flaky Test
 
 on:
   schedule:
-    - cron: '50 * * * *'
+    # Every four hours. main gets a commit or two a day, so hourly re-swept the
+    # same commit a dozen or more times, at ~3.5 runner-hours a sweep on the
+    # runner pool all ASF projects share (apache/skywalking#14312).
+    - cron: '50 */4 * * *'
   # Manual trigger. The sweep is otherwise schedule-only, so a change to this
   # workflow cannot be exercised before it is merged -- which is how a 50-minute
   # timeout that no longer fit its suite stayed in place for days.
   workflow_dispatch:
 
-# One sweep at a time. The schedule fires hourly, the sweep takes longer than an
-# hour once runners are contended, and nothing stopped a second run from starting
-# on top of the first: on 2026-08-06 six were in flight at once, each competing
-# for the same runner pool, which pushed every one of them past its timeout and
-# fed the next hour's pile-up.
+# One sweep at a time. A sweep can run long once runners are contended, and
+# nothing stopped a second run from starting on top of the first: on 2026-08-06,
+# when the schedule was hourly, six were in flight at once, each competing for
+# the same runner pool, which pushed every one of them past its timeout and fed
+# the next hour's pile-up.
 #
 # cancel-in-progress is false here, unlike the PR-triggered workflows that use
 # `true`. A newer commit legitimately supersedes an older one on a PR; a newer
