@@ -20,6 +20,7 @@ package grpc_test
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -32,6 +33,7 @@ import (
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/banyand/liaison/grpc"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/service"
@@ -39,6 +41,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/grpchelper"
 	"github.com/apache/skywalking-banyandb/pkg/test"
+	"github.com/apache/skywalking-banyandb/pkg/test/fakes3"
 	testflags "github.com/apache/skywalking-banyandb/pkg/test/flags"
 	"github.com/apache/skywalking-banyandb/pkg/test/helpers"
 	teststream "github.com/apache/skywalking-banyandb/pkg/test/stream"
@@ -241,16 +244,41 @@ var _ = Describe("Registry", func() {
 		Expect(cs.GetIdentity()).To(Equal("role-b"))
 		Expect(cs.GetPrefix()).To(Equal("prod"))
 		Expect(cs.GetVerifyOnSave()).To(BeTrue())
+
+		By("Rejecting Create when preflight S3 probe hits AccessDenied or NoSuchBucket without persisting group")
+		for _, tc := range []struct {
+			groupName  string
+			bucket     string
+			wantErrSub string
+		}{
+			{groupName: "cloud-probe-denied", bucket: "denied-bucket", wantErrSub: "AccessDenied"},
+			{groupName: "cloud-probe-missing", bucket: "missing-bucket", wantErrSub: "NoSuchBucket"},
+		} {
+			g := newCloudGroup(&commonv1.CloudStorage{
+				Provider: "s3", Target: tc.bucket, Prefix: "prod", VerifyOnSave: true,
+			})
+			g.Metadata.Name = tc.groupName
+			_, createErr := client.Create(ctx, &databasev1.GroupRegistryServiceCreateRequest{Group: g})
+			Expect(createErr).To(HaveOccurred())
+			Expect(status.Code(createErr)).To(Equal(codes.FailedPrecondition))
+			Expect(createErr.Error()).To(ContainSubstring(tc.wantErrSub))
+
+			_, getErr := client.Get(ctx, &databasev1.GroupRegistryServiceGetRequest{Group: tc.groupName})
+			Expect(status.Code(getErr)).To(Equal(codes.NotFound))
+		}
 	})
 })
 
 func setupForRegistry() func() {
+	s3Srv := fakes3.New(map[string]string{"denied-bucket": "AccessDenied", "missing-bucket": "NoSuchBucket"})
+	s3Srv.SetEnv(GinkgoT().Setenv)
 	// Init `Queue` module
 	pipeline := queue.Local()
 	// Init `Metadata` module
 	metaSvc, err := service.NewService()
 	Expect(err).NotTo(HaveOccurred())
 	metricSvc := obsservice.NewMetricService(metaSvc, pipeline, "standalone", nil)
+	cloudProbeSvc := cloud.NewProbeService(pipeline)
 
 	nr := grpc.NewLocalNodeRegistry()
 	tcp := grpc.NewServer(context.TODO(), pipeline, pipeline, pipeline, metaSvc, grpc.NodeRegistries{
@@ -267,11 +295,14 @@ func setupForRegistry() func() {
 		"--schema-server-root-path="+metaPath,
 		fmt.Sprintf("--schema-server-grpc-port=%d", schemaPorts[0]),
 		"--schema-server-grpc-host=127.0.0.1",
+		"--s3-endpoint="+s3Srv.URL,
+		"--s3-use-path-style=true",
 	)
 	deferFunc := test.SetupModules(
 		flags,
 		pipeline,
 		metaSvc,
+		cloudProbeSvc,
 		preloadStreamSvc,
 		tcp,
 	)
@@ -281,6 +312,10 @@ func setupForRegistry() func() {
 	return func() {
 		deferFunc()
 		metaDeferFunc()
+		s3Srv.Close()
+		if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
 	}
 }
 
