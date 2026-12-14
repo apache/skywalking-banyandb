@@ -23,10 +23,16 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 )
 
-// SegResult is one segment's search result and the position the merge has reached in it.
+// SegResult is one segment's search result and the position a cross-segment merge has reached in
+// it. Its embedded storage.SeriesData keeps its parallel slices aligned by row; SortedValues, when
+// non-nil, aligns with those rows and carries the sort key that SegResultHeap compares across
+// segments. Rows retain the identity (SeriesList[i].ID) and version chosen by the segment search;
+// SegResult does not compare versions or timestamps.
 type SegResult struct {
+	// SortedValues is the per-row sort key when the segment search sorted for an order, nil when it did not.
 	SortedValues [][]byte
 	storage.SeriesData
+	// I is the next row for a merging heap to emit; it is 0 until a merge advances it.
 	I int
 }
 
@@ -65,7 +71,11 @@ func (sr *SegResult) Remove(i int) {
 	}
 }
 
-// SegResultHeap is a heap of segment results ordered by the current row.
+// SegResultHeap is a heap of segment results ordered by each result's current row (I). The heap
+// compares SortedValues bytes lexicographically, descending when SortDesc is set, or Series.ID when
+// either result lacks SortedValues. Callers seed it with the results of SearchIndexSegments that
+// still have rows and advance each result's I after emitting its row. It only orders the merge:
+// it does not deduplicate identities, enforce a final limit or offset, or compare versions.
 type SegResultHeap struct {
 	Results  []*SegResult
 	SortDesc bool
