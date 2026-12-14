@@ -31,7 +31,7 @@ import (
 var bydbqlKeywords = []string{
 	"SELECT", "SHOW", "TOP", "FROM", "STREAM", "MEASURE", "TRACE", "PROPERTY",
 	"IN", "ON", "STAGES", "TIME", "BETWEEN", "AND", "OR", "WHERE", "GROUP", "BY", "ORDER",
-	"ASC", "DESC", "LIMIT", "OFFSET", "WITH", "QUERY_TRACE", "SUM", "MEAN",
+	"ASC", "DESC", "LIMIT", "OFFSET", "WITH", "QUERY_TRACE", "EXCLUDE_SPAN", "SUM", "MEAN",
 	"AVG", "COUNT", "MAX", "MIN", "TAG", "FIELD", "NOT", "HAVING", "MATCH",
 	"AGGREGATE", "NULL", "DISTINCT", "TIME_BUCKET",
 }
@@ -128,6 +128,9 @@ func ParseQuery(query string) (*Grammar, error) {
 	if err := checkTimeValuePositions(grammar); err != nil {
 		return nil, err
 	}
+	if err := checkWithOptions(grammar); err != nil {
+		return nil, err
+	}
 
 	return grammar, nil
 }
@@ -166,6 +169,21 @@ func parseSelectWithoutComputedGroups(query string) (*Grammar, error) {
 		}
 	}
 	return grammar, err
+}
+
+// checkWithOptions rejects a WITH option that is repeated within one clause.
+func checkWithOptions(g *Grammar) error {
+	var clause *GrammarWithClause
+	switch {
+	case g.Select != nil:
+		clause = g.Select.With
+	case g.TopN != nil:
+		clause = g.TopN.With
+	}
+	if dup, found := clause.duplicateOption(); found {
+		return fmt.Errorf("syntax error: duplicate WITH option %s", dup)
+	}
+	return nil
 }
 
 // checkAggregateAndGroupByShape enforces two constraints participle's
