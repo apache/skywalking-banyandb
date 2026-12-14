@@ -23,6 +23,7 @@ import (
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
+	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/encoding"
 	"github.com/apache/skywalking-banyandb/pkg/index"
@@ -103,11 +104,16 @@ func (i *indexCallback) Rev(_ context.Context, message bus.Message) (resp bus.Me
 	}
 	defer segment.DecRef()
 
+	indexDB, indexErr := storage.SegmentIndexDB(segment)
+	if indexErr != nil {
+		i.l.Error().Err(indexErr).Str("group", group).Int("documentCount", len(documents)).Msg("failed to insert documents to index")
+		return
+	}
 	switch i.topic {
 	case data.TopicMeasureSeriesIndexInsert:
-		err = segment.IndexDB().Insert(documents)
+		err = indexDB.Insert(documents)
 	case data.TopicMeasureSeriesIndexUpdate:
-		err = segment.IndexDB().Update(documents)
+		err = indexDB.Update(documents)
 	}
 	if err != nil {
 		i.l.Error().Err(err).Str("group", group).Int("documentCount", len(documents)).Msg("failed to insert documents to index")

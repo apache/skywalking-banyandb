@@ -566,7 +566,7 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 			}
 			// A shutdown may have closed the segment while this write held it; fail the
 			// index writes instead of dereferencing a nil index, and do not retry them.
-			indexDB, indexErr := segmentIndexDB(dps.segment)
+			indexDB, indexErr := storage.SegmentIndexDB(dps.segment)
 			if len(dps.metadataDocs) > 0 {
 				err := indexErr
 				if err == nil {
@@ -596,17 +596,6 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 		g.tsdb.Tick(g.latestTS)
 	}
 	return
-}
-
-// segmentIndexDB returns the segment's series index, or an error wrapping
-// storage.ErrSegmentClosed when the segment was closed under a held reference,
-// as a shutdown does.
-func segmentIndexDB(segment storage.Segment[*tsTable, option]) (storage.IndexDB, error) {
-	indexDB := segment.IndexDB()
-	if indexDB == nil {
-		return nil, fmt.Errorf("series index of segment %s: %w", segment.GetTimeRange(), storage.ErrSegmentClosed)
-	}
-	return indexDB, nil
 }
 
 func encodeFieldValue(name string, fieldType databasev1.FieldType, fieldValue *modelv1.FieldValue) *nameValue {

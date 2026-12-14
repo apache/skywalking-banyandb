@@ -43,7 +43,7 @@ func TestSegmentIndexDBClosedReturnsError(t *testing.T) {
 	var indexDB storage.IndexDB
 	var err error
 	require.NotPanics(t, func() {
-		indexDB, err = segmentIndexDB(closedSegment{})
+		indexDB, err = storage.SegmentIndexDB(closedSegment{})
 	})
 	require.ErrorIs(t, err, storage.ErrSegmentClosed)
 	require.Nil(t, indexDB)

@@ -500,8 +500,14 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 				}
 			}
 			if len(es.seriesDocs.docs) > 0 {
-				// Series documents are upserted, so the write may be retried.
-				if err := common.RetryWrite(ctx, func() error { return es.segment.IndexDB().Update(es.seriesDocs.docs) }); err != nil {
+				// A shutdown may have closed the segment while this write held it; fail the
+				// index write instead of dereferencing a nil index, and do not retry it.
+				indexDB, err := storage.SegmentIndexDB(es.segment)
+				if err == nil {
+					// Series documents are upserted, so the write may be retried.
+					err = common.RetryWrite(ctx, func() error { return indexDB.Update(es.seriesDocs.docs) })
+				}
+				if err != nil {
 					w.l.Error().Err(err).Msg("cannot write series index")
 					common.RecordWriteFailure(ctx, fmt.Errorf("trace group %s: cannot write series index: %w", groupName, err))
 				}
