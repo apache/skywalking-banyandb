@@ -599,9 +599,9 @@ type groupRegistryServer struct {
 	databasev1.UnimplementedGroupRegistryServiceServer
 	schemaRegistry      metadata.Repo
 	dataClient          queue.Client
-	standalone          bool
 	deletionTaskManager *groupDeletionTaskManager
 	metrics             *metrics
+	standalone          bool
 }
 
 func (rs *groupRegistryServer) Create(ctx context.Context, req *databasev1.GroupRegistryServiceCreateRequest) (

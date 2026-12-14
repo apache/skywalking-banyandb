@@ -92,7 +92,7 @@ func TestCloudStorageProbeClusterFailureIsFailedPrecondition(t *testing.T) {
 	require.Eventually(t, func() bool { return len(client.HealthyNodes()) > 0 }, 30*time.Second, 100*time.Millisecond)
 
 	cs := &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold", Identity: "role-a", VerifyOnSave: true}
-	g := sampleCloudGroup("team_a", sampleStage("cold", "type=cold", cs))
+	g := sampleCloudGroup(sampleStage("cold", "type=cold", cs))
 	groups := &stubGroupRegistry{stored: map[string]*commonv1.Group{}}
 	srv := &groupRegistryServer{schemaRegistry: &stubMetadataRepo{groups: groups}, dataClient: client, metrics: newBypassMetrics()}
 

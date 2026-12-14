@@ -171,9 +171,9 @@ func buildTestRBACContext(t *testing.T, user string) context.Context {
 	return context.WithValue(ctx, principalContextKey{}, p)
 }
 
-func sampleCloudGroup(name string, stages ...*commonv1.LifecycleStage) *commonv1.Group {
+func sampleCloudGroup(stages ...*commonv1.LifecycleStage) *commonv1.Group {
 	return &commonv1.Group{
-		Metadata: &commonv1.Metadata{Name: name},
+		Metadata: &commonv1.Metadata{Name: "team_a"},
 		Catalog:  commonv1.Catalog_CATALOG_MEASURE,
 		ResourceOpts: &commonv1.ResourceOpts{
 			ShardNum:        1,
@@ -288,7 +288,7 @@ func TestPickProbeTargetNode(t *testing.T) {
 
 func TestCloudStorageProbeCreateGate(t *testing.T) {
 	cs := &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold", Identity: "role-a", VerifyOnSave: true}
-	group := sampleCloudGroup("team_a", sampleStage("cold", "type=cold", cs))
+	group := sampleCloudGroup(sampleStage("cold", "type=cold", cs))
 	route := &databasev1.RouteTable{
 		Registered: []*databasev1.Node{sampleNode("data-cold-1", map[string]string{"type": "cold"})},
 	}
@@ -356,7 +356,7 @@ func TestCloudStorageProbeCreateGate(t *testing.T) {
 
 func TestCloudStorageProbeUpdateDiffGate(t *testing.T) {
 	initialCS := &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold", Identity: "role-a", VerifyOnSave: true}
-	existing := sampleCloudGroup("team_a", sampleStage("cold", "type=cold", initialCS))
+	existing := sampleCloudGroup(sampleStage("cold", "type=cold", initialCS))
 	route := &databasev1.RouteTable{
 		Registered: []*databasev1.Node{sampleNode("data-cold-1", map[string]string{"type": "cold"})},
 	}
@@ -405,12 +405,12 @@ func TestCloudStorageProbeUpdateDiffGate(t *testing.T) {
 
 func TestCloudStorageProbeAdditionalGates(t *testing.T) {
 	cs := &commonv1.CloudStorage{Provider: "s3", Target: "bucket", Identity: "role", VerifyOnSave: true}
-	existing := sampleCloudGroup("team_a", sampleStage("cold", "", cs))
+	existing := sampleCloudGroup(sampleStage("cold", "", cs))
 	t.Run("update triggers", func(t *testing.T) {
 		previous := proto.Clone(existing).(*commonv1.Group)
 		previous.ResourceOpts.Stages[0].CloudStorage.VerifyOnSave = false
 		require.Equal(t, []int{0}, stagesToProbeOnUpdate(previous, existing))
-		withoutStage := sampleCloudGroup("team_a")
+		withoutStage := sampleCloudGroup()
 		require.Equal(t, []int{0}, stagesToProbeOnUpdate(withoutStage, existing))
 		require.Empty(t, stagesToProbeOnUpdate(existing, previous))
 	})
@@ -435,8 +435,8 @@ func TestCloudStorageProbeAdditionalGates(t *testing.T) {
 		require.Empty(t, dc.published)
 	})
 	for _, tc := range []struct {
-		name   string
 		client queue.Client
+		name   string
 	}{
 		{name: "missing client"},
 		{name: "publish error", client: &stubProbeDataClient{healthy: []string{"node"}, publishErr: errors.New("dispatch failed")}},

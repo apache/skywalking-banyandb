@@ -67,7 +67,7 @@ func TestCloudStorageAuthorizationReportsFinalDecision(t *testing.T) {
 			require.Equal(t, auth.PermissionClusterAdmin, policy.ConditionalPermission)
 			interceptor := NewAuthorizationInterceptor(reloader, GlobalMethodPolicies(), observer)
 			ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("username", tc.user, "password", "secret"))
-			request := &databasev1.GroupRegistryServiceCreateRequest{Group: sampleCloudGroup("team_a")}
+			request := &databasev1.GroupRegistryServiceCreateRequest{Group: sampleCloudGroup()}
 			_, err := interceptor(ctx, request, &grpclib.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, _ any) (any, error) {
 				return nil, requireCloudStorageAdmin(ctx)
 			})
@@ -85,7 +85,7 @@ func TestCloudStorageAuthorizationObservesUnchangedUpdate(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(mockPolicyYaml), 0o600))
 	reloader := auth.InitAuthReloader()
 	require.NoError(t, reloader.ConfigAuthReloader(path, false, logger.GetLogger("cloud-update-observer-test")))
-	group := sampleCloudGroup("team_a", sampleStage("cold", "", &commonv1.CloudStorage{Provider: "s3", Target: "bucket"}))
+	group := sampleCloudGroup(sampleStage("cold", "", &commonv1.CloudStorage{Provider: "s3", Target: "bucket"}))
 	groups := &stubGroupRegistry{stored: map[string]*commonv1.Group{"team_a": group}}
 	srv := &groupRegistryServer{schemaRegistry: &stubMetadataRepo{groups: groups}, metrics: newBypassMetrics()}
 	request := &databasev1.GroupRegistryServiceUpdateRequest{Group: proto.Clone(group).(*commonv1.Group)}
