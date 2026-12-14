@@ -27,8 +27,10 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
 	config2 "github.com/apache/skywalking-banyandb/pkg/fs/remote/config"
@@ -45,6 +47,11 @@ type s3FS struct {
 
 // NewFS creates a new instance of the file system for accessing S3 storage.
 func NewFS(path string, userConfig *config2.FsConfig) (remote.FS, error) {
+	return NewFSWithContext(context.Background(), path, userConfig)
+}
+
+// NewFSWithContext creates a new instance of the file system for accessing S3 storage using ctx.
+func NewFSWithContext(ctx context.Context, path string, userConfig *config2.FsConfig) (remote.FS, error) {
 	bucket, basePath := extractBucketAndBase(path)
 	if bucket == "" {
 		return nil, fmt.Errorf("bucket name not provided")
@@ -56,17 +63,13 @@ func NewFS(path string, userConfig *config2.FsConfig) (remote.FS, error) {
 		return nil, fmt.Errorf("S3 config is nil")
 	}
 
-	opts := buildAWSCfgOptions(userConfig)
-
-	awsCfg, err := config.LoadDefaultConfig(context.TODO(), opts...)
+	awsCfg, err := loadAWSConfig(ctx, userConfig.S3)
 	if err != nil {
-		return nil, fmt.Errorf("load AWS config: %w", err)
+		return nil, err
 	}
 
-	client := s3.NewFromConfig(awsCfg)
-
 	fs := &s3FS{
-		client:   client,
+		client:   newS3Client(awsCfg, userConfig.S3),
 		bucket:   bucket,
 		basePath: basePath,
 	}
@@ -80,8 +83,32 @@ func NewFS(path string, userConfig *config2.FsConfig) (remote.FS, error) {
 	return fs, nil
 }
 
-func buildAWSCfgOptions(userConfig *config2.FsConfig) []func(*config.LoadOptions) error {
-	s3Config := userConfig.S3
+func loadAWSConfig(ctx context.Context, s3Cfg *config2.S3Config) (aws.Config, error) {
+	awsCfg, err := config.LoadDefaultConfig(ctx, buildAWSCfgOptions(s3Cfg)...)
+	if err != nil {
+		return aws.Config{}, fmt.Errorf("load AWS config: %w", err)
+	}
+	if s3Cfg.Identity != "" {
+		stsClient := sts.NewFromConfig(awsCfg)
+		awsCfg.Credentials = aws.NewCredentialsCache(
+			stscreds.NewAssumeRoleProvider(stsClient, s3Cfg.Identity),
+		)
+	}
+	return awsCfg, nil
+}
+
+func newS3Client(awsCfg aws.Config, s3Cfg *config2.S3Config) *s3.Client {
+	return s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		if s3Cfg.Endpoint != "" {
+			o.BaseEndpoint = aws.String(s3Cfg.Endpoint)
+		}
+		if s3Cfg.UsePathStyle {
+			o.UsePathStyle = true
+		}
+	})
+}
+
+func buildAWSCfgOptions(s3Config *config2.S3Config) []func(*config.LoadOptions) error {
 	opts := []func(*config.LoadOptions) error{
 		config.WithClientLogMode(aws.LogRetries),
 	}
