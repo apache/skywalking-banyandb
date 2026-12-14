@@ -125,11 +125,27 @@ func TestServeReloaderStartupFailure(t *testing.T) {
 		s.queryAccessLogRecorders = []queryAccessLogRecorder{stream}
 
 		requireClosedStopChannel(t, s)
-		require.Contains(t, logs.String(), "Failed to start authReloader for gRPC")
+		require.Contains(t, logs.String(), "failed to start authReloader")
 		require.ErrorIs(t, s.tlsReloader.Start(t.Context()), fsnotify.ErrClosed)
 		require.NotPanics(t, s.GracefulStop)
 		require.Equal(t, 1, ingestionLog.calls)
 		require.Equal(t, 1, queryLog.calls)
+	})
+
+	t.Run("repeated serve and graceful stop are idempotent", func(t *testing.T) {
+		s := newTLSServer(t)
+		s.authConfigFile = "auth.yaml"
+		s.authReloader = auth.InitAuthReloader()
+		queryLog := &accessLogCloseCounter{}
+		s.enableQueryAccessLog = true
+		s.queryAccessLogRecorders = []queryAccessLogRecorder{&measureService{queryAccessLog: queryLog}}
+
+		first := s.Serve()
+		require.Equal(t, first, s.Serve(), "a second Serve must return the existing stop channel")
+		requireClosedStopChannel(t, s)
+		require.NotPanics(t, s.GracefulStop)
+		require.NotPanics(t, s.GracefulStop)
+		require.Equal(t, 1, queryLog.calls, "a second GracefulStop must not close the access logs again")
 	})
 
 	t.Run("graceful stop before serve", func(t *testing.T) {

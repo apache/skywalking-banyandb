@@ -20,6 +20,7 @@ package grpc
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -625,28 +626,11 @@ func (s *server) Serve() run.StopNotify {
 		close(s.stopCh)
 		return s.stopCh
 	}
-	var opts []grpclib.ServerOption
-	if s.tls {
-		if err := s.tlsReloader.Start(context.Background()); err != nil {
-			s.log.Error().Err(err).Msg("Failed to start TLSReloader for gRPC")
-			close(s.stopCh)
-			return s.stopCh
-		}
-		s.log.Info().Str("certFile", s.certFile).Str("keyFile", s.keyFile).Msg("Starting TLS file monitoring")
-		tlsConfig := s.tlsReloader.GetTLSConfig()
-		creds := credentials.NewTLS(tlsConfig)
-		opts = append(opts, grpclib.Creds(creds))
-	}
-	if s.authConfigFile != "" {
-		if err := s.authReloader.Start(); err != nil {
-			s.log.Error().Err(err).Msg("Failed to start authReloader for gRPC")
-			if s.tls && s.tlsReloader != nil {
-				s.tlsReloader.Stop()
-			}
-			close(s.stopCh)
-			return s.stopCh
-		}
-		s.log.Info().Str("authConfigFile", s.authConfigFile).Msg("Starting auth config file monitoring")
+	opts, startErr := s.startReloaders()
+	if startErr != nil {
+		s.log.Error().Err(startErr).Msg("Failed to start reloaders for gRPC")
+		close(s.stopCh)
+		return s.stopCh
 	}
 	grpcPanicRecoveryHandler := func(ctx context.Context, p any) error {
 		s.metrics.totalPanic.Inc(1)
@@ -711,6 +695,61 @@ func (s *server) Serve() run.StopNotify {
 		close(s.stopCh)
 	}()
 	return s.stopCh
+}
+
+// startReloaders starts the TLS and auth file watchers and returns the gRPC options they contribute.
+// A TLS watcher that was already started is stopped when the auth watcher fails to start.
+func (s *server) startReloaders() ([]grpclib.ServerOption, error) {
+	var opts []grpclib.ServerOption
+	if s.tls {
+		if err := s.tlsReloader.Start(context.Background()); err != nil {
+			return nil, fmt.Errorf("failed to start TLSReloader: %w", err)
+		}
+		s.log.Info().Str("certFile", s.certFile).Str("keyFile", s.keyFile).Msg("Starting TLS file monitoring")
+		opts = append(opts, grpclib.Creds(credentials.NewTLS(s.tlsReloader.GetTLSConfig())))
+	}
+	if s.authConfigFile != "" {
+		if err := s.authReloader.Start(); err != nil {
+			s.stopTLSReloader()
+			return nil, fmt.Errorf("failed to start authReloader: %w", err)
+		}
+		s.log.Info().Str("authConfigFile", s.authConfigFile).Msg("Starting auth config file monitoring")
+	}
+	return opts, nil
+}
+
+// stopTLSReloader stops the TLS file watcher when TLS is enabled.
+func (s *server) stopTLSReloader() {
+	if s.tls && s.tlsReloader != nil {
+		s.tlsReloader.Stop()
+	}
+}
+
+// stopReloaders stops the TLS and auth file watchers.
+func (s *server) stopReloaders() {
+	s.stopTLSReloader()
+	if s.authConfigFile != "" && s.authReloader != nil {
+		s.authReloader.Stop()
+	}
+}
+
+// closeBackgroundResources stops the top-K dumper and closes the enabled access logs.
+func (s *server) closeBackgroundResources() {
+	// The top-K dumper is independent of the access log, so stop its goroutine
+	// unconditionally (nil-safe when the feature is disabled).
+	if s.bydbQLSVC != nil {
+		s.bydbQLSVC.dumper.close()
+	}
+	if s.enableIngestionAccessLog {
+		for _, alr := range s.accessLogRecorders {
+			alr.closeIngestionAccessLog()
+		}
+	}
+	if s.enableQueryAccessLog {
+		for _, qalr := range s.queryAccessLogRecorders {
+			qalr.closeQueryAccessLog()
+		}
+	}
 }
 
 func (s *server) registerServices(grpcServer *grpclib.Server) {
@@ -874,39 +913,16 @@ func (s *server) GracefulStop() {
 	if s.bydbQLSVC != nil {
 		s.bydbQLSVC.planCache.Close()
 	}
-	if s.tls && s.tlsReloader != nil {
-		s.tlsReloader.Stop()
-	}
-	// The auth watcher is only allocated after configuration succeeds.
-	if s.authConfigFile != "" && s.authReloader != nil && s.authReloader.GetUpdateChannel() != nil {
-		s.authReloader.Stop()
-	}
-	cleanup := func() {
-		// The top-K dumper is independent of the access log, so stop its goroutine
-		// unconditionally (nil-safe when the feature is disabled).
-		if s.bydbQLSVC != nil {
-			s.bydbQLSVC.dumper.close()
-		}
-		if s.enableIngestionAccessLog {
-			for _, alr := range s.accessLogRecorders {
-				alr.closeIngestionAccessLog()
-			}
-		}
-		if s.enableQueryAccessLog {
-			for _, qalr := range s.queryAccessLogRecorders {
-				qalr.closeQueryAccessLog()
-			}
-		}
-	}
+	s.stopReloaders()
 	if ser == nil {
-		cleanup()
+		s.closeBackgroundResources()
 		return
 	}
 
 	stopped := make(chan struct{})
 	go func() {
 		ser.GracefulStop()
-		cleanup()
+		s.closeBackgroundResources()
 		close(stopped)
 	}()
 
