@@ -551,16 +551,11 @@ func (s *traceService) Query(ctx context.Context, req *tracev1.QueryRequest) (re
 		}
 		err = queryStatus(err)
 	}()
-	for _, g := range req.Groups {
-		if acquireErr := s.groupRepo.acquireRequest(g); acquireErr != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "group %s is pending deletion", g)
-		}
+	releaseGroups, acquireErr := s.groupRepo.acquireGroups(req.Groups)
+	if acquireErr != nil {
+		return nil, acquireErr
 	}
-	defer func() {
-		for _, g := range req.Groups {
-			s.groupRepo.releaseRequest(g)
-		}
-	}()
+	defer releaseGroups()
 	for _, g := range req.Groups {
 		s.metrics.totalStarted.Inc(1, g, "trace", "query")
 	}
@@ -674,9 +669,10 @@ func buildTracesFromInternal(internalTraces []*tracev1.InternalTrace, excludeSpa
 	return traces
 }
 
-func (s *traceService) Close() error {
-	if s.ingestionAccessLog != nil {
-		return s.ingestionAccessLog.Close()
-	}
-	return nil
+func (s *traceService) closeIngestionAccessLog() {
+	closeAccessLog(s.ingestionAccessLog)
+}
+
+func (s *traceService) closeQueryAccessLog() {
+	closeAccessLog(s.queryAccessLog)
 }
