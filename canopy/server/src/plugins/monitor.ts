@@ -312,6 +312,18 @@ function mergeTopology(prev: TopologyNode | undefined, next: TopologyNode): Topo
   };
 }
 
+// Topology names a pod by its pod_name label, or, without one, by the first label of a Kubernetes
+// pod address. One pod can appear twice (its node and its FODC agent), each with part of what is
+// known about it, so the entries are merged.
+function topologyByPod(placed: readonly TopologyNode[]): Map<string, TopologyNode> {
+  const where = new Map<string, TopologyNode>();
+  for (const n of placed) {
+    const pod = n.labels?.pod_name ?? podOfAddress(n.grpc_address);
+    if (pod) where.set(pod, mergeTopology(where.get(pod), n));
+  }
+  return where;
+}
+
 const ROLES: Readonly<Record<string, 'liaison' | 'data'>> = { ROLE_LIAISON: 'liaison', ROLE_DATA: 'data' };
 
 export async function registerMonitor(app: FastifyInstance, config: Config): Promise<void> {
@@ -369,14 +381,7 @@ export async function registerMonitor(app: FastifyInstance, config: Config): Pro
     if (byPod.size === 0 && placed.length === 0) {
       return { failure: upstreamError('the FODC proxy reports no BanyanDB nodes', '/metrics', 'cluster') };
     }
-    // Topology names a pod by its pod_name label, or, without one, by the first label of a
-    // Kubernetes pod address. One pod can appear twice (its node and its FODC agent), each with
-    // part of what is known about it, so the entries are merged.
-    const where = new Map<string, TopologyNode>();
-    for (const n of placed) {
-      const pod = n.labels?.pod_name ?? podOfAddress(n.grpc_address);
-      if (pod) where.set(pod, mergeTopology(where.get(pod), n));
-    }
+    const where = topologyByPod(placed);
     const identity = (pod: string, role: 'liaison' | 'data') =>
       ({ id: pod, role, addr: where.get(pod)?.grpc_address, tier: where.get(pod)?.labels?.type });
     const notReporting = (pod: string, role: 'liaison' | 'data', sinceSeconds?: number) =>
