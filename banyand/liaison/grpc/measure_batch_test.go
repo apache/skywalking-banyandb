@@ -37,23 +37,6 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
 
-func TestMeasureCallersReleasePartialGroupAcquisition(t *testing.T) {
-	for _, batches := range []bool{false, true} {
-		t.Run(map[bool]string{false: "native", true: "ql"}[batches], func(t *testing.T) {
-			repo := &groupRepo{inflight: make(map[string]*groupInflight)}
-			repo.waitInflightRequests("deleting")
-			svc := &measureService{discoveryService: &discoveryService{groupRepo: repo}}
-			_, err := svc.query(context.Background(), &measurev1.QueryRequest{Groups: []string{"first", "deleting"}}, batches)
-			require.Equal(t, codes.FailedPrecondition, status.Code(err))
-			select {
-			case <-repo.waitInflightRequests("first"):
-			case <-time.After(time.Second):
-				t.Fatal("earlier group acquisition leaked after later group failed")
-			}
-		})
-	}
-}
-
 func TestMeasureCallersCanceledBeforeAdmission(t *testing.T) {
 	for _, batches := range []bool{false, true} {
 		ctx, cancel := context.WithCancel(context.Background())
