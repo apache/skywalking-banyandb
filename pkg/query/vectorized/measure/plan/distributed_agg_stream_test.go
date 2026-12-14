@@ -40,6 +40,19 @@ import (
 // scriptedCluster answers every scan with the node streams it was given.
 type scriptedCluster struct {
 	streams []*chunkStream
+	// groups, when set, answers the n-th scan (one per group of a multi-group query) with groups[n]; streams then
+	// lists every group's streams.
+	groups [][]*chunkStream
+	scans  int
+}
+
+// groupedCluster answers the scan of each group of a multi-group query with that group's node streams.
+func groupedCluster(groups ...[]*chunkStream) *scriptedCluster {
+	c := &scriptedCluster{groups: groups}
+	for _, streams := range groups {
+		c.streams = append(c.streams, streams...)
+	}
+	return c
 }
 
 func (c *scriptedCluster) Broadcast(time.Duration, bus.Topic, bus.Message) ([]bus.Future, error) {
@@ -47,8 +60,13 @@ func (c *scriptedCluster) Broadcast(time.Duration, bus.Topic, bus.Message) ([]bu
 }
 
 func (c *scriptedCluster) Scatter(context.Context, bus.Topic, bus.Message, bus.ScatterOptions) ([]bus.NodeStream, error) {
-	out := make([]bus.NodeStream, 0, len(c.streams))
-	for _, stream := range c.streams {
+	streams := c.streams
+	if c.groups != nil {
+		streams = c.groups[c.scans]
+		c.scans++
+	}
+	out := make([]bus.NodeStream, 0, len(streams))
+	for _, stream := range streams {
 		out = append(out, stream)
 	}
 	return out, nil

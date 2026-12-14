@@ -28,10 +28,10 @@ import (
 	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
 )
 
-// bucketReduceSource reduces the partials of a time-bucketed group-by on a part-scan measure while the data nodes
-// still stream them. Every data node emits its buckets in time order, so a bucket is complete once every node has
-// emitted a bucket after it or has ended; the source then finishes that bucket's reduction and emits it. Only the
-// groups of the buckets still open are held, however long the time range is.
+// bucketReduceSource reduces the partials of a time-bucketed group-by on part-scan measures while the data nodes
+// still stream them. Every scan, one per data node and storage group, emits its buckets in time order, so a bucket
+// is complete once every scan has emitted a bucket after it or has ended; the source then finishes that bucket's
+// reduction and emits it. Only the groups of the buckets still open are held, however long the time range is.
 type bucketReduceSource struct {
 	ctx        context.Context
 	err        error
@@ -126,7 +126,8 @@ func (s *bucketReduceSource) fold(src int, batch *vectorized.RecordBatch, rows [
 		s.buckets++
 	}
 	part := &vectorized.RecordBatch{Schema: batch.Schema, Columns: batch.Columns, Len: batch.Len, Selection: rows}
-	if err := reducer.Consume(part); err != nil {
+	// Shard ids are only unique within a storage group, so replicas are deduplicated per group.
+	if err := reducer.ConsumeScoped(part, int64(s.set.sources[src].group)); err != nil {
 		return err
 	}
 	if s.outSchema == nil {

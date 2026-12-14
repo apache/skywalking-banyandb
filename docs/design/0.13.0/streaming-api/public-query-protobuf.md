@@ -374,7 +374,7 @@ progressive execution merely from the presence of a time bucket in a query.
 |---|---|
 | Raw sorted rows, including index-mode rows | Must emit incrementally once the ordered merge can finalize rows; index-mode identity state is accounted separately. |
 | Single-group time buckets, non-index-mode, no Top | Must emit a completed bucket before the remaining scan finishes when the controlled fixture permits it. |
-| Multi-group time buckets, non-index-mode, no Top | Currently blocking; the extension below must pass the same progressive bucket test once implemented. |
+| Multi-group time buckets, non-index-mode, no Top | Must emit a completed bucket once every group's scans have passed it, before the remaining scans finish. |
 | Index-mode time buckets or buckets with Top | May block until all required input has been reduced. |
 | Global aggregate, global sort or Top requiring all input | May block; verify final results and liveness without imposing a first-result improvement gate. |
 
@@ -384,11 +384,11 @@ Use `planGroupPartialSchema` to establish the target layout before reading rows,
 advance a bucket frontier across every participating group scan, and preserve
 per-group deduplication scope. Emit only after all relevant inputs pass the bucket
 or finish. Validate compatible schema mapping, duplicate identities across groups,
-empty/slow group scans, both supported order directions and cancellation. This is
-an implementation extension, not a claim that today's path already streams. Until
-it lands, report these cases as blocking; once enabled, require the first-chunk
-test and applicable memory/latency gates. This extension does not imply incremental
-index-mode or Top buckets.
+empty/slow group scans and cancellation; bucketed queries only run in ascending
+time order. The unary query path already reduces these buckets this way, so the
+public stream inherits it; require the first-chunk test and applicable
+memory/latency gates. This extension does not imply incremental index-mode or Top
+buckets.
 
 ### Stream timestamp-window deduplication
 
