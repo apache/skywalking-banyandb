@@ -62,15 +62,21 @@ export const MAX_BUCKETS = 64;
 const matches = (s: Sample, match: Readonly<Record<string, string>>) => Object.entries(match).every(([k, v]) => s.labels[k] === v);
 
 /**
- * Cumulative bucket counts by upper bound, summed over every series of `name`_bucket except
- * those whose labels include all of `except`. A histogram with more than MAX_BUCKETS distinct
- * bounds is not one BanyanDB exposes and comes back empty, so a scrape cannot grow what is retained.
+ * Cumulative bucket counts by upper bound, summed over every series of `name`_bucket whose labels
+ * include all of `match`, except those whose labels include all of `except`. A histogram with more
+ * than MAX_BUCKETS distinct bounds is not one BanyanDB exposes and comes back empty, so a scrape
+ * cannot grow what is retained.
  */
-export function bucketsOf(samples: readonly Sample[], name: string, except: Readonly<Record<string, string>> = {}): Map<number, number> {
+export function bucketsOf(
+  samples: readonly Sample[],
+  name: string,
+  except: Readonly<Record<string, string>> = {},
+  match: Readonly<Record<string, string>> = {},
+): Map<number, number> {
   const buckets = new Map<number, number>();
   const hasExcept = Object.keys(except).length > 0;
   for (const s of samples) {
-    if (s.name !== `${name}_bucket` || (hasExcept && matches(s, except))) continue;
+    if (s.name !== `${name}_bucket` || !matches(s, match) || (hasExcept && matches(s, except))) continue;
     const le = Number(s.labels.le === '+Inf' ? Infinity : s.labels.le);
     if (Number.isNaN(le)) continue;
     buckets.set(le, (buckets.get(le) ?? 0) + s.value);
