@@ -275,6 +275,8 @@ it('lays out a staged cluster by tier, with the lifecycle between tiers and stor
   expect(screen.getByText('Data').nextSibling).toHaveTextContent('4 2 hot · 1 warm · 1 cold');
   const heads = [...container.querySelectorAll('.mon-tier-head[data-tier]')].map((h) => h.textContent);
   expect(heads).toEqual(['hot · 2', 'warm · 1', 'cold · 1']);
+  // A card under its tier column still names its role and tier.
+  expect(screen.getByRole('button', { name: /hot-1/ })).toHaveTextContent('data · hot');
   // warm-0 is down, so moving data into warm is held up; warm to cold still shows plain.
   const lifecycle = [...container.querySelectorAll('.mon-lifecycle')];
   expect(lifecycle.map((l) => l.textContent)).toEqual(['lifecycle1 warm node down', 'lifecycle']);
@@ -304,6 +306,14 @@ it('orders tiers hot, warm, cold, then other labels, then nodes without one', ()
   ]);
   expect(tiers.map((t) => `${t.label}:${t.nodes.map((n) => n.id).join()}`)).toEqual(['hot:d', 'cold:c', 'archive:a', 'data:b']);
   expect(formatStages({ shardNum: 1 })).toBe('—');
+});
+
+it('puts nodes without a type label after every labelled tier, and tells them from a tier called data', () => {
+  const frozen = dataTiers([clusterNode('a', 'data', '1', { tier: 'frozen' }), clusterNode('b', 'data', '2'), clusterNode('c', 'data', '3', { tier: 'hot' })]);
+  expect(frozen.map((t) => t.label)).toEqual(['hot', 'frozen', 'data']);
+  const named = dataTiers([clusterNode('a', 'data', '1', { tier: 'data' }), clusterNode('b', 'data', '2')]);
+  expect(named.map((t) => [t.label, t.labeled])).toEqual([['data', true], ['data', false]]);
+  expect(dataTiers([clusterNode('b', 'data', '2')]).some((t) => t.labeled)).toBe(false);
 });
 
 it('shows each node by the part of its id that is not shared, and keeps a lone id whole', () => {

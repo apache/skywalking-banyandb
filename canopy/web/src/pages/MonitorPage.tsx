@@ -247,16 +247,21 @@ export function shortPath(path: string): string {
 
 const TIER_ORDER = ['hot', 'warm', 'cold'];
 
-// Data nodes by their type label, in lifecycle order. Nodes without one go in a plain data tier.
+// Data nodes by their type label, in lifecycle order: hot, warm, cold, other labels, then the nodes
+// without one in a tier of their own, which a real `data` label is never mistaken for.
 export function dataTiers(nodes: readonly MonitorNode[]) {
-  const tiers = new Map<string, MonitorNode[]>();
+  const tiers = new Map<string | undefined, MonitorNode[]>();
   for (const n of nodes) {
     if (n.role !== 'data') continue;
-    const label = n.tier ?? 'data';
-    tiers.set(label, [...(tiers.get(label) ?? []), n]);
+    tiers.set(n.tier, [...(tiers.get(n.tier) ?? []), n]);
   }
-  const rank = (label: string) => (TIER_ORDER.includes(label) ? TIER_ORDER.indexOf(label) : TIER_ORDER.length);
-  return [...tiers].sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b)).map(([label, members]) => ({ label, nodes: members }));
+  const rank = (tier: string | undefined) => {
+    if (tier === undefined) return TIER_ORDER.length + 1;
+    return TIER_ORDER.includes(tier) ? TIER_ORDER.indexOf(tier) : TIER_ORDER.length;
+  };
+  return [...tiers]
+    .sort(([a], [b]) => rank(a) - rank(b) || (a ?? '').localeCompare(b ?? ''))
+    .map(([tier, members]) => ({ label: tier ?? 'data', labeled: tier !== undefined, nodes: members }));
 }
 
 // Each node id without the prefix they all share (a release name, say), cut at a dash. The full id
@@ -349,10 +354,10 @@ export function MonitorPage() {
   };
   const disk = diskOf(storageNodes);
   const tiers = dataTiers(nodes);
-  const staged = tiers.some((t) => t.label !== 'data');
+  const staged = tiers.some((t) => t.labeled);
   const storageRows = staged
-    ? tiers.map((t) => ({ label: t.label, ...diskOf(t.nodes.filter((n) => !n.down)) }))
-    : [{ label: 'fullest path', ...disk }];
+    ? tiers.map((t) => ({ key: t.labeled ? t.label : '', label: t.label, ...diskOf(t.nodes.filter((n) => !n.down)) }))
+    : [{ key: 'fullest path', label: 'fullest path', ...disk }];
   const paths = storageNodes.reduce((a, n) => a + n.disk.length, 0);
   const missingStorage = nodes.filter((n) => n.down && n.role !== 'liaison').length;
   const sum = (pick: (n: MonitorNode) => number | undefined) => up.reduce((a, n) => a + (pick(n) ?? 0), 0);
@@ -473,7 +478,7 @@ export function MonitorPage() {
                 {staged ? (
                   <div className="mon-stages">
                     {tiers.map((t, i) => (
-                      <React.Fragment key={t.label}>
+                      <React.Fragment key={t.labeled ? t.label : ''}>
                         <div className="mon-tier">
                           <div className="mon-tier-head" data-tier={t.label}>{t.label} <span className="mon-faint">· {t.nodes.length}</span></div>
                           {t.nodes.map(card)}
@@ -499,7 +504,7 @@ export function MonitorPage() {
             </div>
             <div className="mon-storage">
               {storageRows.map((r) => (
-                <React.Fragment key={r.label}>
+                <React.Fragment key={r.key}>
                   <span data-tier={staged ? r.label : undefined} title={staged ? `Fullest path on the ${r.label} nodes, ${formatBytes(r.used)} of ${formatBytes(r.total)}` : undefined}>{r.label}</span>
                   <span className="mon-bar" aria-hidden="true"><span className="mon-bar-fill" data-level={level(r.fullest, DISK)} style={{ width: `${r.fullest ?? 0}%` }} /></span>
                   <span>{r.fullest === undefined ? '—' : `${r.fullest}%`}</span>

@@ -2940,4 +2940,4 @@
   .mon-lifecycle-line { display: block; height: 0; border-top: 1px solid var(--lvl); position: relative; }
   .mon-lifecycle[data-level] .mon-lifecycle-line { border-top-style: dashed; }
   .mon-lifecycle-line::after { content: ''; position: absolute; right: -1px; top: -4px; border-left: 6px solid var(--lvl); border-top: 4px solid transparent; border-bottom: 4px solid transparent; }
-  @media (max-width: 860px) { .mon-cluster { grid-template-columns: 1fr; } .mon-stages { grid-auto-flow: row; grid-auto-columns: auto; } .mon-lifecycle { padding: 0; } }
+  @media (max-width: 860px) { .mon-cluster, .mon-cluster[data-staged] { grid-template-columns: 1fr; } .mon-stages { grid-auto-flow: row; grid-auto-columns: auto; } .mon-lifecycle { padding: 0; } }
