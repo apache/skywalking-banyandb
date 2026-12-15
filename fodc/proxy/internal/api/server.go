@@ -24,6 +24,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"net/http"
 	"slices"
 	"sort"
@@ -33,7 +35,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/common/expfmt"
+	dto "github.com/prometheus/client_model/go"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	fodcv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/fodc/v1"
@@ -44,6 +46,7 @@ import (
 	"github.com/apache/skywalking-banyandb/fodc/proxy/internal/metrics"
 	"github.com/apache/skywalking-banyandb/fodc/proxy/internal/pressure"
 	"github.com/apache/skywalking-banyandb/fodc/proxy/internal/registry"
+	"github.com/apache/skywalking-banyandb/pkg/host"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
@@ -192,40 +195,197 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		// aggregatedMetrics may be shared with a concurrent scrape; it comes back with
 		// cap == len so this append always reallocates instead of writing into it.
 		aggregatedMetrics = append(aggregatedMetrics, s.schemaConsistencyMetrics()...)
+		aggregatedMetrics = append(aggregatedMetrics, s.selfAggregatedMetrics()...)
 	}
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	bw := bufio.NewWriterSize(w, prometheusWriteBufferSize)
-	writeErr := s.writePrometheusText(bw, aggregatedMetrics)
-	if writeErr == nil && filter.Role == "" && filter.PodName == "" {
-		// The proxy's own metrics belong to no agent's role or pod, so they ride
-		// on the unfiltered scrape only, as the schema consistency series do.
-		writeErr = s.writeSelfMetrics(bw)
-	}
-	if writeErr != nil {
+	if writeErr := s.writePrometheusText(bw, aggregatedMetrics); writeErr != nil {
 		// The status line is already out; a mid-body failure means the scraper went
 		// away, which it observes as a truncated response.
 		s.logger.Debug().Err(writeErr).Msg("Failed to stream metrics response")
 	}
 }
 
-// writeSelfMetrics writes the proxy's own metrics in the text format.
-func (s *Server) writeSelfMetrics(bw *bufio.Writer) error {
+// selfAggregatedMetrics gathers the proxy's own Prometheus metrics and converts them
+// into AggregatedMetric entries with proxy identity labels so writePrometheusText can
+// merge them with agent metrics under a single family header.
+func (s *Server) selfAggregatedMetrics() []*metrics.AggregatedMetric {
 	if s.selfMetrics == nil {
 		return nil
 	}
-	families, err := s.selfMetrics.Gather()
-	if err != nil {
-		return err
+	families, gatherErr := s.selfMetrics.Gather()
+	if gatherErr != nil {
+		if s.logger != nil {
+			s.logger.Warn().Err(gatherErr).Msg("Failed to gather proxy self metrics")
+		}
+		return nil
 	}
-	enc := expfmt.NewEncoder(bw, expfmt.NewFormat(expfmt.TypeTextPlain))
+	podName := host.PodName()
+	now := time.Now()
+	out := make([]*metrics.AggregatedMetric, 0, len(families))
 	for _, family := range families {
-		if err = enc.Encode(family); err != nil {
-			return err
+		out = append(out, familyToAggregatedMetrics(family, podName, now)...)
+	}
+	return out
+}
+
+func familyToAggregatedMetrics(family *dto.MetricFamily, podName string, now time.Time) []*metrics.AggregatedMetric {
+	if family == nil {
+		return nil
+	}
+	name := family.GetName()
+	help := family.GetHelp()
+	metricType := dtoMetricTypeToString(family.GetType())
+	var out []*metrics.AggregatedMetric
+
+	for _, metric := range family.GetMetric() {
+		baseLabels := selfMetricLabels(metric.GetLabel(), podName)
+		switch family.GetType() {
+		case dto.MetricType_COUNTER:
+			out = append(out, &metrics.AggregatedMetric{
+				Name:        name,
+				Type:        metricType,
+				Description: help,
+				Labels:      baseLabels,
+				Value:       metric.GetCounter().GetValue(),
+				Timestamp:   now,
+			})
+		case dto.MetricType_GAUGE:
+			out = append(out, &metrics.AggregatedMetric{
+				Name:        name,
+				Type:        metricType,
+				Description: help,
+				Labels:      baseLabels,
+				Value:       metric.GetGauge().GetValue(),
+				Timestamp:   now,
+			})
+		case dto.MetricType_UNTYPED:
+			out = append(out, &metrics.AggregatedMetric{
+				Name:        name,
+				Type:        metricType,
+				Description: help,
+				Labels:      baseLabels,
+				Value:       metric.GetUntyped().GetValue(),
+				Timestamp:   now,
+			})
+		case dto.MetricType_HISTOGRAM:
+			hist := metric.GetHistogram()
+			hasInf := false
+			for _, bucket := range hist.GetBucket() {
+				if math.IsInf(bucket.GetUpperBound(), 1) {
+					hasInf = true
+				}
+				bucketLabels := maps.Clone(baseLabels)
+				bucketLabels["le"] = strconv.FormatFloat(bucket.GetUpperBound(), 'g', -1, 64)
+				out = append(out, &metrics.AggregatedMetric{
+					Name:        name + "_bucket",
+					Type:        metricType,
+					Description: help,
+					Labels:      bucketLabels,
+					Value:       float64(bucket.GetCumulativeCount()),
+					Timestamp:   now,
+				})
+			}
+			if !hasInf {
+				infLabels := maps.Clone(baseLabels)
+				infLabels["le"] = "+Inf"
+				out = append(out, &metrics.AggregatedMetric{
+					Name:        name + "_bucket",
+					Type:        metricType,
+					Description: help,
+					Labels:      infLabels,
+					Value:       float64(hist.GetSampleCount()),
+					Timestamp:   now,
+				})
+			}
+			out = append(out,
+				&metrics.AggregatedMetric{
+					Name:        name + "_sum",
+					Type:        metricType,
+					Description: help,
+					Labels:      maps.Clone(baseLabels),
+					Value:       hist.GetSampleSum(),
+					Timestamp:   now,
+				},
+				&metrics.AggregatedMetric{
+					Name:        name + "_count",
+					Type:        metricType,
+					Description: help,
+					Labels:      baseLabels,
+					Value:       float64(hist.GetSampleCount()),
+					Timestamp:   now,
+				},
+			)
+		case dto.MetricType_SUMMARY:
+			summary := metric.GetSummary()
+			for _, quantile := range summary.GetQuantile() {
+				qLabels := maps.Clone(baseLabels)
+				qLabels["quantile"] = strconv.FormatFloat(quantile.GetQuantile(), 'g', -1, 64)
+				out = append(out, &metrics.AggregatedMetric{
+					Name:        name,
+					Type:        metricType,
+					Description: help,
+					Labels:      qLabels,
+					Value:       quantile.GetValue(),
+					Timestamp:   now,
+				})
+			}
+			out = append(out,
+				&metrics.AggregatedMetric{
+					Name:        name + "_sum",
+					Type:        metricType,
+					Description: help,
+					Labels:      maps.Clone(baseLabels),
+					Value:       summary.GetSampleSum(),
+					Timestamp:   now,
+				},
+				&metrics.AggregatedMetric{
+					Name:        name + "_count",
+					Type:        metricType,
+					Description: help,
+					Labels:      baseLabels,
+					Value:       float64(summary.GetSampleCount()),
+					Timestamp:   now,
+				},
+			)
 		}
 	}
-	return bw.Flush()
+	return out
+}
+
+func selfMetricLabels(pairs []*dto.LabelPair, podName string) map[string]string {
+	labels := make(map[string]string, len(pairs)+2)
+	for _, pair := range pairs {
+		labels[pair.GetName()] = pair.GetValue()
+	}
+	if _, exists := labels["node_role"]; !exists {
+		labels["node_role"] = "fodc-proxy"
+	}
+	if podName != "" {
+		if _, exists := labels["pod_name"]; !exists {
+			labels["pod_name"] = podName
+		}
+	}
+	return labels
+}
+
+func dtoMetricTypeToString(mt dto.MetricType) string {
+	switch mt {
+	case dto.MetricType_COUNTER:
+		return "counter"
+	case dto.MetricType_GAUGE:
+		return "gauge"
+	case dto.MetricType_SUMMARY:
+		return "summary"
+	case dto.MetricType_HISTOGRAM:
+		return "histogram"
+	case dto.MetricType_UNTYPED:
+		return "untyped"
+	default:
+		return ""
+	}
 }
 
 // schemaConsistencyMetrics turns the cached per-group schema consistency verdict
