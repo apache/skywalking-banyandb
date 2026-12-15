@@ -31,7 +31,7 @@ MOCKGEN_VERSION := v0.6.0
 
 GINKGO_VERSION := v2.37.0
 
-GOVULNCHECK_VERSION := v1.1.4
+GOVULNCHECK_VERSION := v1.11.0
 
 # Version for bpf2go tool used for eBPF code generation.
 BPF2GO_VERSION := v0.22.0
