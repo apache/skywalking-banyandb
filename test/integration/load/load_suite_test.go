@@ -220,7 +220,7 @@ func queryFn(now time.Time, dur time.Duration, connection *grpc.ClientConn) time
 	size := queryPureFn(now, dur, connection)
 	latency := time.Since(start)
 	Expect(size).Should(BeNumerically(">", 0))
-	GinkgoWriter.Printf("query result: %s elements using %s \n", size, latency)
+	GinkgoWriter.Printf("query result: %d elements using %s \n", size, latency)
 	return latency
 }
 
