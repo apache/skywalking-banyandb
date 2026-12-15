@@ -449,16 +449,11 @@ func (s *streamService) Query(ctx context.Context, req *streamv1.QueryRequest) (
 }
 
 func (s *streamService) query(ctx context.Context, req *streamv1.QueryRequest) (resp *streamv1.QueryResponse, err error) {
-	for _, g := range req.Groups {
-		if acquireErr := s.groupRepo.acquireRequest(g); acquireErr != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "group %s is pending deletion", g)
-		}
+	releaseGroups, acquireErr := s.groupRepo.acquireGroups(req.Groups)
+	if acquireErr != nil {
+		return nil, acquireErr
 	}
-	defer func() {
-		for _, g := range req.Groups {
-			s.groupRepo.releaseRequest(g)
-		}
-	}()
+	defer releaseGroups()
 	for _, g := range req.Groups {
 		s.metrics.totalStarted.Inc(1, g, "stream", "query")
 	}
@@ -568,11 +563,12 @@ func (s *streamService) query(ctx context.Context, req *streamv1.QueryRequest) (
 	return nil, nil
 }
 
-func (s *streamService) Close() error {
-	if s.ingestionAccessLog != nil {
-		return s.ingestionAccessLog.Close()
-	}
-	return nil
+func (s *streamService) closeIngestionAccessLog() {
+	closeAccessLog(s.ingestionAccessLog)
+}
+
+func (s *streamService) closeQueryAccessLog() {
+	closeAccessLog(s.queryAccessLog)
 }
 
 // sameStreamSpec reports whether two tag family specs are identical, so a client
