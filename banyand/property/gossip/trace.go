@@ -195,7 +195,8 @@ func (s *service) savingTracingSpans(ctx context.Context) (err error) {
 		var resultErr error
 		for nodeID, publishErr := range result {
 			if publishErr != nil {
-				resultErr = multierr.Append(resultErr, fmt.Errorf("failed to publish trace span to node %s: %w", nodeID, publishErr))
+				var wrapped error = publishErr
+				resultErr = multierr.Append(resultErr, fmt.Errorf("failed to publish trace span to node %s: %w", nodeID, wrapped))
 			}
 		}
 		err = resultErr

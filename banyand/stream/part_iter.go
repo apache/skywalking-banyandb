@@ -145,7 +145,7 @@ func (pi *partIter) loadNextBlockMetadata() bool {
 		pbm := &pi.primaryBlockMetadata[0]
 		pi.primaryBlockMetadata = pi.primaryBlockMetadata[1:]
 		if pi.curBlock.seriesID < pbm.seriesID {
-			logger.Panicf("invariant violation: pi.curBlock.seriesID cannot be smaller than pbm.seriesID; got %+v vs %+v", &pi.curBlock.seriesID, &pbm.seriesID)
+			logger.Panicf("invariant violation: pi.curBlock.seriesID cannot be smaller than pbm.seriesID; got %+v vs %+v", pi.curBlock.seriesID, pbm.seriesID)
 		}
 
 		if pbm.maxTimestamp < pi.minTimestamp || pbm.minTimestamp > pi.maxTimestamp {
@@ -167,7 +167,7 @@ func (pi *partIter) loadNextBlockMetadata() bool {
 
 func searchPBM(pbmIndex []primaryBlockMetadata, sid common.SeriesID) []primaryBlockMetadata {
 	if sid < pbmIndex[0].seriesID {
-		logger.Panicf("invariant violation: sid cannot be smaller than pbmIndex[0]; got %d vs %d", sid, &pbmIndex[0].seriesID)
+		logger.Panicf("invariant violation: sid cannot be smaller than pbmIndex[0]; got %d vs %d", sid, pbmIndex[0].seriesID)
 	}
 
 	if sid == pbmIndex[0].seriesID {
