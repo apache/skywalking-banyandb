@@ -34,19 +34,14 @@ import (
 
 // Filter interface provides a unified interface for both BloomFilter and DictionaryFilter.
 type Filter interface {
-	MightContain(item []byte) bool
+	ContainsAll(items [][]byte) bool
 }
 
 // mightContain reports whether a tag value might be stored in the block. A
 // dictionary of an array tag holds whole serialized arrays, so an element of a
 // HAVING condition is looked up inside them; MightContain alone always reports
 // it absent. For a non-array tag ContainsAll of one value equals MightContain.
-func mightContain(f Filter, value []byte) bool {
-	if df, ok := f.(*filter.DictionaryFilter); ok {
-		return df.ContainsAll([][]byte{value})
-	}
-	return f.MightContain(value)
-}
+func mightContain(f Filter, value []byte) bool { return f.ContainsAll([][]byte{value}) }
 
 func encodeBloomFilter(dst []byte, bf *filter.BloomFilter) []byte {
 	dst = encoding.Int64ToBytes(dst, int64(bf.N()))
