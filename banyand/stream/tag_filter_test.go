@@ -241,8 +241,8 @@ func TestTagFamilyFiltersDictionaryMembership(t *testing.T) {
 	array = encoding.MarshalVarArray(array, []byte("b"))
 	for _, tc := range []struct {
 		name      string
-		valueType pbv1.ValueType
 		values    [][]byte
+		valueType pbv1.ValueType
 	}{
 		{name: "array", valueType: pbv1.ValueTypeStrArr, values: [][]byte{array}},
 		{name: "scalar", valueType: pbv1.ValueTypeStr, values: [][]byte{[]byte("a"), []byte("b")}},
