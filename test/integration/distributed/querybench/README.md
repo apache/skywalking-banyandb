@@ -854,7 +854,7 @@ docker run --rm --user "$(id -u):$(id -g)" --cpus 4 --memory 8g --memory-swap 8g
   --pids-limit 4096 -v "$PWD:/work" -w /work -e GOMAXPROCS=4 \
   -e RUN_DISTRIBUTED_QUERY_BENCH=1 -e DQB_IN_CONTAINER=1 -e DQB_ENGINE=measure \
   -e DQB_T17_OVERLOAD=1 -e DQB_REPORT_DIR=/work/.omx/t17-overload \
-  banyandb-distributed-querybench:go1.26 /work/.omx/t17-final-querybench.test \
+  banyandb-distributed-querybench:go1.27 /work/.omx/t17-final-querybench.test \
   -test.run '^TestQLBT17Overload$' -test.timeout=25m
 ```
 

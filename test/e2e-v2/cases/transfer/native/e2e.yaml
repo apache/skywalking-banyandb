@@ -52,9 +52,9 @@ setup:
     - name: set PATH
       command: export PATH=/tmp/skywalking-infra-e2e/bin:$PATH
     - name: build bydbctl for the host
-      command: go build -o /tmp/skywalking-infra-e2e/bin/bydbctl ./bydbctl/cmd/cli
+      command: GOTOOLCHAIN=auto go build -o /tmp/skywalking-infra-e2e/bin/bydbctl ./bydbctl/cmd/cli
     - name: build the export checker for the host
-      command: go build -o /tmp/skywalking-infra-e2e/bin/export-checker ./test/e2e-v2/cases/transfer/common/checker
+      command: GOTOOLCHAIN=auto go build -o /tmp/skywalking-infra-e2e/bin/export-checker ./test/e2e-v2/cases/transfer/common/checker
     - name: wait for trace-mocker data on the hot node
       command: bash test/e2e-v2/cases/transfer/common/scripts/wait-for-data.sh
     - name: migrate segments older than the hot TTL to the warm node
