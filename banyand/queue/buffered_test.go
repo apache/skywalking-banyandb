@@ -20,6 +20,7 @@ package queue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -906,4 +907,198 @@ func TestBatchGoesToTheNodeLocatedWhenItIsDelivered(t *testing.T) {
 	assert.True(t, outcomes[0].Delivered, "the batch was not delivered: %+v", outcomes[0])
 	assert.Equal(t, "liaison-2", node)
 	assert.Equal(t, 2, attempt)
+}
+
+func sumHeldBytes(held []*BufferedRequest) int64 {
+	var total int64
+	for _, r := range held {
+		total += r.Bytes
+	}
+	return total
+}
+
+// requireTakingCleared fails when the reusable batch array still pins a request.
+func requireTakingCleared(t *testing.T, p *bufferedPublisher) {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i, r := range p.taking[:cap(p.taking)] {
+		require.Nil(t, r, "taking slot %d still pins a request", i)
+	}
+}
+
+func TestHeldBytesInvariant(t *testing.T) {
+	newPublisher := func() *bufferedPublisher {
+		cfg := testConfig()
+		cfg.BatchCount = 10
+		cfg.BatchBytes = 100
+		cfg.MaxRetries = 1
+		return NewBufferedPublisher(context.Background(), cfg).(*bufferedPublisher)
+	}
+
+	t.Run("hold and take", func(t *testing.T) {
+		p := newPublisher()
+		r1, r2, r3 := newTracked("a", 40), newTracked("b", 50), newTracked("c", 30)
+		assert.False(t, p.holdAndReady(r1.BufferedRequest))
+		assert.Equal(t, int64(40), p.heldBytes)
+		assert.False(t, p.holdAndReady(r2.BufferedRequest))
+		assert.Equal(t, int64(90), p.heldBytes)
+		// Crossing BatchBytes (120 >= 100) marks the batch ready.
+		assert.True(t, p.holdAndReady(r3.BufferedRequest))
+		assert.Equal(t, sumHeldBytes(p.held), p.heldBytes)
+		// r1 and r2 fit within BatchBytes (90 <= 100); r3 stays held.
+		require.Len(t, p.take(), 2)
+		assert.Equal(t, int64(30), p.heldBytes)
+		assert.Equal(t, sumHeldBytes(p.held), p.heldBytes)
+	})
+
+	t.Run("retry", func(t *testing.T) {
+		p := newPublisher()
+		r1, r2, r3 := newTracked("a", 40), newTracked("b", 50), newTracked("c", 30)
+		for _, r := range []*tracked{r1, r2, r3} {
+			p.holdAndReady(r.BufferedRequest)
+		}
+		batch := p.take()
+		require.Len(t, batch, 2)
+		// r1 exceeds MaxRetries and is settled; r2 goes back to the head.
+		r1.attempts = 1
+		p.charged.Store(r1.Bytes + r2.Bytes + r3.Bytes)
+		retained := p.deliver(&recorder{
+			deliver: func(context.Context, []any) error { return ErrRetryable },
+		}, batch, true)
+		assert.True(t, retained)
+		assert.Equal(t, int64(80), p.heldBytes)
+		assert.Equal(t, sumHeldBytes(p.held), p.heldBytes)
+		requireTakingCleared(t, p)
+	})
+
+	t.Run("abandon", func(t *testing.T) {
+		p := newPublisher()
+		r := newTracked("a", 40)
+		p.charged.Store(r.Bytes)
+		p.holdAndReady(r.BufferedRequest)
+		p.abandon()
+		assert.Empty(t, p.held)
+		assert.Zero(t, p.heldBytes)
+	})
+
+	t.Run("drain", func(t *testing.T) {
+		p := newPublisher()
+		r := newTracked("d", 25)
+		p.charged.Store(r.Bytes)
+		assert.False(t, p.holdAndReady(r.BufferedRequest))
+		assert.Equal(t, int64(25), p.heldBytes)
+		p.deadline = time.Now().Add(-time.Second)
+		p.drain(&recorder{})
+		assert.Empty(t, p.held)
+		assert.Zero(t, p.heldBytes)
+	})
+}
+
+func TestTakeClearsAndRewindsHeld(t *testing.T) {
+	cfg := testConfig()
+	cfg.BatchCount = 4
+	cfg.BatchBytes = 100
+	p := NewBufferedPublisher(context.Background(), cfg).(*bufferedPublisher)
+
+	t.Run("partial take nils the vacated slots", func(t *testing.T) {
+		r1, r2, r3 := newTracked("a", 40), newTracked("b", 50), newTracked("c", 30)
+		p.holdAndReady(r1.BufferedRequest)
+		p.holdAndReady(r2.BufferedRequest)
+		p.holdAndReady(r3.BufferedRequest)
+		// Captured before take: a take that reslices (held = held[n:]) moves the
+		// stale pointers out of the view of p.held, but not out of this one.
+		orig := p.held[:cap(p.held)]
+		batch := p.take()
+		require.Len(t, batch, 2)
+		require.Len(t, p.held, 1)
+		assert.Same(t, r3.BufferedRequest, p.held[0])
+		for i := len(p.held); i < len(orig); i++ {
+			assert.Nil(t, orig[i], "vacated slot %d still pinned a request", i)
+		}
+		_ = p.take()
+		assert.Empty(t, p.held)
+	})
+
+	t.Run("steady state does not allocate", func(t *testing.T) {
+		reqs := make([]BufferedRequest, cfg.BatchCount)
+		for i := range reqs {
+			reqs[i].Bytes = 10
+		}
+		cycle := func() {
+			for i := range reqs {
+				p.holdAndReady(&reqs[i])
+			}
+			_ = p.take()
+		}
+		cycle()
+		assert.Zero(t, testing.AllocsPerRun(100, cycle), "a drained batch reallocated the held array")
+		assert.GreaterOrEqual(t, cap(p.held), cfg.BatchCount, "held lost its backing array")
+	})
+}
+
+func TestDeliverRetryAfterAbandonSettlesKeep(t *testing.T) {
+	cfg := testConfig()
+	cfg.BatchCount = 2
+	cfg.BatchBytes = 1000
+	cfg.MaxRetries = 1
+	p := NewBufferedPublisher(context.Background(), cfg).(*bufferedPublisher)
+
+	rExhausted := newTracked("exhausted", 20)
+	rKeep := newTracked("keep", 30)
+	rExhausted.attempts = 1
+	p.charged.Store(rExhausted.Bytes + rKeep.Bytes)
+
+	// Trigger abandon() inside rExhausted.Done, which runs right between
+	// deliver() unlocking p.mu after Deliver() and re-locking to prepend keep.
+	origDone := rExhausted.Done
+	rExhausted.Done = func(o Outcome) {
+		origDone(o)
+		p.abandon()
+	}
+
+	p.holdAndReady(rExhausted.BufferedRequest)
+	p.holdAndReady(rKeep.BufferedRequest)
+	batch := p.take()
+	require.Len(t, batch, 2)
+
+	retained := p.deliver(&recorder{
+		deliver: func(context.Context, []any) error { return ErrRetryable },
+	}, batch, true)
+
+	assert.False(t, retained)
+	assert.Empty(t, p.held)
+	assert.Zero(t, p.heldBytes)
+	assert.Zero(t, p.charged.Load())
+	requireTakingCleared(t, p)
+	outcomes, released := rKeep.state()
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, OutcomeShutdownDeadline, outcomes[0].Reason)
+	assert.Equal(t, 1, released)
+}
+
+func BenchmarkHoldAndReady(b *testing.B) {
+	for _, batchCount := range []int{100, 1000, 4000} {
+		b.Run(fmt.Sprintf("BatchCount=%d", batchCount), func(b *testing.B) {
+			cfg := BufferedConfig{
+				MaxBytes:      64 << 20,
+				MaxCount:      batchCount * 2,
+				BatchCount:    batchCount,
+				BatchBytes:    16 << 20,
+				FlushInterval: time.Hour,
+				DrainTimeout:  time.Second,
+			}
+			p := NewBufferedPublisher(context.Background(), cfg).(*bufferedPublisher)
+			reqs := make([]BufferedRequest, batchCount)
+			for i := range reqs {
+				reqs[i].Bytes = 200
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if p.holdAndReady(&reqs[i%batchCount]) {
+					_ = p.take()
+				}
+			}
+		})
+	}
 }
