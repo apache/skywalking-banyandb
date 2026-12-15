@@ -184,6 +184,12 @@ linters:
       - linters:
           - staticcheck
         text: 'SA1019: package github.com/golang/protobuf'
+      # S2 is the persisted block codec of the native index. Its successor
+      # minlz is a different wire format, so the deprecation is accepted until
+      # a versioned format migration exists.
+      - linters:
+          - staticcheck
+        text: 'SA1019: github.com/klauspost/compress/s2\.'
     paths:
       - third_party$
       - builtin$
