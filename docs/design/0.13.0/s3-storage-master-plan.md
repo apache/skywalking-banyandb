@@ -47,7 +47,7 @@ When an operator designates a lifecycle stage (e.g., `cold`) with S3 storage, th
 6. **Thanos-Style Crash Recovery Switch**: Checkpoint tracking (`cloud_offload_progress.json`) paired with a 3-mode switch (`auto`, `restart`, `halt-and-alert`) ensures unattended Kubernetes pods never hang on interactive prompts after power cuts or restarts.
 7. **Zero-Staging HTTP Range-GET Query Path**: Data nodes never download multi-gigabyte segment archives. Columnar slices (`timestamps.bin`, `fv.bin`) stream on demand via an L1 RAM / L2 NVMe block cache (`FileCache`).
 8. **Cross-Replica Compactor & Delayed GC**: Out-of-band maintenance worker merges parts across replica namespaces using native merge algorithms, publishing consolidated manifests with a 1-hour delayed deletion queue protecting active readers.
-9. **Encapsulated Dual Upload Strategy & Shared Driver Reuse**: Reuses existing `pkg/fs/remote/aws` (`s3FS`) and `config.S3Config`, adding `Endpoint` and `UsePathStyle` for MinIO/Ceph compatibility. Encapsulates the dual upload strategy (single PUT for < 16 MB vs chunked multipart for ≥ 16 MB) completely inside `s3FS.Upload()` via AWS SDK v2 `manager.Uploader`. High-level callers (`backup` and `lifecycle`) stay completely decoupled from MPU state and call `fs.Upload(ctx, path, reader)` uniformly. Extends `remote.FS` with targeted sub-interfaces (`StatFS`, `RangeReaderFS`), omitting `MultipartFS` from public caller interfaces.
+9. **Encapsulated Dual Upload Strategy & Shared Driver Reuse**: Reuses existing `pkg/fs/remote/aws` (`s3FS`) and `config.S3Config`, adding `Endpoint` and `UsePathStyle` for MinIO/Ceph compatibility. Encapsulates the dual upload strategy (single PUT for < 16 MB vs chunked Multipart Upload for ≥ 16 MB) completely inside `s3FS.Upload()` via AWS SDK v2 `manager.Uploader`. High-level callers (`backup` and `lifecycle`) stay completely decoupled from Multipart Upload state and `upload_id` tokens, calling `fs.Upload(ctx, path, reader)` uniformly. Extends `remote.FS` with targeted optional sub-interfaces (`StatFS`, `RangeReaderFS`, `IncompleteUploadCleaner`), omitting granular `MultipartFS` from public caller interfaces.
 
 ### Unified Storage Hierarchy & Side Residence Mapping
 
@@ -183,7 +183,7 @@ If any operation returns an error (e.g. `403 AccessDenied`, `404 NoSuchBucket`),
 | Failure Mode / Edge Case | System Impact | Mitigation & Recovery |
 | :--- | :--- | :--- |
 | **`cloud_groups_index.json` Corruption or Deletion** | Agent cannot read local index. | `IndexService` always rebuilds from `GroupRegistry().ListGroup` at data-node startup, including when the file is missing, corrupt, or stale. Runtime recovery by the offload agent is future consumer work; deleting the file does not itself trigger a rebuild. |
-| **Invalid IAM Role / Missing Permissions** | Offloader or Query engine fails with 403 Access Denied. | Optional preflight probe catches permission gaps at schema creation. If probe is disabled, offloader fails fast during startup and logs exact missing IAM action (`s3:PutObject`, `s3:GetObject`, or `s3:DeleteObject`). |
+| **Invalid IAM Role / Missing Permissions** | Offloader or Query engine fails with 403 Access Denied. | Optional preflight probe catches core permission gaps (`s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`) at schema creation. Scheduled orphan Multipart Upload cleanup additionally requires `s3:ListBucketMultipartUploads` (bucket) and `s3:AbortMultipartUpload` (object) on the lifecycle role; if absent, the sweep logs a warning and increments an error meter without blocking offloading. |
 | **Transient Network Outage During Preflight Probe** | Schema creation could hang or fail intermittently. | Preflight probe has a strict 5-second context timeout with full-jitter retry; if network is unreachable, operator can pass `--skip-verification` or set `verify_on_save=false` to unblock offline deployments. |
 | **Operator Attempts Hot Stage Offloading** | Violates staged offload architectural boundary. | Protobuf schema omits `cloud_storage` from root `resource_opts`, and `api/validate` rejects `cloud_storage` on stages named `hot` (case-insensitive). |
 | **Bucket Non-Existent or Region Mismatch** | S3 API returns 301 Moved Permanently or 404 NoSuchBucket. | AWS SDK v2 auto-resolves bucket region if endpoint is regional, and preflight probe immediately flags non-existent buckets before group creation succeeds. |
@@ -317,7 +317,7 @@ Because local segments are strictly retained until full remote manifest commit (
 
 | Failure Mode / Edge Case | System Impact | Mitigation & Recovery |
 | :--- | :--- | :--- |
-| **Agent Crash Mid-Upload** | Incomplete segment in S3; orphaned MPU chunks. | Governed by `--lifecycle-resume-mode=auto|restart|halt-and-alert`. In `auto` mode, the agent aborts dangling MPU sessions via `AbortMultipartUpload` and resumes only missing parts without re-uploading completed ones. |
+| **Agent Crash Mid-Upload** | Incomplete segment in S3; orphaned Multipart Upload chunks. | Governed by `--lifecycle-resume-mode=auto|restart|halt-and-alert`. In `auto` mode, the agent re-uploads only missing files from byte 0 while the scheduled Multipart Upload garbage collection sweep reaps orphaned sessions later. In `restart` mode, the agent immediately purges incomplete Multipart Uploads under its own replica segment prefix via `IncompleteUploadCleaner` before re-uploading. |
 | **Crash Before `CURRENT` Manifest Swap** | Unreferenced parts resting in S3. | **Zero reader corruption**: Readers resolve active parts strictly via `manifests/CURRENT`. A background garbage collection sweep identifies and deletes prefixes lacking an active manifest reference. |
 | **S3 503 SlowDown / Rate Limiting** | Migration pipeline stalls under S3 request throttling. | Client utilizes AWS SDK v2 full-jitter exponential backoff `(full jitter: randomized sleep between 0 and exponential ceiling to prevent thundering herds)`. |
 | **Prolonged Remote Storage Outage / Slowdown** | Uncommitted segments pile up on local disk, risking disk exhaustion. | Strict FIFO offload with low-speed log warning (2 MB/s for 30s); pauses local compaction at <20% disk to eliminate 2× scratch spike; throttles ingestion at <5% disk to prevent node panics. |
@@ -365,7 +365,7 @@ lifecycle \
 3. **Commit & Clean**: Swaps `manifests/CURRENT` pointer, verifies 100% segment integrity, unlinks local NVMe files, and deletes `cloud_offload_progress.json`.
 
 ##### Mode B: `restart` (Clean Slate)
-1. **Remote Purge**: Calls `s3.AbortMultipartUpload` on all active sessions and deletes any staged part files under that segment prefix in S3.
+1. **Remote Purge**: If the backend implements `remote.IncompleteUploadCleaner`, calls `AbortIncompleteUploads(ctx, replicaSegmentPrefix, 0)` strictly scoped to `<prefix>/<catalog>/<group>/seg-<suffix>/shard-<id>/replicas/<node_id>/` (safe for immediate abort because only this node writes under its own replica prefix), then deletes any staged part files under that prefix in S3.
 2. **Local Reset**: Deletes `cloud_offload_progress.json`.
 3. **Fresh Execution**: Re-queues the sealed segment for clean, full pre-compaction and upload from Part 1.
 
@@ -377,19 +377,26 @@ lifecycle \
    bydbctl lifecycle resume --group=sw_metric --segment=seg-20260601 --mode=auto
    ```
 
-#### Step 3: Global S3 Multipart Upload (MPU) Garbage Collector
-S3 chunks from incomplete Multipart Uploads consume billable storage indefinitely unless explicitly committed or aborted.
-- On agent startup and once every 24 hours, the manager runs an out-of-band sweep:
-  1. Issues `s3.ListMultipartUploads` under the cluster's bucket prefix.
-  2. Identifies any orphaned upload sessions initiated by BanyanDB older than `--lifecycle-orphan-mpu-ttl=24h`.
-  3. Executes `s3.AbortMultipartUpload`, purging orphaned cloud chunks to zero byte waste.
+#### Step 3: Scheduled S3 Multipart Upload Garbage Collector
+Because `s3FS.Upload()` encapsulates `manager.Uploader` and never returns `upload_id` to callers, incomplete Multipart Upload cleanup operates in two explicit layers:
+- **In-Process Errors & Cancellation**: `manager.Uploader` keeps `LeavePartsOnError: false` (default) and aborts its own active Multipart Upload before returning any error.
+- **Hard Crashes (`SIGKILL` / OOM / Node Reboot)**: Uncommitted Multipart Upload chunks remain invisible to normal `ListObjects`/`DeleteObject` calls and consume billable storage indefinitely until explicitly aborted. S3 itself acts as the source of truth for active upload IDs.
+- **Explicit Scheduled Sweep**: Orphan cleanup is **not immediate** after a crash in `auto` mode—it runs strictly as a **scheduled background sweep** on agent startup and on a periodic 24-hour ticker. If the backend implements `remote.IncompleteUploadCleaner`, the manager calls `AbortIncompleteUploads(ctx, clusterPrefix, orphanTTL)` (where `orphanTTL` defaults to `--lifecycle-orphan-mpu-ttl=24h`):
+  1. Paginates `s3.ListMultipartUploads` under `clusterPrefix` (`KeyMarker` / `UploadIdMarker` until `!IsTruncated`, since S3 caps responses at 1,000 entries per page).
+  2. Filters Multipart Uploads whose `Initiated` timestamp is older than `olderThan` (scheduled sweeps MUST NEVER pass `olderThan = 0` on a shared cluster prefix, preventing races against live uploads on other nodes).
+  3. Executes `s3.AbortMultipartUpload` per matched `(Key, UploadId)`, treating `NoSuchUpload` as a no-op so concurrent sweeps across multiple agents remain lock-free.
+- **Operator Caveat — Re-Uploading Before the Scheduled Sweep**: Because orphan cleanup runs on a delayed schedule (24-hour TTL by default), **operators must be careful before immediately restarting or re-uploading after a mid-upload crash**. If the interrupted half-uploaded Multipart Upload is large (e.g. a multi-gigabyte columnar block), starting a fresh upload in `auto` mode before the scheduled sweep expires the old session means S3 will hold **both** the abandoned half-uploaded chunks and the new upload concurrently until the next sweep runs—causing temporary storage quota or billing spikes. When reclaiming space immediately matters, use `--lifecycle-resume-mode=restart` (which immediately calls `AbortIncompleteUploads(ctx, replicaSegmentPrefix, 0)` on that node's replica prefix before uploading) or purge the dangling Multipart Upload before resuming.
+- **Required IAM Permissions & Bucket Fallback**:
+  - Least-privilege lifecycle roles MUST include `s3:ListBucketMultipartUploads` (bucket resource) and `s3:AbortMultipartUpload` (object resource).
+  - Operators are also recommended to configure an S3 Bucket Lifecycle Rule (`AbortIncompleteMultipartUpload` after 1 day) as a belt-and-suspenders safety net in case the lifecycle agent itself stays offline.
 
 ### 4. Theoretical Failures & Edge Cases
 
 | Failure Mode / Edge Case | System Impact | Mitigation & Recovery |
 | :--- | :--- | :--- |
 | **Crash Mid-Write of `cloud_offload_progress.json`** | Local checkpoint file is corrupted with half-written JSON. | **Atomic write with rename**: Checkpoint writes to `cloud_offload_progress.json.tmp` and executes an atomic POSIX rename (`os.Rename`). If corrupted, the manager falls back to `restart` mode for that segment. |
-| **S3 Returns `NoSuchUpload` on Abort** | Agent attempts to abort an MPU that already expired on S3. | Idempotent handling: `NoSuchUpload` errors are treated as successful deletions; execution proceeds without failing. |
+| **S3 Returns `NoSuchUpload` on Abort** | Agent attempts to abort a Multipart Upload that already expired on S3. | Idempotent handling: `NoSuchUpload` errors are treated as successful deletions; execution proceeds without failing. |
+| **Missing Multipart Upload Cleanup IAM Permissions (`403 AccessDenied`)** | Scheduled orphan Multipart Upload sweep cannot list or abort dangling uploads. | Non-fatal to segment offloading: logs a structured warning naming `s3:ListBucketMultipartUploads` / `s3:AbortMultipartUpload` and increments a cleanup error meter (`pkg/meter`) so operators detect billing leaks early. |
 | **Repeated Crash Loop on Same Part** | Persistent poisoned data block causes endless crashes. | Manager tracks crash retry attempts inside `cloud_offload_progress.json` (`retry_count`). After 3 consecutive crash-recovery cycles on the same segment, the manager automatically escalates to `halt-and-alert` to break the crash loop. |
 | **Network Loss During Recovery Handshake** | Cannot reach S3 to audit existing completed parts. | Applies AWS SDK v2 full-jitter exponential backoff. If connectivity remains severed past timeout, agent backs off and re-attempts next cycle. |
 
@@ -549,10 +556,10 @@ Instead of exposing granular MPU primitives (`CreateMultipart`, `UploadPart`, et
   ```
 - **Transparent Execution**:
   - Files < 16 MB: The uploader automatically executes a single, fast `PutObject` call in memory.
-  - Files ≥ 16 MB: The uploader automatically initiates a Multipart Upload, streaming 8 MB chunks concurrently with bounded memory buffers (`PartSize: 8MB`, `Concurrency: 4`), completing or aborting the upload on error.
+  - Files ≥ 16 MB: The uploader automatically initiates a Multipart Upload, streaming 8 MB chunks concurrently with bounded memory buffers (`PartSize: 8MB`, `Concurrency: 4`, `LeavePartsOnError: false`), automatically aborting on in-process errors or context cancellation.
 
 #### Step 3: Capability Sub-Interface Extensions on `remote.FS`
-To keep `remote.FS` minimal while supporting verification and query Range-GETs, targeted capability sub-interfaces are introduced:
+To keep `remote.FS` minimal while supporting verification, query Range-GETs, and post-crash orphan Multipart Upload cleanup, targeted optional capability sub-interfaces are introduced:
 ```go
 // StatFS provides metadata inspection for pre-pruning integrity audits.
 type StatFS interface {
@@ -565,10 +572,17 @@ type RangeReaderFS interface {
     remote.FS
     DownloadRange(ctx context.Context, path string, offset, length int64) (io.ReadCloser, error)
 }
+
+// IncompleteUploadCleaner reaps abandoned Multipart Uploads under a prefix without
+// exposing backend-specific upload_id tokens to callers.
+type IncompleteUploadCleaner interface {
+    AbortIncompleteUploads(ctx context.Context, prefix string, olderThan time.Duration) error
+}
 ```
 - **`StatFS` Implementation**: Implemented in `s3FS` via `s3.HeadObjectInput`. Enables the lifecycle offloader to verify remote byte size against local NVMe files before executing safe pruning (`os.RemoveAll`).
 - **`RangeReaderFS` Implementation**: Implemented in `s3FS` via `s3.GetObjectInput{Range: aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))}`. Enables the query engine to stream columnar blocks without full segment staging.
-- **`MultipartFS` Omission**: Explicitly omitted from caller interfaces because MPU lifecycle management is fully encapsulated within `s3FS.Upload()`.
+- **`IncompleteUploadCleaner` Implementation**: Implemented only by backends that retain uncommitted Multipart Uploads indefinitely (`s3FS`, via paginated `s3.ListMultipartUploads` + `s3.AbortMultipartUpload` with `NoSuchUpload` treated as idempotent success). Non-S3 backends (`local`, `gcp`, `azure`) omit it rather than implementing no-op stubs.
+- **`MultipartFS` Omission**: Explicitly omitted from caller interfaces because normal Multipart Upload lifecycle management (`CreateMultipart`, `UploadPart`, `CompleteMultipart`) stays fully encapsulated within `s3FS.Upload()`.
 
 #### Step 4: Backup Subsystem Integration & 5 GiB Cap Elimination
 BanyanDB's existing backup command (`banyand/backup/backup.go`) calls `fs.Upload()` to archive segment and snapshot data. By upgrading `s3FS.Upload()` with the encapsulated uploader:
@@ -671,7 +685,7 @@ Subsystem 7 eliminates external metadata dependencies during catastrophic failur
 | **Lifecycle & Offloading** | In-memory MemTable flusher, local segment timestamp boundary rotation, TTL calculation. | S3 Lifecycle Agent offloader (`banyand/backup/lifecycle`), S3 CRC32C checksum auditor, local NVMe pruning gate (`StatFS`), file-level `cloud_offload_progress.json` resume. |
 | **Compactor** | Local single-shard merger, sorted K-way iterator (`mergeParts` $\to$ `mergeBlocks`). | Remote S3 Compactor daemon, atomic S3 `.snp` manifest swapping, delayed GC queue. |
 | **Cluster Metadata** | Native metadata schema repository (`banyand/metadata`), node discovery, group catalog tracking. | Protobuf extensions (`CloudStorage` sub-message on `LifecycleStage`), `cloud_groups_index.json` local index. |
-| **Remote Driver (`pkg/fs/remote/aws`)** | Basic `s3FS` with single `PutObject`, AWS default config. | Encapsulated dual-strategy `s3FS.Upload()` (`manager.Uploader`), `StatFS` (`s3.HeadObject`), `RangeReaderFS` (`s3.GetObjectInput{Range}`), `Endpoint` & `UsePathStyle` config for MinIO/Ceph. |
+| **Remote Driver (`pkg/fs/remote/aws`)** | Basic `s3FS` with single `PutObject`, AWS default config. | Encapsulated dual-strategy `s3FS.Upload()` (`manager.Uploader`), `StatFS` (`s3.HeadObject`), `RangeReaderFS` (`s3.GetObjectInput{Range}`), `IncompleteUploadCleaner` (`ListMultipartUploads` + `AbortMultipartUpload`), `Endpoint` & `UsePathStyle` config for MinIO/Ceph. |
 | **Backup Subsystem (`banyand/backup`)** | Snapshot exporter using `remote.FS.Upload()`, 5 GiB S3 cap. | Transparently inherits encapsulated multipart upload (zero 5 GiB cap), custom S3 endpoints, and `Stat()` archive verification. |
 | **Disaster Recovery (`banyand/metadata`, `bydbctl`)** | Manual cluster re-creation, node-local metadata. | Automated remote schema mirroring (`schemas/rev-<rev>.json` + CAS `latest.json`), `bydbctl restore from-remote` zero-state bootstrap from S3. |
 
@@ -681,7 +695,7 @@ Subsystem 7 eliminates external metadata dependencies during catastrophic failur
 
 | Failure Mode | Impact | Recovery Action |
 | :--- | :--- | :--- |
-| **Lifecycle Agent crash mid-upload** | Orphaned chunks in S3; incomplete local state. | Agent reads local `cloud_offload_progress.json`, aborts abandoned MPU sessions, and resumes missing parts based on `--lifecycle-resume-mode`. |
+| **Lifecycle Agent crash mid-upload** | Orphaned chunks in S3; incomplete local state. | Agent reads local `cloud_offload_progress.json` and recovers per `--lifecycle-resume-mode`: `auto` re-uploads missing files while the scheduled 24-hour Multipart Upload sweep reaps dangling sessions later; `restart` immediately calls `IncompleteUploadCleaner` scoped to that node's replica prefix before re-uploading. |
 | **Crash before swapping `CURRENT`** | Unreferenced parts in S3. | Fail-safe: Data nodes never see uncommitted parts because active `CURRENT` pointer was not swapped. Background GC sweeps orphaned prefixes. |
 | **Compactor crash mid-merge** | Staged merged part in S3; local scratch files. | Zero corruption: Active `.snp` still references old parts. New compactor clears scratch disk and deletes unreferenced parts. |
 | **S3 503 SlowDown / Throttling** | Request latency spike. | S3 client applies exponential backoff with full jitter (AWS SDK v2 standard) with pooled HTTP/2 transports. |
