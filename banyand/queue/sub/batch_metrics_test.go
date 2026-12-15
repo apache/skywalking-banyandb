@@ -27,8 +27,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
 	clusterv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/cluster/v1"
+	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
@@ -295,4 +297,74 @@ func TestDispatchMessageNonBatchMetrics(t *testing.T) {
 	require.Zero(t, batchStarted.total, "the non-batch path must not tick the batch catalog")
 	require.Zero(t, batchFinished.total, "the non-batch path must not tick the batch catalog")
 	require.Zero(t, batchLatency.count, "the non-batch path must not observe batch latency")
+}
+
+type unhealthyBatchListener struct {
+	healthErr *common.Error
+	revCalls  int
+}
+
+func (l *unhealthyBatchListener) CheckHealth() *common.Error {
+	return l.healthErr
+}
+
+func (l *unhealthyBatchListener) Rev(_ context.Context, msg bus.Message) bus.Message {
+	l.revCalls++
+	return msg
+}
+
+// TestHandleEOFCheckHealthErrorPreservesStatusAndMessage verifies that handleEOF
+// forwards both Error() and Status() when listener.CheckHealth() returns an error,
+// without invoking listener.Rev().
+func TestHandleEOFCheckHealthErrorPreservesStatusAndMessage(t *testing.T) {
+	logInitErr := logger.Init(logger.Logging{Env: "dev", Level: "info"})
+	require.NoError(t, logInitErr)
+
+	cases := []struct {
+		name   string
+		status modelv1.Status
+		msg    string
+	}{
+		{
+			name:   "server busy",
+			status: modelv1.Status_STATUS_SERVER_BUSY,
+			msg:    "memory pressure is high, the batch is not written",
+		},
+		{
+			name:   "disk full",
+			status: modelv1.Status_STATUS_DISK_FULL,
+			msg:    "disk is full, the batch is not written",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, msgStarted, msgFinished, batchStarted, batchFinished, batchLatency := newBatchMetrics()
+			s := newBatchTestServer(m)
+			listener := &unhealthyBatchListener{
+				healthErr: common.NewErrorWithStatus(tc.status, tc.msg),
+			}
+			topic := data.TopicMeasureWrite
+			require.NoError(t, s.Subscribe(topic, listener))
+
+			stream := newMockSendServer()
+			req := makeBatchReq("g1", "liaison-0:17912")
+			identity := &streamIdentity{}
+			var dataCollection []any
+			start := time.Now()
+			s.pinIdentity(identity, req, topic)
+			s.handleBatch(&dataCollection, req, &start)
+			s.handleEOF(stream, &topic, dataCollection, req, identity, start)
+
+			require.Zero(t, listener.revCalls, "listener.Rev must not run when CheckHealth fails")
+			require.Len(t, stream.sent, 1)
+			require.Equal(t, tc.status, stream.sent[0].GetStatus())
+			require.Equal(t, listener.healthErr.Error(), stream.sent[0].GetError())
+			require.Zero(t, msgStarted.total)
+			require.Zero(t, msgFinished.total)
+			require.Zero(t, batchStarted.total)
+			require.Zero(t, batchFinished.total)
+			require.Zero(t, batchLatency.count)
+		})
+	}
 }
