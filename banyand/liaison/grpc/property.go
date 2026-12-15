@@ -86,19 +86,12 @@ func (ps *propertyServer) activeQueryAccessLog(root string, sampled bool) (err e
 	return nil
 }
 
-func (ps *propertyServer) Close() error {
-	var err error
-	if ps.ingestionAccessLog != nil {
-		if closeErr := ps.ingestionAccessLog.Close(); closeErr != nil {
-			err = closeErr
-		}
-	}
-	if ps.queryAccessLog != nil {
-		if closeErr := ps.queryAccessLog.Close(); closeErr != nil {
-			err = closeErr
-		}
-	}
-	return err
+func (ps *propertyServer) closeIngestionAccessLog() {
+	closeAccessLog(ps.ingestionAccessLog)
+}
+
+func (ps *propertyServer) closeQueryAccessLog() {
+	closeAccessLog(ps.queryAccessLog)
 }
 
 func (ps *propertyServer) validatePropertyRequest(property *propertyv1.Property) error {
