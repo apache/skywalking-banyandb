@@ -78,10 +78,10 @@ func TestMultiGroupBucketsKeepGroupsApartAndDedupReplicasWithinAGroup(t *testing
 	replica := func(name string) *chunkStream {
 		return nodeStreamOf(name, bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 1000, sum: 18}))
 	}
-	cluster := groupedCluster(
-		[]*chunkStream{nodeStreamOf("a0", bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 1000, sum: 5}))},
-		[]*chunkStream{replica("b0"), replica("b1")},
-	)
+	cluster := groupedCluster(map[string][]*chunkStream{
+		"groupA": {nodeStreamOf("a0", bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 1000, sum: 5}))},
+		"groupB": {replica("b0"), replica("b1")},
+	})
 	rows, _ := runBucketed(t, twoGroups(t, false), cluster)
 	require.Equal(t, []bucketPartial{{bucket: 1000, svc: "x", sum: 23}}, rows)
 	require.Equal(t, pins, vectorized.OutstandingOwnerPins())
@@ -89,19 +89,19 @@ func TestMultiGroupBucketsKeepGroupsApartAndDedupReplicasWithinAGroup(t *testing
 
 func TestMultiGroupBucketsAreEmittedOnceEveryGroupHasPassedThem(t *testing.T) {
 	// groupA runs ahead; a bucket must wait for groupB, the slow input, to pass it as well.
-	cluster := groupedCluster(
-		[]*chunkStream{nodeStreamOf("a0",
+	cluster := groupedCluster(map[string][]*chunkStream{
+		"groupA": {nodeStreamOf("a0",
 			bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 1000, sum: 1}),
 			bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 2000, sum: 2}),
 			bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 3000, sum: 3}),
 			bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 4000, sum: 4}),
 		)},
-		[]*chunkStream{nodeStreamOf("b0",
+		"groupB": {nodeStreamOf("b0",
 			bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 1000, sum: 10}),
 			bucketPartialChunk(t, bucketPartial{svc: "y", shard: 0, bucket: 2000, sum: 20}),
 			bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 4000, sum: 40}),
 		)},
-	)
+	})
 	rows, served := runBucketed(t, twoGroups(t, false), cluster)
 	require.Equal(t, []bucketPartial{
 		{bucket: 1000, svc: "x", sum: 11},
@@ -116,22 +116,22 @@ func TestMultiGroupBucketsAreEmittedOnceEveryGroupHasPassedThem(t *testing.T) {
 
 func TestMultiGroupBucketsMatchTheReductionAfterTheScan(t *testing.T) {
 	input := func() *scriptedCluster {
-		return groupedCluster(
-			[]*chunkStream{
+		return groupedCluster(map[string][]*chunkStream{
+			"groupA": {
 				nodeStreamOf("a0",
 					bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 1000, sum: 3}, bucketPartial{svc: "y", shard: 0, bucket: 1000, sum: 4}),
 					bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 3000, sum: 6}),
 				),
 				nodeStreamOf("a1", bucketPartialChunk(t, bucketPartial{svc: "x", shard: 1, bucket: 2000, sum: 7})),
 			},
-			[]*chunkStream{
+			"groupB": {
 				nodeStreamOf("b0",
 					bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 1000, sum: 30}),
 					bucketPartialChunk(t, bucketPartial{svc: "z", shard: 0, bucket: 2000, sum: 8}, bucketPartial{svc: "x", shard: 0, bucket: 3000, sum: 9}),
 				),
 				nodeStreamOf("b1", bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 1000, sum: 30})),
 			},
-		)
+		})
 	}
 	streamed, _ := runBucketed(t, twoGroups(t, false), input())
 	afterScan, _ := runBucketed(t, twoGroups(t, true), input())
@@ -174,16 +174,8 @@ func plannedPartialChunk(t *testing.T, req *measurev1.QueryRequest, schema *data
 				key = def.Name
 			}
 			value, ok := row[key]
-			switch col := batch.Columns[i].(type) {
-			case *vectorized.TypedColumn[int64]:
-				require.True(t, ok, "row has no %s", key)
-				col.Append(value.(int64))
-			case *vectorized.TypedColumn[string]:
-				require.True(t, ok, "row has no %s", key)
-				col.Append(value.(string))
-			default:
-				t.Fatalf("unexpected partial column %s of type %T", key, col)
-			}
+			require.True(t, ok, "row has no %s", key)
+			require.NoError(t, appendCell(batch.Columns[i], value))
 		}
 		batch.Len++
 	}
@@ -193,37 +185,26 @@ func plannedPartialChunk(t *testing.T, req *measurev1.QueryRequest, schema *data
 }
 
 func TestMultiGroupBucketsReshapeEachGroupOntoThePlannedLayout(t *testing.T) {
-	previous := data.MeasureWireModeRaw()
-	data.SetMeasureWireModeRaw(true)
-	t.Cleanup(func() { data.SetMeasureWireModeRaw(previous) })
 	withRegion := testMeasureSchemaForGroup("groupA")
 	// groupB predates the region tag, so its data nodes send partials without it.
 	withoutRegion := testMeasureSchemaForGroup("groupB")
 	withoutRegion.TagFamilies[0].Tags = withoutRegion.TagFamilies[0].Tags[:1]
-	req := multiGroupBucketedRequest([]*databasev1.Measure{withRegion, withoutRegion}, tagSvc, "region")
-	cluster := groupedCluster(
-		[]*chunkStream{nodeStreamOf("a0",
-			plannedPartialChunk(t, req, withRegion, map[string]any{"shard": int64(0), "bucket": int64(1000), tagSvc: "a-svc", "region": "west", fieldValue: int64(2)}),
-			plannedPartialChunk(t, req, withRegion, map[string]any{"shard": int64(0), "bucket": int64(2000), tagSvc: "a-svc", "region": "west", fieldValue: int64(3)}),
+	req := multiGroupBucketedRequest([]*databasev1.Measure{withRegion, withoutRegion}, tagSvc, tagRegion)
+	cluster := groupedCluster(map[string][]*chunkStream{
+		"groupA": {nodeStreamOf("a0",
+			plannedPartialChunk(t, req, withRegion, map[string]any{"shard": int64(0), "bucket": int64(1000), tagSvc: "a-svc", tagRegion: "west", fieldValue: int64(2)}),
+			plannedPartialChunk(t, req, withRegion, map[string]any{"shard": int64(0), "bucket": int64(2000), tagSvc: "a-svc", tagRegion: "west", fieldValue: int64(3)}),
 		)},
-		[]*chunkStream{nodeStreamOf("b0",
+		"groupB": {nodeStreamOf("b0",
 			plannedPartialChunk(t, req, withoutRegion, map[string]any{"shard": int64(0), "bucket": int64(1000), tagSvc: "b-svc", fieldValue: int64(7)}),
 			plannedPartialChunk(t, req, withoutRegion, map[string]any{"shard": int64(0), "bucket": int64(2000), tagSvc: "b-svc", fieldValue: int64(11)}),
 		)},
-	)
-	ctx := executor.WithDistributedExecutionContext(t.Context(), cluster)
-	result, err := multiGroupPlan(t, req, withRegion, withoutRegion).ExecuteBatches(ctx)
-	require.NoError(t, err)
+	})
 	var got []string
-	for {
-		batch, pullErr := result.NextBatch(ctx)
-		require.NoError(t, pullErr)
-		if batch == nil {
-			break
-		}
+	runBucketedBatches(t, multiGroupPlan(t, req, withRegion, withoutRegion), cluster, func(batch *vectorized.RecordBatch) {
 		tsCol := batch.Columns[batch.Schema.TimestampIndex()].(*vectorized.TypedColumn[int64])
 		svcIdx, _ := batch.Schema.TagIndex(defaultName, tagSvc)
-		regionIdx, ok := batch.Schema.TagIndex(defaultName, "region")
+		regionIdx, ok := batch.Schema.TagIndex(defaultName, tagRegion)
 		require.True(t, ok, "the reduced layout keeps the region tag only groupA has")
 		valIdx, _ := batch.Schema.FieldIndex(fieldValue)
 		for row := range batch.ActiveLen() {
@@ -235,8 +216,7 @@ func TestMultiGroupBucketsReshapeEachGroupOntoThePlannedLayout(t *testing.T) {
 				batch.Columns[svcIdx].(*vectorized.TypedColumn[string]).Data()[row], region,
 				batch.Columns[valIdx].(*vectorized.TypedColumn[int64]).Data()[row]))
 		}
-	}
-	require.NoError(t, result.Close())
+	})
 	require.Equal(t, []string{"1000 a-svc west 2", "1000 b-svc null 7", "2000 a-svc west 3", "2000 b-svc null 11"}, got)
 }
 
@@ -276,7 +256,7 @@ func manyBuckets(t *testing.T, buckets, keys int) *scriptedCluster {
 		}
 		return nodeStreamOf(name, chunks...)
 	}
-	return groupedCluster([]*chunkStream{stream("a0", 0)}, []*chunkStream{stream("b0", 0)})
+	return groupedCluster(map[string][]*chunkStream{"groupA": {stream("a0", 0)}, "groupB": {stream("b0", 0)}})
 }
 
 func TestMultiGroupBucketReducerMemoryStaysFlatAsBucketsGrow(t *testing.T) {
@@ -292,13 +272,13 @@ func TestMultiGroupBucketReducerMemoryStaysFlatAsBucketsGrow(t *testing.T) {
 
 func TestMultiGroupBucketsWaitForAnEmptyGroupToEnd(t *testing.T) {
 	// groupB has no rows at all; its scan still holds the frontier until it ends, and then adds nothing.
-	cluster := groupedCluster(
-		[]*chunkStream{nodeStreamOf("a0",
+	cluster := groupedCluster(map[string][]*chunkStream{
+		"groupA": {nodeStreamOf("a0",
 			bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 1000, sum: 1}),
 			bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: 2000, sum: 2}),
 		)},
-		[]*chunkStream{nodeStreamOf("b0")},
-	)
+		"groupB": {nodeStreamOf("b0")},
+	})
 	rows, _ := runBucketed(t, twoGroups(t, false), cluster)
 	require.Equal(t, []bucketPartial{{bucket: 1000, svc: "x", sum: 1}, {bucket: 2000, svc: "x", sum: 2}}, rows)
 }
@@ -311,10 +291,10 @@ func TestMultiGroupBucketsCanceledMidStreamCloseEveryGroupsScan(t *testing.T) {
 	chunk := func(bucket int64) []byte {
 		return bucketPartialChunk(t, bucketPartial{svc: "x", shard: 0, bucket: bucket, sum: 1})
 	}
-	cluster := groupedCluster(
-		[]*chunkStream{nodeStreamOf("a0", chunk(1000), chunk(2000), chunk(3000), chunk(4000))},
-		[]*chunkStream{nodeStreamOf("b0", chunk(1000), chunk(2000), chunk(3000), chunk(4000))},
-	)
+	cluster := groupedCluster(map[string][]*chunkStream{
+		"groupA": {nodeStreamOf("a0", chunk(1000), chunk(2000), chunk(3000), chunk(4000))},
+		"groupB": {nodeStreamOf("b0", chunk(1000), chunk(2000), chunk(3000), chunk(4000))},
+	})
 	ctx, cancel := context.WithCancel(executor.WithDistributedExecutionContext(t.Context(), cluster))
 	defer cancel()
 	result, err := twoGroups(t, false).ExecuteBatches(ctx)

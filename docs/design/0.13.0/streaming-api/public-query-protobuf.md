@@ -366,8 +366,8 @@ unspecified ordering among ties and the existing concurrent-write consistency.
 
 ### Measure plans and progressive-output requirements
 
-The current `DistributedPlan.streamsBuckets` path reduces bucket by bucket only
-for single-group, non-index-mode time-bucket aggregation without Top. Do not infer
+The current `DistributedPlan.streamsBuckets` path reduces time buckets progressively
+when every group is non-index-mode and the query has no Top. Do not infer
 progressive execution merely from the presence of a time bucket in a query.
 
 | Measure plan | First-chunk requirement |
@@ -378,17 +378,15 @@ progressive execution merely from the presence of a time bucket in a query.
 | Index-mode time buckets or buckets with Top | May block until all required input has been reduced. |
 | Global aggregate, global sort or Top requiring all input | May block; verify final results and liveness without imposing a first-result improvement gate. |
 
-Track the multi-group bucket extension in
+The unary query path establishes the target layout with `planGroupPartialSchema`
+before reading rows, advances a bucket frontier across every participating group
+scan, and deduplicates within each group. It emits a bucket after all relevant
+inputs pass it or finish. Bucketed queries run in ascending time order. The public
+stream inherits this behavior; validate compatible schema mapping, duplicate
+identities across groups, empty or slow group scans, and cancellation, and require
+the first-chunk test and applicable memory/latency gates. This behavior does not
+imply incremental index-mode or Top buckets. See
 [measure implementation #14298](https://github.com/apache/skywalking/issues/14298).
-Use `planGroupPartialSchema` to establish the target layout before reading rows,
-advance a bucket frontier across every participating group scan, and preserve
-per-group deduplication scope. Emit only after all relevant inputs pass the bucket
-or finish. Validate compatible schema mapping, duplicate identities across groups,
-empty/slow group scans and cancellation; bucketed queries only run in ascending
-time order. The unary query path already reduces these buckets this way, so the
-public stream inherits it; require the first-chunk test and applicable
-memory/latency gates. This extension does not imply incremental index-mode or Top
-buckets.
 
 ### Stream timestamp-window deduplication
 

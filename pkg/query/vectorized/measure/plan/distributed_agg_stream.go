@@ -37,6 +37,7 @@ type bucketReduceSource struct {
 	err        error
 	outSchema  *vectorized.BatchSchema
 	reducers   map[int64]*vmeasure.PartialReducer
+	scratch    vmeasure.PartialReduceScratch
 	template   func() *vmeasure.PartialReducer
 	set        *scanSet
 	marks      []int64
@@ -127,7 +128,7 @@ func (s *bucketReduceSource) fold(src int, batch *vectorized.RecordBatch, rows [
 	}
 	part := &vectorized.RecordBatch{Schema: batch.Schema, Columns: batch.Columns, Len: batch.Len, Selection: rows}
 	// Shard ids are only unique within a storage group, so replicas are deduplicated per group.
-	if err := reducer.ConsumeScoped(part, int64(s.set.sources[src].group)); err != nil {
+	if err := reducer.ConsumeScopedWithScratch(part, int64(s.set.sources[src].group), &s.scratch); err != nil {
 		return err
 	}
 	if s.outSchema == nil {
@@ -231,6 +232,7 @@ func (s *bucketReduceSource) Close() error {
 		reducer.Close()
 		delete(s.reducers, bucket)
 	}
+	s.scratch.Close()
 	releaseBatches(s.ready)
 	s.ready = nil
 	return nil
