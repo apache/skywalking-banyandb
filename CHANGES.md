@@ -8,8 +8,10 @@ Release Notes.
 
 - Fix data race in `segment.Lookup` against concurrent segment close and guard `measure`, `stream`, and `trace` series-index write paths against nil `IndexDB()` via a shared `storage.SegmentIndexDB` helper. Fixes [apache/skywalking#14315](https://github.com/apache/skywalking/issues/14315).
 - Fix `convert.ParseSize` returning a negative size with no error for sizes beyond int64 (such as `10000PB`), and parse a whole number of bytes exactly so `9223372036854775807` is no longer rounded to a negative value. Fixes [apache/skywalking#14289](https://github.com/apache/skywalking/issues/14289).
+- Prevent gRPC startup from panicking when a TLS or auth reloader fails, and release resources on early shutdown. Fixes [apache/skywalking#14306](https://github.com/apache/skywalking/issues/14306).
 - Fix float64 decimal encoding changing the last digit of some values (such as `641.0/7`): the encoder now decodes each value before returning and reports a lossless-encoding failure when the round trip would differ, so measure float fields, float tags and TopN values fall back to the plain encoding instead of being stored with a changed value. The fallback is logged at debug level. Fixes [apache/skywalking#14291](https://github.com/apache/skywalking/issues/14291).
 - Upgrade the Go toolchain to 1.26.12 and `golang.org/x/net` to v0.64.0 to clear GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039 and GO-2026-7037.
+
 ### Features
 
 - Show a cluster on the Canopy Monitor page when `CANOPY_FODC_TARGET` points at the FODC proxy: liaison and data nodes with their own write and query rates, query p99 from the liaison and data-node histograms, the tier-2 publish to each data node, and nodes that are not reporting.
