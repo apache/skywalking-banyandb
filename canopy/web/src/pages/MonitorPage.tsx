@@ -24,6 +24,7 @@ import type { Group, MonitorNode, MonitorSnapshot } from 'canopy-shared';
 import { apiDataSource } from '../data/api.js';
 import { fetchMonitorSnapshot, MonitorError } from '../data/monitor.js';
 import { useFocusTrap } from '../components/modal-utils.js';
+import { formatInterval } from './meta-utils.js';
 
 // Warn and danger thresholds from the Monitor design; disk danger matches STATUS_DISK_FULL at 95%.
 const CPU = [70, 90] as const;
@@ -82,6 +83,16 @@ function diskUsage(node: MonitorNode) {
     ? Math.max(...node.disk.map((d) => (d.totalBytes ? Math.round((d.usedBytes / d.totalBytes) * 100) : 0)))
     : undefined;
   return { used, total, fullest };
+}
+
+// The summed use and the fullest path over several nodes.
+function diskOf(nodes: readonly MonitorNode[]) {
+  const usage = nodes.map(diskUsage);
+  return {
+    used: usage.reduce((a, d) => a + d.used, 0),
+    total: usage.reduce((a, d) => a + d.total, 0),
+    fullest: usage.some((d) => d.fullest !== undefined) ? Math.max(...usage.map((d) => d.fullest ?? 0)) : undefined,
+  };
 }
 
 const STATUS_LABELS: Record<Status, string> = {
@@ -194,16 +205,46 @@ function NodeDrawer({ node, seen, onClose }: { node: MonitorNode; seen: Observed
   );
 }
 
+// Data moves to the next tier as its stage TTL passes. This only knows node state, not the
+// lifecycle's own progress, so it names the down nodes there rather than calling the move blocked.
+function Lifecycle({ next, stale }: { next: { label: string; nodes: readonly MonitorNode[] }; stale: boolean }) {
+  const down = stale ? 0 : next.nodes.filter((n) => n.down).length;
+  return (
+    <div className="mon-lifecycle" data-level={down ? 'danger' : undefined}>
+      <span>lifecycle</span>
+      <span className="mon-lifecycle-line" aria-hidden="true" />
+      {down > 0 && <span>{down} {next.label} {down === 1 ? 'node' : 'nodes'} down</span>}
+    </div>
+  );
+}
+
+// The tier columns of a staged cluster in lifecycle order, with the lifecycle between them.
+function StagedTiers({ tiers, stale, card }: { tiers: ReturnType<typeof dataTiers>; stale: boolean; card: (node: MonitorNode) => React.ReactNode }) {
+  return (
+    <div className="mon-stages">
+      {tiers.map((t, i) => (
+        <React.Fragment key={t.labeled ? t.label : ''}>
+          <div className="mon-tier">
+            <div className="mon-tier-head" data-tier={t.label}>{t.label} <span className="mon-faint">· {t.nodes.length}</span></div>
+            {t.nodes.map(card)}
+          </div>
+          {i < tiers.length - 1 && <Lifecycle next={tiers[i + 1]} stale={stale} />}
+        </React.Fragment>
+      ))}
+    </div>
+  );
+}
+
 const formatErrors = (perMinute: number | undefined) =>
   (perMinute === undefined ? '—' : `${perMinute.toFixed(perMinute >= 10 || perMinute === 0 ? 0 : 1)}/min`);
 
-function NodeCard({ node, seen, stale, onOpen }: { node: MonitorNode; seen: Observed; stale: boolean; onOpen: (from: HTMLElement) => void }) {
+function NodeCard({ node, name, seen, stale, onOpen }: { node: MonitorNode; name: string; seen: Observed; stale: boolean; onOpen: (from: HTMLElement) => void }) {
   const health = nodeHealth(node);
   const dot = dotLevel(seen.status);
   return (
     <button className="mon-node" data-level={dot} data-stale={stale ? '' : undefined} data-down={node.down ? '' : undefined} onClick={(e) => onOpen(e.currentTarget)}>
       <span className="mon-node-id">
-        <span className="mon-dot" data-level={dot} />{node.id}<span className="mon-role">{roleLabel(node)}</span>
+        <span className="mon-dot" data-level={dot} /><span className="mon-node-name" title={node.id}>{name}</span><span className="mon-role">{roleLabel(node)}</span>
         <span className="mon-faint">{seen.label}</span>
       </span>
       {!node.down && (
@@ -231,6 +272,47 @@ export function shortPath(path: string): string {
   return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : path;
 }
 
+const TIER_ORDER = ['hot', 'warm', 'cold'];
+
+// Data nodes by their type label, in lifecycle order: hot, warm, cold, other labels, then the nodes
+// without one in a tier of their own, which a real `data` label is never mistaken for.
+export function dataTiers(nodes: readonly MonitorNode[]) {
+  const tiers = new Map<string | undefined, MonitorNode[]>();
+  for (const n of nodes) {
+    if (n.role !== 'data') continue;
+    tiers.set(n.tier, [...(tiers.get(n.tier) ?? []), n]);
+  }
+  const rank = (tier: string | undefined) => {
+    if (tier === undefined) return TIER_ORDER.length + 1;
+    return TIER_ORDER.includes(tier) ? TIER_ORDER.indexOf(tier) : TIER_ORDER.length;
+  };
+  return [...tiers]
+    .sort(([a], [b]) => rank(a) - rank(b) || (a ?? '').localeCompare(b ?? ''))
+    .map(([tier, members]) => ({ label: tier ?? 'data', labeled: tier !== undefined, nodes: members }));
+}
+
+// A bar per tier of a staged cluster, from the nodes that report, or one bar for the fullest path.
+function storageRowsOf(tiers: ReturnType<typeof dataTiers> | undefined, disk: ReturnType<typeof diskOf>) {
+  if (!tiers) return [{ key: 'fullest path', label: 'fullest path', ...disk }];
+  return tiers.map((t) => ({ key: t.labeled ? t.label : '', label: t.label, ...diskOf(t.nodes.filter((n) => !n.down)) }));
+}
+
+// Each node id without the prefix they all share (a release name, say), cut at a dash. The full id
+// stays in the drawer and the tooltip; one node keeps its whole id.
+export function shortNames(ids: readonly string[]): Map<string, string> {
+  let prefix = ids.length > 1 ? ids[0] : '';
+  for (const id of ids) while (!id.startsWith(prefix)) prefix = prefix.slice(0, -1);
+  prefix = prefix.slice(0, prefix.lastIndexOf('-') + 1);
+  return new Map(ids.map((id) => [id, id.slice(prefix.length) || id]));
+}
+
+// The group's own TTL is its hot stage, then each stage the data moves to.
+export function formatStages(opts: Group['resourceOpts']): string {
+  if (!opts.stages?.length) return '—';
+  const hot = formatInterval(opts.ttl);
+  return [hot && `hot ${hot}`, ...opts.stages.map((s) => `${s.name} ${formatInterval(s.ttl)}`)].filter(Boolean).join(' · ');
+}
+
 function groupRows(snapshot: MonitorSnapshot, groups: readonly Group[]) {
   // Sizes come from data nodes only in a cluster; a group with replicas is counted once per copy.
   const sizes = new Map(snapshot.groups.map((g) => [g.name, g.bytes]));
@@ -241,6 +323,7 @@ function groupRows(snapshot: MonitorSnapshot, groups: readonly Group[]) {
       catalog: g.catalog.replace('CATALOG_', '').toLowerCase(),
       shards: g.resourceOpts.shardNum,
       replicas: g.resourceOpts.replicas ?? 0,
+      stages: formatStages(g.resourceOpts),
       size: sizes.get(g.name),
     }));
 }
@@ -294,20 +377,19 @@ export function MonitorPage() {
   const badge = unreachable ? 'unknown' : worst ? BADGE[worst] : undefined;
   const up = nodes.filter((n) => !n.down);
   const storageNodes = data?.mode === 'cluster' ? up.filter((n) => n.role === 'data') : up;
-  const usage = storageNodes.map(diskUsage);
-  const disk = {
-    used: usage.reduce((a, d) => a + d.used, 0),
-    total: usage.reduce((a, d) => a + d.total, 0),
-    fullest: usage.some((d) => d.fullest !== undefined) ? Math.max(...usage.map((d) => d.fullest ?? 0)) : undefined,
-  };
+  const disk = diskOf(storageNodes);
+  const tiers = dataTiers(nodes);
+  const staged = tiers.some((t) => t.labeled);
+  const storageRows = storageRowsOf(staged ? tiers : undefined, disk);
   const paths = storageNodes.reduce((a, n) => a + n.disk.length, 0);
   const missingStorage = nodes.filter((n) => n.down && n.role !== 'liaison').length;
   const sum = (pick: (n: MonitorNode) => number | undefined) => up.reduce((a, n) => a + (pick(n) ?? 0), 0);
+  const names = shortNames(nodes.map((n) => n.id));
   const byAddr = new Map(nodes.filter((n) => n.addr).map((n) => [n.addr, n.id]));
   const selectedNode = nodes.find((n) => n.id === selected);
   const ago = data ? Math.max(0, Math.round((now - snapshot.dataUpdatedAt) / 1000)) : undefined;
   const card = (n: MonitorNode) => (
-    <NodeCard key={n.id} node={n} seen={seenById.get(n.id)!} stale={staleSince !== undefined} onOpen={(from) => openDrawer(n.id, from)} />
+    <NodeCard key={n.id} node={n} name={names.get(n.id)!} seen={seenById.get(n.id)!} stale={staleSince !== undefined} onOpen={(from) => openDrawer(n.id, from)} />
   );
 
   return (
@@ -367,7 +449,10 @@ export function MonitorPage() {
             ) : (
               <>
                 <div><span className="mon-k">Liaison</span><span className="mon-v">{nodes.filter((n) => n.role === 'liaison').length}</span></div>
-                <div><span className="mon-k">Data</span><span className="mon-v">{nodes.filter((n) => n.role === 'data').length}</span></div>
+                <div>
+                  <span className="mon-k">Data</span>
+                  <span className="mon-v">{nodes.filter((n) => n.role === 'data').length}{staged && <small> {tiers.map((t) => `${t.nodes.length} ${t.label}`).join(' · ')}</small>}</span>
+                </div>
               </>
             )}
             <div><span className="mon-k">CPU</span><span className="mon-v">{up.some((n) => n.cpuUsedCores !== undefined) ? sum((n) => n.cpuUsedCores).toFixed(1) : '—'}<small> / {sum((n) => n.cpuCores) || '—'} cores</small></span></div>
@@ -380,7 +465,7 @@ export function MonitorPage() {
 
           <section className="mon-section">
             <div className="mon-section-head">
-              <span className="mon-section-title">Topology <span className="mon-faint">· {data.mode === 'standalone' ? 'standalone' : 'liaison + data'}</span></span>
+              <span className="mon-section-title">Topology <span className="mon-faint">· {data.mode === 'standalone' ? 'standalone' : staged ? 'liaison + staged data' : 'liaison + data'}</span></span>
               <span className="mon-faint">click a node for details</span>
             </div>
             {data.mode === 'standalone' ? (
@@ -391,7 +476,7 @@ export function MonitorPage() {
                 </p>
               </>
             ) : (
-              <div className="mon-cluster">
+              <div className="mon-cluster" data-staged={staged ? '' : undefined}>
                 <div className="mon-tier">
                   <div className="mon-tier-head">Liaison <span className="mon-faint">· {nodes.filter((n) => n.role === 'liaison').length}</span></div>
                   {nodes.filter((n) => n.role === 'liaison').map(card)}
@@ -403,7 +488,7 @@ export function MonitorPage() {
                       <div className="mon-k" title="Writes the liaisons publish to each data node">tier-2 publish</div>
                       {data.publish.targets.map((p) => (
                         <div key={p.node} className="mon-publish-row">
-                          <span className="mon-mono">{byAddr.get(p.node) ?? p.node}</span>
+                          <span className="mon-mono" title={p.node}>{names.get(byAddr.get(p.node) ?? '') ?? p.node}</span>
                           <span>{formatRate(p.perSecond)}</span>
                           <QueryLatency latency={p.latency} />
                         </div>
@@ -413,23 +498,31 @@ export function MonitorPage() {
                     <span className="mon-publish-arrow" aria-hidden="true" />
                   </div>
                 )}
-                <div className="mon-tier">
-                  <div className="mon-tier-head">Data <span className="mon-faint">· {nodes.filter((n) => n.role === 'data').length}</span></div>
-                  <div className="mon-grid">{nodes.filter((n) => n.role === 'data').map(card)}</div>
-                </div>
+                {staged ? (
+                  <StagedTiers tiers={tiers} stale={staleSince !== undefined} card={card} />
+                ) : (
+                  <div className="mon-tier">
+                    <div className="mon-tier-head">Data <span className="mon-faint">· {nodes.filter((n) => n.role === 'data').length}</span></div>
+                    <div className="mon-grid">{nodes.filter((n) => n.role === 'data').map(card)}</div>
+                  </div>
+                )}
               </div>
             )}
           </section>
 
           <section className="mon-section">
             <div className="mon-section-head">
-              <span className="mon-section-title">Storage <span className="mon-faint">· {data.mode === 'standalone' ? 'single node' : 'data nodes'}</span></span>
+              <span className="mon-section-title">Storage <span className="mon-faint">· {data.mode === 'standalone' ? 'single node' : staged ? 'by tier' : 'data nodes'}</span></span>
               <span className="mon-faint">writes are rejected with STATUS_DISK_FULL at 95%</span>
             </div>
             <div className="mon-storage">
-              <span>fullest path</span>
-              <span className="mon-bar" aria-hidden="true"><span className="mon-bar-fill" data-level={level(disk.fullest, DISK)} style={{ width: `${disk.fullest ?? 0}%` }} /></span>
-              <span>{disk.fullest ?? '—'}%</span>
+              {storageRows.map((r) => (
+                <React.Fragment key={r.key}>
+                  <span data-tier={staged ? r.label : undefined} title={staged ? `Fullest path on the ${r.label} nodes, ${formatBytes(r.used)} of ${formatBytes(r.total)}` : undefined}>{r.label}</span>
+                  <span className="mon-bar" aria-hidden="true"><span className="mon-bar-fill" data-level={level(r.fullest, DISK)} style={{ width: `${r.fullest ?? 0}%` }} /></span>
+                  <span>{r.fullest === undefined ? '—' : `${r.fullest}%`}</span>
+                </React.Fragment>
+              ))}
             </div>
             <p className="mon-faint">
               {data.mode === 'cluster' && `${storageNodes.length} data ${storageNodes.length === 1 ? 'node' : 'nodes'}, `}
@@ -449,6 +542,7 @@ export function MonitorPage() {
                   <tr>
                     <th>Group</th><th>Catalog</th><th>Shards</th>
                     {data.mode === 'cluster' && <th>Replicas</th>}
+                    {staged && <th>Stages</th>}
                     <th className="num">{data.mode === 'cluster' ? 'Size, all copies' : 'Size'}</th>
                   </tr>
                 </thead>
@@ -457,6 +551,7 @@ export function MonitorPage() {
                     <tr key={g.name}>
                       <td>{g.name}</td><td>{g.catalog}</td><td>{g.shards}</td>
                       {data.mode === 'cluster' && <td>{g.replicas}</td>}
+                      {staged && <td className="mon-mono">{g.stages}</td>}
                       <td className="num">{formatBytes(g.size)}</td>
                     </tr>
                   ))}

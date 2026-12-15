@@ -6,16 +6,24 @@ Release Notes.
 
 ### Bug Fixes
 
+- Fix a stream query with a `HAVING` condition on a string-array tag that has a skipping index returning no rows from blocks whose tag column is dictionary encoded (blocks with at most 256 distinct arrays). The block filter looked up each element in a dictionary of whole arrays, found none, and skipped the block; it now looks the element up inside the stored arrays, as the secondary index (sidx) already does. Fixes [apache/skywalking#14313](https://github.com/apache/skywalking/issues/14313).
 - Fix `convert.ParseSize` returning a negative size with no error for sizes beyond int64 (such as `10000PB`), and parse a whole number of bytes exactly so `9223372036854775807` is no longer rounded to a negative value. Fixes [apache/skywalking#14289](https://github.com/apache/skywalking/issues/14289).
+- Prevent gRPC startup from panicking when a TLS or auth reloader fails, and release resources on early shutdown. Fixes [apache/skywalking#14306](https://github.com/apache/skywalking/issues/14306).
 - Fix float64 decimal encoding changing the last digit of some values (such as `641.0/7`): the encoder now decodes each value before returning and reports a lossless-encoding failure when the round trip would differ, so measure float fields, float tags and TopN values fall back to the plain encoding instead of being stored with a changed value. The fallback is logged at debug level. Fixes [apache/skywalking#14291](https://github.com/apache/skywalking/issues/14291).
 - Upgrade the Go toolchain to 1.26.12 and `golang.org/x/net` to v0.64.0 to clear GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039 and GO-2026-7037.
+
 ### Features
 
 - Reduce a multi-group time-bucketed measure aggregation bucket by bucket while the data nodes stream, as a single group already did, so the liaison only holds the buckets still open instead of every group's partials. Index-mode groups and Top still reduce after the scan. Part of [apache/skywalking#14298](https://github.com/apache/skywalking/issues/14298).
 - Show a cluster on the Canopy Monitor page when `CANOPY_FODC_TARGET` points at the FODC proxy: liaison and data nodes with their own write and query rates, query p99 from the liaison and data-node histograms, the tier-2 publish to each data node, and nodes that are not reporting.
+- Show a staged cluster on the Canopy Monitor page: data nodes grouped into hot, warm and cold tiers by their `type` label, the lifecycle between tiers, storage per tier, and each group's stages.
 - Honor `trace.v1.QueryRequest.exclude_span`: a trace query with it set returns span IDs and projected tags without the raw span bytes. Data nodes decode only the span-ID section of each span block, skip cloning and shipping span bodies, and charge the query memory budget for span IDs and projected tags instead of the span bodies, so a query whose spans exceed the budget can succeed; the budget still fails a query whose span IDs and projected tags exceed it, and traces are grouped by the bytes they actually decode. The liaison clears the span bytes too, so data nodes that ignore the field return the same result. The default (false) keeps the current behavior, and the on-disk and wire formats are unchanged. BydbQL exposes it for trace queries as `WITH EXCLUDE_SPAN`, which combines with `WITH QUERY_TRACE` as `WITH QUERY_TRACE, EXCLUDE_SPAN` and is rejected for stream, measure, property and `SHOW TOP` queries. Resolves [apache/skywalking#14288](https://github.com/apache/skywalking/issues/14288).
 - Store trace binary tags (`TAG_TYPE_DATA_BINARY`) only in trace core storage instead of copying them into every secondary index (sidx), and keep sidx queries from loading the binary columns that existing parts still hold. Old sidx parts stay readable and lose the columns as merges rewrite them; query results are unchanged. A trace query condition on a binary tag, including `= null`, is now rejected with "binary tags cannot be filtered". Fixes [apache/skywalking#14282](https://github.com/apache/skywalking/issues/14282).
 
+### Chores
+
+- Run the Flaky Test sweep every four hours instead of hourly. `main` gets a commit or two a day, so the hourly sweep re-tested the same commit a dozen or more times at about 3.5 runner-hours each. Fixes [apache/skywalking#14312](https://github.com/apache/skywalking/issues/14312).
+- Upgrade the Go toolchain to 1.27.5, refresh Go module dependencies, and sync the pinned build tools (ginkgo, grpc-gateway, protoc-gen-go, bpf2go, govulncheck) with their libraries.
 ### Bug Fixes
 
 - Fix multi-group queries (stream, trace, property, and measure top-N) leaking inflight request counts when a later group is pending deletion. Fixes [apache/skywalking#14300](https://github.com/apache/skywalking/issues/14300).
