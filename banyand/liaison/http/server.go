@@ -342,7 +342,7 @@ func (p *server) initGRPCClient() error {
 	p.grpcClient.Store(client)
 
 	// Create gateway mux with health endpoint
-	p.gwMux = runtime.NewServeMux()
+	p.gwMux = runtime.NewServeMux(runtime.WithIncomingHeaderMatcher(IdentityHeaderMatcher))
 
 	// Register all service handlers
 	err = multierr.Combine(
