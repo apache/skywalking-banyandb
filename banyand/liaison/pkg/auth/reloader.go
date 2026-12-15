@@ -266,8 +266,11 @@ func (ar *Reloader) SetPolicyObserver(observer PolicyObserver) {
 	}
 }
 
-// Stop stops the watcher.
+// Stop stops the watcher. It is safe to call when the reloader was never configured.
 func (ar *Reloader) Stop() {
+	if ar.watcher == nil {
+		return
+	}
 	_ = ar.watcher.Close()
 }
 
