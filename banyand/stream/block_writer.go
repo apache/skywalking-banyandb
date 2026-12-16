@@ -224,7 +224,7 @@ func (bw *blockWriter) mustWriteBlock(sid common.SeriesID, b *block) {
 		return
 	}
 	if sid < bw.sidLast {
-		logger.Panicf("the sid=%d cannot be smaller than the previously written sid=%d", sid, &bw.sidLast)
+		logger.Panicf("the sid=%d cannot be smaller than the previously written sid=%d", sid, bw.sidLast)
 	}
 	hasWrittenBlocks := bw.hasWrittenBlocks
 	if !hasWrittenBlocks {
