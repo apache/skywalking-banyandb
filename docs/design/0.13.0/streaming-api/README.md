@@ -917,14 +917,13 @@ Aggregation: partial results need every input. The supported shapes:
 
 - **Time-bucketed group-by on a part-scan measure.** The data node streams bucket by bucket, and
   every node emits buckets in time order. The liaison reduces a bucket and emits it once every
-  node's stream has passed that bucket (a watermark), so a long time range streams at bucket
-  granularity. Memory is bounded by the groups within one bucket, not by the chunk size, and that
-  bucket state is charged to the lease. Index-mode measures have no ascending-timestamp guarantee,
+  participating per-group scan has passed that bucket (a watermark), so a long time range streams
+  at bucket granularity. Open bucket state is charged to the lease. Index-mode measures have no
+  ascending-timestamp guarantee,
   keep their bounded non-streaming fallback, and emit their result after the scan.
-- **Group-by without buckets, TOP, and multi-group schema adaptation.** The data node sends its
-  partial when the scan ends; the liaison reduces, applies TOP and the multi-group schema merge as
-  today, and emits the finalised result split into chunks of the normal size, never as one
-  oversized message. The RPC is the same; only the latency profile matches the unary RPC. The
+- **Group-by without buckets and TOP.** The data node sends its partial when the scan ends; the
+  liaison reduces, applies TOP and any multi-group schema merge, and emits the finalised result
+  split into chunks of the normal size, never as one oversized message. The RPC is the same; only the latency profile matches the unary RPC. The
   COUNT_DISTINCT single-stage check and the lifecycle node-selector resolution are reused from
   `dquery` unchanged.
 
