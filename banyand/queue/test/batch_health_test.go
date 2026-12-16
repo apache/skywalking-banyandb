@@ -19,32 +19,18 @@ package test
 
 import (
 	"context"
-	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
-	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
-	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
-	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
-	"github.com/apache/skywalking-banyandb/banyand/observability"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
-	"github.com/apache/skywalking-banyandb/banyand/queue/pub"
-	"github.com/apache/skywalking-banyandb/banyand/queue/sub"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
-	"github.com/apache/skywalking-banyandb/pkg/run"
-	"github.com/apache/skywalking-banyandb/pkg/test"
-	"github.com/apache/skywalking-banyandb/pkg/test/flags"
-	"github.com/apache/skywalking-banyandb/pkg/test/helpers"
 )
 
 type batchHealthListener struct {
@@ -67,49 +53,8 @@ func (l *batchHealthListener) Rev(_ context.Context, msg bus.Message) bus.Messag
 
 func startBatchNode(t *testing.T, name string, listener bus.MessageListener) (queue.Client, string) {
 	t.Helper()
-	ports, err := test.AllocateFreePorts(2)
-	require.NoError(t, err)
-	grpcPort, httpPort := uint32(ports[0]), uint32(ports[1])
-
-	server := sub.NewServerWithPorts(observability.BypassRegistry, name, grpcPort, httpPort)
-	require.NoError(t, server.Subscribe(data.TopicStreamWrite, listener))
-	group := run.NewGroup(name)
-	closer, deferFn := run.NewTester(name + "-closer")
-	group.Register(closer, server)
-	cmd := &cobra.Command{
-		Use:                name,
-		FParseErrWhitelist: cobra.FParseErrWhitelist{UnknownFlags: true},
-		Run: func(_ *cobra.Command, _ []string) {
-			if runErr := group.Run(context.Background()); runErr != nil {
-				t.Logf("server group failed: %v", runErr)
-			}
-		},
-	}
-	cmd.Flags().AddFlagSet(group.RegisterFlags().FlagSet)
-	cmd.SetArgs([]string{})
-	go func() { _ = cmd.Execute() }()
-	var stopOnce atomic.Bool
-	t.Cleanup(func() {
-		if stopOnce.CompareAndSwap(false, true) {
-			deferFn()
-		}
-	})
-
-	addr := fmt.Sprintf("localhost:%d", grpcPort)
-	require.Eventually(t, func() bool {
-		return helpers.HealthCheck(addr, 10*time.Second, 10*time.Second, grpc.WithTransportCredentials(insecure.NewCredentials()))() == nil
-	}, flags.EventuallyTimeout, 100*time.Millisecond)
-
-	client := pub.NewWithoutMetadata(nil)
-	t.Cleanup(client.GracefulStop)
-	nodeName := name + "-node"
-	client.OnAddOrUpdate(schema.Metadata{
-		TypeMeta: schema.TypeMeta{Name: nodeName, Kind: schema.KindNode},
-		Spec: &databasev1.Node{
-			Metadata:    &commonv1.Metadata{Name: nodeName},
-			Roles:       []databasev1.Role{databasev1.Role_ROLE_DATA},
-			GrpcAddress: addr,
-		},
+	client, nodeName, _ := startQueueNode(t, name, func(server queue.Server) error {
+		return server.Subscribe(data.TopicStreamWrite, listener)
 	})
 	return client, nodeName
 }
@@ -142,8 +87,8 @@ func TestBatchPublisherCloseReportsCheckHealthErrorOnEOF(t *testing.T) {
 	// Unhealthy at EOF: Publish passes initial health check, then CheckHealth fails before Close.
 	cases := []struct {
 		name   string
-		status modelv1.Status
 		msg    string
+		status modelv1.Status
 	}{
 		{
 			name:   "server busy",
