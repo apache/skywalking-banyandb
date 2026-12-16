@@ -65,39 +65,50 @@ const (
 	legacyExternalSegmentTempDirName = "external-segment-temp"
 )
 
-// IndexDB returns the segment's series index, or an untyped nil once the
-// segment is closed.
+// closedIndexDB is the IndexDB a segment hands out once its series index is
+// closed. Every method reports ErrSegmentClosed (or a zero result for Stats),
+// so callers never see a nil interface and never need a nil check.
+type closedIndexDB struct{}
+
+// closedSeriesIndex is the shared, stateless closed IndexDB; returning it never allocates.
+var closedSeriesIndex IndexDB = &closedIndexDB{}
+
+func (*closedIndexDB) Insert(index.Documents) error { return ErrSegmentClosed }
+
+func (*closedIndexDB) Update(index.Documents) error { return ErrSegmentClosed }
+
+func (*closedIndexDB) Search(context.Context, []*pbv1.Series, IndexSearchOpts) (SeriesData, [][]byte, error) {
+	return SeriesData{}, nil, ErrSegmentClosed
+}
+
+func (*closedIndexDB) SearchWithoutSeries(context.Context, IndexSearchOpts) (SeriesData, [][]byte, error) {
+	return SeriesData{}, nil, ErrSegmentClosed
+}
+
+func (*closedIndexDB) ExistingIdentifiers(context.Context, [][]byte, IndexSearchOpts) (map[string]struct{}, error) {
+	return nil, ErrSegmentClosed
+}
+
+func (*closedIndexDB) EnableExternalSegments() (index.ExternalSegmentStreamer, error) {
+	return nil, ErrSegmentClosed
+}
+
+func (*closedIndexDB) Stats() (dataCount int64, dataSizeBytes int64) { return 0, 0 }
+
+// IndexDB returns the segment's series index. Once the index is closed it
+// returns a shared closed IndexDB whose methods report ErrSegmentClosed, so the
+// result is never a nil interface.
 func (s *segment[T, O]) IndexDB() IndexDB {
 	// Read s.index under s.mu: a concurrent close (segmentController.close,
 	// closeIfIdle, performDelete) clears it under the write lock, even while
-	// the caller holds a reference. Returning the local also avoids boxing a
-	// nil *seriesIndex into a typed-nil IndexDB interface, which would defeat
-	// the `if indexDB == nil` guard on the caller side.
+	// the caller holds a reference.
 	s.mu.RLock()
 	idx := s.index
 	s.mu.RUnlock()
 	if idx == nil {
-		return nil
+		return closedSeriesIndex
 	}
 	return idx
-}
-
-// IndexDBSegment is the minimal segment surface needed to access a segment's
-// series index and report its time range when closed.
-type IndexDBSegment interface {
-	IndexDB() IndexDB
-	GetTimeRange() timestamp.TimeRange
-}
-
-// SegmentIndexDB returns the segment's series index, or an error wrapping
-// ErrSegmentClosed when the segment was closed under a held reference,
-// as a shutdown does.
-func SegmentIndexDB(s IndexDBSegment) (IndexDB, error) {
-	indexDB := s.IndexDB()
-	if indexDB == nil {
-		return nil, fmt.Errorf("series index of segment %s: %w", s.GetTimeRange(), ErrSegmentClosed)
-	}
-	return indexDB, nil
 }
 
 func (s *segment[T, O]) Lookup(ctx context.Context, series []*pbv1.Series) (pbv1.SeriesList, error) {

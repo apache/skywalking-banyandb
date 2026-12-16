@@ -20,6 +20,7 @@ package stream
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -385,11 +386,13 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 				}
 			}
 			if len(es.seriesDocs.docs) > 0 {
-				// A shutdown may have closed the segment while this write held it; fail the
-				// index write instead of dereferencing a nil index, and do not retry it.
-				indexDB, err := storage.SegmentIndexDB(es.segment)
-				if err == nil {
-					// Inserting a series that exists is a no-op, so the write may be retried.
+				// Inserting a series that exists is a no-op, so the write may be retried.
+				// A shutdown may have closed the segment while this write held it; the closed
+				// index reports storage.ErrSegmentClosed, which is not retried.
+				indexDB := es.segment.IndexDB()
+				// Inserting a series that exists is a no-op, so the write may be retried.
+				err := indexDB.Insert(es.seriesDocs.docs)
+				if err != nil && !errors.Is(err, storage.ErrSegmentClosed) {
 					err = common.RetryWrite(ctx, func() error { return indexDB.Insert(es.seriesDocs.docs) })
 				}
 				if err != nil {

@@ -886,14 +886,11 @@ func TestOpenFallbackOldFormatMetadata(t *testing.T) {
 	}
 }
 
-// TestSegment_IndexDB_ReturnsUntypedNilWhenClosed is a regression guard for
+// TestSegment_IndexDB_ReturnsClosedIndexWhenClosed is a regression guard for
 // the cold-tier nil-pointer panic. After a segment has been idle-closed
-// (s.index == nil), segment.IndexDB() must return an untyped nil interface
-// so that the standard caller pattern `if indexDB == nil { ... }` short
-// circuits correctly. Returning the underlying *seriesIndex would box a
-// typed-nil interface, defeat the nil check, and crash on the next method
-// call.
-func TestSegment_IndexDB_ReturnsUntypedNilWhenClosed(t *testing.T) {
+// (s.index == nil), segment.IndexDB() must still return a usable IndexDB whose
+// methods report ErrSegmentClosed, so callers never dereference a nil index.
+func TestSegment_IndexDB_ReturnsClosedIndexWhenClosed(t *testing.T) {
 	tempDir, cleanup := setupTestEnvironment(t)
 	defer cleanup()
 
@@ -948,24 +945,12 @@ func TestSegment_IndexDB_ReturnsUntypedNilWhenClosed(t *testing.T) {
 	require.Equal(t, int32(0), atomic.LoadInt32(&seg.refCount))
 
 	indexDB := seg.IndexDB()
-	require.True(t, indexDB == nil,
-		"IndexDB() must return untyped nil after idle close so the caller's "+
-			"`if indexDB == nil` guard fires")
-
-	// Drive the exact caller pattern from collectSeriesIndexInfo. It must
-	// short-circuit on the nil check and never dispatch Stats() on a nil
-	// receiver.
-	var dataCount, dataSize int64
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				t.Fatalf("caller pattern must not panic but got: %v", r)
-			}
-		}()
-		if indexDB != nil {
-			dataCount, dataSize = indexDB.Stats()
-		}
-	}()
+	require.NotNil(t, indexDB, "IndexDB() must never be nil; a closed segment returns the closed index")
+	require.ErrorIs(t, indexDB.Insert(nil), ErrSegmentClosed)
+	require.ErrorIs(t, indexDB.Update(nil), ErrSegmentClosed)
+	_, _, searchErr := indexDB.Search(t.Context(), nil, IndexSearchOpts{})
+	require.ErrorIs(t, searchErr, ErrSegmentClosed)
+	dataCount, dataSize := indexDB.Stats()
 	assert.Equal(t, int64(0), dataCount)
 	assert.Equal(t, int64(0), dataSize)
 }
@@ -1758,7 +1743,7 @@ func TestSegmentIndexDBConcurrentWithControllerClose(t *testing.T) {
 	seg.mu.Unlock()
 	select {
 	case idx := <-observed:
-		require.True(t, idx == nil, "IndexDB() issued during the close must return untyped nil once it completes")
+		require.True(t, idx == closedSeriesIndex, "IndexDB() issued during the close must return the closed index once it completes")
 	case <-time.After(10 * time.Second):
 		t.Fatal("IndexDB() did not return after the close released the segment lock")
 	}
@@ -1788,12 +1773,13 @@ func TestSegmentIndexDBConcurrentWithControllerClose(t *testing.T) {
 	close(stop)
 	<-writerDone
 
-	require.True(t, seg.IndexDB() == nil, "IndexDB() must return untyped nil after the controller is closed")
+	require.ErrorIs(t, seg.IndexDB().Insert(nil), ErrSegmentClosed,
+		"IndexDB() must report ErrSegmentClosed after the controller is closed")
 	seg.DecRef()
 }
 
-// TestSegmentIndexDBAndLookupAfterControllerClose verifies that SegmentIndexDB
-// returns ErrSegmentClosed once the segment is closed under a held reference,
+// TestSegmentIndexDBAndLookupAfterControllerClose verifies that IndexDB
+// reports ErrSegmentClosed once the segment is closed under a held reference,
 // and that Lookup synchronizes with a concurrent controller close without
 // racing or panicking.
 func TestSegmentIndexDBAndLookupAfterControllerClose(t *testing.T) {
@@ -1804,9 +1790,7 @@ func TestSegmentIndexDBAndLookupAfterControllerClose(t *testing.T) {
 	seg, err := sc.createSegment(time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC))
 	require.NoError(t, err)
 
-	indexDB, err := SegmentIndexDB(seg)
-	require.NoError(t, err)
-	require.NotNil(t, indexDB)
+	require.NotNil(t, seg.IndexDB())
 
 	// Race Lookup against segmentController.close.
 	stop := make(chan struct{})
@@ -1827,9 +1811,7 @@ func TestSegmentIndexDBAndLookupAfterControllerClose(t *testing.T) {
 	close(stop)
 	<-readerDone
 
-	closedDB, err := SegmentIndexDB(seg)
-	require.ErrorIs(t, err, ErrSegmentClosed)
-	require.Nil(t, closedDB)
+	require.ErrorIs(t, seg.IndexDB().Insert(nil), ErrSegmentClosed)
 
 	_, lookupErr := seg.Lookup(t.Context(), []*pbv1.Series{{Subject: "s"}})
 	require.ErrorIs(t, lookupErr, ErrSegmentClosed)

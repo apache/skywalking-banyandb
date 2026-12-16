@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/apache/skywalking-banyandb/api/common"
-	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/encoding"
 	"github.com/apache/skywalking-banyandb/pkg/index"
@@ -102,12 +101,7 @@ func (s *seriesIndexCallback) Rev(_ context.Context, message bus.Message) (resp 
 	defer segment.DecRef()
 
 	// Insert all documents into the segment's index
-	indexDB, indexErr := storage.SegmentIndexDB(segment)
-	if indexErr != nil {
-		s.l.Error().Err(indexErr).Str("group", group).Int("documentCount", len(documents)).Msg("failed to insert documents to index")
-		return
-	}
-	if err = indexDB.Insert(documents); err != nil {
+	if err := segment.IndexDB().Insert(documents); err != nil {
 		s.l.Error().Err(err).Str("group", group).Int("documentCount", len(documents)).Msg("failed to insert documents to index")
 		return
 	}
