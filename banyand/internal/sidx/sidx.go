@@ -710,8 +710,27 @@ func formatTagValue(tag Tag) string {
 // blockCursorHeap implements heap.Interface for sorting block cursors.
 type blockCursorHeap struct {
 	bcc         []*blockCursor
+	holdKey     int64
 	asc         bool
 	initialized bool
+	holding     bool
+}
+
+// holdFrom makes the next merges stop before the first key that is past key in the direction of the scan: a block that is
+// still to be read may hold a key before it. When held is false, the merges drain the heap.
+func (bch *blockCursorHeap) holdFrom(key int64, held bool) {
+	bch.holdKey, bch.holding = key, held
+}
+
+// holds reports whether key has to wait for the blocks that are still to be read.
+func (bch *blockCursorHeap) holds(key int64) bool {
+	if !bch.holding {
+		return false
+	}
+	if bch.asc {
+		return key > bch.holdKey
+	}
+	return key < bch.holdKey
 }
 
 func (bch blockCursorHeap) Len() int {
@@ -754,6 +773,7 @@ func (bch *blockCursorHeap) reset() {
 	}
 	bch.bcc = bch.bcc[:0]
 	bch.initialized = false
+	bch.holdFrom(0, false)
 }
 
 // pushCursors adds cursors to the heap and initializes it if necessary.
@@ -805,6 +825,9 @@ func (bch *blockCursorHeap) merge(ctx context.Context, batchSize int, resultsCh 
 		if topBC.idx < 0 || topBC.idx >= len(topBC.userKeys) {
 			heap.Pop(bch)
 			continue
+		}
+		if bch.holds(topBC.userKeys[topBC.idx]) {
+			break
 		}
 
 		// Check for duplicate data before copying via hash + bytes.Equal on collisions
@@ -910,6 +933,9 @@ func (bch *blockCursorHeap) mergeSync(ctx context.Context, batchSize int, metric
 		if topBC.idx < 0 || topBC.idx >= len(topBC.userKeys) {
 			heap.Pop(bch)
 			continue
+		}
+		if bch.holds(topBC.userKeys[topBC.idx]) {
+			break
 		}
 
 		currentData := topBC.data[topBC.idx]

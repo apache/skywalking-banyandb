@@ -123,6 +123,7 @@ func (t *traceMergePlan) Close() {
 func (t *traceMergePlan) Execute(ctx context.Context) (iter.Iterator[model.TraceResult], error) {
 	var allErr error
 	var iters []sort.Iterator[*comparableTraceResult]
+	var sources []*sortableTraceResults
 
 	for _, sp := range t.subPlans {
 		resultIter, err := sp.(executor.TraceExecutable).Execute(ctx)
@@ -132,6 +133,7 @@ func (t *traceMergePlan) Execute(ctx context.Context) (iter.Iterator[model.Trace
 		}
 		iter := newSortableTraceResults(resultIter, t.sortByTraceID)
 		iters = append(iters, iter)
+		sources = append(sources, iter)
 	}
 	if allErr != nil {
 		return iter.Empty[model.TraceResult](), allErr
@@ -140,6 +142,7 @@ func (t *traceMergePlan) Execute(ctx context.Context) (iter.Iterator[model.Trace
 	sortedIter := sort.NewItemIter(iters, t.desc)
 	return &mergedTraceResultIterator{
 		Iterator: sortedIter,
+		sources:  sources,
 	}, nil
 }
 
@@ -180,6 +183,8 @@ func (c *comparableTraceResult) SortedField() []byte {
 }
 
 type sortableTraceResults struct {
+	// err is the failure that ended iter. The merge has no error channel, so its consumer checks it.
+	err           error
 	iter          iter.Iterator[model.TraceResult]
 	current       *comparableTraceResult
 	sortByTraceID bool
@@ -194,10 +199,11 @@ func newSortableTraceResults(iter iter.Iterator[model.TraceResult], sortByTraceI
 
 func (s *sortableTraceResults) Next() bool {
 	result, hasNext := s.iter.Next()
-	if !hasNext {
+	if result.Error != nil {
+		s.err = result.Error
 		return false
 	}
-	if result.Error != nil {
+	if !hasNext {
 		return false
 	}
 
@@ -215,10 +221,18 @@ func (s *sortableTraceResults) Close() error {
 
 type mergedTraceResultIterator struct {
 	Iterator sort.Iterator[*comparableTraceResult]
+	sources  []*sortableTraceResults
 }
 
 func (s *mergedTraceResultIterator) Next() (model.TraceResult, bool) {
-	if !s.Iterator.Next() {
+	hasNext := s.Iterator.Next()
+	// A failed source looks finished to the merge, so its rows would be missing without an error.
+	for _, source := range s.sources {
+		if source.err != nil {
+			return model.TraceResult{Error: source.err}, false
+		}
+	}
+	if !hasNext {
 		return model.TraceResult{}, false
 	}
 

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -36,6 +37,8 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/trace"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	"github.com/apache/skywalking-banyandb/pkg/query"
+	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	logical_trace "github.com/apache/skywalking-banyandb/pkg/query/logical/trace"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
@@ -275,7 +278,9 @@ func (f *failingTrace) Query(context.Context, model.TraceQueryOptions) (model.Tr
 // execution runs out of memory, fails with RESOURCE_EXHAUSTED, while any other execution error keeps its identity.
 func TestTraceRevStreamReportsExecutionResourceExhaustion(t *testing.T) {
 	run := func(queryErr error) error {
-		p := &traceQueryProcessor{traceService: &failingTraceService{queryErr: queryErr}, queryService: &queryService{log: logger.GetLogger("test")}}
+		p := &traceQueryProcessor{
+			traceService: &failingTraceService{queryErr: queryErr}, queryService: &queryService{log: logger.GetLogger("test")}, distributed: true,
+		}
 		req := &tracev1.QueryRequest{Name: "t", Groups: []string{"g"}, TimeRange: &modelv1.TimeRange{
 			Begin: timestamppb.New(time.Unix(0, 0)), End: timestamppb.New(time.Unix(3600, 0)),
 		}}
@@ -291,4 +296,120 @@ func TestTraceRevStreamReportsExecutionResourceExhaustion(t *testing.T) {
 	err = run(diskErr)
 	require.ErrorIs(t, err, diskErr)
 	require.False(t, errors.As(err, &failure), "an ordinary execution error must not be turned into a status")
+}
+
+// oneSpanTrace stores one trace per ID and reads it under a scan timeout.
+type oneSpanTrace struct {
+	failingTrace
+	tids []string
+}
+
+func (o *oneSpanTrace) Query(ctx context.Context, _ model.TraceQueryOptions) (model.TraceQueryResult, error) {
+	scanCtx, cancel := query.WithScanTimeout(ctx, 20*time.Second)
+	return &oneSpanResult{ctx: scanCtx, cancel: cancel, tids: o.tids}, nil
+}
+
+func (o *oneSpanTrace) GetTagValueDecoder() model.TagValueDecoder { return nil }
+
+type oneSpanResult struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	tids   []string
+}
+
+func (o *oneSpanResult) Pull() *model.TraceResult {
+	if o.ctx.Err() != nil {
+		return &model.TraceResult{Error: o.ctx.Err()}
+	}
+	if len(o.tids) == 0 {
+		return nil
+	}
+	tid := o.tids[0]
+	o.tids = o.tids[1:]
+	return &model.TraceResult{TID: tid, Spans: [][]byte{[]byte(tid)}, SpanIDs: []string{tid}}
+}
+
+func (o *oneSpanResult) Release() { o.cancel() }
+
+type oneSpanTraceService struct {
+	trace.Service
+	tids []string
+}
+
+func (s *oneSpanTraceService) Trace(metadata *commonv1.Metadata) (trace.Trace, error) {
+	return &oneSpanTrace{failingTrace: failingTrace{metadata: metadata}, tids: s.tids}, nil
+}
+
+func oneSpanRequest(tids ...string) *tracev1.QueryRequest {
+	return &tracev1.QueryRequest{Name: "t", Groups: []string{"g"}, Limit: 10, TimeRange: &modelv1.TimeRange{
+		Begin: timestamppb.New(time.Unix(0, 0)), End: timestamppb.New(time.Unix(3600, 0)),
+	}, Criteria: &modelv1.Criteria{Exp: &modelv1.Criteria_Condition{Condition: &modelv1.Condition{
+		Name: "trace_id", Op: modelv1.Condition_BINARY_OP_IN,
+		Value: &modelv1.TagValue{Value: &modelv1.TagValue_StrArray{StrArray: &modelv1.StrArray{Value: tids}}},
+	}}}}
+}
+
+// A standalone process serves the public API from its data node, so the node tells the plan first.
+func TestTraceRevStreamStandaloneSendsThePlanFirst(t *testing.T) {
+	p := &traceQueryProcessor{traceService: &oneSpanTraceService{tids: []string{"t1", "t2"}}, queryService: &queryService{log: logger.GetLogger("test")}}
+	var messages []any
+	var used []uint64
+	err := p.RevStream(context.Background(), bus.NewMessage(1, oneSpanRequest("t1", "t2")), sinkFunc(func(ctx context.Context, m bus.Message) error {
+		lease, ok := query.BudgetLeaseFromContext(ctx)
+		require.True(t, ok)
+		used = append(used, lease.Used())
+		messages = append(messages, m.Data())
+		return nil
+	}))
+	require.NoError(t, err)
+	require.Len(t, messages, 2)
+	plan, ok := messages[0].(*executor.StreamPlan)
+	require.True(t, ok, "%T", messages[0])
+	require.Equal(t, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT, plan.Semantics)
+	require.Len(t, messages[1].(*tracev1.InternalQueryResponse).InternalTraces, 2)
+	require.Greater(t, used[1], used[0], "the chunk is charged while the requester takes it")
+}
+
+func TestTraceChunkerRefundsADeliveredChunk(t *testing.T) {
+	ctx, release, err := protector.NewQueryBudget(&protector.Nop{}).AdmitStreamContext(context.Background())
+	require.NoError(t, err)
+	defer release()
+	lease, ok := query.BudgetLeaseFromContext(ctx)
+	require.True(t, ok)
+	base := lease.Used()
+	var held []uint64
+	c := frameChunker(sinkFunc(func(context.Context, bus.Message) error {
+		held = append(held, lease.Used()-base)
+		return nil
+	}), 1, 1<<20)
+	c.encode = func(rows []model.TraceResult) (any, error) {
+		return &tracev1.InternalQueryResponse{InternalTraces: []*tracev1.InternalTrace{{TraceId: rows[0].TID}}}, nil
+	}
+	for i := range 5 {
+		require.NoError(t, c.add(ctx, spanPayloadResult(fmt.Sprintf("t%d", i), 100)))
+	}
+	require.Len(t, held, 5)
+	for _, h := range held {
+		require.Equal(t, held[0], h, "one chunk is charged at a time")
+	}
+	require.Positive(t, held[0])
+	require.Equal(t, base, lease.Used())
+}
+
+// The scan timeout counts the time of the scan and not that of a slow requester.
+func TestTraceRevStreamTimeoutExcludesBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &traceQueryProcessor{
+			traceService: &oneSpanTraceService{tids: []string{"t1", "t2", "t3"}}, queryService: &queryService{log: logger.GetLogger("test")}, distributed: true,
+		}
+		ctx := bus.WithChunkLimits(context.Background(), bus.ChunkLimits{MaxRows: 1})
+		chunks := 0
+		err := p.RevStream(ctx, bus.NewMessage(1, oneSpanRequest("t1", "t2", "t3")), sinkFunc(func(context.Context, bus.Message) error {
+			chunks++
+			time.Sleep(time.Minute)
+			return nil
+		}))
+		require.NoError(t, err)
+		require.Equal(t, 3, chunks)
+	})
 }

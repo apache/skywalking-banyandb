@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/pool"
+	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 	vtrace "github.com/apache/skywalking-banyandb/pkg/query/vectorized/trace"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
@@ -160,6 +162,10 @@ func (t *trace) Query(ctx context.Context, tqo model.TraceQueryOptions) (model.T
 	}()
 
 	sort.Strings(tqo.TraceIDs)
+	if tqo.Order != nil && tqo.Order.Index == nil && tqo.Order.Sort == modelv1.Sort_SORT_DESC {
+		// The results follow this order, and whoever merges them relies on it.
+		slices.Reverse(tqo.TraceIDs)
+	}
 
 	schemaTagTypes := make(map[string]pbv1.ValueType)
 	for _, tag := range t.schema.GetTags() {
@@ -199,7 +205,7 @@ func (t *trace) Query(ctx context.Context, tqo model.TraceQueryOptions) (model.T
 		return nilResult, nil
 	}
 
-	pipelineCtx, cancel := context.WithTimeout(ctx, queryTimeout)
+	pipelineCtx, cancel := query.WithScanTimeout(ctx, queryTimeout)
 	result.ctx = pipelineCtx
 	result.cancel = cancel
 	_, result.recordResult, result.finishResultSpan = startQueryResultSpan(pipelineCtx)

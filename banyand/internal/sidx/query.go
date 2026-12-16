@@ -362,7 +362,8 @@ func (s *sidx) processSyncLoop(ctx context.Context, req QueryRequest, resources 
 	// iterator yields blocks in key order, so the first MaxBatchSize distinct elements
 	// are the ordered top-N. This mirrors the streaming path, which stops via consumer
 	// backpressure; the sync path has none, so without this it decodes every matching
-	// block. MaxBatchSize<=0 keeps the full scan.
+	// block. MaxBatchSize<=0 keeps the full scan. A merge only returns the keys that
+	// no later block can precede, so blocks that overlap are read before it stops.
 	var budgetCounter *distinctDataCounter
 	if req.MaxBatchSize > 0 {
 		budgetCounter = newDistinctDataCounter()
@@ -384,6 +385,7 @@ func (s *sidx) processSyncLoop(ctx context.Context, req QueryRequest, resources 
 			metrics.totalCursorsCreated += len(cursors)
 		}
 		resources.heap.pushCursors(cursors)
+		resources.heap.holdFrom(batch.pendingKey, batch.hasPending)
 		chunks, mergeErr := resources.heap.mergeSync(ctx, req.MaxBatchSize, metrics)
 		if mergeErr != nil {
 			return mergeErr
@@ -403,9 +405,10 @@ func (s *sidx) processSyncLoop(ctx context.Context, req QueryRequest, resources 
 	if scanErr := resources.scanner.scanSync(ctx, consume); scanErr != nil && !errors.Is(scanErr, errSyncBudgetReached) {
 		return nil, scanErr
 	}
-	// When the budget was reached the last consume already drained the heap; only the
-	// completed-scan path needs a final flush of any cursors left in the heap.
+	// When the budget was reached the cursors left in the heap only hold later keys;
+	// only the completed-scan path needs a final flush of them.
 	if !budgetReached {
+		resources.heap.holdFrom(0, false)
 		chunks, mergeErr := resources.heap.mergeSync(ctx, req.MaxBatchSize, metrics)
 		if mergeErr != nil {
 			return nil, mergeErr
@@ -455,6 +458,7 @@ func (s *sidx) processStreamingLoop(
 		loopSpan.Tag("termination_reason", "channel_closed")
 		loopSpan.Tagf("total_scanner_batches", "%d", scannerBatchCount)
 	}
+	resources.heap.holdFrom(0, false)
 	return resources.heap.merge(ctx, req.MaxBatchSize, resultsCh, metrics)
 }
 
@@ -490,6 +494,7 @@ func (s *sidx) handleStreamingBatch(
 	}
 
 	resources.heap.pushCursors(cursors)
+	resources.heap.holdFrom(batch.pendingKey, batch.hasPending)
 
 	// Collect heap size metric
 	if metrics != nil {

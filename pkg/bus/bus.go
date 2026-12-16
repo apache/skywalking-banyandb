@@ -30,6 +30,7 @@ import (
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/pkg/query"
 )
 
 type (
@@ -50,6 +51,7 @@ type Message struct {
 	payload       payload
 	nodeSelectors map[string][]string
 	timeRange     *modelv1.TimeRange
+	charge        *query.HeldCharge
 	node          string
 	group         string
 	id            MessageID
@@ -91,6 +93,17 @@ func (m Message) TimeRange() *modelv1.TimeRange {
 // BatchModeEnabled returns whether the Message is sent in batch mode.
 func (m Message) BatchModeEnabled() bool {
 	return m.batchMode
+}
+
+// Charge returns the query memory held for the payload, or nil. The owner of the Message owns it.
+func (m Message) Charge() *query.HeldCharge {
+	return m.charge
+}
+
+// WithCharge returns the Message with the query memory held for its payload.
+func (m Message) WithCharge(charge *query.HeldCharge) Message {
+	m.charge = charge
+	return m
 }
 
 // NewMessage returns a new Message with a MessageID and embed data.
@@ -136,6 +149,8 @@ type MessageListener interface {
 
 // Sink receives the chunks a StreamListener emits. Send blocks while the
 // requester applies backpressure and returns ctx.Err() when the requester is gone.
+// A Sink that keeps the payload after Send returns moves the Message's charge to its own copy.
+// The sender releases the charge after Send, which then does nothing.
 type Sink interface {
 	Send(ctx context.Context, chunk Message) error
 }
@@ -173,6 +188,12 @@ type ScatterOptions struct {
 	MaxChunkBytes uint64
 	// MaxChunkRows is the cap for the rows of one chunk, forwarded to the data node.
 	MaxChunkRows uint32
+	// CancelOnClose ends the streams when the client is closed. Otherwise closing waits for them.
+	// It is for scans whose consumer may take arbitrarily long.
+	CancelOnClose bool
+	// ChargeChunks charges every received chunk to the query's memory allowance before it is queued. The charge
+	// moves to the consumer with the Message, which must release it. A chunk that does not fit fails its stream.
+	ChargeChunks bool
 }
 
 // NodeStream is one node's chunk sequence. Next returns io.EOF after the last

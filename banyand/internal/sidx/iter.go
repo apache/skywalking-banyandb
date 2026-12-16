@@ -180,6 +180,22 @@ func (it *iter) current() (*blockMetadata, *part) {
 	return it.curBlock, it.curPart
 }
 
+// pendingKey returns the first key, in the direction of the scan, that the blocks not yet returned may hold. It reports
+// false when no block is left.
+func (it *iter) pendingKey() (int64, bool) {
+	if it.err != nil || len(it.heap) == 0 {
+		return 0, false
+	}
+	bm, _ := it.heap[0].current()
+	if bm == nil {
+		return 0, false
+	}
+	if it.asc {
+		return bm.minKey, true
+	}
+	return bm.maxKey, true
+}
+
 func (it *iter) Error() error {
 	if errors.Is(it.err, io.EOF) {
 		return nil
@@ -224,10 +240,7 @@ func (pih *partKeyIterHeap) Less(i, j int) bool {
 	} else if x[j] != nil {
 		asc = x[j].asc
 	}
-	if asc {
-		return bmi.lessByKey(bmj)
-	}
-	return bmj.lessByKey(bmi)
+	return bmi.precedes(bmj, asc)
 }
 
 func (pih *partKeyIterHeap) Swap(i, j int) {

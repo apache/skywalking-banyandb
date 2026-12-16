@@ -520,3 +520,26 @@ func TestExhaustedErrorNamesTheUnitOfItsFigures(t *testing.T) {
 		}
 	}
 }
+
+// A stream of any length is admitted at the fixed overhead and holds only what is in flight.
+func TestStreamAdmissionFollowsWhatIsInFlight(t *testing.T) {
+	b := NewQueryBudget(&budgetProtector{limit: 64 << 20, avail: 64 << 20})
+	ctx, release, err := b.AdmitStreamContext(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := b.Reserved()
+	for range 1000 {
+		if err = querypkg.Charge(ctx, 1<<20); err != nil {
+			t.Fatal(err)
+		}
+		querypkg.Refund(ctx, 1<<20)
+	}
+	if b.Reserved() != base {
+		t.Fatalf("reserved %d after the stream, want %d", b.Reserved(), base)
+	}
+	release()
+	if b.Reserved() != 0 {
+		t.Fatalf("reserved %d after release", b.Reserved())
+	}
+}

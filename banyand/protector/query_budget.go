@@ -338,6 +338,12 @@ func (b *QueryBudget) reserveBytes(bytes uint64, refresh bool) error {
 	}
 }
 
+// AdmitStreamContext admits a query whose result is streamed. Only a fixed overhead is reserved. The pool commitment
+// then follows the charges and refunds of what is in flight, up to the per-query limit.
+func (b *QueryBudget) AdmitStreamContext(ctx context.Context) (context.Context, func(), error) {
+	return b.AdmitMeasureContext(ctx)
+}
+
 // AdmitMeasureContext admits a measure scan with incremental shared-pool assignment.
 // The hard per-query limit is unchanged; successful charges grow the pool commitment
 // monotonically until the last query or transport owner releases it.

@@ -24,8 +24,6 @@ import (
 	"io"
 	"sync"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/apache/skywalking-banyandb/api/data"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
@@ -135,11 +133,7 @@ func (p *distributedPlan) Close() {}
 
 func (p *distributedPlan) Execute(ctx context.Context) (iter.Iterator[model.TraceResult], error) {
 	dctx := executor.FromDistributedExecutionContext(ctx)
-	queryRequest := proto.Clone(p.queryTemplate).(*tracev1.QueryRequest)
-	queryRequest.TimeRange = dctx.TimeRange()
-	if p.maxTraceSize > 0 {
-		queryRequest.Limit = p.maxTraceSize
-	}
+	queryRequest := p.scanRequest(dctx)
 	tracer := query.GetTracer(ctx)
 	var span *query.Span
 	var err error

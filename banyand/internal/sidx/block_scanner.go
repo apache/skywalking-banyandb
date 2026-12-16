@@ -51,10 +51,15 @@ func (bs *blockScanResult) reset() {
 type blockScanResultBatch struct {
 	err error
 	bss []blockScanResult
+	// pendingKey is the first key, in the direction of the scan, that the blocks after this batch may hold.
+	// It is only valid when hasPending is set.
+	pendingKey int64
+	hasPending bool
 }
 
 func (bsb *blockScanResultBatch) reset() {
 	bsb.err = nil
+	bsb.pendingKey, bsb.hasPending = 0, false
 	for i := range bsb.bss {
 		bsb.bss[i].reset()
 	}
@@ -194,6 +199,7 @@ func (bsn *blockScanner) scan(ctx context.Context, blockCh chan *blockScanResult
 
 		// Check if batch is full
 		if len(batch.bss) >= batchThreshold || len(batch.bss) >= cap(batch.bss) {
+			batch.pendingKey, batch.hasPending = it.pendingKey()
 			if !bsn.sendBatch(ctx, blockCh, batch) {
 				if dl := bsn.l.Debug(); dl.Enabled() {
 					dl.Int("batch.len", len(batch.bss)).Msg("context canceled while sending block")
@@ -293,6 +299,7 @@ func (bsn *blockScanner) scanSync(ctx context.Context, consume func(*blockScanRe
 		scannedBlocks++
 
 		if len(batch.bss) >= batchThreshold || len(batch.bss) >= cap(batch.bss) {
+			batch.pendingKey, batch.hasPending = it.pendingKey()
 			if consumeErr := consume(batch); consumeErr != nil {
 				return consumeErr
 			}

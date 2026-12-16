@@ -46,6 +46,19 @@ func (bm *blockMetadata) lessByKey(other *blockMetadata) bool {
 	return bm.dataBlock.offset < other.dataBlock.offset
 }
 
+// precedes reports whether a scan in the given direction reads bm before other. Such a scan meets the keys of a block from
+// its near end, the smallest key for an ascending scan and the largest one for a descending scan, so blocks are ordered by
+// that end: no block that is still to come holds a key before the near end of the next one.
+func (bm *blockMetadata) precedes(other *blockMetadata, asc bool) bool {
+	if asc {
+		return bm.lessByKey(other)
+	}
+	if bm.maxKey != other.maxKey {
+		return bm.maxKey > other.maxKey
+	}
+	return other.lessByKey(bm)
+}
+
 type blockRef struct {
 	primaryIdx int
 	blockIdx   int
@@ -72,10 +85,7 @@ func (sc *seriesCursor) less(other *seriesCursor, asc bool) bool {
 	if otherCur == nil {
 		return true
 	}
-	if asc {
-		return cur.lessByKey(otherCur)
-	}
-	return otherCur.lessByKey(cur)
+	return cur.precedes(otherCur, asc)
 }
 
 func (sc *seriesCursor) init(iter *partKeyIter, sid common.SeriesID, refs []blockRef) {

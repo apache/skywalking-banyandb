@@ -24,6 +24,7 @@ import (
 	"runtime/debug"
 	"time"
 
+	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
@@ -66,17 +67,34 @@ func (p *traceQueryProcessor) RevStream(ctx context.Context, message bus.Message
 			err = fmt.Errorf("trace query panicked: %v", r)
 		}
 	}()
-	if execErr := p.executeQueryStream(admittedCtx, message.ID(), queryCriteria, sink); execErr != nil {
+	// Time spent waiting for the requester to take a chunk does not count against the scan timeout.
+	scanCtx, clock := query.WithScanClock(admittedCtx)
+	if execErr := p.executeQueryStream(scanCtx, message.ID(), queryCriteria, pausingSink{Sink: sink, clock: clock}); execErr != nil {
+		if clock.Expired() && admittedCtx.Err() == nil {
+			execErr = fmt.Errorf("trace scan timed out: %w: %w", context.DeadlineExceeded, execErr)
+		}
 		return streamFailure(execErr)
 	}
 	return nil
+}
+
+// pausingSink stops the scan clock while a chunk waits to be taken.
+type pausingSink struct {
+	bus.Sink
+	clock *query.ScanClock
+}
+
+func (s pausingSink) Send(ctx context.Context, chunk bus.Message) error {
+	s.clock.Pause()
+	defer s.clock.Resume()
+	return s.Sink.Send(ctx, chunk)
 }
 
 func (p *traceQueryProcessor) executeQueryStream(ctx context.Context, id bus.MessageID, queryCriteria *tracev1.QueryRequest, sink bus.Sink) error {
 	n := time.Now()
 	execPlan, setupErr := p.setupTraceExecutionPlan(queryCriteria)
 	if setupErr != nil {
-		return setupErr
+		return executor.InvalidQuery(setupErr)
 	}
 	traceExecContexts := make([]executor.TraceExecutionContext, len(execPlan.executionContexts))
 	for i, ec := range execPlan.executionContexts {
@@ -85,7 +103,15 @@ func (p *traceQueryProcessor) executeQueryStream(ctx context.Context, id bus.Mes
 	plan, err := logical_trace.Analyze(queryCriteria, execPlan.metadata, execPlan.schemas, traceExecContexts,
 		execPlan.traceIDTagNames, execPlan.spanIDTagNames, execPlan.timestampTagNames)
 	if err != nil {
-		return fmt.Errorf("fail to analyze the query request for trace %s: %w", queryCriteria.GetName(), err)
+		return executor.InvalidQuery(fmt.Errorf("fail to analyze the query request for trace %s: %w", queryCriteria.GetName(), err))
+	}
+	if !p.distributed {
+		// In a standalone process the requester is the public API, which learns the plan first as it does from the
+		// distributed query. All the data is here, so the results are those of the unary query.
+		streamPlan := &executor.StreamPlan{Semantics: modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT}
+		if err = sink.Send(ctx, bus.NewMessage(id, streamPlan)); err != nil {
+			return err
+		}
 	}
 	ctx, traceMonitor := p.setupTraceMonitor(ctx, queryCriteria, plan, n)
 	te := plan.(executor.TraceExecutable)
@@ -255,8 +281,13 @@ func (c *traceChunker) finish(ctx context.Context, attach func(last any)) error 
 }
 
 func (c *traceChunker) send(ctx context.Context, payload any) error {
-	if err := query.ChargeResponse(ctx, payload); err != nil {
+	charged, err := query.ChargeResponseSize(ctx, payload)
+	if err != nil {
 		return fmt.Errorf("query response memory exhausted: %w", err)
 	}
-	return c.sink.Send(ctx, bus.NewMessage(c.id, payload))
+	// A sink that keeps the chunk takes over its charge. Otherwise the chunk is gone once the sink returns, so a long
+	// stream does not add up its charges.
+	charge := query.HoldCharge(ctx, charged)
+	defer charge.Release()
+	return c.sink.Send(ctx, bus.NewMessage(c.id, payload).WithCharge(charge))
 }

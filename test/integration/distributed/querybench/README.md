@@ -111,6 +111,28 @@ Trace `DQB_MATRIX` modes:
 
 Trace cardinality means target total spans. Uniform trace count is derived as `round(total_spans / DQB_SPANS_PER_TRACE)`. Heavy-tail uses 95% traces at about 10 spans and 5% at about 500 spans, so the mean is about 34.5 spans/trace. `service_id=svc-0` selectivity is assigned per trace so tag-filter result sizes are deterministic and reviewable.
 
+### Streamed against unary trace queries
+
+`DQB_STREAM_COMPARE=1` runs `TestTraceStreamCompare` instead of the matrix. It compares `TraceService.Query` with `StreamQuery` on the same data:
+
+```sh
+DQB_ENGINE=trace DQB_STREAM_COMPARE=1 DQB_SPAN_BYTES=128 ./run-docker.sh --cpus 8 --memory 16g
+```
+
+Unlike the matrix, every role is a process of its own, so CPU and peak RSS belong to one data node, the liaison or the client. Each repetition starts new processes and writes the data again, and the repetitions alternate which mode runs first. Every result, with its projected tags, is checked against the generated data with a checksum that holds one trace at a time.
+
+The memory baseline of every process is its RSS after the writes have settled and before the first query. The first query is a full streamed scan, `full_memory`, and only this case judges the memory growth. The other cases use the same baseline, so their growth includes what earlier cases left behind.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DQB_CARDINALITIES` | `1000,10000,100000,1000000,2000000` | Spans per size. The concurrency, chunk size and slow reader cases run at 100000 only. |
+| `DQB_STREAM_REPEATS` | `5` | Repetitions per size. Fewer than three give no confidence interval, and no gate can pass. |
+| `DQB_STREAM_MODES` | `unary,streaming` | Set `streaming` to measure a size that a unary query cannot answer: its failed attempts can leave the liaison over its memory limit, where it rejects every query. |
+| `DQB_STREAM_CASE_SECONDS` | `10` | Time for a full scan case, with at least three calls. |
+| `DQB_STREAM_TEST_TIMEOUT` | `6h` | Timeout of the whole run. |
+
+The report is `trace-stream-compare.json` with the raw samples and `trace-stream-compare.md` with the paired ratios. The run fails on a wrong result. It only reports the latency and throughput gates, because the result depends on the host. [Trace StreamQuery benchmark](../../../../docs/design/0.13.0/streaming-api/trace-benchmark.md) has the published results.
+
 ## Output layout
 
 Reports default to `.omx/bench-reports/distributed-query/`:
