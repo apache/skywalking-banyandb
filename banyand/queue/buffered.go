@@ -175,9 +175,16 @@ type bufferedPublisher struct {
 	// held is what the delivery goroutine took from queue and has not
 	// delivered, oldest first; delivery is the batch in Deliver. Both are
 	// guarded by mu, because Close takes them over when a delivery is stuck.
-	held      []*BufferedRequest
-	delivery  []*BufferedRequest
-	cfg       BufferedConfig
+	held []*BufferedRequest
+	// taking is the one backing array take reuses for every batch, so a batch
+	// is valid only until the next take. deliver clears it when it returns, so
+	// a delivered request is not pinned by it. Guarded by mu.
+	taking   []*BufferedRequest
+	delivery []*BufferedRequest
+	cfg      BufferedConfig
+	// heldBytes is the sum of Bytes over held, guarded by mu: every change to
+	// held must update it.
+	heldBytes int64
 	charged   atomic.Int64
 	inFlight  atomic.Int64
 	active    atomic.Int64
@@ -303,38 +310,31 @@ func (p *bufferedPublisher) consume(d Delivery) {
 		case <-ticker.C:
 			retrying = p.flush(d)
 		case req := <-p.queue:
-			p.hold(req)
-			if !retrying && p.batchReady() {
+			// The append happens in holdAndReady, so it is called before the
+			// retrying test: a short-circuit there would drop the request.
+			ready := p.holdAndReady(req)
+			if ready && !retrying {
 				retrying = p.flush(d)
 			}
 		}
 	}
 }
 
-// hold appends req to held.
-func (p *bufferedPublisher) hold(req *BufferedRequest) {
+// holdAndReady appends req to held and reports whether held fills a batch, by
+// count or by bytes. The append never depends on the result, which a caller
+// may ignore.
+func (p *bufferedPublisher) holdAndReady(req *BufferedRequest) bool {
 	p.mu.Lock()
 	if p.abandoned {
 		p.mu.Unlock()
 		p.finish(req, Outcome{Reason: OutcomeShutdownDeadline})
-		return
+		return false
 	}
 	p.held = append(p.held, req)
+	p.heldBytes += req.Bytes
+	ready := len(p.held) >= p.cfg.BatchCount || p.heldBytes >= p.cfg.BatchBytes
 	p.mu.Unlock()
-}
-
-// batchReady reports whether held fills a batch, by count or by bytes.
-func (p *bufferedPublisher) batchReady() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.held) >= p.cfg.BatchCount {
-		return true
-	}
-	var size int64
-	for _, r := range p.held {
-		size += r.Bytes
-	}
-	return size >= p.cfg.BatchBytes
+	return ready
 }
 
 // flush delivers everything held, one batch at a time, and reports whether a
@@ -367,9 +367,15 @@ func (p *bufferedPublisher) drain(d Delivery) {
 	p.mu.Lock()
 	rest := p.held
 	p.held = nil
+	p.heldBytes = 0
 	p.mu.Unlock()
-	for _, r := range rest {
-		p.finish(r, Outcome{Reason: OutcomeShutdownDeadline})
+	p.finishAll(rest, Outcome{Reason: OutcomeShutdownDeadline})
+}
+
+// finishAll settles and frees every request in rs with o.
+func (p *bufferedPublisher) finishAll(rs []*BufferedRequest, o Outcome) {
+	for _, r := range rs {
+		p.finish(r, o)
 	}
 }
 
@@ -378,7 +384,7 @@ func (p *bufferedPublisher) pull() {
 	for {
 		select {
 		case req := <-p.queue:
-			p.hold(req)
+			p.holdAndReady(req)
 		default:
 			return
 		}
@@ -391,7 +397,7 @@ func (p *bufferedPublisher) pull() {
 func (p *bufferedPublisher) take() []*BufferedRequest {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.abandoned {
+	if p.abandoned || len(p.held) == 0 {
 		return nil
 	}
 	n := 0
@@ -403,8 +409,12 @@ func (p *bufferedPublisher) take() []*BufferedRequest {
 		size += p.held[n].Bytes
 		n++
 	}
-	batch := p.held[:n:n]
-	p.held = p.held[n:]
+	p.taking = append(p.taking[:0], p.held[:n]...)
+	batch := p.taking
+	rem := copy(p.held, p.held[n:])
+	clear(p.held[rem:])
+	p.held = p.held[:rem]
+	p.heldBytes -= size
 	p.delivery = batch
 	return batch
 }
@@ -412,6 +422,7 @@ func (p *bufferedPublisher) take() []*BufferedRequest {
 // deliver hands one batch to d and settles it. It reports whether the batch,
 // or part of it, went back to the head of held for a retry.
 func (p *bufferedPublisher) deliver(d Delivery, batch []*BufferedRequest, retainable bool) (retained bool) {
+	defer clear(batch)
 	var size int64
 	p.batch = p.batch[:0]
 	for _, r := range batch {
@@ -433,9 +444,7 @@ func (p *bufferedPublisher) deliver(d Delivery, batch []*BufferedRequest, retain
 		// running a Done for it, so the batch is freed only once Close is done
 		// with it. Only the delivery goroutine waits, so Close stays bounded.
 		<-p.settled
-		for _, r := range batch {
-			p.finish(r, Outcome{Reason: OutcomeShutdownDeadline})
-		}
+		p.finishAll(batch, Outcome{Reason: OutcomeShutdownDeadline})
 		return false
 	}
 
@@ -446,28 +455,44 @@ func (p *bufferedPublisher) deliver(d Delivery, batch []*BufferedRequest, retain
 		}
 		return false
 	case retainable && errors.Is(err, ErrRetryable):
-		var keep []*BufferedRequest
-		for _, r := range batch {
-			r.attempts++
-			if r.attempts > p.cfg.MaxRetries {
-				p.finish(r, Outcome{Reason: OutcomeRetriesExhausted, Err: err})
-				continue
-			}
-			keep = append(keep, r)
-		}
-		if len(keep) == 0 {
-			return false
-		}
-		p.mu.Lock()
-		p.held = append(keep, p.held...)
-		p.mu.Unlock()
-		return true
+		return p.retain(batch, err)
 	default:
 		for _, r := range batch {
 			p.finish(r, Outcome{Reason: OutcomeDeliveryFailed, Err: err})
 		}
 		return false
 	}
+}
+
+// retain counts one more failed attempt for each request in batch and puts the
+// ones with retries left back at the head of held. The rest are settled as
+// retries_exhausted, and the ones the shutdown abandoned meanwhile as
+// shutdown_deadline. It reports whether anything went back to held.
+func (p *bufferedPublisher) retain(batch []*BufferedRequest, err error) bool {
+	var keep []*BufferedRequest
+	var keepBytes int64
+	for _, r := range batch {
+		r.attempts++
+		if r.attempts > p.cfg.MaxRetries {
+			p.finish(r, Outcome{Reason: OutcomeRetriesExhausted, Err: err})
+			continue
+		}
+		keep = append(keep, r)
+		keepBytes += r.Bytes
+	}
+	if len(keep) == 0 {
+		return false
+	}
+	p.mu.Lock()
+	if p.abandoned {
+		p.mu.Unlock()
+		p.finishAll(keep, Outcome{Reason: OutcomeShutdownDeadline})
+		return false
+	}
+	p.held = append(keep, p.held...)
+	p.heldBytes += keepBytes
+	p.mu.Unlock()
+	return true
 }
 
 // call runs Deliver and turns a panic into an error, so one bad batch costs
@@ -491,14 +516,13 @@ func (p *bufferedPublisher) abandon() {
 	p.abandoned = true
 	held, inDelivery := p.held, p.delivery
 	p.held = nil
+	p.heldBytes = 0
 	p.mu.Unlock()
 	for _, r := range inDelivery {
 		p.complete(r, Outcome{Reason: OutcomeShutdownDeadline})
 	}
 	close(p.settled)
-	for _, r := range held {
-		p.finish(r, Outcome{Reason: OutcomeShutdownDeadline})
-	}
+	p.finishAll(held, Outcome{Reason: OutcomeShutdownDeadline})
 }
 
 // sweep settles everything still queued as shutdown_deadline.

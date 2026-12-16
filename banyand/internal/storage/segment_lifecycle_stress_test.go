@@ -241,8 +241,8 @@ func TestSegmentLifecycle_Stress(t *testing.T) {
 			for _, seg := range ss {
 				s := seg.(*stressSeg)
 				checkHeld("querier", s)
-				if seg.IndexDB() == nil {
-					viol.add("querier: IndexDB()==nil while held", s.String())
+				if seg.IndexDB() == closedSeriesIndex {
+					viol.add("querier: IndexDB() closed while held", s.String())
 				}
 				_, _ = seg.Tables()
 			}

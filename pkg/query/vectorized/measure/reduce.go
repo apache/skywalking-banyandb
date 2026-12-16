@@ -189,7 +189,7 @@ func ReducePartialBatchesToSchema(
 	reducer := NewPartialReducer(target, keyTagFamily, keyTagNames, bucketed, aggSpecs, batchSize, tracker)
 	defer reducer.Close()
 	for i, b := range partials {
-		if consumeErr := reducer.consume(b, i, scopeAt(scopes, i)); consumeErr != nil {
+		if consumeErr := reducer.consume(b, i, scopeAt(scopes, i), nil); consumeErr != nil {
 			return nil, reducer.path, consumeErr
 		}
 	}
@@ -235,14 +235,14 @@ func NewPartialReducer(
 
 // Consume folds one partial into the reduction. Empty partials are skipped.
 func (r *PartialReducer) Consume(b *vectorized.RecordBatch) error {
-	return r.consume(b, r.partials, 0)
+	return r.consume(b, r.partials, 0, nil)
 }
 
 // ConsumeScoped is Consume for a partial from the replica-dedup scope given (its storage group, see
 // BatchAggregation.SetDedupScope). Shard ids are only unique within a group, so partials of different groups must
 // not be taken for replicas of one another.
 func (r *PartialReducer) ConsumeScoped(b *vectorized.RecordBatch, scope int64) error {
-	return r.consume(b, r.partials, scope)
+	return r.consume(b, r.partials, scope, nil)
 }
 
 // scopeAt returns the dedup scope of the i-th partial; a nil scopes puts every partial in scope 0.
@@ -253,7 +253,31 @@ func scopeAt(scopes []int64, i int) int64 {
 	return scopes[i]
 }
 
-func (r *PartialReducer) consume(b *vectorized.RecordBatch, idx int, scope int64) error {
+// PartialReduceScratch holds reusable reshape memory for sequential reducers with the same target and batch size.
+// The owner must close it after all consumers have finished.
+type PartialReduceScratch struct {
+	batch     *vectorized.RecordBatch
+	tracker   *vectorized.MemoryTracker
+	reserved  int64
+	batchSize int
+}
+
+// Close releases the shared reshape memory.
+func (s *PartialReduceScratch) Close() {
+	if s.reserved > 0 {
+		s.tracker.Release(s.reserved)
+		s.reserved = 0
+	}
+	s.batch = nil
+	s.batchSize = 0
+}
+
+// ConsumeScopedWithScratch folds a partial using scratch shared by sequential reducers.
+func (r *PartialReducer) ConsumeScopedWithScratch(b *vectorized.RecordBatch, scope int64, scratch *PartialReduceScratch) error {
+	return r.consume(b, r.partials, scope, scratch)
+}
+
+func (r *PartialReducer) consume(b *vectorized.RecordBatch, idx int, scope int64, shared *PartialReduceScratch) error {
 	r.partials++
 	if b == nil || b.Len == 0 {
 		return nil
@@ -270,17 +294,29 @@ func (r *PartialReducer) consume(b *vectorized.RecordBatch, idx int, scope int64
 	op, refSchema, batchSize, target := r.op, r.refSchema, r.batchSize, r.target
 	op.SetDedupScope(scope)
 	if target != nil && !slices.Equal(b.Schema.Columns, target.Columns) {
-		if r.wideScratch == nil {
-			// Reserve the target-width chunk before allocating it; the
-			// received frames were only charged at their own width.
+		wideScratch := r.wideScratch
+		if shared != nil {
+			wideScratch = shared.batch
+			if wideScratch != nil && (!slices.Equal(wideScratch.Schema.Columns, target.Columns) ||
+				shared.batchSize != batchSize || shared.tracker != r.tracker) {
+				return fmt.Errorf("ReducePartialBatches: shared scratch has a different target, batch size, or tracker")
+			}
+		}
+		if wideScratch == nil {
+			// Received frames were charged at their own width, so reserve the wider chunk first.
 			reserved, reserveErr := reserveReshapeChunk(r.tracker, target, batchSize)
 			if reserveErr != nil {
 				return fmt.Errorf("ReducePartialBatches: reshape partial %d: %w", idx, reserveErr)
 			}
-			r.reserved += reserved
-			r.wideScratch = vectorized.NewRecordBatch(target, batchSize)
+			wideScratch = vectorized.NewRecordBatch(target, batchSize)
+			if shared != nil {
+				shared.batch, shared.tracker, shared.reserved, shared.batchSize = wideScratch, r.tracker, reserved, batchSize
+			} else {
+				r.reserved += reserved
+				r.wideScratch = wideScratch
+			}
 		}
-		if consumeErr := consumeReshaped(op, r.wideScratch, b, batchSize); consumeErr != nil {
+		if consumeErr := consumeReshaped(op, wideScratch, b, batchSize); consumeErr != nil {
 			return fmt.Errorf("ReducePartialBatches: consume partial %d: %w", idx, consumeErr)
 		}
 		return nil

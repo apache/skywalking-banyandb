@@ -35,7 +35,7 @@ type DictionaryFilter struct {
 
 // MightContain checks if an item is in the dictionary.
 // For non-array types: linear iteration through values.
-// For array types: checks if the single item exists as an element in any stored array.
+// For array types: always returns false; use ContainsAll for array elements.
 func (df *DictionaryFilter) MightContain(item []byte) bool {
 	if df.valueType == pbv1.ValueTypeStrArr || df.valueType == pbv1.ValueTypeInt64Arr {
 		return false
