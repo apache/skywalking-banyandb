@@ -20,6 +20,8 @@ package plan
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -33,22 +35,49 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
-	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure/frame"
 )
 
 // scriptedCluster answers every scan with the node streams it was given.
 type scriptedCluster struct {
+	// groups maps each group to its streams; streams lists all of them for assertions.
+	groups  map[string][]*chunkStream
 	streams []*chunkStream
+}
+
+// groupedCluster answers the scan of each group of a multi-group query with that group's node streams.
+func groupedCluster(groups map[string][]*chunkStream) *scriptedCluster {
+	c := &scriptedCluster{groups: groups}
+	names := make([]string, 0, len(groups))
+	for name := range groups {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		c.streams = append(c.streams, groups[name]...)
+	}
+	return c
 }
 
 func (c *scriptedCluster) Broadcast(time.Duration, bus.Topic, bus.Message) ([]bus.Future, error) {
 	return nil, nil
 }
 
-func (c *scriptedCluster) Scatter(context.Context, bus.Topic, bus.Message, bus.ScatterOptions) ([]bus.NodeStream, error) {
-	out := make([]bus.NodeStream, 0, len(c.streams))
-	for _, stream := range c.streams {
+func (c *scriptedCluster) Scatter(_ context.Context, _ bus.Topic, message bus.Message, _ bus.ScatterOptions) ([]bus.NodeStream, error) {
+	streams := c.streams
+	if c.groups != nil {
+		req, ok := message.Data().(*measurev1.InternalQueryRequest)
+		if !ok || len(req.GetRequest().GetGroups()) != 1 {
+			return nil, fmt.Errorf("expected a single-group measure request, got %T", message.Data())
+		}
+		group := req.GetRequest().GetGroups()[0]
+		streams, ok = c.groups[group]
+		if !ok {
+			return nil, fmt.Errorf("unexpected group %q", group)
+		}
+	}
+	out := make([]bus.NodeStream, 0, len(streams))
+	for _, stream := range streams {
 		out = append(out, stream)
 	}
 	return out, nil
@@ -101,43 +130,14 @@ func nodeStreamOf(name string, chunks ...[]byte) *chunkStream {
 
 func bucketedPlan(t *testing.T, indexMode bool) *DistributedPlan {
 	t.Helper()
-	req := &measurev1.QueryRequest{
-		Name: "demo", Groups: []string{defaultName}, TagProjection: projTagProj(),
-		FieldProjection: &measurev1.QueryRequest_FieldProjection{Names: []string{fieldValue}},
-		GroupBy: &measurev1.QueryRequest_GroupBy{
-			TagProjection: projTagProj(),
-			TimeBucket:    &measurev1.QueryRequest_GroupBy_TimeBucket{Width: "1s"},
-		},
-		Agg: &measurev1.QueryRequest_Aggregation{Function: modelv1.AggregationFunction_AGGREGATION_FUNCTION_SUM, FieldName: fieldValue},
-	}
 	schema := testMeasureSchema()
 	schema.IndexMode = indexMode
-	plan, err := AnalyzeDistributed(req, []*databasev1.Measure{schema}, nil, vmeasure.VectorizedConfig{BatchSize: 16, QueryMemoryMiB: 64})
-	require.NoError(t, err)
-	return plan
+	return multiGroupPlan(t, multiGroupBucketedRequest([]*databasev1.Measure{schema}, tagSvc), schema)
 }
 
 func runBucketed(t *testing.T, plan *DistributedPlan, cluster *scriptedCluster) (rows []bucketPartial, firstBatchServed []int) {
 	t.Helper()
-	previous := data.MeasureWireModeRaw()
-	data.SetMeasureWireModeRaw(true)
-	t.Cleanup(func() { data.SetMeasureWireModeRaw(previous) })
-	ctx := executor.WithDistributedExecutionContext(t.Context(), cluster)
-	result, err := plan.ExecuteBatches(ctx)
-	require.NoError(t, err)
-	first := true
-	for {
-		batch, pullErr := result.NextBatch(ctx)
-		require.NoError(t, pullErr)
-		if batch == nil {
-			break
-		}
-		if first {
-			first = false
-			for _, stream := range cluster.streams {
-				firstBatchServed = append(firstBatchServed, stream.servedChunks())
-			}
-		}
+	firstBatchServed = runBucketedBatches(t, plan, cluster, func(batch *vectorized.RecordBatch) {
 		schema := batch.Schema
 		tsCol := batch.Columns[schema.TimestampIndex()].(*vectorized.TypedColumn[int64])
 		svcIdx, ok := schema.TagIndex(defaultName, tagSvc)
@@ -151,12 +151,40 @@ func runBucketed(t *testing.T, plan *DistributedPlan, cluster *scriptedCluster) 
 				sum:    batch.Columns[valIdx].(*vectorized.TypedColumn[int64]).Data()[row],
 			})
 		}
+	})
+	return rows, firstBatchServed
+}
+
+func runBucketedBatches(t *testing.T, plan *DistributedPlan, cluster *scriptedCluster, consume func(*vectorized.RecordBatch)) []int {
+	t.Helper()
+	previous := data.MeasureWireModeRaw()
+	data.SetMeasureWireModeRaw(true)
+	t.Cleanup(func() { data.SetMeasureWireModeRaw(previous) })
+	ctx := executor.WithDistributedExecutionContext(t.Context(), cluster)
+	result, err := plan.ExecuteBatches(ctx)
+	require.NoError(t, err)
+	var firstBatchServed []int
+	first := true
+	for {
+		batch, pullErr := result.NextBatch(ctx)
+		require.NoError(t, pullErr)
+		if batch == nil {
+			break
+		}
+		if first {
+			first = false
+			for _, stream := range cluster.streams {
+				firstBatchServed = append(firstBatchServed, stream.servedChunks())
+			}
+		}
+		consume(batch)
+		batch.ReleaseOwners()
 	}
 	require.NoError(t, result.Close())
 	for _, stream := range cluster.streams {
 		require.True(t, stream.closed, "closing the result must close the node stream %s", stream.node)
 	}
-	return rows, firstBatchServed
+	return firstBatchServed
 }
 
 func TestBucketWatermarkEmitsABucketOnceEveryNodeHasPassedIt(t *testing.T) {
