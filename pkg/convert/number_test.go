@@ -116,6 +116,7 @@ func TestFloat64ToOrderedBytes_Ordering(t *testing.T) {
 		{math.Inf(-1), math.Copysign(0, -1)},
 		{-1.0, math.Copysign(0, -1)},
 		{-math.SmallestNonzeroFloat64, math.Copysign(0, -1)},
+		{math.Copysign(0, -1), 0.0},
 		{math.Copysign(0, -1), 1.0},
 	}
 
