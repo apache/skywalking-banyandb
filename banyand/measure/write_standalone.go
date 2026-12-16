@@ -564,13 +564,13 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 			if len(dps.metadataDocs) == 0 && len(dps.indexModeDocs) == 0 {
 				continue
 			}
-			// A shutdown may have closed the segment while this write held it; fail the
-			// index writes instead of dereferencing a nil index, and do not retry them.
-			indexDB, indexErr := segmentIndexDB(dps.segment)
+			// A shutdown may have closed the segment while this write held it; the closed
+			// index reports storage.ErrSegmentClosed, which is not retried.
+			indexDB := dps.segment.IndexDB()
 			if len(dps.metadataDocs) > 0 {
-				err := indexErr
-				if err == nil {
-					// Inserting a series that exists is a no-op, so the write may be retried.
+				// Inserting a series that exists is a no-op, so the write may be retried.
+				err := indexDB.Insert(dps.metadataDocs)
+				if err != nil && !errors.Is(err, storage.ErrSegmentClosed) {
 					err = common.RetryWrite(ctx, func() error { return indexDB.Insert(dps.metadataDocs) })
 				}
 				if err != nil {
@@ -579,9 +579,9 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 				}
 			}
 			if len(dps.indexModeDocs) > 0 {
-				err := indexErr
-				if err == nil {
-					// Documents are upserted, so the write may be retried.
+				// Documents are upserted, so the write may be retried.
+				err := indexDB.Update(dps.indexModeDocs)
+				if err != nil && !errors.Is(err, storage.ErrSegmentClosed) {
 					err = common.RetryWrite(ctx, func() error { return indexDB.Update(dps.indexModeDocs) })
 				}
 				if err != nil {
@@ -596,17 +596,6 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 		g.tsdb.Tick(g.latestTS)
 	}
 	return
-}
-
-// segmentIndexDB returns the segment's series index, or an error wrapping
-// storage.ErrSegmentClosed when the segment was closed under a held reference,
-// as a shutdown does.
-func segmentIndexDB(segment storage.Segment[*tsTable, option]) (storage.IndexDB, error) {
-	indexDB := segment.IndexDB()
-	if indexDB == nil {
-		return nil, fmt.Errorf("series index of segment %s: %w", segment.GetTimeRange(), storage.ErrSegmentClosed)
-	}
-	return indexDB, nil
 }
 
 func encodeFieldValue(name string, fieldType databasev1.FieldType, fieldValue *modelv1.FieldValue) *nameValue {
