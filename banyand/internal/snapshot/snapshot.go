@@ -100,6 +100,16 @@ func NewTransition[S Snapshot](manager Manager[S], prepareNext func(current S) S
 	return t
 }
 
+// Current returns the snapshot held by the manager when the transition was prepared.
+func (t *Transition[S]) Current() S {
+	return t.current
+}
+
+// Next returns the prepared replacement snapshot for the transition.
+func (t *Transition[S]) Next() S {
+	return t.next
+}
+
 // Commit commits the transition, replacing the current snapshot with next.
 // ReplaceSnapshot satisfies the Manager contract by calling DecRef on the old snapshot.
 func (t *Transition[S]) Commit() {

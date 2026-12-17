@@ -18,6 +18,8 @@
 package measure
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -25,28 +27,39 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
-type blockingSnapshotFS struct {
+type snapshotPersistFS struct {
 	fs.FileSystem
-	started     chan struct{}
-	release     chan struct{}
-	startedOnce sync.Once
-	releaseOnce sync.Once
+	writeErr       error
+	started        chan struct{}
+	release        chan struct{}
+	startedOnce    sync.Once
+	releaseOnce    sync.Once
+	writeBeforeErr bool
 }
 
-func (b *blockingSnapshotFS) WriteAtomic(buffer []byte, name string, permission fs.Mode) (int, error) {
+func (f *snapshotPersistFS) WriteAtomic(buffer []byte, name string, permission fs.Mode) (int, error) {
 	if filepath.Ext(name) == snapshotSuffix {
-		b.startedOnce.Do(func() { close(b.started) })
-		<-b.release
+		if f.started != nil {
+			f.startedOnce.Do(func() { close(f.started) })
+			<-f.release
+		}
+		if f.writeErr != nil {
+			if f.writeBeforeErr {
+				_, _ = f.FileSystem.WriteAtomic(buffer, name, permission)
+			}
+			return 0, f.writeErr
+		}
 	}
-	return b.FileSystem.WriteAtomic(buffer, name, permission)
+	return f.FileSystem.WriteAtomic(buffer, name, permission)
 }
 
-func (b *blockingSnapshotFS) unblock() {
-	b.releaseOnce.Do(func() { close(b.release) })
+func (f *snapshotPersistFS) unblock() {
+	f.releaseOnce.Do(func() { close(f.release) })
 }
 
 func openTestFilePart(t *testing.T, localFS fs.FileSystem, root string, partID uint64) *partWrapper {
@@ -57,8 +70,19 @@ func openTestFilePart(t *testing.T, localFS fs.FileSystem, root string, partID u
 	return newPartWrapper(nil, p)
 }
 
+func snapshotPartIDs(s *snapshot) []uint64 {
+	ids := make([]uint64, 0, len(s.parts))
+	for _, pw := range s.parts {
+		ids = append(ids, pw.ID())
+	}
+	return ids
+}
+
 func TestCurrentSnapshotNotBlockedByPersistSnapshot(t *testing.T) {
-	const nextEpoch = uint64(2)
+	const (
+		initialEpoch = uint64(1)
+		nextEpoch    = uint64(2)
+	)
 
 	cases := []struct {
 		setup       func(t *testing.T, localFS fs.FileSystem, root string) (*partWrapper, func(*tsTable, chan struct{}))
@@ -128,7 +152,7 @@ func TestCurrentSnapshotNotBlockedByPersistSnapshot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			localFS := fs.NewLocalFileSystem()
-			bfs := &blockingSnapshotFS{
+			pfs := &snapshotPersistFS{
 				FileSystem: localFS,
 				started:    make(chan struct{}),
 				release:    make(chan struct{}),
@@ -137,10 +161,10 @@ func TestCurrentSnapshotNotBlockedByPersistSnapshot(t *testing.T) {
 			initialPW, runIntro := tc.setup(t, localFS, root)
 
 			tst := &tsTable{
-				fileSystem: bfs,
+				fileSystem: pfs,
 				root:       root,
 				l:          logger.GetLogger("test-introducer"),
-				snapshot:   &snapshot{epoch: 1, ref: 1, parts: []*partWrapper{initialPW}},
+				snapshot:   &snapshot{epoch: initialEpoch, ref: 1, parts: []*partWrapper{initialPW}},
 			}
 			tst.gc.init(tst)
 
@@ -155,7 +179,7 @@ func TestCurrentSnapshotNotBlockedByPersistSnapshot(t *testing.T) {
 			readerDone := make(chan struct{})
 			readerStarted := false
 			defer func() {
-				bfs.unblock()
+				pfs.unblock()
 				<-introDone
 				if readerStarted {
 					<-readerDone
@@ -171,7 +195,7 @@ func TestCurrentSnapshotNotBlockedByPersistSnapshot(t *testing.T) {
 			}()
 
 			select {
-			case <-bfs.started:
+			case <-pfs.started:
 			case <-time.After(5 * time.Second):
 				t.Fatal("timed out waiting for persistSnapshot to begin WriteAtomic")
 			}
@@ -182,22 +206,16 @@ func TestCurrentSnapshotNotBlockedByPersistSnapshot(t *testing.T) {
 				snapCh <- tst.currentSnapshot()
 			}()
 
-			var gotSnap *snapshot
+			var duringWrite *snapshot
 			select {
-			case gotSnap = <-snapCh:
+			case duringWrite = <-snapCh:
 			case <-time.After(time.Second):
 				t.Fatal("currentSnapshot blocked while persistSnapshot was writing to disk")
 			}
-			require.NotNil(t, gotSnap)
-			require.Equal(t, nextEpoch, gotSnap.epoch)
-			require.Len(t, gotSnap.parts, len(tc.wantPartIDs))
-			var gotIDs []uint64
-			for _, pw := range gotSnap.parts {
-				gotIDs = append(gotIDs, pw.ID())
-				require.Nil(t, pw.mp)
-			}
-			require.ElementsMatch(t, tc.wantPartIDs, gotIDs)
-			gotSnap.decRef()
+			require.NotNil(t, duringWrite)
+			require.Equal(t, initialEpoch, duringWrite.epoch, "readers must see the previous durable snapshot while persistence is in flight")
+			require.Equal(t, []uint64{1}, snapshotPartIDs(duringWrite))
+			duringWrite.decRef()
 
 			select {
 			case <-applied:
@@ -205,7 +223,7 @@ func TestCurrentSnapshotNotBlockedByPersistSnapshot(t *testing.T) {
 			default:
 			}
 
-			bfs.unblock()
+			pfs.unblock()
 
 			select {
 			case <-applied:
@@ -218,9 +236,142 @@ func TestCurrentSnapshotNotBlockedByPersistSnapshot(t *testing.T) {
 				t.Fatal("timed out waiting for introduction to finish")
 			}
 
+			afterWrite := tst.currentSnapshot()
+			require.NotNil(t, afterWrite)
+			require.Equal(t, nextEpoch, afterWrite.epoch)
+			require.ElementsMatch(t, tc.wantPartIDs, snapshotPartIDs(afterWrite))
+			for _, pw := range afterWrite.parts {
+				require.Nil(t, pw.mp)
+			}
+			afterWrite.decRef()
+
 			persistedIDs, err := tst.readSnapshot(nextEpoch)
 			require.NoError(t, err)
 			require.ElementsMatch(t, tc.wantPartIDs, persistedIDs)
 		})
 	}
+}
+
+func TestIntroducePersistFailureAndRecovery(t *testing.T) {
+	failureCases := []struct {
+		name           string
+		writeErr       string
+		wantEpoch      uint64
+		wantKeptID     uint64
+		wantRemovedID  uint64
+		writeBeforeErr bool
+	}{
+		{
+			name:          "fail_before_write_preserves_old_part_and_recovers",
+			writeErr:      "simulated pre-rename write failure",
+			wantEpoch:     1,
+			wantKeptID:    1,
+			wantRemovedID: 2,
+		},
+		{
+			name:           "fail_after_rename_preserves_candidate_and_recovers",
+			writeErr:       "simulated post-rename dir sync failure",
+			writeBeforeErr: true,
+			wantEpoch:      2,
+			wantKeptID:     2,
+			wantRemovedID:  1,
+		},
+	}
+
+	for _, tc := range failureCases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			localFS := fs.NewLocalFileSystem()
+			initialPW := openTestFilePart(t, localFS, root, 1)
+			mergedPW := openTestFilePart(t, localFS, root, 2)
+
+			pfs := &snapshotPersistFS{FileSystem: localFS}
+			tst := &tsTable{
+				fileSystem: pfs,
+				root:       root,
+				l:          logger.GetLogger("test-introducer-failure"),
+				snapshot:   &snapshot{epoch: 1, ref: 1, parts: []*partWrapper{initialPW}},
+			}
+			tst.gc.init(tst)
+			tst.persistSnapshot(tst.snapshot)
+
+			pfs.writeErr = errors.New(tc.writeErr)
+			pfs.writeBeforeErr = tc.writeBeforeErr
+			require.Panics(t, func() {
+				tst.introduceMerged(&mergerIntroduction{
+					merged:  map[uint64]struct{}{1: {}},
+					newPart: mergedPW,
+					creator: snapshotCreatorMerger,
+				}, 2)
+			})
+
+			cur := tst.currentSnapshot()
+			require.NotNil(t, cur)
+			require.Equal(t, uint64(1), cur.epoch)
+			require.Equal(t, []uint64{1}, snapshotPartIDs(cur))
+			require.False(t, initialPW.removable.Load())
+			require.False(t, mergedPW.removable.Load())
+			cur.decRef()
+			require.NoError(t, tst.Close())
+
+			reopened, epoch := initTSTable(localFS, root, common.Position{}, logger.GetLogger("test-reopen"), testSnapshotOption(), nil)
+			defer func() { require.NoError(t, reopened.Close()) }()
+			require.Equal(t, tc.wantEpoch, epoch)
+			rec := reopened.currentSnapshot()
+			require.NotNil(t, rec)
+			defer rec.decRef()
+			require.Equal(t, []uint64{tc.wantKeptID}, snapshotPartIDs(rec))
+			_, statErr := os.Stat(partPath(root, tc.wantKeptID))
+			require.NoError(t, statErr)
+			_, statErr = os.Stat(partPath(root, tc.wantRemovedID))
+			require.True(t, os.IsNotExist(statErr))
+		})
+	}
+
+	t.Run("retained_reader_defers_deletion_until_released", func(t *testing.T) {
+		root := t.TempDir()
+		localFS := fs.NewLocalFileSystem()
+		initialPW := openTestFilePart(t, localFS, root, 1)
+		mergedPW := openTestFilePart(t, localFS, root, 2)
+
+		tst := &tsTable{
+			fileSystem: localFS,
+			root:       root,
+			l:          logger.GetLogger("test-introducer-retained"),
+			snapshot:   &snapshot{epoch: 1, ref: 1, parts: []*partWrapper{initialPW}},
+		}
+		tst.gc.init(tst)
+		defer func() { require.NoError(t, tst.Close()) }()
+		tst.persistSnapshot(tst.snapshot)
+
+		held := tst.currentSnapshot()
+		require.NotNil(t, held)
+
+		applied := make(chan struct{})
+		tst.introduceMerged(&mergerIntroduction{
+			merged:  map[uint64]struct{}{1: {}},
+			newPart: mergedPW,
+			applied: applied,
+			creator: snapshotCreatorMerger,
+		}, 2)
+		<-applied
+
+		cur := tst.currentSnapshot()
+		require.NotNil(t, cur)
+		require.Equal(t, uint64(2), cur.epoch)
+		require.Equal(t, []uint64{2}, snapshotPartIDs(cur))
+		cur.decRef()
+
+		require.True(t, initialPW.removable.Load())
+		_, statErr := os.Stat(partPath(root, 1))
+		require.NoError(t, statErr, "old part must stay on disk while a retained reader holds the old snapshot")
+
+		held.decRef()
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(partPath(root, 1))
+			return os.IsNotExist(err)
+		}, 5*time.Second, 10*time.Millisecond, "obsolete part must be deleted once the last reader releases it")
+		_, statErr = os.Stat(partPath(root, 2))
+		require.NoError(t, statErr)
+	})
 }
