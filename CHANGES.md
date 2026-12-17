@@ -26,6 +26,7 @@ Release Notes.
 
 - Run the Flaky Test sweep every four hours instead of hourly. `main` gets a commit or two a day, so the hourly sweep re-tested the same commit a dozen or more times at about 3.5 runner-hours each. Fixes [apache/skywalking#14312](https://github.com/apache/skywalking/issues/14312).
 - Upgrade the Go toolchain to 1.27.5, refresh Go module dependencies, and sync the pinned build tools (ginkgo, grpc-gateway, protoc-gen-go, bpf2go, govulncheck) with their libraries.
+- Upgrade `codecov/codecov-action` from v4, which runs on the deprecated Node.js 20, to v7.1.1, pinned by commit SHA.
 ### Bug Fixes
 
 - Fix multi-group queries (stream, trace, property, and measure top-N) leaking inflight request counts when a later group is pending deletion. Fixes [apache/skywalking#14300](https://github.com/apache/skywalking/issues/14300).
