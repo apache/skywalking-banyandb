@@ -322,8 +322,8 @@ func TestHandleEOFCheckHealthErrorPreservesStatusAndMessage(t *testing.T) {
 
 	cases := []struct {
 		name   string
-		status modelv1.Status
 		msg    string
+		status modelv1.Status
 	}{
 		{
 			name:   "server busy",
