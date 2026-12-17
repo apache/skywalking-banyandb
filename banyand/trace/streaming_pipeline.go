@@ -33,6 +33,8 @@ type traceBatch struct {
 }
 
 type scanBatch struct {
+	// source has the batches that follow this one, if any. Whoever takes it releases it.
+	source    *orderedTraceSource
 	err       error
 	cursorCh  <-chan scanCursorResult
 	cursors   []*blockCursor
@@ -45,9 +47,11 @@ type scanCursorResult struct {
 	err    error
 }
 
-func (t *trace) scanPartsInlineSync(ctx context.Context, parts []*part, groupedIDs [][]string, qo queryOptions) ([]*blockCursor, error) {
+// scanPartsInlineSync returns a cursor for each block of the traces of groupedIDs, which has the trace IDs for each of parts,
+// and the number of primary blocks it read to find them.
+func (t *trace) scanPartsInlineSync(ctx context.Context, parts []*part, groupedIDs [][]string, qo queryOptions) ([]*blockCursor, int, error) {
 	if len(parts) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 
 	recordBlock, finishSpan := startAggregatedBlockScanSpan(ctx, groupedIDs, parts)
@@ -73,7 +77,7 @@ func (t *trace) scanPartsInlineSync(ctx context.Context, parts []*part, groupedI
 	tstIter.init(bma, parts, groupedIDs)
 	if initErr := tstIter.Error(); initErr != nil {
 		spanErr = fmt.Errorf("cannot init tstIter: %w", initErr)
-		return nil, spanErr
+		return nil, 0, spanErr
 	}
 
 	quota := t.pm.AvailableBytes()
@@ -89,7 +93,7 @@ func (t *trace) scanPartsInlineSync(ctx context.Context, parts []*part, groupedI
 				for _, cursor := range cursors {
 					releaseBlockCursor(cursor)
 				}
-				return nil, spanErr
+				return nil, 0, spanErr
 			default:
 			}
 		}
@@ -101,16 +105,24 @@ func (t *trace) scanPartsInlineSync(ctx context.Context, parts []*part, groupedI
 		bc.init(p.p, p.curBlock, qo)
 		blockSize := bc.bm.uncompressedSpanSizeBytes
 
-		// Check if adding this block would exceed quota
-		if quota >= 0 && spanBlockBytes+blockSize > uint64(quota) {
+		// Check if adding this block would exceed quota. An incremental scan decodes the blocks little by little, so only a
+		// block that does not fit alone is too much, and it fails the scan instead of cutting the result short.
+		held := spanBlockBytes
+		if qo.incremental {
+			held = 0
+		}
+		if quota >= 0 && held+blockSize > uint64(quota) {
 			releaseBlockCursor(bc)
-			if cursorCount > 0 {
+			if cursorCount > 0 && !qo.incremental {
 				// Have results, return them successfully by just closing channel
-				return cursors, nil
+				return cursors, tstIter.primaryBlocks(), nil
+			}
+			for _, cursor := range cursors {
+				releaseBlockCursor(cursor)
 			}
 			// No results, send error
 			spanErr = fmt.Errorf("block scan quota exceeded: block size %d bytes, quota is %d bytes", blockSize, quota)
-			return nil, spanErr
+			return nil, 0, spanErr
 		}
 
 		// Quota OK, send cursor
@@ -127,7 +139,7 @@ func (t *trace) scanPartsInlineSync(ctx context.Context, parts []*part, groupedI
 		for _, cursor := range cursors {
 			releaseBlockCursor(cursor)
 		}
-		return nil, spanErr
+		return nil, 0, spanErr
 	}
-	return cursors, nil
+	return cursors, tstIter.primaryBlocks(), nil
 }

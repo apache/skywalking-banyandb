@@ -116,7 +116,8 @@ func (p *traceQueryProcessor) executeQueryStream(ctx context.Context, id bus.Mes
 	ctx, traceMonitor := p.setupTraceMonitor(ctx, queryCriteria, plan, n)
 	te := plan.(executor.TraceExecutable)
 	defer te.Close()
-	resultIterator, err := te.Execute(ctx)
+	// The chunker holds no more than a chunk of results.
+	resultIterator, err := te.Execute(query.WithIncrementalResults(ctx))
 	if err != nil {
 		p.log.Error().Err(err).RawJSON("req", logger.Proto(queryCriteria)).Msg("fail to execute the trace query plan")
 		return finishStreamTrace(traceMonitor, 0, fmt.Errorf("execute the query plan for trace %s: %w", queryCriteria.GetName(), err))

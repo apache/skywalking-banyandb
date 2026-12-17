@@ -104,7 +104,7 @@ func pullLookupResult(
 ) (*vectorizedTraceQueryResult, error) {
 	qo.traceIDs = traceIDs
 	qo.maxTraces = maxTraceSize // what Query sets from the request's offset plus limit
-	batch, batchErr := tr.buildVectorizedPhase1TraceBatch(ctx, qo, nil, sidx.QueryRequest{}, false, maxTraceSize)
+	batch, batchErr := tr.buildVectorizedPhase1TraceBatch(ctx, qo)
 	if batchErr != nil {
 		return nil, batchErr
 	}
@@ -120,19 +120,15 @@ func pullOrderResult(
 	tr *trace,
 	tables []*tsTable,
 	qo queryOptions,
-	fakeSIDXInst *fakeSIDXWithSync,
+	traceIndex sidx.SIDX,
 	req sidx.QueryRequest,
 	maxTraceSize int,
 ) (*vectorizedTraceQueryResult, error) {
-	batch, batchErr := tr.buildVectorizedPhase1TraceBatch(ctx, qo, []sidx.SIDX{fakeSIDXInst}, req, true, maxTraceSize)
-	if batchErr != nil {
-		return nil, batchErr
+	source, err := tr.newOrderedTraceSource(ctx, tables, qo, []sidx.SIDX{traceIndex}, req, maxTraceSize, nil, nil, timestamp.TimeRange{})
+	if err != nil {
+		return nil, err
 	}
-	sb, sbErr := tr.buildVectorizedScanBatch(ctx, tables, qo, batch)
-	if sbErr != nil {
-		return nil, sbErr
-	}
-	return newVectorizedTraceQueryResult(ctx, sb, qo, nil, nil, nil, nil)
+	return newVectorizedTraceQueryResult(ctx, &scanBatch{source: source}, qo, nil, nil, nil, nil)
 }
 
 // TestVectorizedLookup pins the vectorized traceID-lookup result: the traces the
@@ -276,26 +272,12 @@ func TestVectorizedOrderMode(t *testing.T) {
 			ctx := context.Background()
 
 			req := sidx.QueryRequest{
-				Order: &index.OrderBy{Sort: tt.sortDir},
+				Order: &index.OrderBy{Sort: tt.sortDir}, SeriesIDs: []common.SeriesID{1},
 			}
 
-			// Build response data — PartIDs=0 so bloom-filter fallback picks up the parts.
-			respData := make([][]byte, len(tt.traceIDs))
-			for dataIdx, tid := range tt.traceIDs {
-				respData[dataIdx] = encodeTraceIDForTest(tid)
-			}
-			sids := make([]common.SeriesID, len(tt.traceIDs))
-			partIDs := make([]uint64, len(tt.traceIDs))
+			traceIndex := newTestTraceIndex(t, tt.keys, tt.traceIDs)
 
-			sharedResp := []*sidx.QueryResponse{
-				{Keys: tt.keys, Data: respData, SIDs: sids, PartIDs: partIDs},
-			}
-			fakeSIDXInst := &fakeSIDXWithSync{
-				fakeSIDX:      &fakeSIDX{responses: sharedResp},
-				syncResponses: sharedResp,
-			}
-
-			pullRes, pullErr := pullOrderResult(ctx, tr, tables, qo, fakeSIDXInst, req, tt.maxTraceSize)
+			pullRes, pullErr := pullOrderResult(ctx, tr, tables, qo, traceIndex, req, tt.maxTraceSize)
 			require.NoError(t, pullErr)
 			defer pullRes.Release()
 			pullGot := collectResults(t, pullRes)
@@ -333,7 +315,7 @@ func TestVectorizedOverScanBound(t *testing.T) {
 		localQO := qo
 		localQO.traceIDs = traceIDs
 		localQO.maxTraces = maxSize // what Query sets from the request's offset plus limit
-		batch, batchErr := tr.buildVectorizedPhase1TraceBatch(ctx, localQO, nil, sidx.QueryRequest{}, false, maxSize)
+		batch, batchErr := tr.buildVectorizedPhase1TraceBatch(ctx, localQO)
 		require.NoError(t, batchErr)
 		sb, sbErr := tr.buildVectorizedScanBatch(ctx, tables, localQO, batch)
 		require.NoError(t, sbErr)
@@ -383,7 +365,7 @@ func TestVectorizedMemoryQuotaAC5(t *testing.T) {
 		vectorized: vtrace.VectorizedConfig{BatchSize: 10, QueryMemoryMiB: 100},
 	}
 	qo.traceIDs = []string{"trace1"}
-	unlimitedBatch, unlimitedBatchErr := unlimitedTrace.buildVectorizedPhase1TraceBatch(ctx, qo, nil, sidx.QueryRequest{}, false, 0)
+	unlimitedBatch, unlimitedBatchErr := unlimitedTrace.buildVectorizedPhase1TraceBatch(ctx, qo)
 	require.NoError(t, unlimitedBatchErr)
 	unlimitedSB, unlimitedSBErr := unlimitedTrace.buildVectorizedScanBatch(ctx, tables, qo, unlimitedBatch)
 	require.NoError(t, unlimitedSBErr, "unlimited quota must succeed on non-empty table")
@@ -397,7 +379,7 @@ func TestVectorizedMemoryQuotaAC5(t *testing.T) {
 		vectorized: vtrace.VectorizedConfig{BatchSize: 10, QueryMemoryMiB: 100},
 	}
 	qo.traceIDs = []string{"trace1"}
-	zeroBatch, zeroBatchErr := zeroQuotaTrace.buildVectorizedPhase1TraceBatch(ctx, qo, nil, sidx.QueryRequest{}, false, 0)
+	zeroBatch, zeroBatchErr := zeroQuotaTrace.buildVectorizedPhase1TraceBatch(ctx, qo)
 	require.NoError(t, zeroBatchErr)
 	zeroSB, zeroSBErr := zeroQuotaTrace.buildVectorizedScanBatch(ctx, tables, qo, zeroBatch)
 	require.Error(t, zeroSBErr, "AC5: zero-quota pull path must return error when no cursors were accumulated")
@@ -434,7 +416,7 @@ func TestVectorizedTracingSpansAC7(t *testing.T) {
 
 	tracer, tracingCtx := query.NewTracer(context.Background(), "ac7-test")
 
-	batch, batchErr := tr.buildVectorizedPhase1TraceBatch(tracingCtx, qo, nil, sidx.QueryRequest{}, false, 0)
+	batch, batchErr := tr.buildVectorizedPhase1TraceBatch(tracingCtx, qo)
 	require.NoError(t, batchErr)
 	sb, sbErr := tr.buildVectorizedScanBatch(tracingCtx, tables, qo, batch)
 	require.NoError(t, sbErr)

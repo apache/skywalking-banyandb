@@ -702,6 +702,15 @@ func (ti *tstIter) next() error {
 	return io.EOF
 }
 
+// primaryBlocks returns how many primary blocks were read.
+func (ti *tstIter) primaryBlocks() int {
+	var n int
+	for _, pi := range ti.piPool {
+		n += pi.primaryBlocks
+	}
+	return n
+}
+
 func (ti *tstIter) Error() error {
 	if errors.Is(ti.err, io.EOF) {
 		return nil

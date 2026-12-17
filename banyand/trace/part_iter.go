@@ -42,6 +42,8 @@ type partIter struct {
 	compressedPrimaryBuf []byte
 	primaryBuf           []byte
 	tidIdx               int
+	// primaryBlocks counts the primary blocks that were read.
+	primaryBlocks int
 }
 
 func (pi *partIter) reset() {
@@ -49,6 +51,7 @@ func (pi *partIter) reset() {
 	pi.p = nil
 	pi.tids = nil
 	pi.tidIdx = 0
+	pi.primaryBlocks = 0
 	pi.primaryBlockMetadata = nil
 	pi.bms = nil
 	pi.compressedPrimaryBuf = pi.compressedPrimaryBuf[:0]
@@ -174,6 +177,7 @@ func (pi *partIter) loadNextBlockMetadata() bool {
 		}
 
 		var err error
+		pi.primaryBlocks++
 		pi.bms, err = pi.readPrimaryBlock(pi.bms[:0], pbm)
 		if err != nil {
 			pi.err = fmt.Errorf("cannot read primary block for part %q at offset %d with size %d: %w",

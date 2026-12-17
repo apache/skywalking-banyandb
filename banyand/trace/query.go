@@ -116,6 +116,8 @@ type queryOptions struct {
 	// that exist: the IDs are not cut to it before they are looked up, and the scan stops once it has found that many traces
 	// (see scanVectorizedTraceIDs). Zero means no cap.
 	maxTraces int
+	// incremental is set when the caller gives each result up before it asks for many more (query.WithIncrementalResults).
+	incremental bool
 }
 
 func (t *trace) Query(ctx context.Context, tqo model.TraceQueryOptions) (model.TraceQueryResult, error) {
@@ -155,8 +157,10 @@ func (t *trace) Query(ctx context.Context, tqo model.TraceQueryOptions) (model.T
 		tagProjection: storageTagProjection,
 	}
 	segmentsNeedRelease = false
+	handedOver := false
 	defer func() {
-		if err != nil {
+		// A panic must not leave the segments open either.
+		if !handedOver {
 			result.Release()
 		}
 	}()
@@ -181,6 +185,7 @@ func (t *trace) Query(ctx context.Context, tqo model.TraceQueryOptions) (model.T
 		schemaTagTypes:    schemaTagTypes,
 		QueryMemoryMiB:    t.vectorized.QueryMemoryMiB,
 		maxTraces:         tqo.MaxTraceSize,
+		incremental:       query.IncrementalResults(ctx),
 	}
 
 	// resolveSeriesEntities runs an O(series-cardinality) wildcard series-index lookup
@@ -196,12 +201,9 @@ func (t *trace) Query(ctx context.Context, tqo model.TraceQueryOptions) (model.T
 
 	sidxInstances, sidxQueryRequest, useSIDXStreaming, prepareErr := t.prepareSIDXStreaming(storageTQO, qo, tables)
 	if prepareErr != nil {
-		// Assign the outer error so the deferred result cleanup releases segments.
-		err = prepareErr
-		return nil, err
+		return nil, prepareErr
 	}
 	if len(qo.traceIDs) == 0 && !useSIDXStreaming {
-		result.Release()
 		return nilResult, nil
 	}
 
@@ -210,29 +212,41 @@ func (t *trace) Query(ctx context.Context, tqo model.TraceQueryOptions) (model.T
 	result.cancel = cancel
 	_, result.recordResult, result.finishResultSpan = startQueryResultSpan(pipelineCtx)
 
-	// Assign errors to err so the deferred result.Release() fires on failure,
-	// releasing segments, the timeout context, and the tracing span.
-	var vectorizedScanBatch *scanBatch
-	var extraSegments []storage.Segment[*tsTable, option]
-	if vectorizedScanBatch, extraSegments, err = t.buildConsistentVectorizedScanBatch(
-		pipelineCtx, tables, qo, sidxInstances, sidxQueryRequest, useSIDXStreaming, tqo.MaxTraceSize, tsdb, segments, *tqo.TimeRange,
-	); err != nil {
-		return nil, err
-	}
-	if len(extraSegments) > 0 {
+	// The deferred result.Release() releases segments, the timeout context, and the
+	// tracing span on failure.
+	var batch *scanBatch
+	if useSIDXStreaming {
+		var source *orderedTraceSource
+		if source, err = t.newOrderedTraceSource(
+			pipelineCtx, tables, qo, sidxInstances, sidxQueryRequest, tqo.MaxTraceSize, tsdb, segments, *tqo.TimeRange,
+		); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !handedOver {
+				source.release(pipelineCtx)
+			}
+		}()
+		batch = &scanBatch{source: source}
+	} else {
+		var extraSegments []storage.Segment[*tsTable, option]
+		if batch, extraSegments, err = t.buildRequestedScanBatch(pipelineCtx, tables, qo, tsdb, segments, *tqo.TimeRange); err != nil {
+			return nil, err
+		}
 		// Fold the trace-completion segments into the same release path as the
 		// originally-selected ones before any further fallible step, so a later
 		// failure (e.g. materialization) releases them exactly once via the
-		// deferred result.Release() below.
+		// deferred result.Release() above.
 		segments = append(segments, extraSegments...)
 		result.segments = segments
 	}
 	var vectorizedResult *vectorizedTraceQueryResult
 	vectorizedResult, err = newVectorizedTraceQueryResult(
-		pipelineCtx, vectorizedScanBatch, qo, segments, cancel, result.finishResultSpan, result.recordResult)
+		pipelineCtx, batch, qo, segments, cancel, result.finishResultSpan, result.recordResult)
 	if err != nil {
 		return nil, err
 	}
+	handedOver = true
 	vtrace.IncrQueryCount()
 	traceQueryResultTracker.Acquire(vectorizedResult)
 	return vectorizedResult, nil
@@ -325,6 +339,14 @@ func collectTables(segments []storage.Segment[*tsTable, option]) []*tsTable {
 	return tables
 }
 
+// orderedIndexName returns the name of the index an ordered query reads.
+func orderedIndexName(tqo model.TraceQueryOptions) string {
+	if tqo.Order.Index != nil {
+		return tqo.Order.Index.GetMetadata().GetName()
+	}
+	return "default"
+}
+
 func (t *trace) prepareSIDXStreaming(
 	tqo model.TraceQueryOptions,
 	qo queryOptions,
@@ -337,10 +359,7 @@ func (t *trace) prepareSIDXStreaming(
 		return nil, sidx.QueryRequest{}, false, nil
 	}
 
-	sidxName := "default"
-	if tqo.Order.Index != nil {
-		sidxName = tqo.Order.Index.GetMetadata().GetName()
-	}
+	sidxName := orderedIndexName(tqo)
 
 	sidxInstances := make([]sidx.SIDX, 0, len(tables))
 	for _, table := range tables {

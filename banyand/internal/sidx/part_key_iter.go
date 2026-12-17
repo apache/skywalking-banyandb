@@ -502,6 +502,17 @@ func (pki *partKeyIter) current() (*blockMetadata, *part) {
 	return pki.curBlock, pki.p
 }
 
+// firstKey returns the first key, in the direction of the scan, that the current block holds.
+func (pki *partKeyIter) firstKey() (int64, bool) {
+	if pki.curBlock == nil {
+		return 0, false
+	}
+	if pki.asc {
+		return pki.curBlock.minKey, true
+	}
+	return pki.curBlock.maxKey, true
+}
+
 func generatePartKeyIter() *partKeyIter {
 	v := partKeyIterPool.Get()
 	if v == nil {

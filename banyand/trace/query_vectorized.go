@@ -30,7 +30,6 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/pkg/convert"
-	itersort "github.com/apache/skywalking-banyandb/pkg/iter/sort"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
@@ -53,6 +52,7 @@ type vectorizedTraceQueryResult struct {
 	results          []*model.TraceResult
 	segments         []storage.Segment[*tsTable, option]
 	idx              int
+	hit              int
 	released         bool
 }
 
@@ -110,7 +110,10 @@ func (r *vectorizedTraceQueryResult) Pull() *model.TraceResult {
 		r.results, r.idx = group, 0
 	}
 	result := r.results[r.idx]
+	// The caller owns the trace now; the rest of the group must not keep it.
+	r.results[r.idx] = nil
 	r.idx++
+	r.hit++
 	if r.recordResult != nil {
 		r.recordResult(result)
 	}
@@ -135,7 +138,7 @@ func (r *vectorizedTraceQueryResult) Release() {
 	}
 	r.segments = nil
 	if r.finishResultSpan != nil {
-		r.finishResultSpan(r.idx, r.err)
+		r.finishResultSpan(r.hit, r.err)
 		r.finishResultSpan = nil
 	}
 }
@@ -424,69 +427,21 @@ func releaseVectorizedScanBatch(batch *scanBatch) {
 	batch.snapshots = nil
 }
 
-func sidxInstancesToVectorizedIterators(
-	ctx context.Context,
-	instances []sidx.SIDX,
-	req sidx.QueryRequest,
-) ([]itersort.Iterator[*vtrace.MergeItem], error) {
-	iters := make([]itersort.Iterator[*vtrace.MergeItem], 0, len(instances))
-	for instanceIdx, instance := range instances {
-		responses, queryErr := instance.QuerySync(ctx, req)
-		if queryErr != nil {
-			return nil, fmt.Errorf("query sidx instance %d synchronously: %w", instanceIdx, queryErr)
-		}
-		batches, convertErr := sidxResponsesToVectorizedBatches(responses)
-		if convertErr != nil {
-			return nil, fmt.Errorf("convert sidx instance %d response: %w", instanceIdx, convertErr)
-		}
-		iters = append(iters, vtrace.NewSidxResponseIterator(batches))
-	}
-	return iters, nil
-}
-
-func (t *trace) buildVectorizedPhase1TraceBatch(
-	ctx context.Context,
-	qo queryOptions,
-	sidxInstances []sidx.SIDX,
-	req sidx.QueryRequest,
-	useSIDX bool,
-	maxTraceSize int,
-) (traceBatch, error) {
-	batchSize := t.vectorized.BatchSize
-	maxRows := uint32(0)
-	if maxTraceSize > 0 {
-		maxRows = uint32(maxTraceSize)
-	}
-	switch {
-	case len(qo.traceIDs) > 0:
-		// The whole list goes to Phase 1, not its first maxTraceSize entries: the limit counts the traces that exist, and
-		// nothing here knows which IDs those are. A list is sorted, so cutting it first drops the IDs that sort last whether
-		// or not they exist, and an ID that is missing or repeated inside the window leaves fewer traces than the limit asks
-		// for; on a cluster every data node would cut a list it holds only some of. Phase 1 deduplicates the IDs, and the
-		// limit is applied to the traces that come back, so the work is bounded by the list the caller sent.
-		plan, buildErr := vtrace.BuildStaticPhase1(qo.traceIDs, nil, 0, batchSize)
-		if buildErr != nil {
-			return traceBatch{}, fmt.Errorf("build static vectorized trace phase1: %w", buildErr)
-		}
-		return drainVectorizedPhase1(ctx, plan, 0)
-	case useSIDX:
-		iters, iterErr := sidxInstancesToVectorizedIterators(ctx, sidxInstances, req)
-		if iterErr != nil {
-			return traceBatch{}, iterErr
-		}
-		// Ordered SIDX path: cap Phase-1 at maxRows (= offset+limit) so only the top-N
-		// distinct trace IDs in sorted-merge order are carried forward and materialized.
-		// The merge is globally sorted, so the first maxRows traces are exactly the window
-		// the outer traceLimit keeps; carrying the full match set (maxRows=0) wastes span
-		// decode on traces the limit discards. maxRows=0 (no limit set) stays uncapped.
-		plan, buildErr := vtrace.BuildMergePhase1(iters, sidxRequestDesc(req), maxRows, batchSize)
-		if buildErr != nil {
-			return traceBatch{}, fmt.Errorf("build ordered vectorized trace phase1: %w", buildErr)
-		}
-		return drainVectorizedPhase1(ctx, plan, 0)
-	default:
+// buildVectorizedPhase1TraceBatch selects the traces of a query by trace ID.
+func (t *trace) buildVectorizedPhase1TraceBatch(ctx context.Context, qo queryOptions) (traceBatch, error) {
+	if len(qo.traceIDs) == 0 {
 		return traceBatch{}, fmt.Errorf("invalid query options: either traceIDs or order must be specified")
 	}
+	// The whole list goes to Phase 1, not its first MaxTraceSize entries: the limit counts the traces that exist, and
+	// nothing here knows which IDs those are. A list is sorted, so cutting it first drops the IDs that sort last whether
+	// or not they exist, and an ID that is missing or repeated inside the window leaves fewer traces than the limit asks
+	// for; on a cluster every data node would cut a list it holds only some of. Phase 1 deduplicates the IDs, and the
+	// limit is applied to the traces that come back, so the work is bounded by the list the caller sent.
+	plan, buildErr := vtrace.BuildStaticPhase1(qo.traceIDs, nil, 0, t.vectorized.BatchSize)
+	if buildErr != nil {
+		return traceBatch{}, fmt.Errorf("build static vectorized trace phase1: %w", buildErr)
+	}
+	return drainVectorizedPhase1(ctx, plan, 0)
 }
 
 // traceCompletionWindow bounds how far outside a trace query's time range
@@ -501,60 +456,48 @@ func (t *trace) buildVectorizedPhase1TraceBatch(
 // complete the ones Phase 1 already picked.
 const traceCompletionWindow = time.Hour
 
-// buildConsistentVectorizedScanBatch keeps ordered SIDX selection and core
-// snapshot acquisition inside the same publication view. Once the core
-// snapshots have been acquired, their references keep the selected parts alive
-// and the publication fence can be released before data is decoded.
-//
-// When Phase 1 selects at least one trace ID, Phase 2 widens the tables it
-// scans to every segment overlapping the query range extended by
-// traceCompletionWindow on both sides (see widenTablesForTraceCompletion), so
-// a trace whose spans straddle a segment boundary is returned complete. The
-// widened lookup is skipped when the segments already selected (selected)
-// cover the widened range with no gap, since it could not add a table. tsdb
-// may be nil (e.g. in tests that do not exercise widening), in which case
-// Phase 2 scans exactly the tables it was given. The returned segments are
-// newly acquired references the caller owns and must release exactly once;
-// they are nil whenever no widening occurred.
-func (t *trace) buildConsistentVectorizedScanBatch(
+// buildRequestedScanBatch finds the blocks of a query by trace ID. When it has a trace to look for, it also scans the
+// tables that may complete it (see completionTables). The returned segments are newly acquired references the caller owns
+// and must release exactly once; they are nil whenever no widening occurred.
+func (t *trace) buildRequestedScanBatch(
 	ctx context.Context,
 	tables []*tsTable,
 	qo queryOptions,
-	sidxInstances []sidx.SIDX,
-	req sidx.QueryRequest,
-	useSIDX bool,
-	maxTraceSize int,
 	tsdb storage.TSDB[*tsTable, option],
 	selected []storage.Segment[*tsTable, option],
 	timeRange timestamp.TimeRange,
 ) (*scanBatch, []storage.Segment[*tsTable, option], error) {
-	var releasePublicationView func()
-	if useSIDX {
-		releasePublicationView = acquireSnapshotPublicationView(tables)
-		defer releasePublicationView()
-	}
-
-	phase1Batch, phase1Err := t.buildVectorizedPhase1TraceBatch(ctx, qo, sidxInstances, req, useSIDX, maxTraceSize)
+	phase1Batch, phase1Err := t.buildVectorizedPhase1TraceBatch(ctx, qo)
 	if phase1Err != nil {
 		return nil, nil, phase1Err
 	}
-
-	scanTables := tables
-	var extraSegments []storage.Segment[*tsTable, option]
-	if tsdb != nil && len(phase1Batch.traceIDsOrder) > 0 && !segmentsCover(selected, traceCompletionRange(timeRange)) {
-		var widenErr error
-		scanTables, extraSegments, widenErr = widenTablesForTraceCompletion(tsdb, timeRange, tables)
-		if widenErr != nil {
-			return nil, nil, widenErr
-		}
+	scanTables, extraSegments, widenErr := t.completionTables(tsdb, selected, timeRange, tables)
+	if widenErr != nil {
+		return nil, nil, widenErr
 	}
-
 	batch, scanErr := t.buildVectorizedScanBatch(ctx, scanTables, qo, phase1Batch)
 	if scanErr != nil {
 		releaseTraceCompletionSegments(extraSegments)
 		return nil, nil, scanErr
 	}
 	return batch, extraSegments, nil
+}
+
+// completionTables returns tables, followed by those of every other segment overlapping the query range extended by
+// traceCompletionWindow on both sides (see widenTablesForTraceCompletion), so a trace whose spans straddle a segment
+// boundary is returned complete. The widened lookup is skipped when the segments already selected (selected) cover the
+// widened range with no gap, since it could not add a table. tsdb may be nil (e.g. in tests that do not exercise
+// widening), in which case there are no other tables. The caller owns the returned segments.
+func (t *trace) completionTables(
+	tsdb storage.TSDB[*tsTable, option],
+	selected []storage.Segment[*tsTable, option],
+	timeRange timestamp.TimeRange,
+	tables []*tsTable,
+) ([]*tsTable, []storage.Segment[*tsTable, option], error) {
+	if tsdb == nil || segmentsCover(selected, traceCompletionRange(timeRange)) {
+		return tables, nil, nil
+	}
+	return widenTablesForTraceCompletion(tsdb, timeRange, tables)
 }
 
 // traceCompletionRange returns timeRange extended by traceCompletionWindow on
@@ -692,14 +635,7 @@ func (t *trace) buildVectorizedScanBatch(ctx context.Context, tables []*tsTable,
 	if batch.err != nil {
 		return &scanBatch{traceBatch: batch, err: batch.err}, nil
 	}
-	snapshots := make([]*snapshot, 0, len(tables))
-	for _, table := range tables {
-		s := table.currentSnapshot()
-		if s == nil {
-			continue
-		}
-		snapshots = append(snapshots, s)
-	}
+	snapshots := currentSnapshots(tables)
 	if len(snapshots) == 0 {
 		return &scanBatch{traceBatch: batch}, nil
 	}
@@ -724,16 +660,9 @@ func (t *trace) buildVectorizedScanBatch(ctx context.Context, tables []*tsTable,
 // that name one trace, only costs the next window, and the work stays proportional to the traces wanted instead of to the
 // list the caller sent.
 func (t *trace) scanVectorizedTraceIDs(ctx context.Context, snapshots []*snapshot, qo queryOptions, batch traceBatch) ([]*blockCursor, error) {
-	scanWindow := func(window traceBatch) ([]*blockCursor, error) {
-		partSelectionCtx, finishPartSelection := startPartSelectionSpan(ctx, &window, snapshots)
-		parts, groupedIDs, metrics := selectVectorizedTraceParts(window, snapshots)
-		if finishPartSelection != nil {
-			finishPartSelection(metrics, len(parts))
-		}
-		return t.scanPartsInlineSync(partSelectionCtx, parts, groupedIDs, qo)
-	}
 	if len(qo.traceIDs) == 0 || qo.maxTraces <= 0 || len(batch.traceIDsOrder) <= qo.maxTraces {
-		return scanWindow(batch)
+		cursors, _, err := t.scanTraceWindow(ctx, snapshots, qo, batch)
+		return cursors, err
 	}
 	var cursors []*blockCursor
 	found := make(map[string]struct{}, qo.maxTraces)
@@ -749,7 +678,7 @@ func (t *trace) scanVectorizedTraceIDs(ctx context.Context, snapshots []*snapsho
 		for _, id := range ids[start:end] {
 			window.keys[id] = batch.keys[id]
 		}
-		windowCursors, err := scanWindow(window)
+		windowCursors, _, err := t.scanTraceWindow(ctx, snapshots, qo, window)
 		if err != nil {
 			for _, cursor := range cursors {
 				releaseBlockCursor(cursor)
@@ -763,6 +692,17 @@ func (t *trace) scanVectorizedTraceIDs(ctx context.Context, snapshots []*snapsho
 		start = end
 	}
 	return cursors, nil
+}
+
+// scanTraceWindow scans the parts of the snapshots for all the traces of window and returns a cursor for each block it finds,
+// and the number of primary blocks it read.
+func (t *trace) scanTraceWindow(ctx context.Context, snapshots []*snapshot, qo queryOptions, window traceBatch) ([]*blockCursor, int, error) {
+	partSelectionCtx, finishPartSelection := startPartSelectionSpan(ctx, &window, snapshots)
+	parts, groupedIDs, metrics := selectVectorizedTraceParts(window, snapshots)
+	if finishPartSelection != nil {
+		finishPartSelection(metrics, len(parts))
+	}
+	return t.scanPartsInlineSync(partSelectionCtx, parts, groupedIDs, qo)
 }
 
 func selectVectorizedTraceParts(batch traceBatch, snapshots []*snapshot) ([]*part, [][]string, *partSelectionMetrics) {
@@ -810,46 +750,6 @@ func selectVectorizedTraceParts(batch traceBatch, snapshots []*snapshot) ([]*par
 
 func sidxRequestDesc(req sidx.QueryRequest) bool {
 	return req.Order != nil && req.Order.Sort == modelv1.Sort_SORT_DESC
-}
-
-func sidxResponseToVectorizedBatch(resp *sidx.QueryResponse) (*vtrace.SidxRowBatch, error) {
-	if resp == nil {
-		return nil, nil
-	}
-	if validateErr := resp.Validate(); validateErr != nil {
-		return nil, fmt.Errorf("invalid sidx query response: %w", validateErr)
-	}
-	out := &vtrace.SidxRowBatch{
-		Error:   resp.Error,
-		Keys:    append([]int64(nil), resp.Keys...),
-		Data:    make([][]byte, len(resp.Data)),
-		SIDs:    make([]int64, len(resp.SIDs)),
-		PartIDs: make([]int64, len(resp.PartIDs)),
-	}
-	for rowIdx, data := range resp.Data {
-		out.Data[rowIdx] = append([]byte(nil), data...)
-	}
-	for rowIdx, seriesID := range resp.SIDs {
-		out.SIDs[rowIdx] = int64(seriesID)
-	}
-	for rowIdx, partID := range resp.PartIDs {
-		out.PartIDs[rowIdx] = int64(partID)
-	}
-	return out, nil
-}
-
-func sidxResponsesToVectorizedBatches(responses []*sidx.QueryResponse) ([]*vtrace.SidxRowBatch, error) {
-	out := make([]*vtrace.SidxRowBatch, 0, len(responses))
-	for _, resp := range responses {
-		batch, convertErr := sidxResponseToVectorizedBatch(resp)
-		if convertErr != nil {
-			return nil, convertErr
-		}
-		if batch != nil {
-			out = append(out, batch)
-		}
-	}
-	return out, nil
 }
 
 func drainVectorizedPhase1(ctx context.Context, plan *vtrace.Phase1Plan, seq int) (traceBatch, error) {

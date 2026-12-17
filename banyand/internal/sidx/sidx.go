@@ -519,6 +519,9 @@ func (b *blockCursorBuilder) appendElement(index int, hash uint64, dataBytes []b
 	copy(dataCopy, dataBytes)
 	b.bc.data = append(b.bc.data, dataCopy)
 
+	if b.bc.request.omitTags {
+		return
+	}
 	for tagName, tagData := range b.block.tags {
 		if index < len(tagData.values) {
 			row := &tagData.values[index]
@@ -574,7 +577,7 @@ func (bc *blockCursor) init(p *part, bm *blockMetadata, req QueryRequest) {
 }
 
 // loadBlockCursor loads block data into the cursor, similar to loadBlockCursor in query_by_ts.go.
-func (s *sidx) loadBlockCursor(bc *blockCursor, tmpBlock *block, bs blockScanResult,
+func loadBlockCursor(l *logger.Logger, bc *blockCursor, tmpBlock *block, bs blockScanResult,
 	tagsToLoad map[string]struct{}, req QueryRequest, pm protector.Memory, metrics *batchMetrics,
 ) bool {
 	tmpBlock.reset()
@@ -584,7 +587,7 @@ func (s *sidx) loadBlockCursor(bc *blockCursor, tmpBlock *block, bs blockScanRes
 		request:    req,
 		tagsToLoad: tagsToLoad,
 		pm:         pm,
-		l:          s.l,
+		l:          l,
 	}
 
 	// Load the block data
@@ -619,9 +622,11 @@ func (s *sidx) loadBlockCursor(bc *blockCursor, tmpBlock *block, bs blockScanRes
 	bc.data = make([][]byte, 0, totalElements)
 
 	// Pre-allocate tag slices
-	bc.tags = make(map[string][]Tag)
-	for tagName := range tmpBlock.tags {
-		bc.tags[tagName] = make([]Tag, 0, totalElements)
+	if !req.omitTags {
+		bc.tags = make(map[string][]Tag)
+		for tagName := range tmpBlock.tags {
+			bc.tags[tagName] = make([]Tag, 0, totalElements)
+		}
 	}
 
 	// Track seen data for deduplication using hash buckets with collision checks
@@ -637,7 +642,7 @@ func (s *sidx) loadBlockCursor(bc *blockCursor, tmpBlock *block, bs blockScanRes
 	}
 
 	if req.TagFilter != nil {
-		if err := builder.processWithFilter(req, s.l); err != nil {
+		if err := builder.processWithFilter(req, l); err != nil {
 			return false
 		}
 	} else {
@@ -904,127 +909,6 @@ func (bch *blockCursorHeap) merge(ctx context.Context, batchSize int, resultsCh 
 	}
 
 	return nil
-}
-
-func (bch *blockCursorHeap) mergeSync(ctx context.Context, batchSize int, metrics *batchMetrics) ([]*QueryResponse, error) {
-	if !bch.initialized || bch.Len() == 0 {
-		return nil, nil
-	}
-
-	step := -1
-	if bch.asc {
-		step = 1
-	}
-
-	var results []*QueryResponse
-	batch := &QueryResponse{
-		Keys:    make([]int64, 0),
-		Data:    make([][]byte, 0),
-		SIDs:    make([]common.SeriesID, 0),
-		PartIDs: make([]uint64, 0),
-	}
-	seenData := make(map[uint64][][]byte)
-
-	for bch.Len() > 0 {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		topBC := bch.bcc[0]
-		if topBC.idx < 0 || topBC.idx >= len(topBC.userKeys) {
-			heap.Pop(bch)
-			continue
-		}
-		if bch.holds(topBC.userKeys[topBC.idx]) {
-			break
-		}
-
-		currentData := topBC.data[topBC.idx]
-		h := convert.Hash(currentData)
-		bucket := seenData[h]
-		duplicate := false
-		for _, existing := range bucket {
-			if bytes.Equal(existing, currentData) {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate && topBC.copyTo(batch) {
-			seenData[h] = append(bucket, currentData)
-		}
-
-		topBC.idx += step
-		if bch.asc {
-			if topBC.idx >= len(topBC.userKeys) {
-				heap.Pop(bch)
-			} else {
-				heap.Fix(bch, 0)
-			}
-		} else {
-			if topBC.idx < 0 {
-				heap.Pop(bch)
-			} else {
-				heap.Fix(bch, 0)
-			}
-		}
-
-		if batchSize > 0 && batch.Len() >= batchSize {
-			if metrics != nil {
-				metrics.record(batch)
-			}
-			results = append(results, batch)
-			batch = &QueryResponse{
-				Keys:    make([]int64, 0),
-				Data:    make([][]byte, 0),
-				SIDs:    make([]common.SeriesID, 0),
-				PartIDs: make([]uint64, 0),
-			}
-		}
-	}
-
-	if batch.Len() > 0 {
-		if metrics != nil {
-			metrics.record(batch)
-		}
-		results = append(results, batch)
-	}
-	return results, nil
-}
-
-// distinctDataCounter accumulates distinct data values (= trace IDs) across sidx
-// merge chunks using hash buckets with collision checks. mergeSync dedups data
-// only within a single batch, so the sync query loop uses this to count distinct
-// results across batches and bound scanning the same way the streaming consumer
-// terminates on distinct-trace count.
-type distinctDataCounter struct {
-	seen  map[uint64][][]byte
-	count int
-}
-
-func newDistinctDataCounter() *distinctDataCounter {
-	return &distinctDataCounter{seen: make(map[uint64][][]byte)}
-}
-
-// add records every data value in chunk and returns the running distinct count.
-func (d *distinctDataCounter) add(chunk *QueryResponse) int {
-	if chunk == nil {
-		return d.count
-	}
-	for _, data := range chunk.Data {
-		h := convert.Hash(data)
-		bucket := d.seen[h]
-		duplicate := false
-		for _, existing := range bucket {
-			if bytes.Equal(existing, data) {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate {
-			d.seen[h] = append(bucket, data)
-			d.count++
-		}
-	}
-	return d.count
 }
 
 var blockCursorHeapPool = pool.Register[*blockCursorHeap]("sidx-blockCursorHeap")

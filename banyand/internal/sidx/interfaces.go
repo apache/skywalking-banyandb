@@ -133,6 +133,8 @@ type QueryRequest struct {
 	// coverage; exact TimeTagFilter membership remains authoritative.
 	TimeIncludeStart bool
 	TimeIncludeEnd   bool
+	// omitTags leaves the tags out of the rows. They are then only read for TagFilter.
+	omitTags bool
 }
 
 // ScanProgressFunc is a callback for reporting scan progress.

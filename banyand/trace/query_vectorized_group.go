@@ -31,10 +31,16 @@ import (
 // caller does with the group before it asks for the next one (encoding it, and the copies of that).
 const traceGroupBudgetShare = 4
 
-// traceGroupLoader decodes the spans of the traces of a scan batch a group at a time. A group is as many whole traces, in the
+// incrementalGroupTraces is the most traces a group may hold when the caller gives each trace up before it asks for many more.
+// The decoded spans and tags would otherwise fill the budget share, and take several times that in memory.
+const incrementalGroupTraces = 64
+
+// traceGroupLoader decodes the spans of the traces of one or more scan batches a group at a time. A group is as many whole traces, in the
 // order of the batch, as the query budget has room for (at least one trace), so the spans held at once follow the budget and
 // not the limit of the query. The group is given up when the next one is asked for, and its charge goes back to the lease.
 type traceGroupLoader struct {
+	// source has the batches that follow the current one. It is nil when there is only one.
+	source         *orderedTraceSource
 	byTrace        map[string][]*blockCursor
 	keys           map[string]int64
 	schemaTagTypes map[string]pbv1.ValueType
@@ -44,13 +50,19 @@ type traceGroupLoader struct {
 	budgetBytes    int64
 	charged        uint64
 	next           int
+	maxTraces      int
 	excludeSpan    bool
 }
 
-// newTraceGroupLoader takes the cursors and the snapshots of batch. It keeps the cursors of the traces the batch selects
-// and releases the others.
+// newTraceGroupLoader takes the cursors, the snapshots and the source of batch.
 func newTraceGroupLoader(batch *scanBatch, qo queryOptions) *traceGroupLoader {
-	loader := &traceGroupLoader{schemaTagTypes: qo.schemaTagTypes, excludeSpan: qo.ExcludeSpan}
+	loader := &traceGroupLoader{
+		schemaTagTypes: qo.schemaTagTypes, excludeSpan: qo.ExcludeSpan,
+		byTrace: make(map[string][]*blockCursor), maxTraces: math.MaxInt,
+	}
+	if qo.incremental {
+		loader.maxTraces = incrementalGroupTraces
+	}
 	if qo.QueryMemoryMiB > 0 {
 		loader.budgetBytes = int64(qo.QueryMemoryMiB) * 1024 * 1024
 	}
@@ -61,12 +73,20 @@ func newTraceGroupLoader(batch *scanBatch, qo queryOptions) *traceGroupLoader {
 		return loader
 	}
 	loader.snapshots, batch.snapshots = batch.snapshots, nil
-	loader.keys = batch.keys
+	loader.source, batch.source = batch.source, nil
+	loader.setBatch(batch)
+	return loader
+}
+
+// setBatch makes batch the current one. It keeps the cursors of the traces the batch selects and releases the others. Every
+// trace of the batch before it must have been loaded.
+func (l *traceGroupLoader) setBatch(batch *scanBatch) {
+	l.keys = batch.keys
+	l.order, l.next = l.order[:0], 0
 	selected := make(map[string]struct{}, len(batch.traceIDsOrder))
 	for _, traceID := range batch.traceIDsOrder {
 		selected[traceID] = struct{}{}
 	}
-	loader.byTrace = make(map[string][]*blockCursor)
 	for _, cursor := range batch.cursors {
 		if cursor == nil {
 			continue
@@ -76,27 +96,38 @@ func newTraceGroupLoader(batch *scanBatch, qo queryOptions) *traceGroupLoader {
 			releaseBlockCursor(cursor)
 			continue
 		}
-		loader.byTrace[traceID] = append(loader.byTrace[traceID], cursor)
+		l.byTrace[traceID] = append(l.byTrace[traceID], cursor)
 	}
 	batch.cursors = nil
 	// A trace listed twice is loaded once, at its first place.
-	queued := make(map[string]struct{}, len(loader.byTrace))
+	queued := make(map[string]struct{}, len(l.byTrace))
 	for _, traceID := range batch.traceIDsOrder {
-		if _, found := loader.byTrace[traceID]; !found {
+		if _, found := l.byTrace[traceID]; !found {
 			continue
 		}
 		if _, dup := queued[traceID]; dup {
 			continue
 		}
 		queued[traceID] = struct{}{}
-		loader.order = append(loader.order, traceID)
+		l.order = append(l.order, traceID)
 	}
-	return loader
+}
+
+// refill moves to the next batch that has a trace, if the current one is used up.
+func (l *traceGroupLoader) refill(ctx context.Context) error {
+	for l.next >= len(l.order) && l.source != nil && !l.source.done {
+		batch, err := l.source.next(ctx)
+		if err != nil {
+			return err
+		}
+		l.setBatch(batch)
+	}
+	return nil
 }
 
 // exhausted reports that every trace has been loaded.
 func (l *traceGroupLoader) exhausted() bool {
-	return l.next >= len(l.order)
+	return l.next >= len(l.order) && (l.source == nil || l.source.done)
 }
 
 // groupLimit is how many span bytes the next group may hold, or 0 for no limit. It is a share of what the query budget has
@@ -116,11 +147,14 @@ func (l *traceGroupLoader) groupLimit(ctx context.Context) uint64 {
 	return limit
 }
 
-// load returns the next group of traces, after it has given the budget of the previous group back. It returns nil once every
-// trace has been loaded.
+// load returns the next group of traces, after it has given the budget of the previous group back. A group does not reach
+// into the next batch. It returns nil once every trace has been loaded.
 func (l *traceGroupLoader) load(ctx context.Context) ([]*model.TraceResult, error) {
 	l.refund(ctx)
-	if l.exhausted() {
+	if err := l.refill(ctx); err != nil {
+		return nil, err
+	}
+	if l.next >= len(l.order) {
 		return nil, nil
 	}
 	limit := l.groupLimit(ctx)
@@ -132,7 +166,7 @@ func (l *traceGroupLoader) load(ctx context.Context) ([]*model.TraceResult, erro
 		cursors []*blockCursor
 		size    uint64
 	)
-	for !l.exhausted() {
+	for l.next < len(l.order) && len(ids) < l.maxTraces {
 		traceID := l.order[l.next]
 		var traceBytes uint64
 		for _, cursor := range l.byTrace[traceID] {
@@ -167,7 +201,7 @@ func (l *traceGroupLoader) loadByPayload(ctx context.Context, limit uint64) ([]*
 		results []*model.TraceResult
 		held    uint64
 	)
-	for l.next < len(l.order) {
+	for l.next < len(l.order) && len(results) < l.maxTraces {
 		traceCtx := ctx
 		traceID := l.order[l.next]
 		cursors := l.byTrace[traceID]
@@ -311,4 +345,7 @@ func (l *traceGroupLoader) release(ctx context.Context) {
 		snapshot.decRef()
 	}
 	l.snapshots = nil
+	if l.source != nil {
+		l.source.release(ctx)
+	}
 }
