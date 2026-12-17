@@ -6,6 +6,7 @@ Release Notes.
 
 ### Bug Fixes
 
+- Release the measure `tsTable` write lock before persisting snapshots to disk in `replaceSnapshot`, aligning with `stream` and `trace` so concurrent queries are not stalled behind snapshot `fsync` I/O. Fixes [apache/skywalking#14324](https://github.com/apache/skywalking/issues/14324).
 - Fix data race in `segment.Lookup` against concurrent segment close and guard `measure`, `stream`, and `trace` series-index write paths against nil `IndexDB()` via a shared `storage.SegmentIndexDB` helper. Fixes [apache/skywalking#14315](https://github.com/apache/skywalking/issues/14315).
 - Fix a stream query with a `HAVING` condition on a string-array tag that has a skipping index returning no rows from blocks whose tag column is dictionary encoded (blocks with at most 256 distinct arrays). The block filter looked up each element in a dictionary of whole arrays, found none, and skipped the block; it now looks the element up inside the stored arrays, as the secondary index (sidx) already does. Fixes [apache/skywalking#14313](https://github.com/apache/skywalking/issues/14313).
 - Fix `convert.ParseSize` returning a negative size with no error for sizes beyond int64 (such as `10000PB`), and parse a whole number of bytes exactly so `9223372036854775807` is no longer rounded to a negative value. Fixes [apache/skywalking#14289](https://github.com/apache/skywalking/issues/14289).

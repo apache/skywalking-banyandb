@@ -236,9 +236,12 @@ func (tst *tsTable) introducePart(nextIntroduction *introduction, epoch uint64) 
 	nextSnp := cur.copyAllTo(epoch)
 	nextSnp.parts = append(nextSnp.parts, next)
 	nextSnp.creator = snapshotCreatorMemPart
+	tst.replaceSnapshot(&nextSnp)
 	// Persist snapshot for file-backed introductions so the part survives restart.
 	// memPart introductions skip persist because the flusher persists after mem→file conversion.
-	tst.replaceSnapshot(&nextSnp, next.mp == nil)
+	if next.mp == nil {
+		tst.persistSnapshot(&nextSnp)
+	}
 	if nextIntroduction.applied != nil {
 		close(nextIntroduction.applied)
 	}
@@ -262,7 +265,8 @@ func (tst *tsTable) introduceFlushed(nextIntroduction *flusherIntroduction, epoc
 	defer cur.decRef()
 	nextSnp := cur.merge(epoch, nextIntroduction.flushed)
 	nextSnp.creator = snapshotCreatorFlusher
-	tst.replaceSnapshot(&nextSnp, true)
+	tst.replaceSnapshot(&nextSnp)
+	tst.persistSnapshot(&nextSnp)
 	if nextIntroduction.applied != nil {
 		close(nextIntroduction.applied)
 	}
@@ -278,7 +282,8 @@ func (tst *tsTable) introduceMerged(nextIntroduction *mergerIntroduction, epoch 
 	nextSnp := cur.remove(epoch, nextIntroduction.merged)
 	nextSnp.parts = append(nextSnp.parts, nextIntroduction.newPart)
 	nextSnp.creator = nextIntroduction.creator
-	tst.replaceSnapshot(&nextSnp, true)
+	tst.replaceSnapshot(&nextSnp)
+	tst.persistSnapshot(&nextSnp)
 	if nextIntroduction.applied != nil {
 		close(nextIntroduction.applied)
 	}
@@ -293,22 +298,20 @@ func (tst *tsTable) introduceSync(nextIntroduction *syncIntroduction, epoch uint
 	defer cur.decRef()
 	nextSnp := cur.remove(epoch, nextIntroduction.synced)
 	nextSnp.creator = snapshotCreatorSyncer
-	tst.replaceSnapshot(&nextSnp, true)
+	tst.replaceSnapshot(&nextSnp)
+	tst.persistSnapshot(&nextSnp)
 	if nextIntroduction.applied != nil {
 		close(nextIntroduction.applied)
 	}
 }
 
-func (tst *tsTable) replaceSnapshot(next *snapshot, persisted bool) {
+func (tst *tsTable) replaceSnapshot(next *snapshot) {
 	tst.Lock()
 	defer tst.Unlock()
 	if tst.snapshot != nil {
 		tst.snapshot.decRef()
 	}
 	tst.snapshot = next
-	if persisted {
-		tst.persistSnapshot(next)
-	}
 }
 
 func (tst *tsTable) currentEpoch() uint64 {
