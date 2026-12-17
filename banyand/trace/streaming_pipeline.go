@@ -22,6 +22,8 @@ import (
 	"fmt"
 
 	pkgerrors "github.com/pkg/errors"
+
+	"github.com/apache/skywalking-banyandb/pkg/query"
 )
 
 type traceBatch struct {
@@ -75,6 +77,7 @@ func (t *trace) scanPartsInlineSync(ctx context.Context, parts []*part, groupedI
 	}
 
 	tstIter.init(bma, parts, groupedIDs)
+	tstIter.clock = query.ScanClockFrom(ctx)
 	if initErr := tstIter.Error(); initErr != nil {
 		spanErr = fmt.Errorf("cannot init tstIter: %w", initErr)
 		return nil, 0, spanErr

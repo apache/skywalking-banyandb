@@ -301,12 +301,13 @@ func TestTraceRevStreamReportsExecutionResourceExhaustion(t *testing.T) {
 // oneSpanTrace stores one trace per ID and reads it under a scan timeout.
 type oneSpanTrace struct {
 	failingTrace
-	tids []string
+	beforeTrace func(ctx context.Context)
+	tids        []string
 }
 
 func (o *oneSpanTrace) Query(ctx context.Context, _ model.TraceQueryOptions) (model.TraceQueryResult, error) {
 	scanCtx, cancel := query.WithScanTimeout(ctx, 20*time.Second)
-	return &oneSpanResult{ctx: scanCtx, cancel: cancel, tids: o.tids}, nil
+	return &oneSpanResult{ctx: scanCtx, cancel: cancel, tids: o.tids, beforeTrace: o.beforeTrace}, nil
 }
 
 func (o *oneSpanTrace) GetTagValueDecoder() model.TagValueDecoder { return nil }
@@ -314,10 +315,15 @@ func (o *oneSpanTrace) GetTagValueDecoder() model.TagValueDecoder { return nil }
 type oneSpanResult struct {
 	ctx    context.Context
 	cancel context.CancelFunc
-	tids   []string
+	// beforeTrace stands for the reads that find a trace.
+	beforeTrace func(ctx context.Context)
+	tids        []string
 }
 
 func (o *oneSpanResult) Pull() *model.TraceResult {
+	if o.beforeTrace != nil && len(o.tids) > 0 {
+		o.beforeTrace(o.ctx)
+	}
 	if o.ctx.Err() != nil {
 		return &model.TraceResult{Error: o.ctx.Err()}
 	}
@@ -333,11 +339,12 @@ func (o *oneSpanResult) Release() { o.cancel() }
 
 type oneSpanTraceService struct {
 	trace.Service
-	tids []string
+	beforeTrace func(ctx context.Context)
+	tids        []string
 }
 
 func (s *oneSpanTraceService) Trace(metadata *commonv1.Metadata) (trace.Trace, error) {
-	return &oneSpanTrace{failingTrace: failingTrace{metadata: metadata}, tids: s.tids}, nil
+	return &oneSpanTrace{failingTrace: failingTrace{metadata: metadata}, tids: s.tids, beforeTrace: s.beforeTrace}, nil
 }
 
 func oneSpanRequest(tids ...string) *tracev1.QueryRequest {
@@ -412,4 +419,47 @@ func TestTraceRevStreamTimeoutExcludesBackpressure(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 3, chunks)
 	})
+}
+
+// A streamed scan may take any time while it advances, also while it finds nothing. One that stands still is ended.
+func TestTraceRevStreamEndsOnlyAStuckScan(t *testing.T) {
+	for _, tc := range []struct {
+		step func(clock *query.ScanClock)
+		name string
+		// steps are how often the scan reads for 15 seconds before it has a trace.
+		steps   int
+		expires bool
+	}{
+		{name: "slow", steps: 1, step: func(clock *query.ScanClock) { clock.Progress() }},
+		{name: "nothing matches for minutes", steps: 20, step: func(clock *query.ScanClock) { clock.Progress() }},
+		{name: "stuck", steps: 20, expires: true, step: func(*query.ScanClock) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tids := []string{"t1", "t2", "t3", "t4", "t5"}
+				service := &oneSpanTraceService{tids: tids, beforeTrace: func(ctx context.Context) {
+					for range tc.steps {
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(15 * time.Second):
+						}
+						tc.step(query.ScanClockFrom(ctx))
+					}
+				}}
+				p := &traceQueryProcessor{traceService: service, queryService: &queryService{log: logger.GetLogger("test")}, distributed: true}
+				start := time.Now()
+				sink := &recordingSink{}
+				err := p.RevStream(context.Background(), bus.NewMessage(1, oneSpanRequest(tids...)), sink)
+				if !tc.expires {
+					require.NoError(t, err)
+					require.Equal(t, time.Duration(tc.steps*len(tids))*15*time.Second, time.Since(start))
+					return
+				}
+				require.ErrorContains(t, err, "trace scan timed out")
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Equal(t, query.ScanTimeout, time.Since(start))
+			})
+		})
+	}
 }

@@ -228,6 +228,7 @@ func assembleVectorizedTraceResultsCharged(
 	tmpBlock := generateBlock()
 	defer releaseBlock(tmpBlock)
 
+	clock := query.ScanClockFrom(ctx)
 	var usedBytes int64
 	for i := 0; i < len(batch.cursors); i++ {
 		cursor := batch.cursors[i]
@@ -261,6 +262,7 @@ func assembleVectorizedTraceResultsCharged(
 			charged += cursor.bm.uncompressedSpanSizeBytes
 		}
 		tmpBlock.mustReadFromExcludeSpan(&cursor.tagValuesDecoder, cursor.p, cursor.bm, excludeSpan)
+		clock.Progress()
 		if len(tmpBlock.spanIDs) == 0 {
 			releaseBlockCursor(cursor)
 			continue

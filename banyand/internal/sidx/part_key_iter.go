@@ -206,9 +206,11 @@ func (sch *seriesCursorHeap) Pop() any {
 }
 
 type partKeyIter struct {
-	blockFilter          index.Filter
-	err                  error
-	recordSkip           blockSkipRecorderFunc
+	blockFilter index.Filter
+	err         error
+	recordSkip  blockSkipRecorderFunc
+	// onRead is called after every read of block metadata. It may be nil.
+	onRead               func()
 	sidSet               map[common.SeriesID]struct{}
 	p                    *part
 	primaryCache         map[int]*blockMetadataArray
@@ -482,6 +484,9 @@ func (pki *partKeyIter) ensurePrimaryBlocks(primaryIdx int) (*blockMetadataArray
 	}
 
 	pki.primaryCache[primaryIdx] = bma
+	if pki.onRead != nil {
+		pki.onRead()
+	}
 	return bma, nil
 }
 
@@ -526,6 +531,7 @@ func releasePartKeyIter(pki *partKeyIter) {
 		return
 	}
 	pki.reset()
+	pki.onRead = nil
 	partKeyIterPool.Put(pki)
 }
 

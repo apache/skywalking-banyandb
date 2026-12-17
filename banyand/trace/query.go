@@ -25,7 +25,6 @@ import (
 	"math"
 	"slices"
 	"sort"
-	"time"
 
 	"github.com/pkg/errors"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -50,7 +49,6 @@ var traceQueryResultTracker = pool.RegisterTracker("trace.queryResult")
 
 const (
 	checkDoneEvery = 128
-	queryTimeout   = 20 * time.Second
 )
 
 var nilResult = model.TraceQueryResult(nil)
@@ -207,7 +205,7 @@ func (t *trace) Query(ctx context.Context, tqo model.TraceQueryOptions) (model.T
 		return nilResult, nil
 	}
 
-	pipelineCtx, cancel := query.WithScanTimeout(ctx, queryTimeout)
+	pipelineCtx, cancel := query.WithScanTimeout(ctx, query.ScanTimeout)
 	result.ctx = pipelineCtx
 	result.cancel = cancel
 	_, result.recordResult, result.finishResultSpan = startQueryResultSpan(pipelineCtx)

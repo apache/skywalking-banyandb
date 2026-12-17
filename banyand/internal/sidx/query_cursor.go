@@ -83,7 +83,9 @@ func NewQueryCursor(ctx context.Context, req QueryRequest, snapshots []*Snapshot
 	seriesIDs := append([]common.SeriesID(nil), req.SeriesIDs...)
 	sort.Slice(seriesIDs, func(i, j int) bool { return seriesIDs[i] < seriesIDs[j] })
 
-	var skipRecorder blockSkipRecorderFunc
+	// A filter can skip many blocks before the cursor gets one.
+	clock := query.ScanClockFrom(ctx)
+	skipRecorder := func(string, *blockMetadata) { clock.Progress() }
 	ctx, c.span = startStreamingSpan(ctx, req)
 	if c.span != nil {
 		c.span.Tagf("min_key", "%d", minKey)
@@ -94,9 +96,13 @@ func NewQueryCursor(ctx context.Context, req QueryRequest, snapshots []*Snapshot
 		c.metrics = &batchMetrics{}
 		c.scan = &blockScanner{}
 		c.scan.span, _ = query.GetTracer(ctx).StartSpan(ctx, "sidx.scan-blocks")
-		skipRecorder = c.scan.recordSkip
+		skipRecorder = func(reason string, bm *blockMetadata) {
+			clock.Progress()
+			c.scan.recordSkip(reason, bm)
+		}
 	}
 	c.it.init(parts, seriesIDs, minKey, maxKey, req.Filter, asc, skipRecorder)
+	c.it.onRead = clock.Progress
 	return c
 }
 
@@ -174,6 +180,7 @@ func (c *QueryCursor) readBlock(ctx context.Context) error {
 	// The iterator reuses the metadata.
 	bc.bm = nil
 	c.blockBytes += size
+	query.ScanClockFrom(ctx).Progress()
 	if c.metrics != nil {
 		c.metrics.totalBlocksScanned++
 	}

@@ -678,6 +678,17 @@ flag. A dead or wedged node is still detected within the idle
 timeout, while a slow but live scan is bounded only by the client's own deadline and by
 cancellation.
 
+**The time limit of a trace scan (as built).** A data node used to end every trace scan after 20 s
+of work, so a stream that delivered traces all the time still failed halfway through a large
+range. A streamed trace scan now has a limit on the time without progress instead, 20 s
+(`query.ScanTimeout`, `pkg/query/scan_clock.go`). Progress is a read: an index block that was read
+or skipped, a block of index metadata, a part that was searched, a block that was decoded. A
+filter that matches nothing for minutes goes on, and a scan whose read hangs ends with the same
+error as before. The time a chunk waits for its receiver does not count, and is no progress either;
+a heartbeat is none. A data node cannot tell the scan of a unary query from that of a stream, so
+the liaison cancels the scans of a unary query of a cluster after 20 s in total, with no
+change on the wire. A standalone server bounds its unary query as before.
+
 ### 6.3 Data flow
 
 ```mermaid

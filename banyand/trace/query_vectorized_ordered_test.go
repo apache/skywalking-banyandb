@@ -716,6 +716,50 @@ func TestScanKeepsTheBuffersOfOnePart(t *testing.T) {
 	require.Equal(t, len(parts), it.primaryBlocks())
 }
 
+// A part may read many primary blocks before it finds a block of the traces it looks for, and each of them is progress of the
+// scan, so a scan that reads all the time does not time out.
+func TestPartIterReportsEveryPrimaryBlock(t *testing.T) {
+	fixture := newOrderedFixture(t)
+	defer fixture.cleanup()
+	spans := make([]orderedSpan, 20000)
+	for i := range spans {
+		spans[i] = orderedSpan{traceID: fmt.Sprintf("t%05d", i), spanID: fmt.Sprintf("s%05d", i), at: fixture.boundary.Add(time.Duration(i) * time.Second), series: 1}
+	}
+	fixture.write(t, spans)
+	segments, err := fixture.tsdb.SelectSegments(timestamp.NewInclusiveTimeRange(fixture.boundary, fixture.boundary.AddDate(0, 0, 1)), true)
+	require.NoError(t, err)
+	snapshots := currentSnapshots(collectTables(segments))
+	defer func() {
+		for _, s := range snapshots {
+			s.decRef()
+		}
+		releaseTraceCompletionSegments(segments)
+	}()
+	var parts []*part
+	var traceIDs [][]string
+	for _, s := range snapshots {
+		for _, pw := range s.parts {
+			// One trace ID that the part does not have in the range of each primary block.
+			var absent []string
+			for _, pbm := range pw.p.primaryBlockMetadata {
+				absent = append(absent, pbm.traceID+"x")
+			}
+			parts, traceIDs = append(parts, pw.p), append(traceIDs, absent)
+		}
+	}
+	require.Len(t, parts, 1)
+	require.Greater(t, len(traceIDs[0]), 1, "the part needs more than one primary block")
+	blocks := generateBlockMetadataArray()
+	defer releaseBlockMetadataArray(blocks)
+	it := &tstIter{}
+	it.init(blocks, parts, traceIDs)
+	reads := 0
+	it.piPool[0].onRead = func() { reads++ }
+	require.False(t, it.nextBlock())
+	require.Equal(t, len(traceIDs[0]), it.primaryBlocks())
+	require.Equal(t, it.primaryBlocks(), reads)
+}
+
 func TestNextTraceWindow(t *testing.T) {
 	for _, tc := range []struct{ window, traces, primaryBlocks, want int }{
 		{window: firstTraceWindow, traces: firstTraceWindow, primaryBlocks: firstTraceWindow, want: 2 * firstTraceWindow},

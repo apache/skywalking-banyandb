@@ -23,10 +23,15 @@ import (
 	"time"
 )
 
+// ScanTimeout is how long a scan may take when its caller collects the whole result. A scan with a clock, whose result is
+// streamed, may take as long as it advances, and this is how long it may stand still.
+const ScanTimeout = 20 * time.Second
+
 type scanClockKey struct{}
 
-// ScanClock measures the time a streamed scan works, leaving out the time it waits for its
-// consumer. The timeouts of WithScanTimeout under its context stand still while it is paused.
+// ScanClock tells a scan that still advances from a stuck one. The scan reports every block it has read with Progress, also
+// when the block has no row for the query. The time the scan waits for its consumer, between Pause and Resume, does not
+// count.
 type ScanClock struct {
 	timeouts map[*scanTimeout]struct{}
 	mu       sync.Mutex
@@ -35,9 +40,12 @@ type ScanClock struct {
 }
 
 type scanTimeout struct {
-	started   time.Time
-	timer     *time.Timer
-	remaining time.Duration
+	// since is when the scan advanced last, moved by the time it was paused.
+	since time.Time
+	timer *time.Timer
+	// idle is how long the scan had stood still when it was paused.
+	idle  time.Duration
+	limit time.Duration
 }
 
 // WithScanClock returns a context whose scan timeouts follow the returned clock.
@@ -46,26 +54,25 @@ func WithScanClock(ctx context.Context) (context.Context, *ScanClock) {
 	return context.WithValue(ctx, scanClockKey{}, clock), clock
 }
 
-// WithScanTimeout bounds a scan. Without a clock in ctx it is context.WithTimeout. With one, only
-// the time the clock runs counts, the context is canceled on expiry, and Expired tells why.
+// ScanClockFrom returns the clock of ctx, or nil. All methods that a scan calls work on a nil clock.
+func ScanClockFrom(ctx context.Context) *ScanClock {
+	clock, _ := ctx.Value(scanClockKey{}).(*ScanClock)
+	return clock
+}
+
+// WithScanTimeout bounds a scan. Without a clock in ctx it is context.WithTimeout. With one, the context is canceled once the
+// scan has made no progress for that time, and Expired tells why.
 func WithScanTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	clock, ok := ctx.Value(scanClockKey{}).(*ScanClock)
-	if !ok {
+	clock := ScanClockFrom(ctx)
+	if clock == nil {
 		return context.WithTimeout(ctx, timeout)
 	}
 	scanCtx, cancel := context.WithCancel(ctx)
-	st := &scanTimeout{remaining: timeout, started: time.Now()}
+	st := &scanTimeout{limit: timeout, since: time.Now()}
 	clock.mu.Lock()
 	defer clock.mu.Unlock()
 	st.timer = time.AfterFunc(timeout, func() {
-		clock.mu.Lock()
-		_, active := clock.timeouts[st]
-		expired := active && !clock.paused
-		if expired {
-			clock.expired = true
-		}
-		clock.mu.Unlock()
-		if expired {
+		if clock.expire(st) {
 			cancel()
 		}
 	})
@@ -82,6 +89,34 @@ func WithScanTimeout(ctx context.Context, timeout time.Duration) (context.Contex
 	}
 }
 
+// expire reports whether the scan of st has stood still for its whole limit. Otherwise it sets the timer again.
+func (c *ScanClock) expire(st *scanTimeout) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, active := c.timeouts[st]; !active || c.paused {
+		return false
+	}
+	if idle := time.Since(st.since); idle < st.limit {
+		st.timer.Reset(st.limit - idle)
+		return false
+	}
+	c.expired = true
+	return true
+}
+
+// Progress reports that the scan has read something.
+func (c *ScanClock) Progress() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	for st := range c.timeouts {
+		st.since, st.idle = now, 0
+	}
+}
+
 // Pause stops the clock while the scan waits for its consumer.
 func (c *ScanClock) Pause() {
 	c.mu.Lock()
@@ -92,11 +127,11 @@ func (c *ScanClock) Pause() {
 	c.paused = true
 	for st := range c.timeouts {
 		st.timer.Stop()
-		st.remaining = max(st.remaining-time.Since(st.started), 0)
+		st.idle = min(time.Since(st.since), st.limit)
 	}
 }
 
-// Resume restarts the clock.
+// Resume restarts the clock. Waiting for the consumer is no progress.
 func (c *ScanClock) Resume() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -105,12 +140,12 @@ func (c *ScanClock) Resume() {
 	}
 	c.paused = false
 	for st := range c.timeouts {
-		st.started = time.Now()
-		st.timer.Reset(st.remaining)
+		st.since = time.Now().Add(-st.idle)
+		st.timer.Reset(st.limit - st.idle)
 	}
 }
 
-// Expired reports whether a scan ran out of its time.
+// Expired reports whether a scan stood still for too long.
 func (c *ScanClock) Expired() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()

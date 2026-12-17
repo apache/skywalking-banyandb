@@ -67,7 +67,7 @@ func (p *traceQueryProcessor) RevStream(ctx context.Context, message bus.Message
 			err = fmt.Errorf("trace query panicked: %v", r)
 		}
 	}()
-	// Time spent waiting for the requester to take a chunk does not count against the scan timeout.
+	// The scan may take as long as it advances. The time it waits for the requester to take a chunk does not count.
 	scanCtx, clock := query.WithScanClock(admittedCtx)
 	if execErr := p.executeQueryStream(scanCtx, message.ID(), queryCriteria, pausingSink{Sink: sink, clock: clock}); execErr != nil {
 		if clock.Expired() && admittedCtx.Err() == nil {

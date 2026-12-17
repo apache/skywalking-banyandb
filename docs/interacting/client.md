@@ -46,6 +46,8 @@ In a group with lifecycle stages, the pieces of one trace may be on data nodes o
 
 A client that reads slowly holds the scans back and no data is dropped. Cancel the call to stop the scans early.
 
+A stream has no time limit of its own, so set a deadline on the call if you need one. A data node ends a scan that has read nothing for 20 seconds, not counting the time it waits for the client. The scans of `Query` end after 20 seconds in total.
+
 Over HTTP, `POST /api/v1/trace/data/stream` takes the same request as JSON and answers with one JSON object per line. Each line has the event under `result`; a failure after the first line is a last line with `error` instead.
 
 A server older than 0.13.0 answers `UNIMPLEMENTED`. Fall back to `Query` in that case.

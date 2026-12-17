@@ -38,6 +38,8 @@ type iter struct {
 	curPart     *part
 	blockFilter index.Filter
 	recordSkip  blockSkipRecorderFunc
+	// onRead is called after every read of block metadata. It may be nil.
+	onRead func()
 	// parts are the parts that are not open yet. The one the scan reaches first is the last.
 	parts     []*part
 	partIters []*partKeyIter
@@ -80,6 +82,7 @@ func (it *iter) reset() {
 	it.err = nil
 	it.blockFilter = nil
 	it.recordSkip = nil
+	it.onRead = nil
 	it.sids = nil
 	it.minKey, it.maxKey = 0, 0
 	it.asc = false
@@ -134,6 +137,7 @@ func (it *iter) openParts() error {
 		it.parts = it.parts[:last]
 
 		pki := generatePartKeyIter()
+		pki.onRead = it.onRead
 		pki.init(p, it.sids, it.minKey, it.maxKey, it.blockFilter, it.asc, it.recordSkip)
 		if !pki.nextBlock() {
 			err := pki.error()

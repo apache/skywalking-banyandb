@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/apache/skywalking-banyandb/api/data"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
@@ -149,10 +151,16 @@ func (p *distributedPlan) Execute(ctx context.Context) (iter.Iterator[model.Trac
 			}
 		}()
 	}
-	// The scan streams live as long as the caller's context; each node stream is
-	// bounded by the scatter idle timeout and its heartbeats rather than a fixed deadline.
+	// A data node serves this scan and a streamed query alike, and lets both run as long as they advance. Only a streamed
+	// query may take any time, so the scans of this one are bounded here in total. Its result is taken as fast as it comes.
 	scanCtx, cancelScan := context.WithCancel(ctx)
 	defer cancelScan()
+	// A deadline on the context would go to the data nodes, and their error could come back before it is over here.
+	var timedOut atomic.Bool
+	defer time.AfterFunc(query.ScanTimeout, func() {
+		timedOut.Store(true)
+		cancelScan()
+	}).Stop()
 	streams, err := dctx.Scatter(scanCtx, data.TopicTraceQuery,
 		bus.NewMessageWithNodeSelectors(bus.MessageID(dctx.TimeRange().Begin.Nanos), dctx.NodeSelectors(), dctx.TimeRange(), queryRequest),
 		bus.ScatterOptions{})
@@ -183,6 +191,9 @@ func (p *distributedPlan) Execute(ctx context.Context) (iter.Iterator[model.Trac
 	}
 	wg.Wait()
 	if firstErr != nil {
+		if timedOut.Load() && ctx.Err() == nil {
+			firstErr = fmt.Errorf("trace scan timed out: %w: %w", context.DeadlineExceeded, firstErr)
+		}
 		err = firstErr
 		return iter.Empty[model.TraceResult](), firstErr
 	}

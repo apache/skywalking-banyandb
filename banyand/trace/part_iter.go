@@ -33,9 +33,11 @@ import (
 )
 
 type partIter struct {
-	err                  error
-	p                    *part
-	curBlock             *blockMetadata
+	err      error
+	p        *part
+	curBlock *blockMetadata
+	// onRead learns of every primary block that was read. It may be nil.
+	onRead               func()
 	tids                 []string
 	primaryBlockMetadata []primaryBlockMetadata
 	bms                  []blockMetadata
@@ -189,6 +191,9 @@ func (pi *partIter) loadNextBlockMetadata() bool {
 			pi.err = fmt.Errorf("cannot read primary block for part %q at offset %d with size %d: %w",
 				&pi.p.partMetadata, pbm.offset, pbm.size, err)
 			return false
+		}
+		if pi.onRead != nil {
+			pi.onRead()
 		}
 		return true
 	}

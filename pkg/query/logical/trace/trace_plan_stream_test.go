@@ -24,6 +24,7 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -366,4 +367,54 @@ func TestDistributedStreamMemory(t *testing.T) {
 		_, err := run(t, traces, 2000, sameKey)
 		require.ErrorContains(t, err, "allowance exhausted")
 	})
+}
+
+// A data node lets every scan run while it advances, so it is here that a query that collects its result keeps its total
+// limit. A streamed query has none.
+func TestDistributedScanTimeBoundsOnlyTheCollectedResult(t *testing.T) {
+	slowNodes := func() *fakeDistributedContext {
+		var chunks []model.TraceResult
+		for i := range 10 {
+			chunks = append(chunks, stageTrace(fmt.Sprintf("T%d", i), int64(i), "s", "a"))
+		}
+		return &fakeDistributedContext{streams: []*fakeNodeStream{
+			{name: "slow", delay: 5 * time.Second, chunks: oneTracePerChunk(chunks)}, {name: "fast", chunks: oneTracePerChunk(chunks[:1])},
+		}}
+	}
+	plan := &distributedPlan{queryTemplate: &tracev1.QueryRequest{Name: "t"}}
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		_, err := plan.Execute(executor.WithDistributedExecutionContext(t.Context(), slowNodes()))
+		require.ErrorContains(t, err, "trace scan timed out: context deadline exceeded")
+		require.Equal(t, query.ScanTimeout, time.Since(start))
+	})
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := plan.Execute(executor.WithDistributedExecutionContext(ctx, slowNodes()))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NotContains(t, err.Error(), "trace scan timed out", "the caller ran out of time, not the scan")
+	})
+	synctest.Test(t, func(t *testing.T) {
+		results, err := streamResults(t.Context(), t, plan, slowNodes())
+		require.NoError(t, err)
+		require.Len(t, results, 10)
+	})
+}
+
+// A filter over a failed read reports the failure. It would otherwise look like the end of the traces.
+func TestTagFilterReportsTheFailureOfItsSource(t *testing.T) {
+	readErr := errors.New("disk read failed")
+	filtered := &traceTagFilterIterator{
+		sourceIterator: &failingTraceIterator{err: readErr, rows: []model.TraceResult{stageTrace("T", 1, "s1", "a")}},
+		tagFilter:      logical.DummyFilter,
+	}
+	result, ok := filtered.Next()
+	require.True(t, ok)
+	require.Equal(t, "T", result.TID)
+	for range 2 {
+		result, ok = filtered.Next()
+		require.False(t, ok)
+		require.ErrorIs(t, result.Error, readErr)
+	}
 }

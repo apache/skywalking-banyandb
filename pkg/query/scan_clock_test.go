@@ -73,3 +73,45 @@ func TestScanTimeoutWithoutClock(t *testing.T) {
 		require.ErrorIs(t, scanCtx.Err(), context.DeadlineExceeded)
 	})
 }
+
+func TestScanTimeoutFollowsProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, clock := WithScanClock(t.Context())
+		require.Same(t, clock, ScanClockFrom(ctx))
+		scanCtx, cancel := WithScanTimeout(ctx, 20*time.Second)
+		defer cancel()
+		// It takes far longer than the limit, but it never stands still for so long, with and without a waiting consumer.
+		for range 20 {
+			time.Sleep(19 * time.Second)
+			clock.Progress()
+			clock.Pause()
+			time.Sleep(time.Minute)
+			clock.Resume()
+		}
+		require.NoError(t, scanCtx.Err())
+		time.Sleep(20*time.Second - time.Millisecond)
+		require.NoError(t, scanCtx.Err())
+		time.Sleep(2 * time.Millisecond)
+		require.Error(t, scanCtx.Err(), "a scan that stands still ends after the limit, not later")
+		require.True(t, clock.Expired())
+	})
+}
+
+func TestScanTimeoutIsNotExtendedByTheConsumer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, clock := WithScanClock(t.Context())
+		scanCtx, cancel := WithScanTimeout(ctx, 20*time.Second)
+		defer cancel()
+		for range 5 {
+			time.Sleep(5 * time.Second)
+			clock.Pause()
+			clock.Resume()
+		}
+		require.Error(t, scanCtx.Err(), "handing out chunks without reading is no progress")
+		require.True(t, clock.Expired())
+	})
+}
+
+func TestNilScanClock(t *testing.T) {
+	ScanClockFrom(t.Context()).Progress()
+}
