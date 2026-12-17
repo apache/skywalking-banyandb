@@ -16,6 +16,7 @@ Release Notes.
 - Fix an ordered trace query returning traces out of order, or the wrong ones under a limit, when the index holds more blocks with overlapping key ranges than one scan batch reads, as it does with many series. The index query now keeps a key back until no unread block can precede it.
 - Fix a trace query by trace IDs ignoring a descending sort on a data node.
 - Fix a trace query over several groups returning a truncated result as a success in a cluster when the scan of one group failed.
+- Stop a server from keeping a compression buffer of 8 MiB per CPU once it has merged parts: a zstd input of up to 256 KiB, such as the primary block of a trace part, now uses a small window. The compressed bytes are the same.
 
 ### Features
 
