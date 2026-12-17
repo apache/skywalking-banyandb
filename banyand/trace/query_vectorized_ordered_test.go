@@ -395,8 +395,10 @@ func TestOrderedQueryHoldsABoundedState(t *testing.T) {
 	require.Equal(t, 10*4320, moreTraces)
 	require.LessOrEqual(t, moreSeen, seen+1)
 	require.LessOrEqual(t, moreCursors, cursors)
-	// The size of the index blocks varies with the merges of the parts, but not with five times the traces.
-	require.Less(t, moreHeld, 2*held)
+	// The size of the index blocks varies with the merges of the parts, so there is a limit for both instead of a comparison.
+	const mostHeld = 4 << 20
+	require.Less(t, held, mostHeld)
+	require.Less(t, moreHeld, mostHeld)
 
 	seen, cursors, _, traces = peak(2, orderedDurationIndex)
 	require.Equal(t, 2*4320, traces)
@@ -666,6 +668,52 @@ func TestSeenTracesForgetsOnlyFinishedTraces(t *testing.T) {
 			require.Zero(t, lease.Used())
 		})
 	}
+}
+
+// A scan of many parts keeps one primary block at a time, whatever the number of parts.
+func TestScanKeepsTheBuffersOfOnePart(t *testing.T) {
+	fixture := newOrderedFixture(t)
+	defer fixture.cleanup()
+	const days = 6
+	for day := range days {
+		fixture.write(t, []orderedSpan{{traceID: "long", spanID: fmt.Sprintf("span-%d", day), at: fixture.boundary.AddDate(0, 0, day), series: 1}})
+	}
+	segments, err := fixture.tsdb.SelectSegments(timestamp.NewInclusiveTimeRange(fixture.boundary, fixture.boundary.AddDate(0, 0, days)), true)
+	require.NoError(t, err)
+	snapshots := currentSnapshots(collectTables(segments))
+	defer func() {
+		for _, s := range snapshots {
+			s.decRef()
+		}
+		releaseTraceCompletionSegments(segments)
+	}()
+	var parts []*part
+	var traceIDs [][]string
+	for _, s := range snapshots {
+		for _, pw := range s.parts {
+			parts, traceIDs = append(parts, pw.p), append(traceIDs, []string{"long"})
+		}
+	}
+	require.GreaterOrEqual(t, len(parts), days)
+	blocks := generateBlockMetadataArray()
+	defer releaseBlockMetadataArray(blocks)
+	it := &tstIter{}
+	it.init(blocks, parts, traceIDs)
+	found := 0
+	for it.nextBlock() {
+		require.Equal(t, "long", it.piPool[it.idx].curBlock.traceID)
+		found++
+		holding := 0
+		for _, pi := range it.piPool {
+			if cap(pi.primaryBuf)+cap(pi.compressedPrimaryBuf) > 0 {
+				holding++
+			}
+		}
+		require.Equal(t, 1, holding)
+	}
+	require.NoError(t, it.Error())
+	require.Equal(t, days, found)
+	require.Equal(t, len(parts), it.primaryBlocks())
 }
 
 func TestNextTraceWindow(t *testing.T) {

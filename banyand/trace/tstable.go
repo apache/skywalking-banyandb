@@ -698,6 +698,11 @@ func (ti *tstIter) next() error {
 			return err
 		}
 		ti.idx++
+		// The parts are read one after the other. Each one would otherwise keep a primary block until the last one is done.
+		pi.curBlock, pi.bms = nil, nil
+		if ti.idx < len(ti.piPool) {
+			ti.piPool[ti.idx].takeBuffers(pi)
+		}
 	}
 	return io.EOF
 }

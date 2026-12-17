@@ -72,6 +72,12 @@ func (pi *partIter) init(bma *blockMetadataArray, p *part, tids []string) {
 	pi.nextTraceID()
 }
 
+// takeBuffers takes the buffers of a finished iterator.
+func (pi *partIter) takeBuffers(done *partIter) {
+	pi.compressedPrimaryBuf, done.compressedPrimaryBuf = done.compressedPrimaryBuf[:0], nil
+	pi.primaryBuf, done.primaryBuf = done.primaryBuf[:0], nil
+}
+
 func (pi *partIter) nextTraceID() bool {
 	if pi.tidIdx >= len(pi.tids) {
 		pi.err = io.EOF

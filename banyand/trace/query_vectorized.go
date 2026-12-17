@@ -30,6 +30,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/pkg/convert"
+	"github.com/apache/skywalking-banyandb/pkg/filter"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
@@ -713,6 +714,10 @@ func selectVectorizedTraceParts(batch traceBatch, snapshots []*snapshot) ([]*par
 		allTraceIDs = append(allTraceIDs, ids...)
 	}
 	sort.Strings(allTraceIDs)
+	keys := make([]filter.Key, len(allTraceIDs))
+	for i, traceID := range allTraceIDs {
+		keys[i] = filter.NewKey(convert.StringToBytes(traceID))
+	}
 
 	bloomFilteredPartIDs := make([]uint64, 0)
 	totalGroupedIDs := 0
@@ -721,15 +726,20 @@ func selectVectorizedTraceParts(batch traceBatch, snapshots []*snapshot) ([]*par
 			p := pw.p
 			partID := p.partMetadata.ID
 
-			sidxSet := make(map[string]struct{})
+			var sidxSet map[string]struct{}
 			if traceIDsFromSIDX, exists := batch.traceIDs[partID]; exists {
+				sidxSet = make(map[string]struct{}, len(traceIDsFromSIDX))
 				for _, id := range traceIDsFromSIDX {
 					sidxSet[id] = struct{}{}
 				}
 			}
 			var idsForPart []string
-			for _, traceID := range allTraceIDs {
-				if _, inSIDX := sidxSet[traceID]; inSIDX || p.traceIDFilter.filter.MightContain(convert.StringToBytes(traceID)) {
+			for i, traceID := range allTraceIDs {
+				var found bool
+				if sidxSet != nil {
+					_, found = sidxSet[traceID]
+				}
+				if found || p.traceIDFilter.filter.MightContainKey(&keys[i]) {
 					idsForPart = append(idsForPart, traceID)
 				}
 			}
