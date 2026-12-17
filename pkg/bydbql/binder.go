@@ -263,7 +263,7 @@ func (b *binder) collectPredicate(pred *GrammarPredicate) {
 		b.collectOrExpr(pred.Paren)
 	case pred.Binary != nil && pred.Binary.Tail != nil:
 		if compare := pred.Binary.Tail.Compare; compare != nil {
-			if isBuiltinTime(pred.Binary.Identifier) {
+			if IsBuiltinTime(pred.Binary.Identifier) {
 				b.collectWhereTimeValue(compare.Value)
 			} else {
 				b.collectScalarValue(compare.Value)

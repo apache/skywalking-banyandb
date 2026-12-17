@@ -25,12 +25,8 @@ import (
 	corebydbql "github.com/apache/skywalking-banyandb/pkg/bydbql"
 )
 
-func validateSchemaIdentifiers(query string, schema *session.SchemaSnapshot) string {
+func validateSchemaIdentifiers(grammar *corebydbql.Grammar, schema *session.SchemaSnapshot) string {
 	if schema == nil || (len(schema.Tags) == 0 && len(schema.Fields) == 0) {
-		return ""
-	}
-	grammar, parseErr := corebydbql.ParseQuery(query)
-	if parseErr != nil || grammar == nil {
 		return ""
 	}
 	if grammar.TopN != nil {
@@ -139,7 +135,6 @@ func containsSchemaIdentifier(values []string, target string) bool {
 
 func buildKnownIdentifiers(schema *session.SchemaSnapshot) map[string]bool {
 	knownIdentifiers := make(map[string]bool, len(schema.Tags)+len(schema.Fields)+len(schema.Columns))
-	suffixCounts := make(map[string]int, len(schema.Columns))
 	for _, tagName := range schema.Tags {
 		addKnownIdentifier(knownIdentifiers, tagName)
 	}
@@ -148,18 +143,24 @@ func buildKnownIdentifiers(schema *session.SchemaSnapshot) map[string]bool {
 	}
 	for _, column := range schema.Columns {
 		addKnownIdentifier(knownIdentifiers, column.Name)
-		suffix := identifierSuffix(column.Name)
-		if suffix != "" {
+	}
+	addUniqueSuffixes(knownIdentifiers)
+	return knownIdentifiers
+}
+
+// Count each qualified name once, even when it appears in both Tags and Columns.
+func addUniqueSuffixes(names map[string]bool) {
+	suffixCounts := make(map[string]int)
+	for name := range names {
+		if suffix := identifierSuffix(name); suffix != "" {
 			suffixCounts[suffix]++
 		}
 	}
-	for _, column := range schema.Columns {
-		suffix := identifierSuffix(column.Name)
-		if suffixCounts[suffix] == 1 {
-			knownIdentifiers[suffix] = true
+	for suffix, count := range suffixCounts {
+		if count == 1 {
+			names[suffix] = true
 		}
 	}
-	return knownIdentifiers
 }
 
 func addKnownIdentifier(identifiers map[string]bool, value string) {

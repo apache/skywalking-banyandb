@@ -95,3 +95,137 @@ func TestSemanticValidatorAcceptsIndexedOrderBy(t *testing.T) {
 		t.Fatalf("expected valid report, got %q", report.Message)
 	}
 }
+
+func TestMeasureCoreSQL(t *testing.T) {
+	schema := &session.SchemaSnapshot{
+		Type:   session.ResourceTypeMeasure,
+		Name:   "endpoint_cpm",
+		Groups: []string{"sw_metric"},
+		Tags:   []string{"service_id", "endpoint"},
+		Fields: []string{"latency"},
+		Columns: []session.SchemaColumn{
+			{Name: "service_id", Kind: session.SchemaColumnEntityTag},
+			{Name: "endpoint", Kind: session.SchemaColumnTag},
+			{Name: "latency", Kind: session.SchemaColumnField},
+		},
+		SortableIndexes: []session.SortableIndex{{RuleName: "service_index", Tags: []string{"service_id"}}},
+	}
+	const source = " FROM sw_metric.endpoint_cpm "
+	const bounded = source + "TIME > '-30m' "
+	const recent = "WHERE time >= now() - INTERVAL '1h' "
+	validator := NewSemanticValidator()
+	for _, tc := range []struct {
+		name, query, wantError string
+	}{
+		{"time projection", "SELECT time, latency" + bounded, ""},
+		{"time filter", "SELECT latency" + source + recent, ""},
+		{"field filter", "SELECT service_id" + bounded + "WHERE latency > 100", ""},
+		{"field order", "SELECT service_id" + bounded + "ORDER BY latency DESC", ""},
+		{"combined", "SELECT time, service_id, latency" + source + recent + "AND latency > 100 ORDER BY latency DESC", ""},
+		{"explicit source", "SELECT TiMe AS observed FROM MEASURE endpoint_cpm IN sw_metric " + recent + "ORDER BY observed", ""},
+		{"typed filter", "SELECT latency" + source + "WHERE (time >= ? AND latency::FIELD > 100) OR endpoint = 'api'", ""},
+		{"computed alias", "SELECT latency + 1 AS cost" + bounded + "ORDER BY cost DESC NULLS LAST, endpoint ASC", ""},
+		{"aggregate alias", "SELECT service_id, SUM(latency) AS total" + bounded + "GROUP BY service_id HAVING SUM(latency) > 1 ORDER BY total", ""},
+		{"index rule", "SELECT *" + bounded + "ORDER BY service_index DESC", ""},
+		{"ordinal", "SELECT time, latency" + bounded + "ORDER BY 2 DESC", ""},
+		{"missing time", "SELECT time" + source, "TIME clause"},
+		{"literal time", "SELECT latency" + source + "WHERE endpoint = 'time'", "TIME clause"},
+		{"qualified time", "SELECT time::FIELD" + bounded, "time"},
+		{"unknown expression", "SELECT COALESCE(missing, 0)" + bounded, "missing"},
+		{"unknown filter", "SELECT time" + source + recent + "AND missing > 1", "missing"},
+		{"unknown typed filter", "SELECT latency" + source + recent + "AND latency::FIELD > missing", "missing"},
+		{"filter alias", "SELECT latency AS cost" + bounded + "WHERE cost > 1", "cost"},
+		{"having alias", "SELECT SUM(latency) AS total" + bounded + "HAVING total > 1", "total"},
+		{"unknown order", "SELECT latency" + bounded + "ORDER BY missing", "missing"},
+		{"unknown second key", "SELECT latency" + bounded + "ORDER BY latency, missing + 1", "missing"},
+		{"tag like", "SELECT latency" + bounded + "WHERE endpoint LIKE 'api%'", ""},
+		{"field like", "SELECT latency" + bounded + "WHERE latency LIKE '1%'", "is not a schema TAG"},
+		{"tag ilike", "SELECT latency" + bounded + "WHERE endpoint ILIKE 'API%'", ""},
+		{"field ilike", "SELECT latency" + bounded + "WHERE latency ILIKE '1%'", "is not a schema TAG"},
+		{"tag match", "SELECT latency" + bounded + "WHERE endpoint MATCH('api')", ""},
+		{"field match", "SELECT latency" + bounded + "WHERE latency MATCH('1')", "is not a schema TAG"},
+		{"tag-only membership", "SELECT latency" + bounded + "WHERE latency CONTAINS 1", "latency"},
+		{"typed contains", "SELECT latency" + bounded + "WHERE latency::FIELD > 1 AND latency CONTAINS 1", "is not a schema TAG"},
+		{"typed not contains", "SELECT latency" + bounded + "WHERE latency::FIELD > 1 AND endpoint NOT CONTAINS 'api'", ""},
+		{"unknown aggregate input", "SELECT SUM(missing + 1)" + bounded, "missing"},
+		{"group alias", "SELECT endpoint AS node, SUM(latency)" + bounded + "GROUP BY node", "node"},
+		{"bad ordinal", "SELECT latency" + bounded + "ORDER BY 2", "ordinal"},
+		{"negative ordinal", "SELECT latency" + bounded + "ORDER BY -1", "ordinal -1"},
+		{"invalid alias", `SELECT latency AS "bad name"` + bounded, "bad name"},
+		{"first error", `SELECT missing, latency AS "bad name"` + bounded, "missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report, err := validator.Validate(context.Background(), tc.query+" LIMIT 10", schema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantError == "" && !report.Valid {
+				t.Fatalf("expected valid query, got %q", report.Message)
+			}
+			if tc.wantError != "" && (report.Valid || !strings.Contains(report.Message, tc.wantError)) {
+				t.Fatalf("valid=%t, message=%q, want error containing %q", report.Valid, report.Message, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestMeasureSelectTopRequiresTagFilter(t *testing.T) {
+	schema := &session.SchemaSnapshot{
+		Type:    session.ResourceTypeMeasure,
+		Fields:  []string{"latency"},
+		Columns: []session.SchemaColumn{{Name: "latency", Kind: session.SchemaColumnField}},
+	}
+	const query = "SELECT TOP 5 latency DESC FROM MEASURE m IN g TIME > '-1h' WHERE latency > 1 LIMIT 5"
+	report, err := NewSemanticValidator().Validate(context.Background(), query, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Valid || report.Message != `filter identifier "latency" must be a tag` {
+		t.Fatalf("unexpected SELECT TOP validation: %+v", report)
+	}
+}
+
+func TestNonMeasureSemantics(t *testing.T) {
+	const stream = " FROM STREAM s IN g TIME > '-1h' "
+	const unknownProjection = `identifier "missing" is not in schema tags or fields: service_id, default.endpoint`
+	const unknownGroup = `GROUP BY identifier "missing" is not in schema tags: service_id, default.endpoint`
+	const notSortable = `ORDER BY index rule "latency" is not sortable; omit ORDER BY or choose one of: service_index`
+	const top = "SHOW TOP 5 FROM MEASURE m IN g TIME > '-1h' WHERE "
+	validator := NewSemanticValidator()
+	for _, tc := range []struct {
+		resource         session.ResourceType
+		query, wantError string
+	}{
+		{session.ResourceTypeStream, "SELECT service_id" + stream + "LIMIT 5", ""},
+		{session.ResourceTypeStream, "SELECT missing" + stream + "LIMIT 5", unknownProjection},
+		{session.ResourceTypeStream, "SELECT endpoint" + stream + "LIMIT 5", ""},
+		{session.ResourceTypeStream, "SELECT service_id" + stream + "GROUP BY missing LIMIT 5", unknownGroup},
+		{session.ResourceTypeStream, "SELECT *" + stream + "WHERE latency > 1 LIMIT 5", `filter identifier "latency" must be a tag`},
+		{session.ResourceTypeStream, "SELECT *" + stream + "ORDER BY latency LIMIT 5", notSortable},
+		{session.ResourceTypeTrace, "SELECT * FROM TRACE t IN g TIME > '-1h' ORDER BY latency LIMIT 5", notSortable},
+		{session.ResourceTypeProperty, "SELECT * FROM PROPERTY p IN g WHERE ID = 'x' LIMIT 5", ""},
+		{session.ResourceTypeProperty, "SELECT * FROM PROPERTY p IN g ORDER BY latency LIMIT 5", notSortable},
+		{session.ResourceTypeTopN, top + "service_id = 'x' ORDER BY DESC", ""},
+		{session.ResourceTypeTopN, top + "latency > 1 ORDER BY DESC", `TOPN filter identifier "latency" is not an entity tag: service_id`},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			schema := &session.SchemaSnapshot{
+				Type:       tc.resource,
+				Tags:       []string{"service_id", "default.endpoint"},
+				EntityTags: []string{"service_id"},
+				Columns: []session.SchemaColumn{
+					{Name: "service_id", Kind: session.SchemaColumnEntityTag},
+					{Name: "latency", Kind: session.SchemaColumnField},
+				},
+				SortableIndexes: []session.SortableIndex{{RuleName: "service_index"}},
+			}
+			report, err := validator.Validate(context.Background(), tc.query, schema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report.Valid != (tc.wantError == "") || !report.Valid && report.Message != tc.wantError {
+				t.Fatalf("valid=%t, message=%q, want error %q", report.Valid, report.Message, tc.wantError)
+			}
+		})
+	}
+}
