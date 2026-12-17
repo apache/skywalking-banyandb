@@ -26,28 +26,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
-	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
-	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
-	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
-	"github.com/apache/skywalking-banyandb/banyand/observability"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
-	"github.com/apache/skywalking-banyandb/banyand/queue/pub"
-	"github.com/apache/skywalking-banyandb/banyand/queue/sub"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
-	"github.com/apache/skywalking-banyandb/pkg/run"
-	"github.com/apache/skywalking-banyandb/pkg/test"
-	"github.com/apache/skywalking-banyandb/pkg/test/flags"
-	"github.com/apache/skywalking-banyandb/pkg/test/helpers"
 )
 
 type scanListener struct {
@@ -71,50 +58,8 @@ type scanSetup struct {
 // and a real publisher connected to it.
 func startScanNode(t *testing.T, name string, listener bus.StreamListener) *scanSetup {
 	t.Helper()
-	ports, err := test.AllocateFreePorts(2)
-	require.NoError(t, err)
-	grpcPort, httpPort := uint32(ports[0]), uint32(ports[1])
-
-	server := sub.NewServerWithPorts(observability.BypassRegistry, name, grpcPort, httpPort)
-	require.NoError(t, server.SubscribeStream(data.TopicTraceQuery, listener))
-	group := run.NewGroup(name)
-	closer, deferFn := run.NewTester(name + "-closer")
-	group.Register(closer, server)
-	cmd := &cobra.Command{
-		Use:                name,
-		FParseErrWhitelist: cobra.FParseErrWhitelist{UnknownFlags: true},
-		Run: func(_ *cobra.Command, _ []string) {
-			if runErr := group.Run(context.Background()); runErr != nil {
-				t.Logf("server group failed: %v", runErr)
-			}
-		},
-	}
-	cmd.Flags().AddFlagSet(group.RegisterFlags().FlagSet)
-	cmd.SetArgs([]string{})
-	go func() { _ = cmd.Execute() }()
-	var stopOnce atomic.Bool
-	stop := func() {
-		if stopOnce.CompareAndSwap(false, true) {
-			deferFn()
-		}
-	}
-	t.Cleanup(stop)
-
-	addr := fmt.Sprintf("localhost:%d", grpcPort)
-	require.Eventually(t, func() bool {
-		return helpers.HealthCheck(addr, 10*time.Second, 10*time.Second, grpc.WithTransportCredentials(insecure.NewCredentials()))() == nil
-	}, flags.EventuallyTimeout, 100*time.Millisecond)
-
-	client := pub.NewWithoutMetadata(nil)
-	t.Cleanup(client.GracefulStop)
-	nodeName := name + "-node"
-	client.OnAddOrUpdate(schema.Metadata{
-		TypeMeta: schema.TypeMeta{Name: nodeName, Kind: schema.KindNode},
-		Spec: &databasev1.Node{
-			Metadata:    &commonv1.Metadata{Name: nodeName},
-			Roles:       []databasev1.Role{databasev1.Role_ROLE_DATA},
-			GrpcAddress: addr,
-		},
+	client, nodeName, stop := startQueueNode(t, name, func(server queue.Server) error {
+		return server.SubscribeStream(data.TopicTraceQuery, listener)
 	})
 	return &scanSetup{client: client, node: nodeName, stopNode: stop}
 }
