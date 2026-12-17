@@ -23,7 +23,6 @@ import (
 
 	"github.com/apache/skywalking-banyandb/bydbctl/internal/tui/session"
 	corebydbql "github.com/apache/skywalking-banyandb/pkg/bydbql"
-	"github.com/apache/skywalking-banyandb/pkg/query/ql"
 )
 
 // measureCheck checks names only. Type resolution and execution constraints belong to the measure planner.
@@ -52,53 +51,17 @@ func newMeasureCheck(schema *session.SchemaSnapshot) *measureCheck {
 			addKnownIdentifier(check.tags, column.Name)
 		}
 	}
-	// A bare tag name can refer to just one family.
-	suffixes := make(map[string]int)
-	for name := range check.tags {
-		if suffix := identifierSuffix(name); suffix != "" {
-			suffixes[suffix]++
-		}
-	}
-	for name, count := range suffixes {
-		if count == 1 {
-			check.tags[name] = true
-		}
-	}
+	addUniqueSuffixes(check.tags)
 	return check
 }
 
 func validateMeasureSelect(stmt *corebydbql.GrammarSelectStatement, schema *session.SchemaSnapshot, query string) string {
 	check := newMeasureCheck(schema)
-	if where := stmt.Where; where != nil {
-		check.predicates(where.Expr)
-		check.expression("WHERE", where.Expression)
+	check.filters(stmt, query)
+	if check.message != "" {
+		return check.message
 	}
-	if stmt.Time == nil && !check.hasTime {
-		return missingTimeMessage
-	}
-	if !limitClausePattern.MatchString(query) {
-		return missingLimitMessage
-	}
-	hasStar := stmt.Projection.All
-	for _, column := range stmt.Projection.Columns {
-		hasStar = hasStar || column.All
-		if column.Alias != nil {
-			name, err := column.Alias.ToString(true)
-			if err != nil {
-				return err.Error()
-			}
-			check.aliases[name] = true
-		}
-		switch {
-		case column.Expression != nil:
-			check.expression("SELECT", column.Expression)
-		case column.Aggregate != nil:
-			check.aggregate(column.Aggregate, column.TypeSpec)
-		// An unqualified single-quoted value can be a string literal.
-		case !column.SingleQuoted || column.TypeSpec != nil:
-			check.column("SELECT", column.Identifier, column.TypeSpec)
-		}
-	}
+	hasStar := check.projection(stmt.Projection)
 	if stmt.GroupBy != nil {
 		for _, group := range stmt.GroupBy.Columns {
 			check.column("GROUP BY", group.Identifier, group.TypeSpec)
@@ -114,13 +77,53 @@ func validateMeasureSelect(stmt *corebydbql.GrammarSelectStatement, schema *sess
 	return check.message
 }
 
-func measureTime(path *corebydbql.GrammarIdentifierPath, spec *string) bool {
-	return spec == nil && path != nil && path.QuotedIdent == nil && path.First != nil && len(path.Rest) == 0 &&
-		strings.EqualFold(path.First.Value(), "time")
+func (check *measureCheck) filters(stmt *corebydbql.GrammarSelectStatement, query string) {
+	if where := stmt.Where; where != nil {
+		check.predicates(where.Expr)
+		check.expression("WHERE", where.Expression)
+	}
+	// Report missing query bounds before any filter identifier error.
+	switch {
+	case stmt.Time == nil && !check.hasTime:
+		check.message = missingTimeMessage
+	case !limitClausePattern.MatchString(query):
+		check.message = missingLimitMessage
+	}
+}
+
+func (check *measureCheck) projection(projection *corebydbql.GrammarProjection) bool {
+	hasStar := projection.All
+	for _, column := range projection.Columns {
+		if check.message != "" {
+			break
+		}
+		hasStar = hasStar || column.All
+		if column.Alias != nil {
+			name, err := column.Alias.ToString(true)
+			if err != nil {
+				check.message = err.Error()
+				break
+			}
+			check.aliases[name] = true
+		}
+		switch {
+		case column.Expression != nil:
+			check.expression("SELECT", column.Expression)
+		case column.Aggregate != nil:
+			check.aggregate(column.Aggregate, column.TypeSpec)
+		// An unqualified single-quoted value can be a string literal.
+		case !column.SingleQuoted || column.TypeSpec != nil:
+			check.column("SELECT", column.Identifier, column.TypeSpec)
+		}
+	}
+	return hasStar
 }
 
 func (check *measureCheck) column(clause string, path *corebydbql.GrammarIdentifierPath, spec *string) {
-	if path == nil || check.message != "" || measureTime(path, spec) || len(check.tags)+len(check.fields) == 0 {
+	if path == nil || check.message != "" || len(check.tags)+len(check.fields) == 0 {
+		return
+	}
+	if spec == nil && corebydbql.IsBuiltinTime(path) {
 		return
 	}
 	name, err := path.ToString(spec != nil || clause == "ORDER BY")
@@ -163,7 +166,7 @@ func (check *measureCheck) predicate(pred *corebydbql.GrammarPredicate) {
 	case pred.Paren != nil:
 		check.predicates(pred.Paren)
 	case pred.Binary != nil && pred.Binary.Tail.Compare != nil:
-		check.hasTime = check.hasTime || measureTime(pred.Binary.Identifier, nil)
+		check.hasTime = check.hasTime || corebydbql.IsBuiltinTime(pred.Binary.Identifier)
 		check.column("WHERE", pred.Binary.Identifier, nil)
 	case pred.Binary != nil: // MATCH
 		check.column("WHERE", pred.Binary.Identifier, &tag)
@@ -187,6 +190,9 @@ func (check *measureCheck) expression(clause string, expr *corebydbql.GrammarExp
 	if expr == nil {
 		return
 	}
+	if clause == "WHERE" && corebydbql.IsTimeFilterComparison(expr) {
+		check.hasTime = true
+	}
 	switch expr.Op {
 	case "column":
 		check.column(clause, expr.Identifier, expr.TypeSpec)
@@ -194,11 +200,6 @@ func (check *measureCheck) expression(clause string, expr *corebydbql.GrammarExp
 		// Computed arguments also occur in Args. Walk them once in source scope.
 		check.aggregate(expr.Aggregate, expr.TypeSpec)
 		return
-	case "=", "!=", ">", ">=", "<", "<=":
-		left := expr.Args[0]
-		if clause == "WHERE" && measureTime(left.Identifier, left.TypeSpec) {
-			check.hasTime = true
-		}
 	case "like", "ilike", "contains", "not_contains":
 		tag := "TAG"
 		check.column(clause, expr.Args[0].Identifier, &tag)
@@ -208,30 +209,27 @@ func (check *measureCheck) expression(clause string, expr *corebydbql.GrammarExp
 	}
 }
 
+// Only the single-identifier ORDER BY form can name a native index rule.
+func isMeasureOrderRule(identifier *corebydbql.GrammarIdentifierPath, schema *session.SchemaSnapshot) bool {
+	name, err := identifier.ToString(true)
+	return err == nil && containsIndexedField(sortableIndexRuleNames(schema), name)
+}
+
 func (check *measureCheck) order(stmt *corebydbql.GrammarSelectStatement, schema *session.SchemaSnapshot, hasStar bool) {
 	order := stmt.OrderBy
 	if single := order.Tail.WithIdent; single != nil {
-		name, err := single.Identifier.ToString(true)
-		if err == nil && containsIndexedField(sortableIndexRuleNames(schema), name) {
-			return
+		if !isMeasureOrderRule(single.Identifier, schema) {
+			check.column("ORDER BY", single.Identifier, nil)
 		}
-		check.column("ORDER BY", single.Identifier, nil)
+		return
 	}
 	for _, key := range order.Keys {
-		expr := key.Expression
-		negative := expr.Op == "negate"
-		if negative || expr.Op == "positive" {
-			expr = expr.Args[0]
-		}
-		if expr.Op == "literal" && !expr.Param && expr.Type == ql.ExpressionInt {
-			ordinal := expr.Literal.Int64
-			if negative {
-				ordinal = -ordinal
-			}
+		if ordinal, ok := corebydbql.SortOrdinalLiteral(key.Expression); ok {
 			if ordinal < 1 || !hasStar && ordinal > int64(len(stmt.Projection.Columns)) {
 				check.message = fmt.Sprintf("ORDER BY ordinal %d is outside the select list", ordinal)
 				return
 			}
+			continue
 		}
 		check.expression("ORDER BY", key.Expression)
 		if check.message != "" {

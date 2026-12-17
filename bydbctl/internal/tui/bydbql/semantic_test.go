@@ -138,10 +138,21 @@ func TestMeasureCoreSQL(t *testing.T) {
 		{"having alias", "SELECT SUM(latency) AS total" + bounded + "HAVING total > 1", "total"},
 		{"unknown order", "SELECT latency" + bounded + "ORDER BY missing", "missing"},
 		{"unknown second key", "SELECT latency" + bounded + "ORDER BY latency, missing + 1", "missing"},
+		{"tag like", "SELECT latency" + bounded + "WHERE endpoint LIKE 'api%'", ""},
+		{"field like", "SELECT latency" + bounded + "WHERE latency LIKE '1%'", "is not a schema TAG"},
+		{"tag ilike", "SELECT latency" + bounded + "WHERE endpoint ILIKE 'API%'", ""},
+		{"field ilike", "SELECT latency" + bounded + "WHERE latency ILIKE '1%'", "is not a schema TAG"},
+		{"tag match", "SELECT latency" + bounded + "WHERE endpoint MATCH('api')", ""},
+		{"field match", "SELECT latency" + bounded + "WHERE latency MATCH('1')", "is not a schema TAG"},
 		{"tag-only membership", "SELECT latency" + bounded + "WHERE latency CONTAINS 1", "latency"},
+		{"typed contains", "SELECT latency" + bounded + "WHERE latency::FIELD > 1 AND latency CONTAINS 1", "is not a schema TAG"},
+		{"typed not contains", "SELECT latency" + bounded + "WHERE latency::FIELD > 1 AND endpoint NOT CONTAINS 'api'", ""},
 		{"unknown aggregate input", "SELECT SUM(missing + 1)" + bounded, "missing"},
 		{"group alias", "SELECT endpoint AS node, SUM(latency)" + bounded + "GROUP BY node", "node"},
 		{"bad ordinal", "SELECT latency" + bounded + "ORDER BY 2", "ordinal"},
+		{"negative ordinal", "SELECT latency" + bounded + "ORDER BY -1", "ordinal -1"},
+		{"invalid alias", `SELECT latency AS "bad name"` + bounded, "bad name"},
+		{"first error", `SELECT missing, latency AS "bad name"` + bounded, "missing"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			report, err := validator.Validate(context.Background(), tc.query+" LIMIT 10", schema)
@@ -158,7 +169,26 @@ func TestMeasureCoreSQL(t *testing.T) {
 	}
 }
 
+func TestMeasureSelectTopRequiresTagFilter(t *testing.T) {
+	schema := &session.SchemaSnapshot{
+		Type:    session.ResourceTypeMeasure,
+		Fields:  []string{"latency"},
+		Columns: []session.SchemaColumn{{Name: "latency", Kind: session.SchemaColumnField}},
+	}
+	const query = "SELECT TOP 5 latency DESC FROM MEASURE m IN g TIME > '-1h' WHERE latency > 1 LIMIT 5"
+	report, err := NewSemanticValidator().Validate(context.Background(), query, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Valid || report.Message != `filter identifier "latency" must be a tag` {
+		t.Fatalf("unexpected SELECT TOP validation: %+v", report)
+	}
+}
+
 func TestNonMeasureSemantics(t *testing.T) {
+	const stream = " FROM STREAM s IN g TIME > '-1h' "
+	const unknownProjection = `identifier "missing" is not in schema tags or fields: service_id, default.endpoint`
+	const unknownGroup = `GROUP BY identifier "missing" is not in schema tags: service_id, default.endpoint`
 	const notSortable = `ORDER BY index rule "latency" is not sortable; omit ORDER BY or choose one of: service_index`
 	const top = "SHOW TOP 5 FROM MEASURE m IN g TIME > '-1h' WHERE "
 	validator := NewSemanticValidator()
@@ -166,8 +196,12 @@ func TestNonMeasureSemantics(t *testing.T) {
 		resource         session.ResourceType
 		query, wantError string
 	}{
-		{session.ResourceTypeStream, "SELECT * FROM STREAM s IN g TIME > '-1h' WHERE latency > 1 LIMIT 5", `filter identifier "latency" must be a tag`},
-		{session.ResourceTypeStream, "SELECT * FROM STREAM s IN g TIME > '-1h' ORDER BY latency LIMIT 5", notSortable},
+		{session.ResourceTypeStream, "SELECT service_id" + stream + "LIMIT 5", ""},
+		{session.ResourceTypeStream, "SELECT missing" + stream + "LIMIT 5", unknownProjection},
+		{session.ResourceTypeStream, "SELECT endpoint" + stream + "LIMIT 5", ""},
+		{session.ResourceTypeStream, "SELECT service_id" + stream + "GROUP BY missing LIMIT 5", unknownGroup},
+		{session.ResourceTypeStream, "SELECT *" + stream + "WHERE latency > 1 LIMIT 5", `filter identifier "latency" must be a tag`},
+		{session.ResourceTypeStream, "SELECT *" + stream + "ORDER BY latency LIMIT 5", notSortable},
 		{session.ResourceTypeTrace, "SELECT * FROM TRACE t IN g TIME > '-1h' ORDER BY latency LIMIT 5", notSortable},
 		{session.ResourceTypeProperty, "SELECT * FROM PROPERTY p IN g WHERE ID = 'x' LIMIT 5", ""},
 		{session.ResourceTypeProperty, "SELECT * FROM PROPERTY p IN g ORDER BY latency LIMIT 5", notSortable},
@@ -177,7 +211,7 @@ func TestNonMeasureSemantics(t *testing.T) {
 		t.Run(tc.query, func(t *testing.T) {
 			schema := &session.SchemaSnapshot{
 				Type:       tc.resource,
-				Tags:       []string{"service_id"},
+				Tags:       []string{"service_id", "default.endpoint"},
 				EntityTags: []string{"service_id"},
 				Columns: []session.SchemaColumn{
 					{Name: "service_id", Kind: session.SchemaColumnEntityTag},
