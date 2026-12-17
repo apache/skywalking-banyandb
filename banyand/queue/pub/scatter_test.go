@@ -549,6 +549,31 @@ func TestScatterReceivesAheadOnlyWithinHalfTheAllowance(t *testing.T) {
 	require.Zero(t, lease.Used())
 }
 
+// racingLease charges the reservation of another node's receive loop the moment this one charges, as two loops that checked
+// the room at the same time do.
+type racingLease struct {
+	*scanLease
+	other uint64
+}
+
+func (l *racingLease) Charge(n uint64) error {
+	if other := l.other; other > 0 {
+		l.other = 0
+		if err := l.scanLease.Charge(other); err != nil {
+			return err
+		}
+	}
+	return l.scanLease.Charge(n)
+}
+
+func TestScatterReceivesAheadWithinHalfTheAllowanceWhenNodesRace(t *testing.T) {
+	lease := &racingLease{scanLease: &scanLease{limit: 100}, other: 40}
+	ns := &nodeStream{streamCtx: query.WithBudgetLease(context.Background(), lease)}
+	require.Nil(t, ns.reserveAhead(40), "both reservations together hold more than half of the allowance")
+	require.EqualValues(t, 40, lease.Used(), "only the reservation of the other node is left")
+	require.NotNil(t, ns.reserveAhead(10))
+}
+
 func TestScatterFailsWhenAWantedChunkDoesNotFit(t *testing.T) {
 	ns, lease := chargedScan(t, 1, chunkCharge-1)
 	_, err := ns.Next(context.Background())

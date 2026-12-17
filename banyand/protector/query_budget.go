@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/shirou/gopsutil/v3/mem"
 
@@ -122,6 +123,10 @@ func ExhaustionReason(err error) (*ExhaustedError, bool) {
 type QueryBudget struct {
 	protector Memory
 	reserved  atomic.Uint64
+	// active is the number of admitted queries that have not been released.
+	active atomic.Int64
+	// refreshed is when Headroom sampled the memory usage last, in nanoseconds.
+	refreshed atomic.Int64
 }
 
 // QueryReservation tracks charged allocations and shared ownership of an admitted query.
@@ -215,6 +220,27 @@ func (r *QueryReservation) Peak() uint64 { return r.peak.Load() }
 // Used returns the bytes currently charged to the reservation (charges minus refunds).
 func (r *QueryReservation) Used() uint64 { return r.used.Load() }
 
+// headroomRefresh is how old the sampled memory usage may be when a batch is sized.
+const headroomRefresh = 10 * time.Millisecond
+
+// Headroom returns the query's part of the memory that is left for queries now: that of the node, and for an incremental
+// reservation that of the pool too. Every admitted query has an equal part, so they cannot all count on the same memory.
+func (r *QueryReservation) Headroom() uint64 {
+	b := r.owner
+	now := time.Now().UnixNano()
+	last := b.refreshed.Load()
+	refresh := now-last >= int64(headroomRefresh) && b.refreshed.CompareAndSwap(last, now)
+	left := b.availableSnapshot(refresh)
+	if r.incremental {
+		pool, reserved := b.poolLimit(), b.reserved.Load()
+		if reserved >= pool {
+			return 0
+		}
+		left = minUint64(left, pool-reserved)
+	}
+	return left / uint64(max(b.active.Load(), 1))
+}
+
 // Owner identifies the shared query pool owning this reservation.
 func (r *QueryReservation) Owner() any { return r.owner }
 
@@ -226,6 +252,7 @@ func (r *QueryReservation) release() {
 	}
 	r.refs--
 	if r.refs == 0 && r.released.CompareAndSwap(false, true) {
+		r.owner.active.Add(-1)
 		reserved := r.assigned
 		if r.incremental {
 			reserved = r.used.Load()
@@ -365,6 +392,7 @@ func (b *QueryBudget) AdmitMeasureContext(ctx context.Context) (context.Context,
 	if chargeErr := reservation.Charge(queryFixedOverhead); chargeErr != nil {
 		return nil, nil, chargeErr
 	}
+	b.active.Add(1)
 	return querypkg.WithBudgetLease(ctx, reservation), reservationReleaseForTransport(ctx, reservation), nil
 }
 
@@ -444,6 +472,7 @@ func (b *QueryBudget) AdmitContext(ctx context.Context, limit, offset, defaultLi
 				b.reserved.Add(^(assignment - 1))
 				return nil, nil, chargeErr
 			}
+			b.active.Add(1)
 			return querypkg.WithBudgetLease(ctx, reservation), reservationReleaseForTransport(ctx, reservation), nil
 		}
 	}

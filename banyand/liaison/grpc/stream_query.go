@@ -229,17 +229,19 @@ func chunkEventSize(rowBytes uint64) uint64 {
 	return uint64(protowire.SizeTag(2) + protowire.SizeBytes(int(rowBytes)))
 }
 
-// add appends one row, sending the rows before it when it would push their chunk over the byte target.
+// add appends one row, sending the rows before it when it would push their chunk over the byte target or over the memory a
+// batch may take now.
 func (s *resultStream[R]) add(ctx context.Context, row R) error {
 	size := proto.Size(row)
 	entry := uint64(protowire.SizeTag(1) + protowire.SizeBytes(size))
-	if len(s.pending) > 0 && chunkEventSize(s.pendingBytes+entry) > s.settings.maxBytes {
+	// The row itself and its encoded copy.
+	charge := 2 * entry
+	if len(s.pending) > 0 && (chunkEventSize(s.pendingBytes+entry) > s.settings.maxBytes ||
+		s.charged+charge > query.BatchBytes(ctx, 2*s.settings.maxBytes)) {
 		if err := s.flush(ctx); err != nil {
 			return err
 		}
 	}
-	// The row itself and its encoded copy.
-	charge := 2 * entry
 	err := s.held.Draw(ctx, charge)
 	if err != nil && ctx.Err() == nil && len(s.pending) > 0 {
 		// The waiting rows may be what is in the way.

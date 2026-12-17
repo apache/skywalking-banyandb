@@ -852,6 +852,26 @@ interceptor does today, because admitting them would only add footprints to a no
 has too little room. The test in §11.3 runs several streams under pressure at once and asserts
 they all progress.
 
+**Batch sizes follow the protector (trace, as built).** Everything a streamed trace query holds is a batch sized in bytes, anew
+for every batch, by one policy, `pkg/query/stream_batch.go`. A batch is the smallest of its own bound, a quarter of what is left
+of the query's lease, and a quarter of the query's part of the memory the node has left. The lease and the node's memory come
+from the protector, and the admitted queries of a node share what it has left equally. So batches shrink as pressure rises, down
+to one whole trace, and grow again afterwards. The bound is not a target to fill: a batch does not get faster by being larger.
+
+| Batch | Where | Bound |
+|---|---|---|
+| block metadata of the traces looked up together | data node | 2 MiB, or 8 MiB when random trace IDs are scattered over the parts; the first one has at most 256 traces |
+| traces decoded together | data node | 512 KiB |
+| decoded traces that wait for their chunk | data node | 4 MiB, and the rows and bytes the liaison asked for |
+| scan chunk asked from each node | liaison | 4 MiB; with less memory, so much that the chunks of all nodes fit a batch |
+| chunks received ahead | liaison | 2 for each node, while the query holds at most half of its lease |
+| public chunk | liaison | the `max_chunk_rows` and `max_chunk_bytes` of the request; it is sent earlier with less memory |
+
+A batch is charged to the lease until it is given up, with the objects around the decoded content. A trace that does not fit
+fails the query with `RESOURCE_EXHAUSTED`. The size of a scan chunk is asked for once, when the scan starts, so under pressure
+that comes later the liaison stops receiving ahead instead. The identity state of the query and the index blocks at the current
+key are charged too, but they are not batches.
+
 **What streaming does not bound, stated plainly.**
 
 - Aggregation state. A non-bucketed group-by, a TOP, or a liaison reduce holds one entry per

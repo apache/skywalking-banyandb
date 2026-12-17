@@ -110,11 +110,19 @@ var (
 type traceMergePlan struct {
 	s             logical.Schema
 	subPlans      []logical.Plan
+	sources       []*sortableTraceResults
 	sortByTraceID bool
 	desc          bool
 }
 
 func (t *traceMergePlan) Close() {
+	for _, source := range t.sources {
+		// The merge reads one trace ahead of what it has returned.
+		if source.current != nil {
+			source.current.result.Charge.Release()
+		}
+	}
+	t.sources = nil
 	for _, sp := range t.subPlans {
 		sp.(executor.TraceExecutable).Close()
 	}
@@ -139,6 +147,7 @@ func (t *traceMergePlan) Execute(ctx context.Context) (iter.Iterator[model.Trace
 		return iter.Empty[model.TraceResult](), allErr
 	}
 
+	t.sources = sources
 	sortedIter := sort.NewItemIter(iters, t.desc)
 	return &mergedTraceResultIterator{
 		Iterator: sortedIter,
@@ -224,13 +233,25 @@ type mergedTraceResultIterator struct {
 	sources  []*sortableTraceResults
 }
 
-func (s *mergedTraceResultIterator) Next() (model.TraceResult, bool) {
-	hasNext := s.Iterator.Next()
-	// A failed source looks finished to the merge, so its rows would be missing without an error.
+func (s *mergedTraceResultIterator) sourceErr() error {
 	for _, source := range s.sources {
 		if source.err != nil {
-			return model.TraceResult{Error: source.err}, false
+			return source.err
 		}
+	}
+	return nil
+}
+
+func (s *mergedTraceResultIterator) Next() (model.TraceResult, bool) {
+	// A source can fail before its first trace. The merge stops before it takes a trace that nobody would get or release.
+	if err := s.sourceErr(); err != nil {
+		return model.TraceResult{Error: err}, false
+	}
+	hasNext := s.Iterator.Next()
+	// A failed source looks finished to the merge, so its rows would be missing without an error. Only the source of the
+	// trace just taken can have failed, and that trace stays its current one, which Close releases.
+	if err := s.sourceErr(); err != nil {
+		return model.TraceResult{Error: err}, false
 	}
 	if !hasNext {
 		return model.TraceResult{}, false

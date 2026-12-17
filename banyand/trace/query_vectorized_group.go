@@ -20,6 +20,7 @@ package trace
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
@@ -31,16 +32,17 @@ import (
 // caller does with the group before it asks for the next one (encoding it, and the copies of that).
 const traceGroupBudgetShare = 4
 
-// incrementalGroupTraces is the most traces a group may hold when the caller gives each trace up before it asks for many more.
-// The decoded spans and tags would otherwise fill the budget share, and take several times that in memory.
-const incrementalGroupTraces = 64
-
 // traceGroupLoader decodes the spans of the traces of one or more scan batches a group at a time. A group is as many whole traces, in the
 // order of the batch, as the query budget has room for (at least one trace), so the spans held at once follow the budget and
 // not the limit of the query. The group is given up when the next one is asked for, and its charge goes back to the lease.
+//
+// For a caller that gives each trace up before it asks for many more, a group is sized by query.BatchBytes with everything a
+// decoded trace takes, and every trace carries its own charge, which the caller releases.
 type traceGroupLoader struct {
 	// source has the batches that follow the current one. It is nil when there is only one.
-	source         *orderedTraceSource
+	source *orderedTraceSource
+	// window is the charge for the cursors of the current batch.
+	window         *query.HeldCharge
 	byTrace        map[string][]*blockCursor
 	keys           map[string]int64
 	schemaTagTypes map[string]pbv1.ValueType
@@ -50,7 +52,7 @@ type traceGroupLoader struct {
 	budgetBytes    int64
 	charged        uint64
 	next           int
-	maxTraces      int
+	incremental    bool
 	excludeSpan    bool
 }
 
@@ -58,10 +60,7 @@ type traceGroupLoader struct {
 func newTraceGroupLoader(batch *scanBatch, qo queryOptions) *traceGroupLoader {
 	loader := &traceGroupLoader{
 		schemaTagTypes: qo.schemaTagTypes, excludeSpan: qo.ExcludeSpan,
-		byTrace: make(map[string][]*blockCursor), maxTraces: math.MaxInt,
-	}
-	if qo.incremental {
-		loader.maxTraces = incrementalGroupTraces
+		byTrace: make(map[string][]*blockCursor), incremental: qo.incremental,
 	}
 	if qo.QueryMemoryMiB > 0 {
 		loader.budgetBytes = int64(qo.QueryMemoryMiB) * 1024 * 1024
@@ -81,6 +80,7 @@ func newTraceGroupLoader(batch *scanBatch, qo queryOptions) *traceGroupLoader {
 // setBatch makes batch the current one. It keeps the cursors of the traces the batch selects and releases the others. Every
 // trace of the batch before it must have been loaded.
 func (l *traceGroupLoader) setBatch(batch *scanBatch) {
+	l.window, batch.charge = batch.charge, nil
 	l.keys = batch.keys
 	l.order, l.next = l.order[:0], 0
 	selected := make(map[string]struct{}, len(batch.traceIDsOrder))
@@ -116,6 +116,8 @@ func (l *traceGroupLoader) setBatch(batch *scanBatch) {
 // refill moves to the next batch that has a trace, if the current one is used up.
 func (l *traceGroupLoader) refill(ctx context.Context) error {
 	for l.next >= len(l.order) && l.source != nil && !l.source.done {
+		// Every cursor of the last window is used up.
+		l.window.Release()
 		batch, err := l.source.next(ctx)
 		if err != nil {
 			return err
@@ -133,6 +135,13 @@ func (l *traceGroupLoader) exhausted() bool {
 // groupLimit is how many span bytes the next group may hold, or 0 for no limit. It is a share of what the query budget has
 // left, and never more than the soft limit of the query; with neither, one group holds every trace, as before.
 func (l *traceGroupLoader) groupLimit(ctx context.Context) uint64 {
+	if l.incremental {
+		limit := query.BatchBytes(ctx, query.DecodeGroupBytes)
+		if l.budgetBytes > 0 {
+			limit = min(limit, uint64(l.budgetBytes))
+		}
+		return limit
+	}
 	var limit uint64
 	if lease, ok := query.BudgetLeaseFromContext(ctx); ok {
 		free := uint64(0)
@@ -166,11 +175,14 @@ func (l *traceGroupLoader) load(ctx context.Context) ([]*model.TraceResult, erro
 		cursors []*blockCursor
 		size    uint64
 	)
-	for l.next < len(l.order) && len(ids) < l.maxTraces {
+	for l.next < len(l.order) {
 		traceID := l.order[l.next]
 		var traceBytes uint64
 		for _, cursor := range l.byTrace[traceID] {
 			traceBytes += cursor.bm.uncompressedSpanSizeBytes
+			if l.incremental {
+				traceBytes += cursor.bm.count * decodedSpanBytes(len(l.tagCols))
+			}
 		}
 		if len(ids) > 0 && limit > 0 && size+traceBytes > limit {
 			break
@@ -183,8 +195,57 @@ func (l *traceGroupLoader) load(ctx context.Context) ([]*model.TraceResult, erro
 	}
 	group := &scanBatch{traceBatch: traceBatch{traceIDsOrder: ids, keys: l.keys}, cursors: cursors}
 	results, charged, err := assembleVectorizedTraceResultsCharged(ctx, group, l.tagCols, l.schemaTagTypes, l.budgetBytes, l.excludeSpan)
+	if l.incremental && err == nil {
+		return results, chargeTraces(ctx, results, charged)
+	}
 	l.charged = charged
 	return results, err
+}
+
+// decodedSpanBytes estimates what a decoded span takes besides its content.
+func decodedSpanBytes(tags int) uint64 {
+	return uint64(query.DecodedSpanBytes + tags*query.DecodedTagBytes)
+}
+
+// chargeTraces hands the charge for the content of the traces over to them, and charges what else they take. The content was
+// charged before it was read, so a trace whose content does not fit has failed already.
+//
+// The rest falls short only when one trace takes what is left of the lease. That fails a public stream. A data node of a
+// cluster cannot tell one from a query that collects its result, which was never charged for the rest and must not fail for
+// it, so there it is charged as far as it goes: the liaison charges each trace of a stream in full.
+func chargeTraces(ctx context.Context, results []*model.TraceResult, charged uint64) error {
+	for i, result := range results {
+		var content uint64
+		for _, span := range result.Spans {
+			content += uint64(len(span))
+		}
+		// The block metadata, which the charge follows, may differ a little from the spans.
+		content = min(content, charged)
+		charged -= content
+		extra := uint64(len(result.SpanIDs)) * decodedSpanBytes(len(result.Tags))
+		if !query.PublicStream(ctx) {
+			extra = query.ChargeAvailable(ctx, extra)
+		} else if err := query.Charge(ctx, extra); err != nil {
+			query.Refund(ctx, charged+content)
+			releaseTraceResults(results[:i])
+			return fmt.Errorf("trace %s does not fit the query: %w", result.TID, err)
+		}
+		result.Charge = query.HoldCharge(ctx, content+extra)
+	}
+	if len(results) > 0 && charged > 0 {
+		results[0].Charge = query.HoldCharge(ctx, charged).Join(results[0].Charge)
+		return nil
+	}
+	query.Refund(ctx, charged)
+	return nil
+}
+
+func releaseTraceResults(results []*model.TraceResult) {
+	for _, result := range results {
+		if result != nil {
+			result.Charge.Release()
+		}
+	}
 }
 
 // errTraceGroupFull reports that a trace does not fit the room left in the group being loaded.
@@ -201,7 +262,7 @@ func (l *traceGroupLoader) loadByPayload(ctx context.Context, limit uint64) ([]*
 		results []*model.TraceResult
 		held    uint64
 	)
-	for l.next < len(l.order) && len(results) < l.maxTraces {
+	for l.next < len(l.order) {
 		traceCtx := ctx
 		traceID := l.order[l.next]
 		cursors := l.byTrace[traceID]
@@ -229,11 +290,23 @@ func (l *traceGroupLoader) loadByPayload(ctx context.Context, limit uint64) ([]*
 			}
 			releaseBlockCursorList(retry)
 			l.charged += charged
+			releaseTraceResults(results)
 			return nil, err
 		}
 		releaseBlockCursorList(retry)
-		l.charged += charged
 		held += charged
+		if l.incremental {
+			// The charge has the span IDs and tags. The objects around them count for the size of the group too.
+			if err = chargeTraces(ctx, traceResults, charged); err != nil {
+				releaseTraceResults(results)
+				return nil, err
+			}
+			for _, result := range traceResults {
+				held += result.Charge.Size() - min(charged, result.Charge.Size())
+			}
+		} else {
+			l.charged += charged
+		}
 		results = append(results, traceResults...)
 	}
 	return results, nil
@@ -345,6 +418,7 @@ func (l *traceGroupLoader) release(ctx context.Context) {
 		snapshot.decRef()
 	}
 	l.snapshots = nil
+	l.window.Release()
 	if l.source != nil {
 		l.source.release(ctx)
 	}

@@ -524,6 +524,25 @@ not interrupt gRPC Send; verify the actual handler/transport shutdown path and n
 leaked sender goroutine. Keep request deadline and internal node idle timeout
 separate from this bound.
 
+As built for trace, every buffer a stream holds is a batch sized in bytes by one
+policy (`pkg/query/stream_batch.go`), anew for each batch: the smallest of the
+batch's own upper bound, a quarter of what is left of the query's lease, and a
+quarter of the query's share of the memory the node has left. The batches are the
+block metadata of a window of traces, the traces decoded together, the decoded
+traces that wait for their chunk, the scan chunk the liaison asks from each node,
+and the chunks it receives ahead. They shrink under pressure down to one whole
+trace and grow again afterwards; a trace that does not fit fails the query with
+`RESOURCE_EXHAUSTED`. There is no flag for it. A standalone unary query is not
+affected. The unary query of a cluster uses the same data node scan, where the
+objects of decoded traces are charged only as far as the lease goes, so it does
+not fail for them.
+The bounds are in [the core design](README.md#71-obeying-the-memory-protector-while-returning-massive-results).
+
+A streamed trace scan has no limit on its total time. A data node ends one that
+has made no progress, read nothing, for 20 s; the time it waits for its receiver
+does not count. The liaison still ends the scans of a unary query of a cluster
+after 20 s in total.
+
 ## Implementation boundaries and compatibility
 
 At the baseline, all three public Query RPCs are unary and internal Scan exists.

@@ -418,3 +418,80 @@ func TestTagFilterReportsTheFailureOfItsSource(t *testing.T) {
 		require.ErrorIs(t, result.Error, readErr)
 	}
 }
+
+type chargedPlan struct {
+	logical.Plan
+	scan failingTraceIterator
+}
+
+func (p *chargedPlan) Execute(ctx context.Context) (iter.Iterator[model.TraceResult], error) {
+	return p.scan.Execute(ctx)
+}
+
+func (p *chargedPlan) Close() {}
+
+func (p *chargedPlan) String() string { return "charged" }
+
+// The merge of several groups reads ahead of what it returns. A query that stops early gives that back too.
+func TestTraceMergeReleasesWhatItReadAhead(t *testing.T) {
+	lease := &mergeLease{}
+	ctx := query.WithBudgetLease(context.Background(), lease)
+	plan := &traceMergePlan{}
+	for group := range 3 {
+		var rows []model.TraceResult
+		for i := range 3 {
+			row := stageTrace(fmt.Sprintf("T%d-%d", group, i), int64(10*i+group), "s", "a")
+			require.NoError(t, query.Charge(ctx, 100))
+			row.Charge = query.HoldCharge(ctx, 100)
+			rows = append(rows, row)
+		}
+		plan.subPlans = append(plan.subPlans, &chargedPlan{scan: failingTraceIterator{rows: rows}})
+	}
+	results, err := plan.Execute(ctx)
+	require.NoError(t, err)
+	first, ok := results.Next()
+	require.True(t, ok)
+	require.EqualValues(t, 900, lease.used)
+	first.Charge.Release()
+	plan.Close()
+	// Nobody has read the other traces, in a query their scan gives them back.
+	var unread uint64
+	for _, sub := range plan.subPlans {
+		unread += 100 * uint64(len(sub.(*chargedPlan).scan.rows))
+	}
+	require.Equal(t, unread, lease.used)
+}
+
+// A group that fails before its first trace fails the merge before it takes a trace of another group, which would be lost
+// with its charge.
+func TestTraceMergeReleasesAllWhenAGroupFailsFirst(t *testing.T) {
+	lease := &mergeLease{}
+	ctx := query.WithBudgetLease(context.Background(), lease)
+	scanErr := errors.New("block is corrupted")
+	var rows []model.TraceResult
+	for i := range 2 {
+		row := stageTrace(fmt.Sprintf("T%d", i), int64(i), "s", "a")
+		require.NoError(t, query.Charge(ctx, 100))
+		row.Charge = query.HoldCharge(ctx, 100)
+		rows = append(rows, row)
+	}
+	plan := &traceMergePlan{subPlans: []logical.Plan{
+		&chargedPlan{scan: failingTraceIterator{err: scanErr}},
+		&chargedPlan{scan: failingTraceIterator{rows: rows}},
+	}}
+	results, err := plan.Execute(ctx)
+	require.NoError(t, err)
+	result, ok := results.Next()
+	require.False(t, ok)
+	require.ErrorIs(t, result.Error, scanErr)
+	plan.Close()
+	require.EqualValues(t, 100*len(plan.subPlans[1].(*chargedPlan).scan.rows), lease.used, "only the traces nobody read are held")
+}
+
+type mergeLease struct{ used uint64 }
+
+func (l *mergeLease) Charge(n uint64) error { l.used += n; return nil }
+func (l *mergeLease) Refund(n uint64)       { l.used -= n }
+func (l *mergeLease) Limit() uint64         { return 1 << 40 }
+func (l *mergeLease) Used() uint64          { return l.used }
+func (l *mergeLease) Owner() any            { return l }

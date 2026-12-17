@@ -56,6 +56,14 @@ func (c *HeldCharge) Join(other *HeldCharge) *HeldCharge {
 	return c
 }
 
+// Size returns the bytes that are still held.
+func (c *HeldCharge) Size() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.size
+}
+
 // Release refunds what is still held.
 func (c *HeldCharge) Release() {
 	if c == nil || c.size == 0 {

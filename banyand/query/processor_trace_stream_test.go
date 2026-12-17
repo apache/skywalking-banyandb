@@ -463,3 +463,32 @@ func TestTraceRevStreamEndsOnlyAStuckScan(t *testing.T) {
 		})
 	}
 }
+
+// Whatever ends a scan, the traces that wait for their chunk give their charges back.
+func TestTraceChunkerReleasesTheWaitingTraces(t *testing.T) {
+	budget := protector.NewQueryBudget(&protector.Nop{})
+	ctx, release, err := budget.AdmitStreamContext(t.Context())
+	require.NoError(t, err)
+	defer release()
+	lease, _ := query.BudgetLeaseFromContext(ctx)
+	base := lease.Used()
+	charged := func(tid string, size uint64) model.TraceResult {
+		require.NoError(t, query.Charge(ctx, size))
+		result := spanPayloadResult(tid, 10)
+		result.Charge = query.HoldCharge(ctx, size)
+		return result
+	}
+	sinkErr := errors.New("the requester is gone")
+	c := &traceChunker{maxRows: 10, maxBytes: 1 << 20, sink: sinkFunc(func(context.Context, bus.Message) error { return sinkErr })}
+	c.encode = func([]model.TraceResult) (any, error) { return []byte("chunk"), nil }
+	require.NoError(t, c.add(ctx, charged("t1", 1000)))
+	require.NoError(t, c.add(ctx, charged("t2", 1000)))
+	require.Equal(t, base+2000, lease.Used())
+	c.release()
+	require.Equal(t, base, lease.Used())
+
+	require.NoError(t, c.add(ctx, charged("t3", 1000)))
+	// It needs a chunk of its own, and the one before it cannot be sent.
+	require.ErrorIs(t, c.add(ctx, charged("t4", query.ScanChunkRowBytes)), sinkErr)
+	require.Equal(t, base, lease.Used())
+}

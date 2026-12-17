@@ -36,7 +36,9 @@ type traceBatch struct {
 
 type scanBatch struct {
 	// source has the batches that follow this one, if any. Whoever takes it releases it.
-	source    *orderedTraceSource
+	source *orderedTraceSource
+	// charge is what the query holds for the cursors until the next batch. It is nil when they are not charged.
+	charge    *query.HeldCharge
 	err       error
 	cursorCh  <-chan scanCursorResult
 	cursors   []*blockCursor

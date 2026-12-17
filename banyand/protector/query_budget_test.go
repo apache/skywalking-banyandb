@@ -543,3 +543,55 @@ func TestStreamAdmissionFollowsWhatIsInFlight(t *testing.T) {
 		t.Fatalf("reserved %d after release", b.Reserved())
 	}
 }
+
+// A query may count on its part of the memory that is left now. It shrinks with the pressure and with every other query, and
+// comes back.
+func TestQueryReservationHeadroom(t *testing.T) {
+	memory := &budgetProtector{limit: 4000, avail: 4000}
+	budget := NewQueryBudget(memory)
+	for name, admit := range map[string]func(context.Context) (context.Context, func(), error){
+		"fixed": budget.AdmitScanContext, "incremental": budget.AdmitStreamContext,
+	} {
+		budget.reserved.Store(0)
+		memory.limit, memory.avail = 400<<20, 400<<20
+		ctx, release, err := admit(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		headroom := func() uint64 {
+			lease, _ := querypkg.BudgetLeaseFromContext(ctx)
+			return lease.(*QueryReservation).Headroom()
+		}
+		alone := headroom()
+		if alone < 98<<20 || alone > 100<<20 {
+			t.Fatalf("%s: one query may count on the pool of 100 MiB, got %d", name, alone)
+		}
+		_, releaseOther, err := admit(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := headroom(); got > alone/2 {
+			t.Fatalf("%s: two queries share %d bytes, each got %d", name, alone, got)
+		}
+		releaseOther()
+		if got := headroom(); got != alone {
+			t.Fatalf("%s: got %d after the other query, want %d", name, got, alone)
+		}
+		memory.avail = 50 << 20
+		if got := headroom(); got != 10<<20 {
+			t.Fatalf("%s: 50 MiB less the reserve of 40 MiB leave 10 MiB, got %d", name, got)
+		}
+		memory.avail = 0
+		if got := headroom(); got != 0 {
+			t.Fatalf("%s: got %d without memory", name, got)
+		}
+		memory.avail = 400 << 20
+		if got := headroom(); got != alone {
+			t.Fatalf("%s: got %d after the pressure, want %d", name, got, alone)
+		}
+		release()
+	}
+	if budget.active.Load() != 0 {
+		t.Fatal("a released query still counts")
+	}
+}

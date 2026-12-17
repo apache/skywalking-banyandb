@@ -117,7 +117,11 @@ func (p *traceQueryProcessor) executeQueryStream(ctx context.Context, id bus.Mes
 	te := plan.(executor.TraceExecutable)
 	defer te.Close()
 	// The chunker holds no more than a chunk of results.
-	resultIterator, err := te.Execute(query.WithIncrementalResults(ctx))
+	executeCtx := query.WithIncrementalResults(ctx)
+	if !p.distributed {
+		executeCtx = query.WithPublicStream(executeCtx)
+	}
+	resultIterator, err := te.Execute(executeCtx)
 	if err != nil {
 		p.log.Error().Err(err).RawJSON("req", logger.Proto(queryCriteria)).Msg("fail to execute the trace query plan")
 		return finishStreamTrace(traceMonitor, 0, fmt.Errorf("execute the query plan for trace %s: %w", queryCriteria.GetName(), err))
@@ -132,6 +136,7 @@ func (p *traceQueryProcessor) executeQueryStream(ctx context.Context, id bus.Mes
 		maxBytes = defaultTraceChunkBytes
 	}
 	chunker := &traceChunker{sink: sink, id: id, maxRows: maxRows, maxBytes: maxBytes}
+	defer chunker.release()
 	var builder *traceFrameBuilder
 	if p.distributed && traceMonitor == nil {
 		builder = newTraceFrameBuilder(queryCriteria, execPlan)
@@ -184,6 +189,7 @@ func scanTraceResults(ctx context.Context, resultIterator iter.Iterator[model.Tr
 			return spanCount, nil
 		}
 		if result.TID == "" {
+			result.Charge.Release()
 			continue
 		}
 		spanCount += len(result.SpanIDs)
@@ -207,7 +213,8 @@ func finishStreamTrace(tm *traceMonitor, count int, err error) error {
 }
 
 // traceChunker groups traces into chunks bounded by a row count and an estimated
-// encoded size. A trace that alone exceeds the byte cap goes in its own chunk.
+// encoded size, and by the memory the waiting traces may take (see query.BatchBytes).
+// A trace that alone exceeds a cap goes in its own chunk. The chunker releases the charges of the traces it was given.
 type traceChunker struct {
 	sink bus.Sink
 	// encode turns a full chunk into the payload to send.
@@ -217,34 +224,57 @@ type traceChunker struct {
 	rows     []model.TraceResult
 	maxBytes uint64
 	size     uint64
-	id       bus.MessageID
-	maxRows  int
-	hold     bool
+	// held is what the charges of the waiting traces add up to, and maxHeld how much of it this chunk may have.
+	held    uint64
+	maxHeld uint64
+	id      bus.MessageID
+	maxRows int
+	hold    bool
 }
 
 func (c *traceChunker) add(ctx context.Context, result model.TraceResult) error {
 	est := uint64(logical_trace.ResultFrameSize(&result))
-	if len(c.rows) > 0 && c.size+est > c.maxBytes {
+	if len(c.rows) > 0 && (c.size+est > c.maxBytes || c.held+result.Charge.Size() > c.maxHeld) {
 		if err := c.flush(ctx); err != nil {
+			result.Charge.Release()
 			return err
 		}
 	}
+	if len(c.rows) == 0 {
+		c.maxHeld = query.BatchBytes(ctx, query.ScanChunkRowBytes)
+	}
 	c.rows = append(c.rows, result)
 	c.size += est
-	if len(c.rows) >= c.maxRows || c.size >= c.maxBytes {
+	c.held += result.Charge.Size()
+	if len(c.rows) >= c.maxRows || c.size >= c.maxBytes || result.Charge != nil && c.held >= c.maxHeld {
 		return c.flush(ctx)
 	}
 	return nil
+}
+
+// release gives up the waiting traces.
+func (c *traceChunker) release() {
+	for i := range c.rows {
+		c.rows[i].Charge.Release()
+	}
+	clear(c.rows)
+	c.rows = c.rows[:0]
+	c.size, c.held = 0, 0
 }
 
 func (c *traceChunker) flush(ctx context.Context) error {
 	if len(c.rows) == 0 {
 		return nil
 	}
+	// The encoded chunk and the traces are in memory together.
+	frame := query.HoldCharge(ctx, query.ChargeAvailable(ctx, c.size))
+	defer frame.Release()
 	payload, err := c.encode(c.rows)
-	clear(c.rows)
-	c.rows = c.rows[:0]
-	c.size = 0
+	c.release()
+	if _, isFrame := payload.([]byte); !isFrame {
+		// A proto payload is charged when it is sent.
+		frame.Release()
+	}
 	if err != nil {
 		return err
 	}

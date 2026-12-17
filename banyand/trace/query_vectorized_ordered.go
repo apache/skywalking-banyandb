@@ -31,16 +31,18 @@ import (
 )
 
 const (
-	// firstTraceWindow is how many traces an incremental ordered query selects before it returns the first one. It is the
-	// default size of a scan chunk, so the first chunk needs one window.
+	// firstTraceWindow is the most traces an incremental ordered query selects before it returns the first one. It is the
+	// default size of a scan chunk, so the first chunk needs one window. The windows that follow double until they reach
+	// their size in bytes (see query.BatchBytes).
 	firstTraceWindow = 256
-	// maxTraceWindow bounds the windows that follow. A window holds the metadata of the blocks of its traces.
-	maxTraceWindow = 1024
-	// maxScatteredTraceWindow bounds them when the trace IDs are scattered over the parts, as random ones are. Every window
-	// then reads many primary blocks, each for a few traces, and a larger window shares them among more traces.
-	maxScatteredTraceWindow = 4096
-	// scatteredTraces is how many traces a primary block must give a window of maxTraceWindow for it to be worth its read.
+	// scatteredTraces is how many traces a primary block must give a window for it to be worth its read. Random trace IDs
+	// are scattered over the parts and give fewer.
 	scatteredTraces = 32
+	// firstTraceBytes is what the metadata of a trace is taken to need before a window has been measured.
+	firstTraceBytes = 2 << 10
+	// cursorBytes and cursorTagBytes estimate the memory of the metadata of one block, and of each of its tags.
+	cursorBytes    = 640
+	cursorTagBytes = 96
 )
 
 // orderedTraceSource selects the traces of an ordered query from the secondary index, a window at a time, and finds their
@@ -54,13 +56,27 @@ type orderedTraceSource struct {
 	cursor    *sidx.QueryCursor
 	seen      *seenTraces
 	snapshots []*snapshot
+	// pending are the traces that were selected and not looked up yet.
+	pending []selectedTrace
 	// completion are the segments that only complete traces. The query owns the others.
 	completion []storage.Segment[*tsTable, option]
 	qo         queryOptions
 	// remaining is how many traces may still be selected.
 	remaining int
-	window    int
-	done      bool
+	// window is the most traces of the next window.
+	window int
+	// traceBytes is what the metadata of a trace needed in the last window.
+	traceBytes uint64
+	scattered  bool
+	exhausted  bool
+	done       bool
+}
+
+// selectedTrace is the index row that selected a trace.
+type selectedTrace struct {
+	id     string
+	key    int64
+	partID uint64
 }
 
 // newOrderedTraceSource pins the view the query reads. maxTraces limits the selected traces; 0 means no limit. The caller
@@ -86,7 +102,7 @@ func (t *trace) newOrderedTraceSource(
 	s := &orderedTraceSource{
 		t: t, qo: qo, completion: completion,
 		seen:      newSeenTraces(sidxRequestDesc(req), t.orderedByTimestamp(qo)),
-		remaining: math.MaxInt, window: math.MaxInt,
+		remaining: math.MaxInt, window: math.MaxInt, traceBytes: firstTraceBytes,
 	}
 	if maxTraces > 0 {
 		s.remaining = maxTraces
@@ -134,70 +150,125 @@ func (t *trace) orderedByTimestamp(qo queryOptions) bool {
 // next selects the next window of traces and returns the cursors of their blocks. The window is empty only when no trace is
 // left. The source keeps the snapshots the cursors read.
 func (s *orderedTraceSource) next(ctx context.Context) (*scanBatch, error) {
-	window, err := s.selectTraces(ctx)
-	if err != nil {
+	size := s.windowTraces(ctx)
+	if err := s.selectTraces(ctx, size); err != nil {
 		return nil, err
 	}
-	if len(window.traceIDsOrder) == 0 {
-		return &scanBatch{traceBatch: window}, nil
+	for {
+		size = min(size, len(s.pending))
+		window := newTraceWindow(s.pending[:size])
+		if size == 0 {
+			s.done = true
+			return &scanBatch{traceBatch: window}, nil
+		}
+		cursors, primaryBlocks, err := s.t.scanTraceWindow(ctx, s.snapshots, s.qo, window)
+		if err != nil {
+			return nil, err
+		}
+		var charge *query.HeldCharge
+		if s.qo.incremental {
+			held := cursorMemory(cursors)
+			if err = query.Charge(ctx, held); err != nil {
+				for _, cursor := range cursors {
+					releaseBlockCursor(cursor)
+				}
+				if size == 1 || ctx.Err() != nil {
+					return nil, fmt.Errorf("the blocks of trace %s do not fit the query: %w", window.traceIDsOrder[0], err)
+				}
+				// The traces have more blocks than those before them.
+				size /= 2
+				continue
+			}
+			charge = query.HoldCharge(ctx, held)
+			s.measure(size, held, primaryBlocks)
+		}
+		s.pending = s.pending[size:]
+		s.done = s.exhausted && len(s.pending) == 0
+		s.seen.settle(cursors)
+		return &scanBatch{traceBatch: window, cursors: cursors, charge: charge}, nil
 	}
-	cursors, primaryBlocks, err := s.t.scanTraceWindow(ctx, s.snapshots, s.qo, window)
-	if err != nil {
-		return nil, err
-	}
-	if s.qo.incremental {
-		s.window = nextTraceWindow(s.window, len(window.traceIDsOrder), primaryBlocks)
-	}
-	s.seen.settle(cursors)
-	return &scanBatch{traceBatch: window, cursors: cursors}, nil
 }
 
-// nextTraceWindow returns the size of the window after one of the given size, which found its traces in primaryBlocks blocks.
-func nextTraceWindow(window, traces, primaryBlocks int) int {
-	limit := maxTraceWindow
-	if window >= maxTraceWindow && primaryBlocks*scatteredTraces > traces {
-		limit = maxScatteredTraceWindow
+// windowTraces returns how many traces the next window may have: all that are left for a consumer that collects the result.
+func (s *orderedTraceSource) windowTraces(ctx context.Context) int {
+	if !s.qo.incremental {
+		return s.window
 	}
-	return max(window, min(2*window, limit))
+	bound := query.TraceWindowBytes
+	if s.scattered {
+		bound = query.ScatteredTraceWindowBytes
+	}
+	return max(1, min(s.window, int(query.BatchBytes(ctx, bound)/s.traceBytes)))
 }
 
-func (s *orderedTraceSource) selectTraces(ctx context.Context) (traceBatch, error) {
-	size := min(s.window, s.remaining)
-	window := traceBatch{keys: make(map[string]int64), traceIDs: make(map[uint64][]string)}
-	for len(window.traceIDsOrder) < size {
+// measure learns from a window for the size of the next one.
+func (s *orderedTraceSource) measure(traces int, held uint64, primaryBlocks int) {
+	s.traceBytes = max(held/uint64(traces), 1)
+	if s.window < math.MaxInt/2 {
+		s.window *= 2
+	}
+	// A small window tells little. Trace IDs stay as scattered as they are.
+	if traces >= 2*firstTraceWindow && primaryBlocks*scatteredTraces > traces {
+		s.scattered = true
+	}
+}
+
+// cursorMemory estimates the memory of the cursors before their blocks are read.
+func cursorMemory(cursors []*blockCursor) uint64 {
+	var size uint64
+	for _, cursor := range cursors {
+		size += cursorBytes + uint64(len(cursor.bm.traceID)) + cursorTagBytes*uint64(len(cursor.bm.tags)+len(cursor.bm.tagType))
+	}
+	return size
+}
+
+func newTraceWindow(selected []selectedTrace) traceBatch {
+	window := traceBatch{keys: make(map[string]int64, len(selected)), traceIDs: make(map[uint64][]string)}
+	for _, trace := range selected {
+		window.traceIDsOrder = append(window.traceIDsOrder, trace.id)
+		window.keys[trace.id] = trace.key
+		window.traceIDs[trace.partID] = append(window.traceIDs[trace.partID], trace.id)
+	}
+	return window
+}
+
+// selectTraces reads the index until size traces are pending or no trace is left.
+func (s *orderedTraceSource) selectTraces(ctx context.Context, size int) error {
+	for len(s.pending) < size && !s.exhausted {
+		if s.remaining == 0 {
+			s.exhausted = true
+			break
+		}
 		row, ok, err := s.cursor.Next(ctx)
 		if err != nil {
-			return traceBatch{}, fmt.Errorf("query trace index: %w", err)
+			return fmt.Errorf("query trace index: %w", err)
 		}
 		if !ok {
-			s.done = true
+			s.exhausted = true
 			break
 		}
 		if len(row.Data) < 2 || idFormat(row.Data[0]) != idFormatV1 {
-			return traceBatch{}, fmt.Errorf("query trace index: invalid trace ID %x", row.Data)
+			return fmt.Errorf("query trace index: invalid trace ID %x", row.Data)
 		}
 		s.seen.advance(ctx, row.Key)
 		traceID := string(row.Data[1:])
 		added, err := s.seen.add(ctx, traceID)
 		if err != nil {
-			return traceBatch{}, err
+			return err
 		}
-		if !added {
-			continue
+		if added {
+			s.pending = append(s.pending, selectedTrace{id: traceID, key: row.Key, partID: row.PartID})
+			s.remaining--
 		}
-		window.traceIDsOrder = append(window.traceIDsOrder, traceID)
-		window.keys[traceID] = row.Key
-		window.traceIDs[row.PartID] = append(window.traceIDs[row.PartID], traceID)
 	}
-	s.remaining -= len(window.traceIDsOrder)
 	if s.remaining == 0 {
-		s.done = true
+		s.exhausted = true
 	}
-	if s.done {
+	if s.exhausted {
 		// The rest of the query reads core data only.
 		s.cursor.Close() //nolint:contextcheck // reference counting cleanup does not require context.
 	}
-	return window, nil
+	return nil
 }
 
 // release gives up everything the source holds.

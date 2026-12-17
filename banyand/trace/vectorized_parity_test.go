@@ -54,6 +54,7 @@ func collectResults(t *testing.T, result model.TraceQueryResult) []*model.TraceR
 			break
 		}
 		require.NoError(t, r.Error)
+		r.Charge.Release()
 		got = append(got, r)
 	}
 	return got

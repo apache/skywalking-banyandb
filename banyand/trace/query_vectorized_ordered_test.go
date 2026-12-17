@@ -25,6 +25,8 @@ import (
 	"math"
 	"math/rand"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,9 +56,11 @@ const (
 // orderedSpan is one span of the ordered query tests. Its index rows are in a series of its own, so an index block never
 // holds a trace twice.
 type orderedSpan struct {
-	at       time.Time
-	traceID  string
-	spanID   string
+	at      time.Time
+	traceID string
+	spanID  string
+	// body is the content of the span. It is made of the span ID when it is empty.
+	body     string
 	series   common.SeriesID
 	duration int64
 }
@@ -114,7 +118,7 @@ func (f *orderedFixture) write(t testing.TB, spans []orderedSpan) {
 			data.traceIDs = append(data.traceIDs, row.traceID)
 			data.timestamps = append(data.timestamps, row.at.UnixNano())
 			data.spanIDs = append(data.spanIDs, row.spanID)
-			data.spans = append(data.spans, []byte("body of "+row.spanID))
+			data.spans = append(data.spans, []byte(cmp.Or(row.body, "body of "+row.spanID)))
 			data.tags = append(data.tags, []*tagValue{{tag: "strTag", valueType: pbv1.ValueTypeStr, value: []byte(row.spanID)}})
 			for name, key := range map[string]int64{orderedTimestampIndex: row.at.UnixNano(), orderedDurationIndex: row.duration} {
 				request := sidx.WriteRequest{
@@ -322,7 +326,9 @@ func TestOrderedQueryStopsReadingWhenItsConsumerLeaves(t *testing.T) {
 			result, err := fixture.query(ctx, orderedQuery{index: orderedTimestampIndex, timeRange: timeRange, filter: filter, limit: tc.limit})
 			require.NoError(t, err)
 			for range 256 {
-				require.NoError(t, result.Pull().Error)
+				r := result.Pull()
+				require.NoError(t, r.Error)
+				r.Charge.Release()
 			}
 			tc.leave(cancel, result)
 			result.Release()
@@ -378,6 +384,7 @@ func TestOrderedQueryHoldsABoundedState(t *testing.T) {
 		loader := result.(*vectorizedTraceQueryResult).loader
 		for r := result.Pull(); r != nil; r = result.Pull() {
 			require.NoError(t, r.Error)
+			r.Charge.Release()
 			traces++
 			seen = max(seen, len(loader.source.seen.traces))
 			cursors = max(cursors, len(loader.byTrace))
@@ -389,8 +396,9 @@ func TestOrderedQueryHoldsABoundedState(t *testing.T) {
 	}
 	seen, cursors, held, traces := peak(2, orderedTimestampIndex)
 	require.Equal(t, 2*4320, traces)
-	require.LessOrEqual(t, seen, maxTraceWindow+firstTraceWindow)
-	require.LessOrEqual(t, cursors, maxTraceWindow)
+	const largestWindow = int(query.TraceWindowBytes / cursorBytes)
+	require.LessOrEqual(t, seen, largestWindow+firstTraceWindow)
+	require.LessOrEqual(t, cursors, largestWindow)
 	moreSeen, moreCursors, moreHeld, moreTraces := peak(10, orderedTimestampIndex)
 	require.Equal(t, 10*4320, moreTraces)
 	require.LessOrEqual(t, moreSeen, seen+1)
@@ -403,7 +411,7 @@ func TestOrderedQueryHoldsABoundedState(t *testing.T) {
 	seen, cursors, _, traces = peak(2, orderedDurationIndex)
 	require.Equal(t, 2*4320, traces)
 	require.Equal(t, traces, seen)
-	require.LessOrEqual(t, cursors, maxTraceWindow)
+	require.LessOrEqual(t, cursors, largestWindow)
 }
 
 // The traces of random data come back once each, whole and in order, for a consumer that streams and for one that collects,
@@ -473,7 +481,7 @@ func TestOrderedQueryMatchesTheData(t *testing.T) {
 				}
 				return cmp.Compare(a.key, b.key)
 			})
-			require.Greater(t, len(want), firstTraceWindow+maxTraceWindow/2)
+			require.Greater(t, len(want), 3*firstTraceWindow)
 			for _, limit := range []int{0, 1, firstTraceWindow - 1, firstTraceWindow, firstTraceWindow + 1, 700, traceCount} {
 				for _, incremental := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/desc=%t/limit=%d/incremental=%t", name, desc, limit, incremental), func(t *testing.T) {
@@ -760,15 +768,249 @@ func TestPartIterReportsEveryPrimaryBlock(t *testing.T) {
 	require.Equal(t, it.primaryBlocks(), reads)
 }
 
-func TestNextTraceWindow(t *testing.T) {
-	for _, tc := range []struct{ window, traces, primaryBlocks, want int }{
-		{window: firstTraceWindow, traces: firstTraceWindow, primaryBlocks: firstTraceWindow, want: 2 * firstTraceWindow},
-		{window: maxTraceWindow, traces: maxTraceWindow, primaryBlocks: 4, want: maxTraceWindow},
-		{window: maxTraceWindow, traces: maxTraceWindow, primaryBlocks: 100, want: 2 * maxTraceWindow},
-		{window: maxScatteredTraceWindow, traces: maxScatteredTraceWindow, primaryBlocks: 1000, want: maxScatteredTraceWindow},
-		// It does not shrink: the trace IDs stay as scattered as they were.
-		{window: 2 * maxTraceWindow, traces: 2 * maxTraceWindow, primaryBlocks: 1, want: 2 * maxTraceWindow},
-	} {
-		require.Equal(t, tc.want, nextTraceWindow(tc.window, tc.traces, tc.primaryBlocks), "%+v", tc)
+// The windows double up to their size in bytes, which depends on what a trace needs, on the lease and on whether the trace IDs
+// are scattered.
+func TestTraceWindowFollowsTheMemory(t *testing.T) {
+	lease := &pressureLease{countingLease: countingLease{limit: 1 << 30}, headroom: 1 << 30}
+	ctx := query.WithBudgetLease(context.Background(), lease)
+	s := &orderedTraceSource{window: firstTraceWindow, traceBytes: firstTraceBytes, qo: queryOptions{incremental: true}}
+	require.Equal(t, firstTraceWindow, s.windowTraces(ctx))
+	s.measure(256, 256*1000, 1)
+	require.Equal(t, 512, s.windowTraces(ctx))
+	for range 10 {
+		s.measure(s.windowTraces(ctx), uint64(s.windowTraces(ctx)*1000), 4)
 	}
+	require.Equal(t, int(query.TraceWindowBytes/1000), s.windowTraces(ctx))
+	s.measure(1000, 4000*1000, 4)
+	require.Equal(t, int(query.TraceWindowBytes/4000), s.windowTraces(ctx), "larger traces make smaller windows")
+	s.measure(1000, 1000*1000, 1000)
+	require.Equal(t, int(query.ScatteredTraceWindowBytes/1000), s.windowTraces(ctx), "each primary block gave one trace")
+	lease.headroom = 100 * 1000
+	require.Equal(t, 25, s.windowTraces(ctx))
+	lease.headroom = 0
+	require.Equal(t, 1, s.windowTraces(ctx), "there is always room for one trace")
+	lease.headroom = 1 << 30
+	require.Equal(t, int(query.ScatteredTraceWindowBytes/1000), s.windowTraces(ctx))
+	lease.used = lease.limit - 40*1000
+	require.Equal(t, 10, s.windowTraces(ctx))
+	require.Equal(t, int(query.ScatteredTraceWindowBytes/1000), s.windowTraces(context.Background()), "without a limit the bound applies")
+}
+
+// pressureLease is a lease of a node whose memory is taken by others from time to time.
+type pressureLease struct {
+	countingLease
+	headroom uint64
+	peak     uint64
+}
+
+func (l *pressureLease) Headroom() uint64 { return l.headroom }
+
+func (l *pressureLease) Charge(bytes uint64) error {
+	err := l.countingLease.Charge(bytes)
+	l.peak = max(l.peak, l.used)
+	return err
+}
+
+func (l *pressureLease) Owner() any { return l }
+
+// consumeOrdered keeps the charges of some traces, as a chunk does, and checks the traces.
+func consumeOrdered(t *testing.T, result model.TraceQueryResult, traces int, onTrace func(n int)) {
+	t.Helper()
+	var held []*query.HeldCharge
+	for n := range traces {
+		r := result.Pull()
+		require.NotNil(t, r, "trace %d is missing", n)
+		require.NoError(t, r.Error)
+		require.Equal(t, fmt.Sprintf("trace-%08d", n), r.TID)
+		require.Len(t, r.SpanIDs, 2)
+		held = append(held, r.Charge)
+		if len(held) == 16 {
+			for _, charge := range held {
+				charge.Release()
+			}
+			held = held[:0]
+		}
+		if onTrace != nil {
+			onTrace(n)
+		}
+	}
+	require.Nil(t, result.Pull())
+	for _, charge := range held {
+		charge.Release()
+	}
+}
+
+// Under memory pressure the batches shrink to single traces, and they grow again afterwards. The result is complete, and what
+// the query holds never exceeds its lease.
+func TestOrderedQueryShrinksItsBatchesUnderPressure(t *testing.T) {
+	fixture := newOrderedFixture(t)
+	defer fixture.cleanup()
+	timeRange := orderedDays(t, fixture, 2)
+	fixture.settle(t, timeRange)
+	for _, limit := range []uint64{1 << 30, 4 << 20, 1 << 20} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			lease := &pressureLease{countingLease: countingLease{limit: limit}, headroom: 1 << 40}
+			ctx := query.WithBudgetLease(query.WithIncrementalResults(context.Background()), lease)
+			result, err := fixture.query(ctx, orderedQuery{index: orderedTimestampIndex, timeRange: timeRange})
+			require.NoError(t, err)
+			loader := result.(*vectorizedTraceQueryResult).loader
+			largest := func() int { return len(loader.order) }
+			const pressureFrom, pressureTo = 2000, 5000
+			before, during, after := 0, 0, 0
+			consumeOrdered(t, result, 2*4320, func(n int) {
+				switch {
+				case n < pressureFrom:
+					before = max(before, largest())
+				case n == pressureFrom:
+					lease.headroom = 0
+				case n == pressureTo:
+					during = largest()
+					lease.headroom = 1 << 40
+				case n > 6000:
+					after = max(after, largest())
+				}
+			})
+			result.Release()
+			require.Zero(t, lease.Used())
+			require.LessOrEqual(t, lease.peak, limit)
+			require.Greater(t, before, 50)
+			require.Greater(t, after, 50)
+			require.Equal(t, 1, during, "a window has one trace while the node has no memory left")
+		})
+	}
+}
+
+// A trace that does not fit the lease fails the query as exhausted. The traces before it are whole.
+func TestOrderedQueryRefusesATraceThatDoesNotFit(t *testing.T) {
+	fixture := newOrderedFixture(t)
+	defer fixture.cleanup()
+	at := fixture.boundary.Add(time.Hour)
+	fixture.write(t, []orderedSpan{
+		{traceID: "small", spanID: "small", at: at, series: 1},
+		{traceID: "large", spanID: "large", body: strings.Repeat("x", 5<<20), at: at.Add(time.Second), series: 1},
+		{traceID: "later", spanID: "later", at: at.Add(2 * time.Second), series: 1},
+	})
+	budget := protector.NewQueryBudget(limitedMemory{limit: 128 << 20})
+	ctx, release, err := budget.AdmitStreamContext(query.WithIncrementalResults(context.Background()))
+	require.NoError(t, err)
+	defer release()
+	timeRange := timestamp.NewInclusiveTimeRange(fixture.boundary, fixture.boundary.Add(2*time.Hour))
+	result, err := fixture.query(ctx, orderedQuery{index: orderedTimestampIndex, timeRange: timeRange})
+	require.NoError(t, err)
+	defer result.Release()
+	first := result.Pull()
+	require.NoError(t, first.Error)
+	require.Equal(t, "small", first.TID)
+	first.Charge.Release()
+	require.ErrorIs(t, result.Pull().Error, protector.ErrQueryResourceExhausted)
+}
+
+type limitedMemory struct {
+	protector.Nop
+	limit uint64
+}
+
+func (m limitedMemory) GetLimit() uint64      { return m.limit }
+func (m limitedMemory) AvailableBytes() int64 { return int64(m.limit) }
+
+// Many queries at once stay in their leases and in the pool they share, and each has the whole result.
+func TestOrderedQueriesShareThePool(t *testing.T) {
+	fixture := newOrderedFixture(t)
+	defer fixture.cleanup()
+	timeRange := orderedDays(t, fixture, 1)
+	fixture.settle(t, timeRange)
+	budget := protector.NewQueryBudget(limitedMemory{limit: 64 << 20})
+	const queries = 32
+	var group sync.WaitGroup
+	errs := make(chan error, queries)
+	for range queries {
+		group.Go(func() {
+			for {
+				ctx, release, err := budget.AdmitStreamContext(query.WithIncrementalResults(context.Background()))
+				if err != nil {
+					// The pool is full. A client tries again.
+					time.Sleep(time.Millisecond)
+					continue
+				}
+				traces, err := countOrdered(ctx, fixture, timeRange)
+				lease, _ := query.BudgetLeaseFromContext(ctx)
+				reservation := lease.(*protector.QueryReservation)
+				peak, limit := reservation.Peak(), reservation.Limit()
+				release()
+				if errors.Is(err, protector.ErrQueryResourceExhausted) {
+					continue
+				}
+				if err == nil && traces != 4320 {
+					err = fmt.Errorf("got %d traces", traces)
+				}
+				if err == nil && peak > limit {
+					err = fmt.Errorf("held %d bytes of %d", peak, limit)
+				}
+				errs <- err
+				return
+			}
+		})
+	}
+	for range queries {
+		require.NoError(t, <-errs)
+		require.LessOrEqual(t, budget.Reserved(), budget.Limit())
+	}
+	group.Wait()
+	require.Zero(t, budget.Reserved())
+}
+
+func countOrdered(ctx context.Context, fixture *orderedFixture, timeRange timestamp.TimeRange) (int, error) {
+	result, err := fixture.query(ctx, orderedQuery{index: orderedTimestampIndex, timeRange: timeRange})
+	if err != nil {
+		return 0, err
+	}
+	defer result.Release()
+	traces := 0
+	for r := result.Pull(); r != nil; r = result.Pull() {
+		if r.Error != nil {
+			return traces, r.Error
+		}
+		r.Charge.Release()
+		traces++
+	}
+	return traces, nil
+}
+
+// A trace of many small spans takes far more than its content. A public stream is refused when that does not fit. The scan of a
+// cluster may be for a query that collects its result, which is not charged for it.
+func TestOrderedQueryChargesTheObjectsOfATrace(t *testing.T) {
+	fixture := newOrderedFixture(t)
+	defer fixture.cleanup()
+	const spanCount = 20000
+	var spans []orderedSpan
+	for i := range spanCount {
+		spans = append(spans, orderedSpan{
+			traceID: "many", spanID: fmt.Sprintf("%d", i), body: "x", at: fixture.boundary.Add(time.Hour + time.Duration(i)*time.Millisecond), series: 1,
+		})
+	}
+	fixture.write(t, spans)
+	timeRange := timestamp.NewInclusiveTimeRange(fixture.boundary, fixture.boundary.Add(2*time.Hour))
+	q := orderedQuery{index: orderedTimestampIndex, timeRange: timeRange}
+	lease := &countingLease{limit: 2 << 20}
+	ctx := query.WithBudgetLease(query.WithIncrementalResults(context.Background()), lease)
+	result, err := fixture.query(ctx, q)
+	require.NoError(t, err)
+	trace := result.Pull()
+	require.NoError(t, trace.Error)
+	require.Len(t, trace.SpanIDs, spanCount)
+	require.Greater(t, lease.Used(), lease.Limit()/2)
+	require.Less(t, lease.Used(), lease.Limit())
+	trace.Charge.Release()
+	result.Release()
+	require.Zero(t, lease.Used())
+
+	_, err = fixture.query(query.WithPublicStream(ctx), q)
+	require.ErrorContains(t, err, "trace many does not fit the query: over the limit")
+	require.Zero(t, lease.Used())
+	lease.limit = 8 << 20
+	result, err = fixture.query(query.WithPublicStream(ctx), q)
+	require.NoError(t, err)
+	require.Len(t, collectResults(t, result), 1)
+	result.Release()
+	require.Zero(t, lease.Used())
 }

@@ -127,6 +127,9 @@ func (r *vectorizedTraceQueryResult) Release() {
 	}
 	r.released = true
 	traceQueryResultTracker.Release(r)
+	// The traces nobody took.
+	releaseTraceResults(r.results)
+	r.results = nil
 	if r.loader != nil {
 		r.loader.release(r.ctx)
 		r.loader = nil
@@ -424,6 +427,7 @@ func releaseVectorizedScanBatch(batch *scanBatch) {
 		}
 	}
 	batch.cursors = nil
+	batch.charge.Release()
 	for _, snapshot := range batch.snapshots {
 		snapshot.decRef()
 	}

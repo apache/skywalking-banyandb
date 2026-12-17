@@ -57,6 +57,9 @@ func (p *pub) Scatter(ctx context.Context, topic bus.Topic, message bus.Message,
 	if opts.IdleTimeout <= 0 {
 		opts.IdleTimeout = defaultScanIdleTimeout
 	}
+	if opts.ChargeChunks {
+		opts.MaxChunkBytes = query.ReceiveChunkBytes(ctx, opts.MaxChunkBytes, len(nodes))
+	}
 	streams := make([]queue.NodeStream, 0, len(nodes))
 	for _, n := range nodes {
 		ns, openErr := p.openScan(ctx, n, topic, message, opts)
@@ -361,14 +364,17 @@ func (n *nodeStream) awaitRoom(idle *time.Timer, size uint64) (*query.HeldCharge
 	return nil, nil
 }
 
-// reserveAhead reserves size bytes, or returns nil. Chunks received ahead may not take the query over half of its
-// allowance: the consumer needs the rest for what it works on.
+// reserveAhead reserves size bytes for a chunk nobody waits for, or returns nil when there is no room for it.
 func (n *nodeStream) reserveAhead(size uint64) *query.HeldCharge {
+	if !query.MayReceiveAhead(n.streamCtx, size) {
+		return nil
+	}
 	if err := query.Charge(n.streamCtx, size); err != nil {
 		return nil
 	}
 	room := query.HoldCharge(n.streamCtx, size)
-	if n.lease.Used() > n.lease.Limit()/2 {
+	// The receive loops of all nodes charge the same lease, so the rule is checked again with what the others charged meanwhile.
+	if !query.ReceivedAheadFits(n.streamCtx) {
 		room.Release()
 		return nil
 	}

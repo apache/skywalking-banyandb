@@ -114,12 +114,12 @@ func writeStreamSpans(conn *grpc.ClientConn, spans []streamSpan) {
 	}, time.Minute).Should(gomega.Succeed())
 }
 
-func streamTraceQuery(base time.Time, indexRule string, limit uint32) *tracev1.QueryRequest {
+func streamTraceQuery(base time.Time, limit uint32) *tracev1.QueryRequest {
 	return &tracev1.QueryRequest{
 		Groups: []string{streamGroup}, Name: streamTrace, Limit: limit,
 		TimeRange:     &modelv1.TimeRange{Begin: timestamppb.New(base.Add(-time.Hour)), End: timestamppb.New(base.Add(time.Hour))},
 		TagProjection: []string{"trace_id", "duration"},
-		OrderBy:       &modelv1.QueryOrder{IndexRuleName: indexRule, Sort: modelv1.Sort_SORT_ASC},
+		OrderBy:       &modelv1.QueryOrder{IndexRuleName: "duration", Sort: modelv1.Sort_SORT_ASC},
 	}
 }
 
@@ -153,7 +153,7 @@ var _ = ginkgo.Describe("Streamed trace query of a large result", ginkgo.Ordered
 
 	largeQuery := func() *tracev1.StreamQueryRequest {
 		return &tracev1.StreamQueryRequest{
-			Query: streamTraceQuery(base, "duration", largeTraces), Options: &modelv1.StreamOptions{MaxChunkRows: largeChunkRows},
+			Query: streamTraceQuery(base, largeTraces), Options: &modelv1.StreamOptions{MaxChunkRows: largeChunkRows},
 		}
 	}
 	// openStream reads up to the first chunk of the large result.
@@ -213,7 +213,7 @@ var _ = ginkgo.Describe("Streamed trace query of a large result", ginkgo.Ordered
 		gomega.Eventually(func(innerGm gomega.Gomega) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			query := streamTraceQuery(base, "duration", largeTraces)
+			query := streamTraceQuery(base, largeTraces)
 			query.ExcludeSpan = true
 			resp, queryErr := tracev1.NewTraceServiceClient(conn).Query(ctx, query)
 			innerGm.Expect(queryErr).NotTo(gomega.HaveOccurred())
@@ -273,7 +273,7 @@ var _ = ginkgo.Describe("Streamed trace query of a large result", ginkgo.Ordered
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		result, err := trace_test_data.CollectStream(ctx, gomega.Default, conn,
-			&tracev1.StreamQueryRequest{Query: streamTraceQuery(base, "duration", 1_000_000)})
+			&tracev1.StreamQueryRequest{Query: streamTraceQuery(base, 1_000_000)})
 		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
 		gomega.Expect(result.Header).To(gomega.BeNil())
 	})

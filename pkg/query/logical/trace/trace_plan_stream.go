@@ -39,13 +39,6 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/run"
 )
 
-const (
-	// decodedSpanOverhead and decodedTagOverhead estimate the headers and objects a decoded
-	// trace needs per span and per tag value on top of its encoded bytes.
-	decodedSpanOverhead = 48
-	decodedTagOverhead  = 96
-)
-
 // errTraceLimitReached stops a streaming merge once the limit is satisfied. It never leaves this package.
 var errTraceLimitReached = errors.New("trace limit reached")
 
@@ -350,9 +343,9 @@ func (m *traceStreamMerge) close(ctx context.Context) {
 
 // decodedTraceSize estimates the memory one decoded trace occupies.
 func decodedTraceSize(result *model.TraceResult) uint64 {
-	size := ResultFrameSize(result) + len(result.SpanIDs)*decodedSpanOverhead
+	size := ResultFrameSize(result) + len(result.SpanIDs)*query.DecodedSpanBytes
 	for i := range result.Tags {
-		size += len(result.Tags[i].Values) * decodedTagOverhead
+		size += len(result.Tags[i].Values) * query.DecodedTagBytes
 	}
 	return uint64(size)
 }
