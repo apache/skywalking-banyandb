@@ -302,6 +302,7 @@ Adhering to Principle 4, observability is kept lean and noise-free. The offloade
 - `lifecycle_oldest_pending_segment_seconds`: Gauge tracking elapsed seconds since the oldest uncommitted segment was sealed.
 - `storage_local_disk_free_bytes`: Gauge tracking real-time remaining storage capacity on the local data volume.
 - `lifecycle_upload_sla_breach_total`: Counter tracking critical SLA breach events.
+- `lifecycle_remote_quota_exceeded_total`: Counter tracking non-retryable remote storage quota or disk-full rejections (`QuotaExceeded`, `507 Insufficient Storage`).
 
 #### 3. Multi-Tier Backpressure Rules
 Because local segments are strictly retained until full remote manifest commit (via `manifests/CURRENT`), prolonged S3 outages trigger automatic system-wide self-protection:
@@ -312,6 +313,9 @@ Because local segments are strictly retained until full remote manifest commit (
 2. **Ingestion (Emergency Watermark: <5% Free Disk)**:
    - When free disk space drops below `5%`, the ingest gateway triggers backpressure (rate-limiting or temporarily rejecting incoming write batches with `RESOURCE_EXHAUSTED`).
    - *Rationale*: Prevents unhandled OS `ENOSPC` (No space left on device) crashes that corrupt write-ahead logs and active MemTables.
+3. **Remote Storage Quota Exhaustion (`QuotaExceeded` / `507 Insufficient Storage`)**:
+   - When S3-compatible storage (e.g., MinIO, Ceph RGW) rejects an upload due to a bucket quota or backend disk-full error, the offloader treats it as **non-retryable** (zero SDK retries), immediately aborts the active Multipart Upload (`LeavePartsOnError: false`), retains local segments, trips a cooldown circuit breaker for that target/group, logs a critical error, and increments `lifecycle_remote_quota_exceeded_total`.
+   - Retaining segments locally causes the `<20%` and `<5%` local-disk watermarks above to automatically propagate backpressure upstream to compaction and ingestion until remote space or quota is restored.
 
 ### 4. Theoretical Failures & Edge Cases
 
@@ -320,6 +324,7 @@ Because local segments are strictly retained until full remote manifest commit (
 | **Agent Crash Mid-Upload** | Incomplete segment in S3; orphaned MPU chunks. | Governed by `--lifecycle-resume-mode=auto|restart|halt-and-alert`. In `auto` mode, the agent aborts dangling MPU sessions via `AbortMultipartUpload` and resumes only missing parts without re-uploading completed ones. |
 | **Crash Before `CURRENT` Manifest Swap** | Unreferenced parts resting in S3. | **Zero reader corruption**: Readers resolve active parts strictly via `manifests/CURRENT`. A background garbage collection sweep identifies and deletes prefixes lacking an active manifest reference. |
 | **S3 503 SlowDown / Rate Limiting** | Migration pipeline stalls under S3 request throttling. | Client utilizes AWS SDK v2 full-jitter exponential backoff `(full jitter: randomized sleep between 0 and exponential ceiling to prevent thundering herds)`. |
+| **S3 Quota Exceeded / Storage Full (`QuotaExceeded`, `507`)** | On-prem S3 bucket quota or underlying volume is full; retries would cause request storms. | Classified as **non-retryable** in the S3 driver (`IsErrorRetryable` $\to$ `false`). Offloader aborts the active upload cleanly, keeps local segments intact, trips a target cooldown circuit breaker, increments `lifecycle_remote_quota_exceeded_total`, and lets local `<20%` / `<5%` watermarks propagate backpressure. |
 | **Prolonged Remote Storage Outage / Slowdown** | Uncommitted segments pile up on local disk, risking disk exhaustion. | Strict FIFO offload with low-speed log warning (2 MB/s for 30s); pauses local compaction at <20% disk to eliminate 2× scratch spike; throttles ingestion at <5% disk to prevent node panics. |
 | **Node Crash / Restart Mid-Upload** | Interrupted upload session for a replica. | Restarted node continues using its stable `replicas/<node_id>/` namespace, audits `cloud_offload_progress.json`, and resumes uploading missing parts without re-uploading completed ones. |
 | **Local Disk Exhaustion During Pre-Compaction** | Machine runs out of scratch space before uploading. | Pre-compaction streams with bounded memory (128–256 MB buffer ceiling) or writes to a dedicated scratch volume (`--lifecycle-scratch-dir`) monitored by low-watermark safety checks. |
@@ -582,10 +587,11 @@ To eliminate handshake latency during high-frequency Range-GET queries:
 - Configures pre-warmed HTTP/2 persistent connection pools.
 - Uses persistent TCP keep-alive probes to maintain warm connections to S3 endpoints, slashing round-trip TLS negotiation overhead.
 
-#### Step 6: Full-Jitter Exponential Backoff
+#### Step 6: Full-Jitter Exponential Backoff & Non-Retryable Quota Classification
 To handle S3 `503 SlowDown` throttling during high-throughput migration bursts:
 $$\text{Sleep} = \text{random}(0, \min(\text{MaxBackoff}, \text{Base} \times 2^{\text{attempt}}))$$
 - Full jitter prevents synchronized thundering herd retries across data nodes.
+- **Non-Retryable Capacity Errors**: Storage-exhaustion responses (`QuotaExceeded`, HTTP `507 Insufficient Storage`, and MinIO bucket-quota/disk-full rejections) are explicitly classified as non-retryable (`IsErrorRetryable` $\to$ `false`) so the driver fails fast without burning `--s3-max-retries` or amplifying load.
 
 #### Progressive Backend Compatibility
 
@@ -598,6 +604,7 @@ Backend-specific compatibility and quirks (AWS S3, MinIO, Ceph, Cloudflare R2) m
 | Failure Mode / Edge Case | System Impact | Mitigation & Recovery |
 | :--- | :--- | :--- |
 | **S3 503 SlowDown / Rate Limiting** | Spike in request latency during heavy traffic. | Handled automatically via SDK v2 standard retry policy with full jitter and configurable max retry limits (`--s3-max-retries=5`). |
+| **S3 Quota Exceeded / Storage Full (`QuotaExceeded`, `507`)** | Remote bucket quota or storage volume exhausted. | Classified as **non-retryable** (`IsErrorRetryable` $\to$ `false`); fails immediately so the offloader can trip its cooldown circuit breaker without retry storms. |
 | **Stale TCP Connection Resets** | Premature connection close by remote load balancer. | Connection pool sets aggressive idle connection timeouts (`IdleConnTimeout: 90s`) and active keep-alive probes. |
 
 ### 4. Conclusion
@@ -685,6 +692,7 @@ Subsystem 7 eliminates external metadata dependencies during catastrophic failur
 | **Crash before swapping `CURRENT`** | Unreferenced parts in S3. | Fail-safe: Data nodes never see uncommitted parts because active `CURRENT` pointer was not swapped. Background GC sweeps orphaned prefixes. |
 | **Compactor crash mid-merge** | Staged merged part in S3; local scratch files. | Zero corruption: Active `.snp` still references old parts. New compactor clears scratch disk and deletes unreferenced parts. |
 | **S3 503 SlowDown / Throttling** | Request latency spike. | S3 client applies exponential backoff with full jitter (AWS SDK v2 standard) with pooled HTTP/2 transports. |
+| **S3 Quota Exceeded / Storage Full (`QuotaExceeded`, `507`)** | Bucket quota or remote disk full; uploads cannot succeed. | Driver treats error as **non-retryable** (zero retries); offloader aborts active Multipart Upload, retains local segments, trips a cooldown circuit breaker, and lets `<20%` / `<5%` local-disk watermarks backpressure compaction and ingest. |
 | **Local Cache Corruption** | Cache read checksum failure. | Evict corrupt block from cache index; transparently fall back to S3 Range-GET and re-populate block cache. |
 | **Total Loss (Nodes + Metadata Dead)** | Cluster destroyed; only S3 storage survives. | Run `bydbctl restore from-remote` to re-import immutable schemas (`schemas/rev-<rev>.json`) into fresh native `banyand/metadata` and query remote segments immediately. |
 
