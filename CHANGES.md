@@ -6,6 +6,7 @@ Release Notes.
 
 ### Bug Fixes
 
+- Forward `listener.CheckHealth()` error message and status in `queue/sub` `handleEOF` on batch writes instead of replying with an empty error and `STATUS_UNSPECIFIED`. Fixes [apache/skywalking#14316](https://github.com/apache/skywalking/issues/14316).
 - Fix data race in `segment.Lookup` against concurrent segment close and guard `measure`, `stream`, and `trace` series-index write paths against nil `IndexDB()` via a shared `storage.SegmentIndexDB` helper. Fixes [apache/skywalking#14315](https://github.com/apache/skywalking/issues/14315).
 - Fix a stream query with a `HAVING` condition on a string-array tag that has a skipping index returning no rows from blocks whose tag column is dictionary encoded (blocks with at most 256 distinct arrays). The block filter looked up each element in a dictionary of whole arrays, found none, and skipped the block; it now looks the element up inside the stored arrays, as the secondary index (sidx) already does. Fixes [apache/skywalking#14313](https://github.com/apache/skywalking/issues/14313).
 - Fix `convert.ParseSize` returning a negative size with no error for sizes beyond int64 (such as `10000PB`), and parse a whole number of bytes exactly so `9223372036854775807` is no longer rounded to a negative value. Fixes [apache/skywalking#14289](https://github.com/apache/skywalking/issues/14289).
@@ -25,6 +26,7 @@ Release Notes.
 
 - Run the Flaky Test sweep every four hours instead of hourly. `main` gets a commit or two a day, so the hourly sweep re-tested the same commit a dozen or more times at about 3.5 runner-hours each. Fixes [apache/skywalking#14312](https://github.com/apache/skywalking/issues/14312).
 - Upgrade the Go toolchain to 1.27.5, refresh Go module dependencies, and sync the pinned build tools (ginkgo, grpc-gateway, protoc-gen-go, bpf2go, govulncheck) with their libraries.
+- Upgrade `codecov/codecov-action` from v4, which runs on the deprecated Node.js 20, to v7.1.1, pinned by commit SHA.
 ### Bug Fixes
 
 - Fix multi-group queries (stream, trace, property, and measure top-N) leaking inflight request counts when a later group is pending deletion. Fixes [apache/skywalking#14300](https://github.com/apache/skywalking/issues/14300).
