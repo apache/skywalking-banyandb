@@ -83,7 +83,7 @@ func compileMeasurePredicate(pred *GrammarPredicate, columns *measureColumns) (*
 	default:
 		return nil, fmt.Errorf("empty WHERE predicate")
 	}
-	if isBuiltinTime(identifier) {
+	if IsBuiltinTime(identifier) {
 		if pred.Binary == nil || pred.Binary.Tail.Compare == nil {
 			return nil, fmt.Errorf("time WHERE supports comparison predicates only")
 		}
@@ -190,7 +190,7 @@ func checkTimeValuePositions(grammar *Grammar) error {
 		switch {
 		case pred.Binary != nil:
 			tail := pred.Binary.Tail
-			if tail.Compare != nil && !isBuiltinTime(pred.Binary.Identifier) {
+			if tail.Compare != nil && !IsBuiltinTime(pred.Binary.Identifier) {
 				if tail.Compare.Adjustment != nil {
 					return fmt.Errorf("syntax error: INTERVAL requires a time comparison")
 				}
