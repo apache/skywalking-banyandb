@@ -24,6 +24,7 @@ Release Notes.
 - Fix a trace query by trace IDs ignoring a descending sort on a data node.
 - Fix a trace query over several groups returning a truncated result as a success in a cluster when the scan of one group failed.
 - Fix a trace query by trace IDs with a filter on another tag returning a truncated result as a success in a cluster when a data node failed to read the rest, for example after its time limit.
+- Fail a trace query on a standalone server or data node when its scan fails part way through, instead of returning the traces collected so far as a complete result: the trace result loops now check the iterator error before the end-of-results flag. Fixes [apache/skywalking#14329](https://github.com/apache/skywalking/issues/14329).
 - Stop a server from keeping a compression buffer of 8 MiB per CPU once it has merged parts: a zstd input of up to 256 KiB, such as the primary block of a trace part, now uses a small window. The compressed bytes are the same.
 
 ### Features
