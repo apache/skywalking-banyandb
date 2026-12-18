@@ -51,3 +51,24 @@ A stream has no time limit of its own, so set a deadline on the call if you need
 Over HTTP, `POST /api/v1/trace/data/stream` takes the same request as JSON and answers with one JSON object per line. Each line has the event under `result`; a failure after the first line is a last line with `error` instead.
 
 A server older than 0.13.0 answers `UNIMPLEMENTED`. Fall back to `Query` in that case.
+
+### Streamed BydbQL
+
+`BydbQLService.StreamQuery` does the same for a [BydbQL](./bydbql.md) trace statement: `query` holds the statement and its parameters, as in `BydbQLService.Query`, and `options` are the options above. `BydbQLService.Query` is unchanged and still answers every statement type with one response.
+
+The events are those of `TraceService.StreamQuery` with two differences. The header is a `StreamQueryHeader`, which holds the header above and `result_type`, the type of the rows even if there are none. The traces come in `trace_chunk` events.
+
+- Stream, measure, Top-N and property statements answer `UNIMPLEMENTED` before any event. Use `BydbQLService.Query` for them.
+- `LIMIT 0` asks for no row: the stream is a header with `short_circuit` set and a trailer with `STREAM_COMPLETION_SHORT_CIRCUITED`, and nothing is scanned. Without `LIMIT`, the limit is 20, as in `BydbQLService.Query`.
+
+Over HTTP the route is `POST /api/v1/bydbql/query/stream`:
+
+```json
+{
+  "query": {
+    "query": "SELECT () FROM TRACE sw IN sw_trace TIME > ? ORDER BY timestamp DESC LIMIT 100",
+    "params": [{"str": {"value": "-30m"}}]
+  },
+  "options": {"maxChunkRows": 10}
+}
+```

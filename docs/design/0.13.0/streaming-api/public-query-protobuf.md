@@ -84,6 +84,10 @@ clients do not receive shard IDs, reducer partials, or internal ordering columns
 
 ## BydbQL streaming
 
+Implementation status: the protobufs, the dispatcher, the gateway route and the
+trace path are implemented. Measure and stream statements return UNIMPLEMENTED
+until their model trackers add a path. Unary `BydbQLService.Query` is unchanged.
+
 Add `BydbQLService.StreamQuery` in the same milestone as the model APIs. A user
 can submit the same query text and bound parameters as unary BydbQL Query and
 receive model-specific result chunks. Do not run unary Query and split its completed

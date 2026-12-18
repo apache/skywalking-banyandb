@@ -18,6 +18,7 @@
 package grpc
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -172,6 +173,28 @@ func (a *streamedQueryAuthorizer) RecvMsg(request any) error {
 	a.authorization.observe(snapshot, DecisionAllow, DecisionReasonGranted)
 	return nil
 }
+
+// transformedQueryStream gives the handler of a streamed BydbQL query the snapshot in force when its request arrived.
+// The handler decides only after it transformed the statement, and the stream may have been opened long before.
+type transformedQueryStream struct {
+	grpclib.ServerStream
+	ctx       context.Context
+	snapshots SnapshotSource
+}
+
+func (s *transformedQueryStream) RecvMsg(request any) error {
+	if recvErr := s.ServerStream.RecvMsg(request); recvErr != nil {
+		return recvErr
+	}
+	if s.snapshots != nil {
+		if snapshot := s.snapshots.CurrentSnapshot(); snapshot != nil {
+			s.ctx = ContextWithSnapshot(s.ctx, snapshot)
+		}
+	}
+	return nil
+}
+
+func (s *transformedQueryStream) Context() context.Context { return s.ctx }
 
 // streamedQueryScopes returns the groups of the query a streaming request wraps.
 func streamedQueryScopes(request any) ([]string, error) {

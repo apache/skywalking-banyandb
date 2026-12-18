@@ -28,6 +28,10 @@ import (
 // The liaison accepts chunk targets of up to 16 MiB and sends a trace over the target alone. A client behind the gateway
 // cannot raise the receive limit of the gateway's own gRPC client, so the gateway must take every such chunk.
 func TestStreamRouteDeliversLargeChunks(t *testing.T) {
+	onStreamRoutes(t, checkStreamRouteDeliversLargeChunks)
+}
+
+func checkStreamRouteDeliversLargeChunks(t *testing.T, route streamRoute) {
 	for _, tc := range []struct {
 		name      string
 		spanBytes int
@@ -47,7 +51,7 @@ func TestStreamRouteDeliversLargeChunks(t *testing.T) {
 					Completion: modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED,
 				}}})
 			})
-			resp := postStream(t.Context(), t, address)
+			resp := postStream(t.Context(), t, address, route)
 			defer resp.Body.Close()
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 			body := bufio.NewReaderSize(resp.Body, 1<<20)
@@ -64,7 +68,7 @@ func TestStreamRouteDeliversLargeChunks(t *testing.T) {
 					} `json:"spans"`
 				} `json:"traces"`
 			}
-			require.NoError(t, json.Unmarshal(line.Result["chunk"], &chunk))
+			require.NoError(t, json.Unmarshal(line.Result[route.chunk], &chunk))
 			require.Len(t, chunk.Traces, 1)
 			require.Len(t, chunk.Traces[0].Spans, 1)
 			require.Equal(t, tc.spanBytes, len(chunk.Traces[0].Spans[0].Span))
