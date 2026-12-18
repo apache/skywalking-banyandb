@@ -30,9 +30,8 @@ import (
 // A TRACE scan needs an entry point: either an ORDER BY that names a sortable index, or an equality
 // filter on the trace-ID tag. Without one, banyand/trace rejects the query as an internal error at
 // execution time, which reaches the user as an opaque HTTP 500 instead of a fixable diagnostic.
-func validateTraceScanBounds(query string, schema *session.SchemaSnapshot) string {
-	grammar, parseErr := corebydbql.ParseQuery(query)
-	if parseErr != nil || grammar == nil || grammar.Select == nil {
+func validateTraceScanBounds(grammar *corebydbql.Grammar, schema *session.SchemaSnapshot) string {
+	if grammar.Select == nil {
 		return ""
 	}
 	if !strings.EqualFold(strings.TrimSpace(grammar.Select.From.ResourceType), session.ResourceTypeTrace.String()) {

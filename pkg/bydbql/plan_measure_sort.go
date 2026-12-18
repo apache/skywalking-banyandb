@@ -41,7 +41,7 @@ func measureOrderNeedsTyped(stmt *GrammarSelectStatement, schemas map[string]*da
 	if len(order.Keys) > 0 {
 		return true
 	}
-	if order.Tail.WithIdent == nil || isBuiltinTime(order.Tail.WithIdent.Identifier) {
+	if order.Tail.WithIdent == nil || IsBuiltinTime(order.Tail.WithIdent.Identifier) {
 		return false
 	}
 	name, err := order.Tail.WithIdent.Identifier.ToString(true)
@@ -117,7 +117,7 @@ func (m *MeasureTemplate) compileSort(columns *measureColumns) error {
 		expression := key.Expression
 		var recipe *measureExpression
 		var err error
-		if ordinal, positional := sortOrdinalLiteral(expression); positional {
+		if ordinal, positional := SortOrdinalLiteral(expression); positional {
 			recipe, err = m.compileSortOrdinal(ordinal, columns, inputs)
 		} else {
 			recipe, err = m.compileSortExpression(expression, columns, inputs)
@@ -158,7 +158,8 @@ func (m *MeasureTemplate) extendSortProjection() {
 	m.request.TagProjection, m.request.FieldProjection = rawScanProjection(inputs.slots)
 }
 
-func sortOrdinalLiteral(expression *GrammarExpression) (int64, bool) {
+// SortOrdinalLiteral returns the signed SELECT position of an integer ORDER BY literal.
+func SortOrdinalLiteral(expression *GrammarExpression) (int64, bool) {
 	sign := int64(1)
 	if len(expression.Args) == 1 && (expression.Op == "positive" || expression.Op == "negate") {
 		if expression.Op == "negate" {
@@ -385,7 +386,7 @@ func (m *MeasureTemplate) compileSortOrdinal(ordinal int64, columns *measureColu
 		return nil, fmt.Errorf("ORDER BY ordinal %d is outside the select list [1, %d]", ordinal, len(projection))
 	}
 	implicitTime := func(column *GrammarColumn) bool {
-		return m.aggregate == nil && !stmt.Distinct && column.Alias == nil && column.TypeSpec == nil && isBuiltinTime(column.Identifier)
+		return m.aggregate == nil && !stmt.Distinct && column.Alias == nil && column.TypeSpec == nil && IsBuiltinTime(column.Identifier)
 	}
 	column := projection[ordinal-1]
 	if implicitTime(column) {

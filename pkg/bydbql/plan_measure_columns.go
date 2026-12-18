@@ -67,7 +67,7 @@ func (m *MeasureTemplate) compileRaw(columns *measureColumns) error {
 		}
 	} else {
 		for _, column := range stmt.Projection.Columns {
-			if column.TypeSpec == nil && isBuiltinTime(column.Identifier) {
+			if column.TypeSpec == nil && IsBuiltinTime(column.Identifier) {
 				slot, visible, slotErr := timestampOutputSlot(column, stmt.Distinct, ql.SlotID(len(slots)))
 				if slotErr != nil {
 					return slotErr
@@ -162,7 +162,7 @@ func rawOrderBy(orderBy *GrammarSelectOrderByClause, slots []ql.Slot, columns *m
 		native.IndexRuleName = ""
 		return native, nil
 	}
-	if isBuiltinTime(identifier) {
+	if IsBuiltinTime(identifier) {
 		native.IndexRuleName = ""
 		return native, nil
 	}
