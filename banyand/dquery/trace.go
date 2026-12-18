@@ -59,53 +59,9 @@ func (p *traceQueryProcessor) Rev(ctx context.Context, message bus.Message) (res
 		p.log.Debug().RawJSON("criteria", logger.Proto(queryCriteria)).Msg("received a query request")
 	}
 
-	var schemas []logical.Schema
-	for _, group := range queryCriteria.Groups {
-		meta := &commonv1.Metadata{
-			Name:  queryCriteria.Name,
-			Group: group,
-		}
-		ec, err := p.traceService.Trace(meta)
-		if err != nil {
-			resp = bus.NewMessage(bus.MessageID(now), protector.QueryFailure(err, "fail to get execution context for trace %s: %v", meta.GetName(), err))
-			return
-		}
-		s, err := logical_trace.BuildSchema(ec.GetSchema(), ec.GetIndexRules())
-		if err != nil {
-			resp = bus.NewMessage(bus.MessageID(now), protector.QueryFailure(err, "fail to build schema for trace %s: %v", meta.GetName(), err))
-			return
-		}
-		schemas = append(schemas, s)
-	}
-
-	plan, err := logical_trace.DistributedAnalyze(queryCriteria, schemas)
-	if err != nil {
-		resp = bus.NewMessage(bus.MessageID(now), protector.QueryFailure(err, "fail to analyze the query request for trace %s: %v", queryCriteria.Name, err))
-		return
-	}
-
-	if p.log.Debug().Enabled() {
-		p.log.Debug().Str("plan", plan.String()).Msg("query plan")
-	}
-	nodeSelectors := make(map[string][]string)
-	for _, g := range queryCriteria.Groups {
-		if gs, ok := p.traceService.LoadGroup(g); ok {
-			if ns, exist := p.parseNodeSelector(queryCriteria.Stages, gs.GetSchema().ResourceOpts); exist {
-				nodeSelectors[g] = ns
-			} else if len(gs.GetSchema().ResourceOpts.Stages) > 0 {
-				p.log.Error().Strs("req_stages", queryCriteria.Stages).Strs("default_stages", gs.GetSchema().GetResourceOpts().GetDefaultStages()).Msg("no stage found")
-				resp = bus.NewMessage(bus.MessageID(now), common.NewError("no stage found in request or default stages in resource opts"))
-				return
-			}
-		} else {
-			p.log.Error().RawJSON("req", logger.Proto(queryCriteria)).Msg("group not found")
-			resp = bus.NewMessage(bus.MessageID(now), common.NewError("group %s not found", g))
-			return
-		}
-	}
-	if len(queryCriteria.Stages) > 0 && len(nodeSelectors) == 0 {
-		p.log.Error().RawJSON("req", logger.Proto(queryCriteria)).Msg("no stage found")
-		resp = bus.NewMessage(bus.MessageID(now), common.NewError("no stage found"))
+	plan, nodeSelectors, planErr := p.planQuery(queryCriteria)
+	if planErr != nil {
+		resp = bus.NewMessage(bus.MessageID(now), planErr)
 		return
 	}
 	if queryCriteria.Trace {
@@ -164,6 +120,54 @@ func (p *traceQueryProcessor) Rev(ctx context.Context, message bus.Message) (res
 	return
 }
 
+// planQuery analyzes the query and resolves the nodes it runs on.
+func (p *traceQueryProcessor) planQuery(queryCriteria *tracev1.QueryRequest) (logical.Plan, map[string][]string, *common.Error) {
+	var schemas []logical.Schema
+	for _, group := range queryCriteria.Groups {
+		meta := &commonv1.Metadata{
+			Name:  queryCriteria.Name,
+			Group: group,
+		}
+		ec, err := p.traceService.Trace(meta)
+		if err != nil {
+			return nil, nil, protector.QueryFailure(err, "fail to get execution context for trace %s: %v", meta.GetName(), err)
+		}
+		s, err := logical_trace.BuildSchema(ec.GetSchema(), ec.GetIndexRules())
+		if err != nil {
+			return nil, nil, protector.QueryFailure(err, "fail to build schema for trace %s: %v", meta.GetName(), err)
+		}
+		schemas = append(schemas, s)
+	}
+
+	plan, err := logical_trace.DistributedAnalyze(queryCriteria, schemas)
+	if err != nil {
+		return nil, nil, protector.QueryFailure(err, "fail to analyze the query request for trace %s: %v", queryCriteria.Name, err)
+	}
+
+	if p.log.Debug().Enabled() {
+		p.log.Debug().Str("plan", plan.String()).Msg("query plan")
+	}
+	nodeSelectors := make(map[string][]string)
+	for _, g := range queryCriteria.Groups {
+		if gs, ok := p.traceService.LoadGroup(g); ok {
+			if ns, exist := p.parseNodeSelector(queryCriteria.Stages, gs.GetSchema().ResourceOpts); exist {
+				nodeSelectors[g] = ns
+			} else if len(gs.GetSchema().ResourceOpts.Stages) > 0 {
+				p.log.Error().Strs("req_stages", queryCriteria.Stages).Strs("default_stages", gs.GetSchema().GetResourceOpts().GetDefaultStages()).Msg("no stage found")
+				return nil, nil, common.NewError("no stage found in request or default stages in resource opts")
+			}
+		} else {
+			p.log.Error().RawJSON("req", logger.Proto(queryCriteria)).Msg("group not found")
+			return nil, nil, common.NewError("group %s not found", g)
+		}
+	}
+	if len(queryCriteria.Stages) > 0 && len(nodeSelectors) == 0 {
+		p.log.Error().RawJSON("req", logger.Proto(queryCriteria)).Msg("no stage found")
+		return nil, nil, common.NewError("no stage found")
+	}
+	return plan, nodeSelectors, nil
+}
+
 // BuildTracesFromResult builds traces from the result iterator.
 func BuildTracesFromResult(resultIterator iter.Iterator[model.TraceResult], queryCriteria *tracev1.QueryRequest) ([]*tracev1.InternalTrace, error) {
 	traces := make([]*tracev1.InternalTrace, 0)
@@ -175,36 +179,41 @@ func BuildTracesFromResult(resultIterator iter.Iterator[model.TraceResult], quer
 		if !hasNext {
 			break
 		}
-		trace := &tracev1.InternalTrace{
-			TraceId: result.TID,
-			Spans:   make([]*tracev1.Span, 0),
-		}
-		traces = append(traces, trace)
-		// Rows are counted by span ID: the span bytes may be excluded.
-		for i, spanID := range result.SpanIDs {
-			var traceTags []*modelv1.Tag
-			if result.Tags != nil && len(queryCriteria.TagProjection) > 0 {
-				for _, tag := range result.Tags {
-					if !slices.Contains(queryCriteria.TagProjection, tag.Name) {
-						continue
-					}
-					if i < len(tag.Values) {
-						traceTags = append(traceTags, &modelv1.Tag{
-							Key:   tag.Name,
-							Value: tag.Values[i],
-						})
-					}
-				}
-			}
-			span := &tracev1.Span{
-				Tags:   traceTags,
-				SpanId: spanID,
-			}
-			if !queryCriteria.GetExcludeSpan() && i < len(result.Spans) {
-				span.Span = result.Spans[i]
-			}
-			trace.Spans = append(trace.Spans, span)
-		}
+		traces = append(traces, buildInternalTrace(&result, queryCriteria))
 	}
 	return traces, nil
+}
+
+// buildInternalTrace converts one merged result into the trace of a response.
+func buildInternalTrace(result *model.TraceResult, queryCriteria *tracev1.QueryRequest) *tracev1.InternalTrace {
+	trace := &tracev1.InternalTrace{
+		TraceId: result.TID,
+		Spans:   make([]*tracev1.Span, 0),
+	}
+	// Rows are counted by span ID: the span bytes may be excluded.
+	for i, spanID := range result.SpanIDs {
+		var traceTags []*modelv1.Tag
+		if result.Tags != nil && len(queryCriteria.TagProjection) > 0 {
+			for _, tag := range result.Tags {
+				if !slices.Contains(queryCriteria.TagProjection, tag.Name) {
+					continue
+				}
+				if i < len(tag.Values) {
+					traceTags = append(traceTags, &modelv1.Tag{
+						Key:   tag.Name,
+						Value: tag.Values[i],
+					})
+				}
+			}
+		}
+		span := &tracev1.Span{
+			Tags:   traceTags,
+			SpanId: spanID,
+		}
+		if !queryCriteria.GetExcludeSpan() && i < len(result.Spans) {
+			span.Span = result.Spans[i]
+		}
+		trace.Spans = append(trace.Spans, span)
+	}
+	return trace
 }

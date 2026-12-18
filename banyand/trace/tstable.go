@@ -38,6 +38,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/pool"
+	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/run"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 	"github.com/apache/skywalking-banyandb/pkg/watcher"
@@ -636,7 +637,9 @@ func (tst *tsTable) mustAddTracesWithSegmentID(ts *traces, segmentID int64, sidx
 }
 
 type tstIter struct {
-	err    error
+	err error
+	// clock learns of every part that was searched. It may be nil.
+	clock  *query.ScanClock
 	parts  []*part
 	piPool []*partIter
 	idx    int
@@ -651,6 +654,7 @@ func (ti *tstIter) reset() {
 	ti.piPool = ti.piPool[:0]
 
 	ti.err = nil
+	ti.clock = nil
 	ti.idx = 0
 }
 
@@ -691,15 +695,35 @@ func (ti *tstIter) nextBlock() bool {
 func (ti *tstIter) next() error {
 	for ti.idx < len(ti.piPool) {
 		pi := ti.piPool[ti.idx]
-		if pi.nextBlock() {
+		if pi.onRead == nil && ti.clock != nil {
+			// A part can read many primary blocks before it finds a block.
+			pi.onRead = ti.clock.Progress
+		}
+		found := pi.nextBlock()
+		ti.clock.Progress()
+		if found {
 			return nil
 		}
 		if err := pi.error(); err != nil {
 			return err
 		}
 		ti.idx++
+		// The parts are read one after the other. Each one would otherwise keep a primary block until the last one is done.
+		pi.curBlock, pi.bms = nil, nil
+		if ti.idx < len(ti.piPool) {
+			ti.piPool[ti.idx].takeBuffers(pi)
+		}
 	}
 	return io.EOF
+}
+
+// primaryBlocks returns how many primary blocks were read.
+func (ti *tstIter) primaryBlocks() int {
+	var n int
+	for _, pi := range ti.piPool {
+		n += pi.primaryBlocks
+	}
+	return n
 }
 
 func (ti *tstIter) Error() error {

@@ -279,11 +279,13 @@ func GlobalMethodPolicies() MethodPolicyTable {
 		permissionPolicy("/banyandb.measure.v1.MeasureService/TopN", auth.PermissionDataRead, ScopeRepeatedGroups),
 		permissionPolicy("/banyandb.measure.v1.MeasureService/Write", auth.PermissionDataWrite, ScopeFrameGroups),
 		permissionPolicy("/banyandb.trace.v1.TraceService/Query", auth.PermissionDataRead, ScopeRepeatedGroups),
+		permissionPolicy("/banyandb.trace.v1.TraceService/StreamQuery", auth.PermissionDataRead, ScopeStreamedQuery),
 		permissionPolicy("/banyandb.trace.v1.TraceService/Write", auth.PermissionDataWrite, ScopeFrameGroups),
 		permissionPolicy("/banyandb.property.v1.PropertyService/Query", auth.PermissionDataRead, ScopeRepeatedGroups),
 		permissionPolicy("/banyandb.property.v1.PropertyService/Apply", auth.PermissionDataWrite, ScopePropertyGroup),
 		permissionPolicy("/banyandb.property.v1.PropertyService/Delete", auth.PermissionDataWrite, ScopeDirectGroup),
 		permissionPolicy("/banyandb.bydbql.v1.BydbQLService/Query", auth.PermissionDataRead, ScopePostTransform),
+		permissionPolicy("/banyandb.bydbql.v1.BydbQLService/StreamQuery", auth.PermissionDataRead, ScopePostTransform),
 	}
 	for _, service := range []string{
 		"StreamRegistryService", "MeasureRegistryService", "TraceRegistryService", "IndexRuleRegistryService",
@@ -536,36 +538,45 @@ func NewAuthorizationStreamInterceptor(
 		}
 		handlerContext := ContextWithSnapshot(context.WithValue(stream.Context(), principalContextKey{}, principal), snapshot)
 		trustedStream := &principalServerStream{ServerStream: stream, ctx: handlerContext}
+		// The streams that are decided by what they receive are wrapped even while RBAC is off, so a later
+		// hot-enable applies to the ones already open. The wrappers do nothing until then.
+		authorizedStream := authorizeReceived(trustedStream, FrameAuthorization{
+			Snapshots: reloader,
+			Observer:  observer,
+			Principal: principal,
+			Policy:    policy,
+		})
 		if !snapshot.RBACEnabled() {
-			// Still wrap write streams so a later hot-enable of RBAC authorizes
-			// frames on already-open streams. FrameAuthorizer is a no-op while RBAC is off.
-			if policy.Scope == ScopeFrameGroups {
-				return handler(server, NewFrameAuthorizer(trustedStream, FrameAuthorization{
-					Snapshots: reloader,
-					Observer:  observer,
-					Principal: principal,
-					Policy:    policy,
-				}))
-			}
-			return handler(server, trustedStream)
+			return handler(server, authorizedStream)
 		}
 
 		decision, reason := table.Authorize(snapshot, principal, info.FullMethod, nil)
-		if classified && (policy.Scope != ScopeFrameGroups || decision != DecisionAllow) {
+		if classified && (!decidedOnReceive(policy.Scope) || decision != DecisionAllow) {
 			observeDecision(observer, snapshot, policy, decision, reason)
 		}
 		if decision != DecisionAllow {
 			return decisionError(decision)
 		}
-		if policy.Scope == ScopeFrameGroups {
-			return handler(server, NewFrameAuthorizer(trustedStream, FrameAuthorization{
-				Snapshots: reloader,
-				Observer:  observer,
-				Principal: principal,
-				Policy:    policy,
-			}))
-		}
-		return handler(server, trustedStream)
+		return handler(server, authorizedStream)
+	}
+}
+
+// decidedOnReceive reports whether a stream's scopes are in the messages it receives. The decision is recorded where it
+// is made: by the stream's wrapper, or by the handler that transforms the statement.
+func decidedOnReceive(scope ScopeFamily) bool {
+	return scope == ScopeFrameGroups || scope == ScopeStreamedQuery || scope == ScopePostTransform
+}
+
+func authorizeReceived(stream grpclib.ServerStream, authorization FrameAuthorization) grpclib.ServerStream {
+	switch authorization.Policy.Scope {
+	case ScopeFrameGroups:
+		return NewFrameAuthorizer(stream, authorization)
+	case ScopeStreamedQuery:
+		return &streamedQueryAuthorizer{ServerStream: stream, authorization: authorization}
+	case ScopePostTransform:
+		return &transformedQueryStream{ServerStream: stream, ctx: stream.Context(), snapshots: authorization.Snapshots}
+	default:
+		return stream
 	}
 }
 
