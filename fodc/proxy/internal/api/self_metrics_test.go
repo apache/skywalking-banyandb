@@ -33,10 +33,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fodcv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/fodc/v1"
+	nativelog "github.com/apache/skywalking-banyandb/banyand/observability/logging"
 	"github.com/apache/skywalking-banyandb/fodc/proxy/internal/cluster"
 	"github.com/apache/skywalking-banyandb/fodc/proxy/internal/metrics"
 	"github.com/apache/skywalking-banyandb/fodc/proxy/internal/registry"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	"github.com/apache/skywalking-banyandb/pkg/meter"
+	"github.com/apache/skywalking-banyandb/pkg/meter/prom"
 )
 
 var nativeLogMetricNames = []string{
@@ -45,52 +48,86 @@ var nativeLogMetricNames = []string{
 	"banyandb_logging_native_log_buffer_bytes",
 }
 
-// selfMetricsServer is a test server whose own registry holds native log gauges.
+// selfMetricsServer is a test server whose own registry holds native log gauges
+// constructed through Scope.ConstLabels and prom.NewProvider.
 func selfMetricsServer(t *testing.T) *Server {
 	t.Helper()
 	server := newTestServerOnly(t)
-	server.SetSelfMetrics(newNativeLogSelfRegistry(t, 7, 0, 256))
+	server.SetSelfMetrics(newNativeLogSelfRegistry(t))
 	return server
 }
 
-func newNativeLogSelfRegistry(t *testing.T, writtenVal, droppedVal, bufferBytesVal float64) *prometheus.Registry {
+func newNativeLogSelfRegistry(t *testing.T) *prometheus.Registry {
 	t.Helper()
 	reg := prometheus.NewRegistry()
-	specs := []struct {
-		name string
-		help string
-		val  float64
-	}{
-		{name: nativeLogMetricNames[0], help: "written", val: writtenVal},
-		{name: nativeLogMetricNames[1], help: "dropped", val: droppedVal},
-		{name: nativeLogMetricNames[2], help: "buffer bytes", val: bufferBytesVal},
-	}
-	for _, spec := range specs {
-		g := prometheus.NewGauge(prometheus.GaugeOpts{Name: spec.name, Help: spec.help})
-		g.Set(spec.val)
-		require.NoError(t, reg.Register(g))
-	}
+	selfScope := nativelog.Scope.ConstLabels(meter.LabelPairs{
+		"node_role": "fodc-proxy",
+		"pod_name":  "proxy-0",
+	})
+	provider := prom.NewProvider(selfScope, reg)
+
+	written := provider.Gauge("native_log_written_total")
+	written.Set(7)
+
+	dropped := provider.Gauge("native_log_dropped_total", "reason")
+	dropped.Set(2, "queue_full")
+	dropped.Set(1, "publish_failed")
+
+	bufferBytes := provider.Gauge("native_log_buffer_bytes", "state")
+	bufferBytes.Set(256, "queued")
+	bufferBytes.Set(64, "in_flight")
+
 	return reg
 }
 
 type nativeLogAgentRequestSender struct {
-	aggregator *metrics.Aggregator
-	agentInfo  *registry.AgentInfo
+	aggregator  *metrics.Aggregator
+	agentReg    *registry.AgentRegistry
 }
 
 func (s *nativeLogAgentRequestSender) RequestMetrics(agentID string, _, _ *time.Time) error {
-	agentLabels := func() map[string]string {
-		return map[string]string{
-			"node_role": "ROLE_DATA",
-			"pod_name":  "data-0",
-		}
+	agentInfo, err := s.agentReg.GetAgentByID(agentID)
+	if err != nil {
+		return err
 	}
-	return s.aggregator.ProcessMetricsFromAgent(context.Background(), agentID, s.agentInfo, &fodcv1.StreamMetricsRequest{
+	podName := agentInfo.AgentIdentity.PodName
+	var writtenVal, droppedQueueFull, droppedPublishFailed, queuedBytes, inFlightBytes float64
+	switch podName {
+	case "data-0":
+		writtenVal = 42
+		droppedQueueFull = 1
+		droppedPublishFailed = 3
+		queuedBytes = 1024
+		inFlightBytes = 128
+	case "data-1":
+		writtenVal = 84
+		droppedQueueFull = 5
+		droppedPublishFailed = 0
+		queuedBytes = 2048
+		inFlightBytes = 512
+	default:
+		return nil
+	}
+
+	labels := func(extra ...string) map[string]string {
+		m := map[string]string{
+			"node_role": "ROLE_DATA",
+			"pod_name":  podName,
+		}
+		for i := 0; i+1 < len(extra); i += 2 {
+			m[extra[i]] = extra[i+1]
+		}
+		return m
+	}
+
+	return s.aggregator.ProcessMetricsFromAgent(context.Background(), agentID, agentInfo, &fodcv1.StreamMetricsRequest{
 		Metrics: []*fodcv1.Metric{
-			{Name: "banyandb_stream_tst_total_written", Type: fodcv1.MetricType_METRIC_TYPE_COUNTER, Description: "total written", Labels: agentLabels(), Value: 100},
-			{Name: nativeLogMetricNames[0], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "written", Labels: agentLabels(), Value: 42},
-			{Name: nativeLogMetricNames[1], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "dropped", Labels: agentLabels(), Value: 1},
-			{Name: nativeLogMetricNames[2], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "buffer bytes", Labels: agentLabels(), Value: 1024},
+			{Name: "banyandb_stream_tst_total_written", Type: fodcv1.MetricType_METRIC_TYPE_COUNTER, Description: "total written", Labels: labels(), Value: 100},
+			{Name: nativeLogMetricNames[0], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "written", Labels: labels(), Value: writtenVal},
+			{Name: nativeLogMetricNames[1], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "dropped", Labels: labels("reason", "queue_full"), Value: droppedQueueFull},
+			{Name: nativeLogMetricNames[1], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "dropped", Labels: labels("reason", "publish_failed"), Value: droppedPublishFailed},
+			{Name: nativeLogMetricNames[2], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "buffer bytes", Labels: labels("state", "queued"), Value: queuedBytes},
+			{Name: nativeLogMetricNames[2], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "buffer bytes", Labels: labels("state", "in_flight"), Value: inFlightBytes},
 		},
 	})
 }
@@ -102,31 +139,43 @@ func newCollidingSelfAndAgentServer(t *testing.T) *Server {
 	testRegistry := registry.NewAgentRegistry(testLogger, 5*time.Second, 10*time.Second, 100)
 	t.Cleanup(testRegistry.Stop)
 
-	agentID, err := testRegistry.RegisterAgent(context.Background(), registry.AgentIdentity{
-		Role:           "ROLE_DATA",
-		PodName:        "data-0",
-		ContainerNames: []string{"banyandb"},
-	})
-	require.NoError(t, err)
-	agentInfo, err := testRegistry.GetAgentByID(agentID)
-	require.NoError(t, err)
+	for _, pod := range []string{"data-0", "data-1"} {
+		_, err := testRegistry.RegisterAgent(context.Background(), registry.AgentIdentity{
+			Role:           "ROLE_DATA",
+			PodName:        pod,
+			ContainerNames: []string{"banyandb"},
+		})
+		require.NoError(t, err)
+	}
 
-	sender := &nativeLogAgentRequestSender{agentInfo: agentInfo}
+	sender := &nativeLogAgentRequestSender{agentReg: testRegistry}
 	aggregator := metrics.NewAggregator(testRegistry, sender, testLogger)
 	sender.aggregator = aggregator
 	clusterMgr := cluster.NewManager(testRegistry, &mockClusterDataRequester{}, testLogger)
 
 	server := NewServer(aggregator, clusterMgr, nil, testRegistry, nil, nil, nil, testLogger)
-	server.SetSelfMetrics(newNativeLogSelfRegistry(t, 7, 0, 256))
+	server.SetSelfMetrics(newNativeLogSelfRegistry(t))
 	return server
 }
 
-func findMetricByLabel(family *dto.MetricFamily, labelName, labelVal string) *dto.Metric {
+func findMetricByLabels(family *dto.MetricFamily, want map[string]string) *dto.Metric {
 	for _, m := range family.GetMetric() {
+		got := make(map[string]string, len(m.GetLabel()))
 		for _, lp := range m.GetLabel() {
-			if lp.GetName() == labelName && lp.GetValue() == labelVal {
-				return m
+			got[lp.GetName()] = lp.GetValue()
+		}
+		if len(got) != len(want) {
+			continue
+		}
+		match := true
+		for k, v := range want {
+			if got[k] != v {
+				match = false
+				break
 			}
+		}
+		if match {
+			return m
 		}
 	}
 	return nil
@@ -134,7 +183,7 @@ func findMetricByLabel(family *dto.MetricFamily, labelName, labelVal string) *dt
 
 // TestHandleMetricsServesTheProxysOwnMetrics covers SetSelfMetrics: the
 // proxy's own metrics, such as its native log counters, are served on the
-// unfiltered scrape with proxy identity labels.
+// unfiltered scrape with proxy identity labels and intrinsic dimensions.
 func TestHandleMetricsServesTheProxysOwnMetrics(t *testing.T) {
 	server := selfMetricsServer(t)
 	w := httptest.NewRecorder()
@@ -144,11 +193,27 @@ func TestHandleMetricsServesTheProxysOwnMetrics(t *testing.T) {
 	parser := expfmt.NewTextParser(model.UTF8Validation)
 	families, parseErr := parser.TextToMetricFamilies(strings.NewReader(w.Body.String()))
 	require.NoError(t, parseErr)
-	fam := families[nativeLogMetricNames[0]]
-	require.NotNil(t, fam)
-	proxySample := findMetricByLabel(fam, "node_role", "fodc-proxy")
-	require.NotNil(t, proxySample)
-	assert.Equal(t, 7.0, proxySample.GetGauge().GetValue())
+
+	writtenFam := families[nativeLogMetricNames[0]]
+	require.NotNil(t, writtenFam)
+	require.Len(t, writtenFam.GetMetric(), 1)
+	writtenSample := findMetricByLabels(writtenFam, map[string]string{
+		"node_role": "fodc-proxy",
+		"pod_name":  "proxy-0",
+	})
+	require.NotNil(t, writtenSample)
+	assert.Equal(t, 7.0, writtenSample.GetGauge().GetValue())
+
+	bufferFam := families[nativeLogMetricNames[2]]
+	require.NotNil(t, bufferFam)
+	require.Len(t, bufferFam.GetMetric(), 2)
+	queuedSample := findMetricByLabels(bufferFam, map[string]string{
+		"node_role": "fodc-proxy",
+		"pod_name":  "proxy-0",
+		"state":     "queued",
+	})
+	require.NotNil(t, queuedSample)
+	assert.Equal(t, 256.0, queuedSample.GetGauge().GetValue())
 }
 
 // TestHandleMetricsLeavesOwnMetricsOutOfAFilteredScrape covers a scrape
@@ -165,8 +230,9 @@ func TestHandleMetricsLeavesOwnMetricsOutOfAFilteredScrape(t *testing.T) {
 }
 
 // TestHandleMetricsMergesCollidingAgentAndSelfMetrics verifies that when both
-// an agent and the proxy emit the same native-log metric names, /metrics emits
-// a single # HELP / # TYPE block per family and keeps both series distinct.
+// multiple agents and the proxy emit the same native-log metric names, /metrics
+// emits a single # HELP / # TYPE block per family and preserves every series,
+// identity label, intrinsic label, and value.
 func TestHandleMetricsMergesCollidingAgentAndSelfMetrics(t *testing.T) {
 	server := newCollidingSelfAndAgentServer(t)
 
@@ -181,13 +247,68 @@ func TestHandleMetricsMergesCollidingAgentAndSelfMetrics(t *testing.T) {
 
 	for _, name := range nativeLogMetricNames {
 		assert.Equal(t, 1, strings.Count(body, "# TYPE "+name+" "), "expected single # TYPE line for %s", name)
-		fam := families[name]
-		require.NotNil(t, fam, "missing family %s", name)
-		assert.NotNil(t, findMetricByLabel(fam, "node_role", "ROLE_DATA"), "missing agent sample for %s", name)
-		assert.NotNil(t, findMetricByLabel(fam, "node_role", "fodc-proxy"), "missing proxy sample for %s", name)
+		assert.Equal(t, 1, strings.Count(body, "# HELP "+name+" "), "expected single # HELP line for %s", name)
+		require.NotNil(t, families[name], "missing family %s", name)
 	}
 
-	for _, query := range []string{"?role=ROLE_DATA", "?pod_name=data-0"} {
+	// written_total: 2 data nodes + 1 proxy = 3 samples.
+	writtenExpectations := []struct {
+		labels map[string]string
+		val    float64
+	}{
+		{map[string]string{"node_role": "ROLE_DATA", "pod_name": "data-0"}, 42},
+		{map[string]string{"node_role": "ROLE_DATA", "pod_name": "data-1"}, 84},
+		{map[string]string{"node_role": "fodc-proxy", "pod_name": "proxy-0"}, 7},
+	}
+	writtenFam := families[nativeLogMetricNames[0]]
+	require.Len(t, writtenFam.GetMetric(), len(writtenExpectations))
+	for _, exp := range writtenExpectations {
+		m := findMetricByLabels(writtenFam, exp.labels)
+		require.NotNil(t, m, "missing written_total sample for %v", exp.labels)
+		assert.Equal(t, exp.val, m.GetGauge().GetValue())
+	}
+
+	// dropped_total: 3 nodes x 2 reasons = 6 samples.
+	droppedExpectations := []struct {
+		labels map[string]string
+		val    float64
+	}{
+		{map[string]string{"node_role": "ROLE_DATA", "pod_name": "data-0", "reason": "queue_full"}, 1},
+		{map[string]string{"node_role": "ROLE_DATA", "pod_name": "data-0", "reason": "publish_failed"}, 3},
+		{map[string]string{"node_role": "ROLE_DATA", "pod_name": "data-1", "reason": "queue_full"}, 5},
+		{map[string]string{"node_role": "ROLE_DATA", "pod_name": "data-1", "reason": "publish_failed"}, 0},
+		{map[string]string{"node_role": "fodc-proxy", "pod_name": "proxy-0", "reason": "queue_full"}, 2},
+		{map[string]string{"node_role": "fodc-proxy", "pod_name": "proxy-0", "reason": "publish_failed"}, 1},
+	}
+	droppedFam := families[nativeLogMetricNames[1]]
+	require.Len(t, droppedFam.GetMetric(), len(droppedExpectations))
+	for _, exp := range droppedExpectations {
+		m := findMetricByLabels(droppedFam, exp.labels)
+		require.NotNil(t, m, "missing dropped_total sample for %v", exp.labels)
+		assert.Equal(t, exp.val, m.GetGauge().GetValue())
+	}
+
+	// buffer_bytes: 3 nodes x 2 states = 6 samples.
+	bufferExpectations := []struct {
+		labels map[string]string
+		val    float64
+	}{
+		{map[string]string{"node_role": "ROLE_DATA", "pod_name": "data-0", "state": "queued"}, 1024},
+		{map[string]string{"node_role": "ROLE_DATA", "pod_name": "data-0", "state": "in_flight"}, 128},
+		{map[string]string{"node_role": "ROLE_DATA", "pod_name": "data-1", "state": "queued"}, 2048},
+		{map[string]string{"node_role": "ROLE_DATA", "pod_name": "data-1", "state": "in_flight"}, 512},
+		{map[string]string{"node_role": "fodc-proxy", "pod_name": "proxy-0", "state": "queued"}, 256},
+		{map[string]string{"node_role": "fodc-proxy", "pod_name": "proxy-0", "state": "in_flight"}, 64},
+	}
+	bufferFam := families[nativeLogMetricNames[2]]
+	require.Len(t, bufferFam.GetMetric(), len(bufferExpectations))
+	for _, exp := range bufferExpectations {
+		m := findMetricByLabels(bufferFam, exp.labels)
+		require.NotNil(t, m, "missing buffer_bytes sample for %v", exp.labels)
+		assert.Equal(t, exp.val, m.GetGauge().GetValue())
+	}
+
+	for _, query := range []string{"?role=ROLE_DATA", "?pod_name=data-0", "?pod_name=data-1"} {
 		fw := httptest.NewRecorder()
 		server.handleMetrics(fw, httptest.NewRequest(http.MethodGet, "/metrics"+query, nil))
 		require.Equal(t, http.StatusOK, fw.Code)

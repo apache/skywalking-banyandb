@@ -46,7 +46,6 @@ import (
 	"github.com/apache/skywalking-banyandb/fodc/proxy/internal/metrics"
 	"github.com/apache/skywalking-banyandb/fodc/proxy/internal/pressure"
 	"github.com/apache/skywalking-banyandb/fodc/proxy/internal/registry"
-	"github.com/apache/skywalking-banyandb/pkg/host"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
@@ -209,8 +208,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 // selfAggregatedMetrics gathers the proxy's own Prometheus metrics and converts them
-// into AggregatedMetric entries with proxy identity labels so writePrometheusText can
-// merge them with agent metrics under a single family header.
+// into AggregatedMetric entries preserving their gathered labels so writePrometheusText
+// can merge them with agent metrics under a single family header.
 func (s *Server) selfAggregatedMetrics() []*metrics.AggregatedMetric {
 	if s.selfMetrics == nil {
 		return nil
@@ -222,16 +221,15 @@ func (s *Server) selfAggregatedMetrics() []*metrics.AggregatedMetric {
 		}
 		return nil
 	}
-	podName := host.PodName()
 	now := time.Now()
 	out := make([]*metrics.AggregatedMetric, 0, len(families))
 	for _, family := range families {
-		out = append(out, familyToAggregatedMetrics(family, podName, now)...)
+		out = append(out, familyToAggregatedMetrics(family, now)...)
 	}
 	return out
 }
 
-func familyToAggregatedMetrics(family *dto.MetricFamily, podName string, now time.Time) []*metrics.AggregatedMetric {
+func familyToAggregatedMetrics(family *dto.MetricFamily, now time.Time) []*metrics.AggregatedMetric {
 	if family == nil {
 		return nil
 	}
@@ -241,7 +239,7 @@ func familyToAggregatedMetrics(family *dto.MetricFamily, podName string, now tim
 	var out []*metrics.AggregatedMetric
 
 	for _, metric := range family.GetMetric() {
-		baseLabels := selfMetricLabels(metric.GetLabel(), podName)
+		baseLabels := gatheredMetricLabels(metric.GetLabel())
 		switch family.GetType() {
 		case dto.MetricType_COUNTER:
 			out = append(out, &metrics.AggregatedMetric{
@@ -355,18 +353,10 @@ func familyToAggregatedMetrics(family *dto.MetricFamily, podName string, now tim
 	return out
 }
 
-func selfMetricLabels(pairs []*dto.LabelPair, podName string) map[string]string {
-	labels := make(map[string]string, len(pairs)+2)
+func gatheredMetricLabels(pairs []*dto.LabelPair) map[string]string {
+	labels := make(map[string]string, len(pairs))
 	for _, pair := range pairs {
 		labels[pair.GetName()] = pair.GetValue()
-	}
-	if _, exists := labels["node_role"]; !exists {
-		labels["node_role"] = "fodc-proxy"
-	}
-	if podName != "" {
-		if _, exists := labels["pod_name"]; !exists {
-			labels["pod_name"] = podName
-		}
 	}
 	return labels
 }
