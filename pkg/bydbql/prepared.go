@@ -272,7 +272,7 @@ func (p *preparer) walkPredicate(pred *GrammarPredicate) {
 	case pred.Binary != nil && pred.Binary.Tail != nil:
 		if compare := pred.Binary.Tail.Compare; compare != nil && compare.Value != nil && compare.Value.Param {
 			kind := phScalar
-			if isBuiltinTime(pred.Binary.Identifier) {
+			if IsBuiltinTime(pred.Binary.Identifier) {
 				kind = phTime
 			}
 			compare.Value.ParamIndex = p.add(kind, 0)
