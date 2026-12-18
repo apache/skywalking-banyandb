@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -40,6 +41,7 @@ import (
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
+	"github.com/apache/skywalking-banyandb/pkg/query"
 )
 
 type scanHandler func(req *clusterv1.ScanRequest, stream clusterv1.Service_ScanServer) error
@@ -424,4 +426,180 @@ func TestScatterHonoursNodeSelectors(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, map[string]int{"hot": 1, "cold": 2}, hits)
+}
+
+func TestScatterCancelOnCloseEndsWithTheClient(t *testing.T) {
+	serverCtxDone := make(chan struct{})
+	addr, _ := startScanServer(t, func(_ *clusterv1.ScanRequest, stream clusterv1.Service_ScanServer) error {
+		defer close(serverCtxDone)
+		if err := stream.Send(chunk(t, 1, "t1", false)); err != nil {
+			return err
+		}
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	})
+	p := newPub()
+	p.OnAddOrUpdate(getDataNode("n1", addr))
+	ns := scatterOne(context.Background(), t, p, queue.ScatterOptions{CancelOnClose: true})
+	m, err := ns.Next(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "t1", traceIDOf(t, m))
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		p.GracefulStop()
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the open scan kept the client from stopping")
+	}
+	<-serverCtxDone
+	_, err = ns.Next(context.Background())
+	require.ErrorIs(t, err, queue.ErrStreamClosed)
+	require.ErrorContains(t, err, "stopped by shutdown")
+}
+
+// chargedScan opens a charged scan of a node that sends the given number of chunks and then heartbeats. The query may
+// hold allowance bytes in total.
+func chargedScan(t *testing.T, chunks int, allowance uint64) (*nodeStream, *scanLease) {
+	t.Helper()
+	addr, _ := startScanServer(t, func(_ *clusterv1.ScanRequest, stream clusterv1.Service_ScanServer) error {
+		for i := range chunks {
+			if err := stream.Send(chunk(t, uint32(i+1), string(rune('a'+i)), false)); err != nil {
+				return err
+			}
+		}
+		for stream.Context().Err() == nil {
+			if err := stream.Send(&clusterv1.ScanResponse{}); err != nil {
+				return err
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return stream.Context().Err()
+	})
+	lease := &scanLease{limit: allowance}
+	ns := scatterOne(query.WithBudgetLease(context.Background(), lease), t, newScatterPub(t, map[string]string{"n1": addr}),
+		queue.ScatterOptions{ChargeChunks: true, IdleTimeout: 200 * time.Millisecond})
+	return ns.(*nodeStream), lease
+}
+
+type scanLease struct {
+	query.BudgetLease
+	limit, used uint64
+	mu          sync.Mutex
+}
+
+func (l *scanLease) Limit() uint64 { return l.limit }
+
+func (l *scanLease) Used() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.used
+}
+
+func (l *scanLease) Charge(n uint64) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.used+n > l.limit {
+		return errAllowance
+	}
+	l.used += n
+	return nil
+}
+
+func (l *scanLease) Refund(n uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.used -= n
+}
+
+var errAllowance = errors.New("allowance exhausted")
+
+// chunkCharge is the charge of one chunk with a trace ID of one letter: twice its 5 encoded bytes.
+const chunkCharge = 2 * 5
+
+func TestScatterChargeMovesWithTheChunk(t *testing.T) {
+	ns, lease := chargedScan(t, 3, 1000)
+	m, err := ns.Next(context.Background())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return len(ns.ch) == 2 }, 5*time.Second, 5*time.Millisecond)
+	// The consumer holds one chunk and two are queued. The loop may have reserved room for a fourth.
+	require.GreaterOrEqual(t, lease.Used(), uint64(3*chunkCharge))
+	ns.Close()
+	require.EqualValues(t, chunkCharge, lease.Used(), "the queued chunks are refunded, the one taken belongs to its consumer")
+	m.Charge().Release()
+	require.Zero(t, lease.Used())
+}
+
+func TestScatterReceivesAheadOnlyWithinHalfTheAllowance(t *testing.T) {
+	const chunks = 5
+	// Half of it holds one chunk only.
+	ns, lease := chargedScan(t, chunks, 3*chunkCharge)
+	require.Eventually(t, func() bool { return len(ns.ch) == 1 }, 5*time.Second, 5*time.Millisecond)
+	// The pause outlasts the idle timeout, which must not count it.
+	require.Never(t, func() bool { return len(ns.ch) > 1 || lease.Used() > 2*chunkCharge }, 500*time.Millisecond, time.Millisecond)
+	for i := range chunks {
+		m, err := ns.Next(context.Background())
+		require.NoError(t, err, "a chunk the consumer waits for may use the whole allowance")
+		require.Equal(t, string(rune('a'+i)), traceIDOf(t, m))
+		m.Charge().Release()
+	}
+	ns.Close()
+	require.Zero(t, lease.Used())
+}
+
+// racingLease charges the reservation of another node's receive loop the moment this one charges, as two loops that checked
+// the room at the same time do.
+type racingLease struct {
+	*scanLease
+	other uint64
+}
+
+func (l *racingLease) Charge(n uint64) error {
+	if other := l.other; other > 0 {
+		l.other = 0
+		if err := l.scanLease.Charge(other); err != nil {
+			return err
+		}
+	}
+	return l.scanLease.Charge(n)
+}
+
+func TestScatterReceivesAheadWithinHalfTheAllowanceWhenNodesRace(t *testing.T) {
+	lease := &racingLease{scanLease: &scanLease{limit: 100}, other: 40}
+	ns := &nodeStream{streamCtx: query.WithBudgetLease(context.Background(), lease)}
+	require.Nil(t, ns.reserveAhead(40), "both reservations together hold more than half of the allowance")
+	require.EqualValues(t, 40, lease.Used(), "only the reservation of the other node is left")
+	require.NotNil(t, ns.reserveAhead(10))
+}
+
+func TestScatterFailsWhenAWantedChunkDoesNotFit(t *testing.T) {
+	ns, lease := chargedScan(t, 1, chunkCharge-1)
+	_, err := ns.Next(context.Background())
+	require.ErrorIs(t, err, errAllowance)
+	require.Zero(t, lease.Used())
+}
+
+func TestScatterCloseEndsTheWaitForRoom(t *testing.T) {
+	grown := chunk(t, 2, strings.Repeat("b", 41), false)
+	addr, _ := startScanServer(t, func(_ *clusterv1.ScanRequest, stream clusterv1.Service_ScanServer) error {
+		for _, resp := range []*clusterv1.ScanResponse{chunk(t, 1, "a", false), grown} {
+			if err := stream.Send(resp); err != nil {
+				return err
+			}
+		}
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	})
+	lease := &scanLease{limit: 100}
+	const idle = 50 * time.Millisecond
+	ns := scatterOne(query.WithBudgetLease(context.Background(), lease), t, newScatterPub(t, map[string]string{"n1": addr}),
+		queue.ScatterOptions{ChargeChunks: true, Prefetch: 2, IdleTimeout: idle}).(*nodeStream)
+	require.Eventually(t, func() bool { return len(ns.ch) == 1 }, 10*time.Second, time.Millisecond)
+	// The larger chunk takes 90 of the 100 bytes, so it waits for a consumer however long that takes.
+	require.Never(t, func() bool { return len(ns.ch) != 1 || isClosed(ns.done) }, 5*idle, time.Millisecond)
+	ns.Close()
+	require.True(t, isClosed(ns.done))
+	require.Zero(t, lease.Used())
 }

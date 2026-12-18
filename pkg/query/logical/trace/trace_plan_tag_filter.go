@@ -306,17 +306,23 @@ type traceTagFilterIterator struct {
 
 func (tfti *traceTagFilterIterator) Next() (model.TraceResult, bool) {
 	if tfti.err != nil {
-		return model.TraceResult{}, false
+		return model.TraceResult{Error: tfti.err}, false
 	}
 
 	for {
 		result, hasNext := tfti.sourceIterator.Next()
+		if result.Error != nil {
+			// A failed read must not look like the end of the traces.
+			tfti.err = result.Error
+			return model.TraceResult{Error: tfti.err}, false
+		}
 		if !hasNext {
 			return model.TraceResult{}, false
 		}
 
 		// If there are no spans, skip this result. Rows are counted by span ID: the span bytes may be excluded.
 		if len(result.SpanIDs) == 0 {
+			result.Charge.Release()
 			continue
 		}
 
@@ -350,7 +356,8 @@ func (tfti *traceTagFilterIterator) Next() (model.TraceResult, bool) {
 			ok, err := tfti.tagFilter.Match(logical.TagFamilies(tagFamilies), tfti.schema)
 			if err != nil {
 				tfti.err = err
-				return model.TraceResult{}, false
+				result.Charge.Release()
+				return model.TraceResult{Error: err}, false
 			}
 
 			// If both spanID and tag filters match, return this result
@@ -363,6 +370,7 @@ func (tfti *traceTagFilterIterator) Next() (model.TraceResult, bool) {
 		if matched {
 			return result, true
 		}
+		result.Charge.Release()
 
 		// If no match, continue to the next result
 	}

@@ -767,5 +767,20 @@ var _ = g.Describe("rbac-data group-scoped data authorization through the real l
 			readerAlphaActor, fmt.Sprintf(`{"query":%q}`, fmt.Sprintf("SELECT * FROM MEASURE %s IN %s", fixtureMeasure, groupBeta)))
 		gm.Expect(forbiddenStatus).To(gm.Equal(http.StatusForbidden), "the alpha reader's beta HTTP ByDBQL query returned %s", forbiddenPayload)
 		gm.Expect(forbiddenPayload).NotTo(gm.ContainSubstring(markerBeta))
+
+		// The streaming method decides in the same way, before it looks at whether the type can be streamed.
+		streamStatus := func(a actor, query string) codes.Code {
+			stream, openErr := bydbql.StreamQuery(a.ctx(), &bydbqlv1.StreamQueryRequest{Query: &bydbqlv1.QueryRequest{Query: query}})
+			gm.Expect(openErr).NotTo(gm.HaveOccurred())
+			_, recvErr := stream.Recv()
+			return status.Code(recvErr)
+		}
+		gm.Expect(streamStatus(readerAlphaActor, allowed)).To(gm.Equal(codes.Unimplemented))
+		gm.Expect(streamStatus(readerAlphaActor, fmt.Sprintf("SELECT * FROM MEASURE %s IN %s, %s", fixtureMeasure, groupAlpha, groupBeta))).
+			To(gm.Equal(codes.PermissionDenied))
+		gm.Expect(streamStatus(monitorActor, allowed)).To(gm.Equal(codes.PermissionDenied))
+		streamedStatus, streamedPayload := httpCall(httpAddr, http.MethodPost, "/api/v1/bydbql/query/stream",
+			readerAlphaActor, fmt.Sprintf(`{"query":{"query":%q}}`, fmt.Sprintf("SELECT * FROM MEASURE %s IN %s", fixtureMeasure, groupBeta)))
+		gm.Expect(streamedStatus).To(gm.Equal(http.StatusForbidden), "the alpha reader's beta HTTP ByDBQL stream returned %s", streamedPayload)
 	})
 })

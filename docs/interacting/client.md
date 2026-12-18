@@ -23,3 +23,52 @@ See [Server-Generated Element ID](./bydbctl/schema/stream.md#server-generated-el
 ## Write Specifications
 
 As of 0.10.0, BanyanDB supports write specifications for [Stream](../concept/data-model.md#streams), [Measure](../concept/data-model.md#measures), and [Trace](../concept/data-model.md#traces) models. These specifications describe how the write payload maps to the schema, such as tag and field ordering, enabling the server to correctly interpret and validate the write operation.
+
+## Streamed trace queries
+
+`TraceService.Query` returns the whole result in one message. `TraceService.StreamQuery` runs the same `QueryRequest` and returns the traces as they are merged, so a large result needs little memory on the server and the first traces arrive before the scan ends.
+
+```text
+rpc StreamQuery(StreamQueryRequest) returns (stream StreamQueryResponse)
+```
+
+A successful stream is a fixed sequence of events:
+
+1. One `header` with the status of each group, the effective chunk options and limit, and `result_semantics`.
+2. Any number of `chunk` events. A trace is never split over two chunks. `progress` events may come between them when `progress_interval_ms` is set.
+3. One `trailer` with the counters and the reason the stream completed. It also holds the execution trace if the query asked for one.
+
+Read until the trailer. A stream that ends without one has failed: the gRPC status tells why, and the traces received so far are only a part of the result.
+
+`StreamOptions` has no effect on the result, only on its delivery: `max_chunk_rows` and `max_chunk_bytes` (2 MiB by default) bound a chunk. A single trace larger than the byte target is sent in a chunk of its own, so allow for it in the maximum receive size of the client.
+
+In a group with lifecycle stages, the pieces of one trace may be on data nodes of different stages with different sort keys. The header then announces `STREAM_RESULT_SEMANTICS_TRACE_EQUAL_KEY_RUNS`: a trace ID can come again later in the stream, and a client that needs whole traces joins the entries by trace ID. Each entry counts toward the limit.
+
+A client that reads slowly holds the scans back and no data is dropped. Cancel the call to stop the scans early.
+
+A stream has no time limit of its own, so set a deadline on the call if you need one. A data node ends a scan that has read nothing for 20 seconds, not counting the time it waits for the client. The scans of `Query` end after 20 seconds in total.
+
+Over HTTP, `POST /api/v1/trace/data/stream` takes the same request as JSON and answers with one JSON object per line. Each line has the event under `result`; a failure after the first line is a last line with `error` instead.
+
+A server older than 0.13.0 answers `UNIMPLEMENTED`. Fall back to `Query` in that case.
+
+### Streamed BydbQL
+
+`BydbQLService.StreamQuery` does the same for a [BydbQL](./bydbql.md) trace statement: `query` holds the statement and its parameters, as in `BydbQLService.Query`, and `options` are the options above. `BydbQLService.Query` is unchanged and still answers every statement type with one response.
+
+The events are those of `TraceService.StreamQuery` with two differences. The header is a `StreamQueryHeader`, which holds the header above and `result_type`, the type of the rows even if there are none. The traces come in `trace_chunk` events.
+
+- Stream, measure, Top-N and property statements answer `UNIMPLEMENTED` before any event. Use `BydbQLService.Query` for them.
+- `LIMIT 0` asks for no row: the stream is a header with `short_circuit` set and a trailer with `STREAM_COMPLETION_SHORT_CIRCUITED`, and nothing is scanned. Without `LIMIT`, the limit is 20, as in `BydbQLService.Query`.
+
+Over HTTP the route is `POST /api/v1/bydbql/query/stream`:
+
+```json
+{
+  "query": {
+    "query": "SELECT () FROM TRACE sw IN sw_trace TIME > ? ORDER BY timestamp DESC LIMIT 100",
+    "params": [{"str": {"value": "-30m"}}]
+  },
+  "options": {"maxChunkRows": 10}
+}
+```

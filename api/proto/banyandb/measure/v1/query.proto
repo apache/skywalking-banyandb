@@ -187,3 +187,8 @@ message QueryRequest {
   // means "don't gate". A group not listed in the map is not gated.
   map<string, int64> group_mod_revisions = 50;
 }
+
+// DataPointChunk is a part of a streamed measure result. It holds at least one row.
+message DataPointChunk {
+  repeated DataPoint data_points = 1;
+}
