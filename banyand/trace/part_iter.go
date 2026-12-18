@@ -33,15 +33,19 @@ import (
 )
 
 type partIter struct {
-	err                  error
-	p                    *part
-	curBlock             *blockMetadata
+	err      error
+	p        *part
+	curBlock *blockMetadata
+	// onRead learns of every primary block that was read. It may be nil.
+	onRead               func()
 	tids                 []string
 	primaryBlockMetadata []primaryBlockMetadata
 	bms                  []blockMetadata
 	compressedPrimaryBuf []byte
 	primaryBuf           []byte
 	tidIdx               int
+	// primaryBlocks counts the primary blocks that were read.
+	primaryBlocks int
 }
 
 func (pi *partIter) reset() {
@@ -49,6 +53,7 @@ func (pi *partIter) reset() {
 	pi.p = nil
 	pi.tids = nil
 	pi.tidIdx = 0
+	pi.primaryBlocks = 0
 	pi.primaryBlockMetadata = nil
 	pi.bms = nil
 	pi.compressedPrimaryBuf = pi.compressedPrimaryBuf[:0]
@@ -67,6 +72,12 @@ func (pi *partIter) init(bma *blockMetadataArray, p *part, tids []string) {
 	pi.primaryBlockMetadata = p.primaryBlockMetadata
 
 	pi.nextTraceID()
+}
+
+// takeBuffers takes the buffers of a finished iterator.
+func (pi *partIter) takeBuffers(done *partIter) {
+	pi.compressedPrimaryBuf, done.compressedPrimaryBuf = done.compressedPrimaryBuf[:0], nil
+	pi.primaryBuf, done.primaryBuf = done.primaryBuf[:0], nil
 }
 
 func (pi *partIter) nextTraceID() bool {
@@ -174,11 +185,15 @@ func (pi *partIter) loadNextBlockMetadata() bool {
 		}
 
 		var err error
+		pi.primaryBlocks++
 		pi.bms, err = pi.readPrimaryBlock(pi.bms[:0], pbm)
 		if err != nil {
 			pi.err = fmt.Errorf("cannot read primary block for part %q at offset %d with size %d: %w",
 				&pi.p.partMetadata, pbm.offset, pbm.size, err)
 			return false
+		}
+		if pi.onRead != nil {
+			pi.onRead()
 		}
 		return true
 	}

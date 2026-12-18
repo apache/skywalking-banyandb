@@ -63,11 +63,14 @@ const (
 	ScopeFrameGroups
 	// ScopePostTransform defers authorization until a query is transformed.
 	ScopePostTransform
+	// ScopeStreamedQuery defers authorization until the one request of a server stream is received, and
+	// then requires the permission on every group of the query it wraps.
+	ScopeStreamedQuery
 )
 
 func isDeferredScope(family ScopeFamily) bool {
 	switch family {
-	case ScopeVisibleGroups, ScopeFrameGroups, ScopePostTransform:
+	case ScopeVisibleGroups, ScopeFrameGroups, ScopePostTransform, ScopeStreamedQuery:
 		return true
 	default:
 		return false

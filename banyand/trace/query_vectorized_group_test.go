@@ -25,7 +25,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 )
@@ -70,7 +69,7 @@ func groupTestScanBatch(t *testing.T) (*scanBatch, queryOptions, map[string]uint
 		schemaTagTypes:    testSchemaTagTypes,
 		traceIDs:          []string{"trace1", "trace2", "trace3"},
 	}
-	phase1, err := newParityTrace().buildVectorizedPhase1TraceBatch(ctx, qo, nil, sidx.QueryRequest{}, false, 0)
+	phase1, err := newParityTrace().buildVectorizedPhase1TraceBatch(ctx, qo)
 	require.NoError(t, err)
 	batch, err := newParityTrace().buildVectorizedScanBatch(ctx, []*tsTable{tst}, qo, phase1)
 	require.NoError(t, err)
