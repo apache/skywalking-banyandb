@@ -311,6 +311,11 @@ func (tfti *traceTagFilterIterator) Next() (model.TraceResult, bool) {
 
 	for {
 		result, hasNext := tfti.sourceIterator.Next()
+		// The source reports a failure with hasNext == false; forward it instead of ending cleanly.
+		if result.Error != nil {
+			tfti.err = result.Error
+			return model.TraceResult{Error: result.Error}, false
+		}
 		if !hasNext {
 			return model.TraceResult{}, false
 		}
@@ -350,7 +355,7 @@ func (tfti *traceTagFilterIterator) Next() (model.TraceResult, bool) {
 			ok, err := tfti.tagFilter.Match(logical.TagFamilies(tagFamilies), tfti.schema)
 			if err != nil {
 				tfti.err = err
-				return model.TraceResult{}, false
+				return model.TraceResult{Error: err}, false
 			}
 
 			// If both spanID and tag filters match, return this result

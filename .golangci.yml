@@ -178,6 +178,12 @@ linters:
           - govet
         path: fragment_guard_contract_test\.go$
         text: fieldalignment
+      # The trace merge regression test is kept byte for byte as written before its fix;
+      # its fake iterator and plan structs favor readability over field alignment.
+      - linters:
+          - govet
+        path: pkg/query/logical/trace/trace_plan_merge_error_test\.go$
+        text: fieldalignment
       - linters:
           - unparam
         path: fragment_guard_contract_test\.go$

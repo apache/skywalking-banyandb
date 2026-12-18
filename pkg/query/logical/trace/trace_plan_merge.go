@@ -123,6 +123,7 @@ func (t *traceMergePlan) Close() {
 func (t *traceMergePlan) Execute(ctx context.Context) (iter.Iterator[model.TraceResult], error) {
 	var allErr error
 	var iters []sort.Iterator[*comparableTraceResult]
+	var sources []*sortableTraceResults
 
 	for _, sp := range t.subPlans {
 		resultIter, err := sp.(executor.TraceExecutable).Execute(ctx)
@@ -132,6 +133,7 @@ func (t *traceMergePlan) Execute(ctx context.Context) (iter.Iterator[model.Trace
 		}
 		iter := newSortableTraceResults(resultIter, t.sortByTraceID)
 		iters = append(iters, iter)
+		sources = append(sources, iter)
 	}
 	if allErr != nil {
 		return iter.Empty[model.TraceResult](), allErr
@@ -140,6 +142,7 @@ func (t *traceMergePlan) Execute(ctx context.Context) (iter.Iterator[model.Trace
 	sortedIter := sort.NewItemIter(iters, t.desc)
 	return &mergedTraceResultIterator{
 		Iterator: sortedIter,
+		sources:  sources,
 	}, nil
 }
 
@@ -182,6 +185,7 @@ func (c *comparableTraceResult) SortedField() []byte {
 type sortableTraceResults struct {
 	iter          iter.Iterator[model.TraceResult]
 	current       *comparableTraceResult
+	err           error
 	sortByTraceID bool
 }
 
@@ -193,11 +197,16 @@ func newSortableTraceResults(iter iter.Iterator[model.TraceResult], sortByTraceI
 }
 
 func (s *sortableTraceResults) Next() bool {
-	result, hasNext := s.iter.Next()
-	if !hasNext {
+	if s.err != nil {
 		return false
 	}
+	result, hasNext := s.iter.Next()
+	// A group reports a scan failure with hasNext == false; keep it for the merged iterator to return.
 	if result.Error != nil {
+		s.err = result.Error
+		return false
+	}
+	if !hasNext {
 		return false
 	}
 
@@ -215,11 +224,26 @@ func (s *sortableTraceResults) Close() error {
 
 type mergedTraceResultIterator struct {
 	Iterator sort.Iterator[*comparableTraceResult]
+	err      error
+	sources  []*sortableTraceResults
 }
 
+// Next returns the next merged trace. When any group fails, it returns the group's error
+// together with false and returns no further results.
 func (s *mergedTraceResultIterator) Next() (model.TraceResult, bool) {
+	if s.err != nil {
+		return model.TraceResult{}, false
+	}
+	// The sort iterator pulls each group's next item eagerly, so check for a group error
+	// both before and after advancing it.
+	if err := s.sourceError(); err != nil {
+		return model.TraceResult{Error: err}, false
+	}
 	if !s.Iterator.Next() {
 		return model.TraceResult{}, false
+	}
+	if err := s.sourceError(); err != nil {
+		return model.TraceResult{Error: err}, false
 	}
 
 	ct := s.Iterator.Val()
@@ -227,4 +251,14 @@ func (s *mergedTraceResultIterator) Next() (model.TraceResult, bool) {
 		return model.TraceResult{}, false
 	}
 	return ct.result, true
+}
+
+func (s *mergedTraceResultIterator) sourceError() error {
+	for _, source := range s.sources {
+		if source.err != nil {
+			s.err = source.err
+			return s.err
+		}
+	}
+	return nil
 }
