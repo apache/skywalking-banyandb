@@ -1134,7 +1134,7 @@ and the merged `distributed-querybench.md` goes into the PR.
 |---|---|---|
 | trace tag filter, stream index scan, measure scan, 100k and 1M rows, limit 100 | time to first chunk | below the unary total latency at every cardinality |
 | the same, total latency | streaming against unary | within 10% |
-| list-all, 1M and 2M rows, every engine | completion and the query's incremental memory (peak RSS during the timed phase minus the idle RSS after seeding) | completes; incremental memory flat across cardinalities, within 20% of the 100k run |
+| list-all, 10M rows, every engine | completion; the memory the first, cold streamed scan holds on every server, from heap profiles (live heap allocated by the scan, or growth of the live heap over the idle one, whichever is larger); the peak RSS of every server during that scan minus its idle RSS after seeding | unary is refused or fails; streaming completes with correct results; in every repetition the scan holds at most 64 MiB on every server and no server's RSS grows by more than 25% of `--allowed-bytes` ([why](trace-benchmark.md#the-memory-gate)) |
 | list-all, 1M rows | rows per second end to end | within 10% of the unary rows per second at the largest cardinality unary completes |
 | cancel after first chunk, 1M rows, incremental plans only (trace, stream rows, measure rows and bucketed aggregation) | data-node CPU seconds per query | under 10% of the uncancelled run |
 | write, 1 / 100 / 1,000 rows per flush | rows per second | long-lived stream at or above flush-per-stream at every batch size |

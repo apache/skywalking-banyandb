@@ -205,7 +205,7 @@ type streamCompareCluster struct {
 	servers   []*serverProcess
 }
 
-func startStreamCompareCluster(t *testing.T, logDir string) *streamCompareCluster {
+func startStreamCompareCluster(t *testing.T, logDir string, ttlDays uint32) *streamCompareCluster {
 	t.Helper()
 	root, err := os.MkdirTemp("", "stream-compare")
 	if err != nil {
@@ -234,7 +234,7 @@ func startStreamCompareCluster(t *testing.T, logDir string) *streamCompareCluste
 		config.AddSchemaServerAddr(fmt.Sprintf("127.0.0.1:%d", ports[3]))
 		writer.AddNode(fmt.Sprintf("127.0.0.1:%d", ports[0]), fmt.Sprintf("127.0.0.1:%d", ports[0]))
 	}
-	setup.PreloadSchemaViaProperty(config, preloadTraceBenchSchema(defaultShardNum))
+	setup.PreloadSchemaViaProperty(config, preloadTraceBenchSchema(defaultShardNum, ttlDays))
 	config.AddLoadedKinds(schema.KindTrace)
 	ports, err := test.AllocateFreePorts(3)
 	if err != nil {
@@ -330,11 +330,8 @@ func processCPU(pid int) float64 {
 	return (user + system) / ticksPerSecond
 }
 
-// recordSeededRSS waits until the servers finished the work that follows the writes, lets every process return its
-// garbage to the system and records the RSS that is left. No query may run before it.
-func (c *streamCompareCluster) recordSeededRSS() error {
-	// Longer than the 5 seconds after which the servers flush what was written last.
-	const quiet = 10
+// waitQuiet waits until the servers have done next to nothing for the given number of seconds.
+func (c *streamCompareCluster) waitQuiet(quiet int) error {
 	pids := c.pids()
 	serverCPU := func() (total float64) {
 		for role, pid := range pids {
@@ -359,6 +356,17 @@ func (c *streamCompareCluster) recordSeededRSS() error {
 		}
 		last = now
 	}
+	return nil
+}
+
+// recordSeededRSS waits until the servers finished the work that follows the writes, lets every process return its
+// garbage to the system and records the RSS that is left. No query may run before it.
+func (c *streamCompareCluster) recordSeededRSS() error {
+	// Longer than the 5 seconds after which the servers flush what was written last.
+	if err := c.waitQuiet(10); err != nil {
+		return err
+	}
+	pids := c.pids()
 	for _, server := range c.servers {
 		if err := server.command.Process.Signal(syscall.SIGUSR1); err != nil {
 			return fmt.Errorf("cannot free the memory of %s: %w", server.role, err)
@@ -486,6 +494,11 @@ func expectedChecksum(cfg Config, shape traceShape, base time.Time, projection [
 	return out
 }
 
+// fullScanCase returns every trace in timestamp order.
+func fullScanCase(cfg Config, shape traceShape, base time.Time) streamCompareCase {
+	return streamCompareCases(cfg, shape, base)[2]
+}
+
 func streamCompareCases(cfg Config, shape traceShape, base time.Time) []streamCompareCase {
 	newQuery := func(limit int) *tracev1.QueryRequest {
 		return &tracev1.QueryRequest{
@@ -573,7 +586,9 @@ func callStreaming(ctx context.Context, client tracev1.TraceServiceClient, tc *s
 			break
 		}
 		if recvErr != nil {
-			return streamCompareCall{}, recvErr
+			// What had arrived until then tells how far the scan was.
+			call.got = got
+			return call, recvErr
 		}
 		if trailer := event.GetTrailer(); trailer != nil {
 			stats = trailer.GetStats()
@@ -625,7 +640,7 @@ func runStreamCompare(t *testing.T, dir string, spans, repeat int, report *strea
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cluster := startStreamCompareCluster(t, logDir)
+	cluster := startStreamCompareCluster(t, logDir, traceBenchTTLDays)
 	defer cluster.stop()
 	cfg := Config{
 		Engine: engineTrace, Cardinality: spans, SpansPerTrace: defaultSpansPerTrace, SpanDist: spanDistUniform, FilterSelectivity: defaultSelectivity,
@@ -1005,8 +1020,9 @@ const caseFullMemory = "full_memory"
 
 func writeMemoryGrowth(b *strings.Builder, byKey streamCompareSamples, keys []streamCompareKey) {
 	b.WriteString("\n## Memory growth of a full streamed scan\n\nPeak RSS of the first query of the servers over their RSS before it, " +
-		"as a ratio to the same at 100000 spans [95% confidence interval]. The gate is at most 1.20 for the whole interval.\n\n" +
-		"| Spans | Role | Growth MiB at 100000 | Growth MiB | Ratio | Gate |\n| ---: | --- | ---: | ---: | --- | --- |\n")
+		"as a ratio to the same at 100000 spans [95% confidence interval]. It is not a gate; the large scan is. The last column compares " +
+		"the whole interval with 1.20, its earlier limit.\n\n" +
+		"| Spans | Role | Growth MiB at 100000 | Growth MiB | Ratio | At most 1.20 |\n| ---: | --- | ---: | ---: | --- | --- |\n")
 	growth := func(sample *streamCompareSample, role string) float64 {
 		usage := sample.Usage[role]
 		// A case that stays below its idle RSS counts as 1 MiB, so the ratio exists.

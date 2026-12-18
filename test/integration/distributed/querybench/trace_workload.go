@@ -63,7 +63,10 @@ const (
 	traceWriteBatchSpans = 20000
 )
 
-func preloadTraceBenchSchema(shardNum int) func(context.Context, schema.Registry) error {
+// traceBenchTTLDays is how long the group keeps its data, counted back from the newest span.
+const traceBenchTTLDays = 30
+
+func preloadTraceBenchSchema(shardNum int, ttlDays uint32) func(context.Context, schema.Registry) error {
 	if shardNum <= 0 {
 		shardNum = defaultShardNum
 	}
@@ -80,7 +83,7 @@ func preloadTraceBenchSchema(shardNum int) func(context.Context, schema.Registry
 				},
 				Ttl: &commonv1.IntervalRule{
 					Unit: commonv1.IntervalRule_UNIT_DAY,
-					Num:  30,
+					Num:  ttlDays,
 				},
 			},
 			UpdatedAt: updatedAt,

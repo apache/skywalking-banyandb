@@ -121,7 +121,7 @@ DQB_ENGINE=trace DQB_STREAM_COMPARE=1 DQB_SPAN_BYTES=128 ./run-docker.sh --cpus 
 
 Unlike the matrix, every role is a process of its own, so CPU and peak RSS belong to one data node, the liaison or the client. Each repetition starts new processes and writes the data again, and the repetitions alternate which mode runs first. Every result, with its projected tags, is checked against the generated data with a checksum that holds one trace at a time.
 
-The memory baseline of every process is its RSS after the writes have settled and before the first query. The first query is a full streamed scan, `full_memory`, and only this case judges the memory growth. The other cases use the same baseline, so their growth includes what earlier cases left behind.
+The memory baseline of every process is its RSS after the writes have settled and before the first query. The first query is a full streamed scan, `full_memory`, and only this case reports the growth of the memory with the size. It is a ratio without a gate; the memory gate is the large scan below. The other cases use the same baseline, so their growth includes what earlier cases left behind.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -132,6 +132,25 @@ The memory baseline of every process is its RSS after the writes have settled an
 | `DQB_STREAM_TEST_TIMEOUT` | `6h` | Timeout of the whole run. |
 
 The report is `trace-stream-compare.json` with the raw samples and `trace-stream-compare.md` with the paired ratios. The run fails on a wrong result. It only reports the latency and throughput gates, because the result depends on the host. [Trace StreamQuery benchmark](../../../../docs/design/0.13.0/streaming-api/trace-benchmark.md) has the published results.
+
+### The large streamed trace scan
+
+`DQB_STREAM_LARGE=1` runs `TestTraceStreamLarge`, the memory gate of the streamed trace query, with the servers, limits and data shape of the comparison and 10,000,000 spans:
+
+```sh
+DQB_ENGINE=trace DQB_STREAM_LARGE=1 DQB_STREAM_REPEATS=3 DQB_SPAN_BYTES=128 ./run-docker.sh --cpus 8 --memory 6g
+```
+
+Each repetition starts new servers and writes the data. The first query is the streamed full scan, and the last one is the unary full scan, after which the servers are thrown away. The gate fails if one repetition misses one of these:
+
+1. The unary scan does not succeed. The report has its error and tells a refusal from a killed or crashed server.
+2. The streamed scan completes, and its checksum and counts are those of the generated data.
+3. The streamed scan holds at most 64 MiB on each data node and on the liaison. A heap profile of every server, read every half second during the scan and once after it, gives two values: the live heap allocated under the functions of the scan (the query packages and processors, the scan and sink of a data node, the stream, senders and receivers of the liaison, and all of the gRPC transport), and the growth of the whole live heap over the idle one before the scan. The larger of the two at their peaks counts, and every read during the scan has to succeed.
+4. The peak RSS of each data node and of the liaison during the streamed scan is at most 384 MiB, a quarter of `--allowed-bytes`, over the baseline.
+
+The scans ask for `math.MaxInt32` traces, which lists all of them, because a limit of more than 100,000 is refused. The spans cover 116 days, so the group keeps its data for 365 days. The data is written in slices of 1,000,000 spans, and the servers store one before the next is written. A repetition takes about 12 minutes for each API.
+
+`DQB_STREAM_LARGE_SPANS` tries the test with less data, which never passes the gate. The report is `trace-stream-large.json` and `trace-stream-large.md`.
 
 ## Output layout
 
