@@ -123,6 +123,8 @@ Unlike the matrix, every role is a process of its own, so CPU and peak RSS belon
 
 The memory baseline of every process is its RSS after the writes have settled and before the first query. The first query is a full streamed scan, `full_memory`, and only this case reports the growth of the memory with the size. It is a ratio without a gate; the memory gate is the large scan below. The other cases use the same baseline, so their growth includes what earlier cases left behind.
 
+The cases `ql_by_id`, `ql_window_100` and `ql_full` send the same queries as BydbQL statements with bound parameters, and compare `BydbQLService.Query` with `BydbQLService.StreamQuery`. They run last, so they do not affect the native cases.
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `DQB_CARDINALITIES` | `1000,10000,100000,1000000,2000000` | Spans per size. The concurrency, chunk size and slow reader cases run at 100000 only. |
@@ -141,7 +143,7 @@ The report is `trace-stream-compare.json` with the raw samples and `trace-stream
 DQB_ENGINE=trace DQB_STREAM_LARGE=1 DQB_STREAM_REPEATS=3 DQB_SPAN_BYTES=128 ./run-docker.sh --cpus 8 --memory 6g
 ```
 
-Each repetition starts new servers and writes the data. The first query is the streamed full scan, and the last one is the unary full scan, after which the servers are thrown away. The gate fails if one repetition misses one of these:
+Each repetition of each API, native and BydbQL, starts new servers and writes the data. The first query is the streamed full scan, and the last one is the unary full scan, after which the servers are thrown away. The gate fails if one repetition misses one of these:
 
 1. The unary scan does not succeed. The report has its error and tells a refusal from a killed or crashed server.
 2. The streamed scan completes, and its checksum and counts are those of the generated data.
