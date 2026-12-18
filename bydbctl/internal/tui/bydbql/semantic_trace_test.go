@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/apache/skywalking-banyandb/bydbctl/internal/tui/session"
+	corebydbql "github.com/apache/skywalking-banyandb/pkg/bydbql"
 )
 
 // traceSchema builds the TRACE schema used by the scan-bound tests.
@@ -116,7 +117,11 @@ func TestTraceWithoutADiscoveredTraceIDTagAsksForSchemaDiscovery(t *testing.T) {
 		Tags:   []string{"span_id", "service_id"},
 		Loaded: true,
 	}
-	message := validateTraceScanBounds("SELECT * FROM TRACE sw_trace IN sw_trace TIME > '-30m' LIMIT 10", schema)
+	grammar, err := corebydbql.ParseQuery("SELECT * FROM TRACE sw_trace IN sw_trace TIME > '-30m' LIMIT 10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := validateTraceScanBounds(grammar, schema)
 	if !strings.Contains(message, "describe_schema") {
 		t.Fatalf("an unknown trace ID tag must point at schema discovery: %q", message)
 	}
@@ -130,7 +135,11 @@ func TestTraceIDTagFallsBackToTheConventionalName(t *testing.T) {
 		Tags:   []string{"trace_id", "span_id"},
 		Loaded: true,
 	}
-	message := validateTraceScanBounds("SELECT * FROM TRACE sw_trace IN sw_trace TIME > '-30m' WHERE trace_id = 'abc' LIMIT 10", schema)
+	grammar, err := corebydbql.ParseQuery("SELECT * FROM TRACE sw_trace IN sw_trace TIME > '-30m' WHERE trace_id = 'abc' LIMIT 10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := validateTraceScanBounds(grammar, schema)
 	if message != "" {
 		t.Fatalf("the fallback tag must satisfy the scan bound: %q", message)
 	}
