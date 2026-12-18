@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 )
 
@@ -28,7 +29,8 @@ const (
 	// writeTimeout bounds a whole response. On a streaming route it bounds one write instead.
 	writeTimeout = 30 * time.Second
 
-	traceStreamQueryPath = "/v1/trace/data/stream"
+	traceStreamQueryPath   = "/v1/trace/data/stream"
+	measureStreamQueryPath = "/v1/measure/data/stream"
 )
 
 // receiveWholeChunks lets the gateway's client receive every chunk the liaison may send. An HTTP caller cannot raise
@@ -37,7 +39,7 @@ const (
 func receiveWholeChunks(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
 	streamer grpc.Streamer, opts ...grpc.CallOption,
 ) (grpc.ClientStream, error) {
-	if method == tracev1.TraceService_StreamQuery_FullMethodName {
+	if method == tracev1.TraceService_StreamQuery_FullMethodName || method == measurev1.MeasureService_StreamQuery_FullMethodName {
 		opts = append(opts, grpc.MaxCallRecvMsgSize(math.MaxInt32))
 	}
 	return streamer(ctx, desc, cc, method, opts...)
@@ -47,7 +49,7 @@ func receiveWholeChunks(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.Cli
 // such a response gets the timeout for itself, so a client that stopped reading still ends the request.
 func streamRoutes(next http.Handler, timeout time.Duration) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != traceStreamQueryPath {
+		if r.Method != http.MethodPost || r.URL.Path != traceStreamQueryPath && r.URL.Path != measureStreamQueryPath {
 			next.ServeHTTP(w, r)
 			return
 		}

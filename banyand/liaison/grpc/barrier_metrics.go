@@ -68,7 +68,8 @@ const (
 	rpcLabelStreamQuery  = "stream_query"
 	rpcLabelTraceQuery   = "trace_query"
 
-	rpcLabelTraceStreamQuery = "trace_stream_query"
+	rpcLabelTraceStreamQuery   = "trace_stream_query"
+	rpcLabelMeasureStreamQuery = "measure_stream_query"
 )
 
 // splitRoleNode extracts the `<role>` and `<name>` halves of a laggard's

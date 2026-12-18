@@ -175,11 +175,14 @@ func (a *streamedQueryAuthorizer) RecvMsg(request any) error {
 
 // streamedQueryScopes returns the groups of the query a streaming request wraps.
 func streamedQueryScopes(request any) ([]string, error) {
-	typedRequest, ok := request.(*tracev1.StreamQueryRequest)
-	if !ok {
+	switch typedRequest := request.(type) {
+	case *tracev1.StreamQueryRequest:
+		return RequestScopes(ScopeRepeatedGroups, typedRequest.GetQuery())
+	case *measurev1.StreamQueryRequest:
+		return RequestScopes(ScopeRepeatedGroups, typedRequest.GetQuery())
+	default:
 		return nil, unresolvableScope(ScopeStreamedQuery, request)
 	}
-	return RequestScopes(ScopeRepeatedGroups, typedRequest.GetQuery())
 }
 
 func withholdFrame(frame any) {

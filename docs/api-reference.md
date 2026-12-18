@@ -55,6 +55,7 @@
     - [InternalDataPoint](#banyandb-measure-v1-InternalDataPoint)
     - [InternalQueryRequest](#banyandb-measure-v1-InternalQueryRequest)
     - [InternalQueryResponse](#banyandb-measure-v1-InternalQueryResponse)
+    - [MeasureChunk](#banyandb-measure-v1-MeasureChunk)
     - [QueryRequest](#banyandb-measure-v1-QueryRequest)
     - [QueryRequest.Aggregation](#banyandb-measure-v1-QueryRequest-Aggregation)
     - [QueryRequest.FieldProjection](#banyandb-measure-v1-QueryRequest-FieldProjection)
@@ -64,6 +65,8 @@
     - [QueryRequest.Top](#banyandb-measure-v1-QueryRequest-Top)
     - [QueryResponse](#banyandb-measure-v1-QueryResponse)
     - [QueryResponse.GroupStatusesEntry](#banyandb-measure-v1-QueryResponse-GroupStatusesEntry)
+    - [StreamQueryRequest](#banyandb-measure-v1-StreamQueryRequest)
+    - [StreamQueryResponse](#banyandb-measure-v1-StreamQueryResponse)
   
 - [banyandb/measure/v1/topn.proto](#banyandb_measure_v1_topn-proto)
     - [InternalTopNPartial](#banyandb-measure-v1-InternalTopNPartial)
@@ -1362,6 +1365,21 @@ Contains shard information for proper deduplication.
 
 
 
+<a name="banyandb-measure-v1-MeasureChunk"></a>
+
+### MeasureChunk
+MeasureChunk is a part of a streamed query result.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| data_points | [DataPoint](#banyandb-measure-v1-DataPoint) | repeated | data_points are complete result rows; a data point is never split over two chunks. |
+
+
+
+
+
+
 <a name="banyandb-measure-v1-QueryRequest"></a>
 
 ### QueryRequest
@@ -1517,6 +1535,42 @@ QueryResponse is the response for a query to the Query module.
 | ----- | ---- | ----- | ----------- |
 | key | [string](#string) |  |  |
 | value | [banyandb.model.v1.Status](#banyandb-model-v1-Status) |  |  |
+
+
+
+
+
+
+<a name="banyandb-measure-v1-StreamQueryRequest"></a>
+
+### StreamQueryRequest
+StreamQueryRequest wraps the unary query with the options of its streamed response.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| query | [QueryRequest](#banyandb-measure-v1-QueryRequest) |  | query is the same request Query accepts, with the same defaults. |
+| options | [banyandb.model.v1.StreamOptions](#banyandb-model-v1-StreamOptions) |  | options requests chunk sizes and progress events. Absence selects the defaults. |
+
+
+
+
+
+
+<a name="banyandb-measure-v1-StreamQueryResponse"></a>
+
+### StreamQueryResponse
+StreamQueryResponse is one event of a streamed query. A successful stream is one header,
+any number of chunks and progress events, and one trailer. A failed stream ends with a
+non-OK status and has no trailer.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| header | [banyandb.model.v1.StreamHeader](#banyandb-model-v1-StreamHeader) |  |  |
+| chunk | [MeasureChunk](#banyandb-measure-v1-MeasureChunk) |  |  |
+| progress | [banyandb.model.v1.StreamProgress](#banyandb-model-v1-StreamProgress) |  |  |
+| trailer | [banyandb.model.v1.StreamTrailer](#banyandb-model-v1-StreamTrailer) |  |  |
 
 
 
@@ -6966,6 +7020,7 @@ WriteResponse is the response contract for write
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | Query | [QueryRequest](#banyandb-measure-v1-QueryRequest) | [QueryResponse](#banyandb-measure-v1-QueryResponse) |  |
+| StreamQuery | [StreamQueryRequest](#banyandb-measure-v1-StreamQueryRequest) | [StreamQueryResponse](#banyandb-measure-v1-StreamQueryResponse) stream | StreamQuery runs the same query as Query and returns the data points as they are produced. |
 | InternalQuery | [InternalQueryRequest](#banyandb-measure-v1-InternalQueryRequest) | [InternalQueryResponse](#banyandb-measure-v1-InternalQueryResponse) | InternalQuery is used for internal distributed query between liaison and data nodes. Returns InternalQueryResponse with shard information for proper deduplication. |
 | Write | [WriteRequest](#banyandb-measure-v1-WriteRequest) stream | [WriteResponse](#banyandb-measure-v1-WriteResponse) stream |  |
 | TopN | [TopNRequest](#banyandb-measure-v1-TopNRequest) | [TopNResponse](#banyandb-measure-v1-TopNResponse) |  |

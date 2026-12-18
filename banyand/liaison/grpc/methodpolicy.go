@@ -276,6 +276,7 @@ func GlobalMethodPolicies() MethodPolicyTable {
 		permissionPolicy("/banyandb.stream.v1.StreamService/Query", auth.PermissionDataRead, ScopeRepeatedGroups),
 		permissionPolicy("/banyandb.stream.v1.StreamService/Write", auth.PermissionDataWrite, ScopeFrameGroups),
 		permissionPolicy("/banyandb.measure.v1.MeasureService/Query", auth.PermissionDataRead, ScopeRepeatedGroups),
+		permissionPolicy("/banyandb.measure.v1.MeasureService/StreamQuery", auth.PermissionDataRead, ScopeStreamedQuery),
 		permissionPolicy("/banyandb.measure.v1.MeasureService/TopN", auth.PermissionDataRead, ScopeRepeatedGroups),
 		permissionPolicy("/banyandb.measure.v1.MeasureService/Write", auth.PermissionDataWrite, ScopeFrameGroups),
 		permissionPolicy("/banyandb.trace.v1.TraceService/Query", auth.PermissionDataRead, ScopeRepeatedGroups),

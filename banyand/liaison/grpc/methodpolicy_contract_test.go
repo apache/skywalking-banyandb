@@ -177,8 +177,8 @@ func policyTable(t *testing.T) liaisongrpc.MethodPolicyTable {
 // from the registered set alone.
 func TestR1_MethodPolicyCoversExactlyTheRegisteredMethods(t *testing.T) {
 	table := policyTable(t)
-	if len(table) != 85 {
-		t.Fatalf("GlobalMethodPolicies() returned %d rows, want the fixed 85-method oracle", len(table))
+	if len(table) != 86 {
+		t.Fatalf("GlobalMethodPolicies() returned %d rows, want the fixed 86-method oracle", len(table))
 	}
 	registered := liaisongrpc.RegisteredMethods(fullActivation)
 	if len(registered) == 0 {
@@ -348,7 +348,7 @@ func TestR6_GlobalMethodsAreActivatedAndTheRestFailClosed(t *testing.T) {
 	for permission, want := range map[auth.Permission]int{
 		auth.PermissionClusterRead: 4, auth.PermissionClusterAdmin: 14,
 		auth.PermissionSchemaRead: 27, auth.PermissionSchemaWrite: 24,
-		auth.PermissionDataRead: 7, auth.PermissionDataWrite: 5,
+		auth.PermissionDataRead: 8, auth.PermissionDataWrite: 5,
 	} {
 		if permissionCounts[permission] != want {
 			t.Errorf("policy count for %q = %d, want %d", permission, permissionCounts[permission], want)
