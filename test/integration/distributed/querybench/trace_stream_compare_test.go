@@ -1036,8 +1036,9 @@ func writeMemoryGrowth(b *strings.Builder, byKey streamCompareSamples, keys []st
 
 func writeCancellations(b *strings.Builder, byKey streamCompareSamples, keys []streamCompareKey) {
 	b.WriteString("\n## Cancellation after the first chunk\n\nCleanup is the time from the cancellation until no server process scans. " +
-		"The gates are one second and 10% of the data node CPU of a full streamed scan.\n\n" +
-		"| Spans | Cancellations | Cleanup p50/max ms | Data node CPU of a full scan |\n| ---: | ---: | --- | ---: |\n")
+		"The gates are one second and 10% of the data node CPU of a full streamed scan. The share is the geometric mean of the " +
+		"repetitions [95% confidence interval], and the gate needs the whole interval.\n\n" +
+		"| Spans | Cancellations | Cleanup p50/max ms | Data node CPU of a full scan | Gate |\n| ---: | ---: | --- | --- | --- |\n")
 	for _, key := range keys {
 		if key.name != "full_cancel" {
 			continue
@@ -1047,11 +1048,13 @@ func writeCancellations(b *strings.Builder, byKey streamCompareSamples, keys []s
 			cleanup = append(cleanup, sample.CleanupMs...)
 			for _, full := range byKey[streamCompareKey{name: "full", spans: key.spans}][modeStreaming] {
 				if full.Repeat == sample.Repeat && full.CPUPerQueryData > 0 {
-					share = append(share, 100*sample.CPUPerQueryData/full.CPUPerQueryData)
+					share = append(share, sample.CPUPerQueryData/full.CPUPerQueryData)
 				}
 			}
 		}
-		fmt.Fprintf(b, "| %d | %d | %.1f/%.1f | %.0f%% |\n", key.spans, len(cleanup), median(cleanup), quantile(cleanup, 1), median(share))
+		mean, low, high := pairedRatio(share)
+		fmt.Fprintf(b, "| %d | %d | %.1f/%.1f | %.1f%% [%.1f, %.1f] | %s |\n", key.spans, len(cleanup), median(cleanup), quantile(cleanup, 1),
+			100*mean, 100*low, 100*high, atMost(0.1, low, high))
 	}
 }
 
