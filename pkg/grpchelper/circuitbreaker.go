@@ -105,11 +105,22 @@ func (m *ConnManager[C]) RecordSuccess(node string) {
 	cb.halfOpenProbeInFlight = false // Clear probe token
 }
 
+// releaseHalfOpenProbe clears the in-flight probe flag without changing breaker state
+// when a half-open probe ends without a transient or internal failure.
+func (m *ConnManager[C]) releaseHalfOpenProbe(node string) {
+	m.cbMu.Lock()
+	defer m.cbMu.Unlock()
+	if cb, exists := m.cbStates[node]; exists && cb.state == StateHalfOpen {
+		cb.halfOpenProbeInFlight = false
+	}
+}
+
 // RecordFailure updates the circuit breaker state on failed operation.
 // Only records failures for transient/internal errors that should count toward opening the circuit.
 func (m *ConnManager[C]) RecordFailure(node string, err error) {
 	// Only record failure if the error is transient or internal
 	if !IsTransientError(err) && !IsInternalError(err) {
+		m.releaseHalfOpenProbe(node)
 		return
 	}
 	m.cbMu.Lock()
