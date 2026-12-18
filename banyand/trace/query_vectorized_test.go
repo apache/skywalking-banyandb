@@ -21,46 +21,19 @@ import (
 	"context"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
-	snapshotpkg "github.com/apache/skywalking-banyandb/banyand/internal/snapshot"
+	"github.com/apache/skywalking-banyandb/banyand/protector"
+	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 	vtrace "github.com/apache/skywalking-banyandb/pkg/query/vectorized/trace"
-	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
-
-func TestSidxResponseToVectorizedBatch(t *testing.T) {
-	resp := &sidx.QueryResponse{
-		Keys:    []int64{1},
-		Data:    [][]byte{{0x01, 'a'}},
-		SIDs:    []common.SeriesID{2},
-		PartIDs: []uint64{3},
-	}
-	batch, err := sidxResponseToVectorizedBatch(resp)
-	require.NoError(t, err)
-	require.Equal(t, []int64{1}, batch.Keys)
-	require.Equal(t, [][]byte{{0x01, 'a'}}, batch.Data)
-	require.Equal(t, []int64{2}, batch.SIDs)
-	require.Equal(t, []int64{3}, batch.PartIDs)
-
-	resp.Data[0][1] = 'b'
-	require.Equal(t, []byte{0x01, 'a'}, batch.Data[0])
-}
-
-func TestSidxResponseToVectorizedBatchRejectsInvalidShape(t *testing.T) {
-	_, err := sidxResponseToVectorizedBatch(&sidx.QueryResponse{
-		Keys: []int64{1},
-		Data: [][]byte{{0x01, 'a'}},
-	})
-	require.Error(t, err)
-}
 
 func TestDrainVectorizedPhase1(t *testing.T) {
 	plan, err := vtrace.BuildStaticPhase1([]string{"trace-a", "trace-b", "trace-c"}, map[string]int64{"trace-b": 2}, 2, 10)
@@ -79,7 +52,7 @@ func TestBuildVectorizedPhase1TraceBatchStatic(t *testing.T) {
 	tr := &trace{vectorized: vtrace.VectorizedConfig{BatchSize: 1, QueryMemoryMiB: 1}}
 	batch, err := tr.buildVectorizedPhase1TraceBatch(context.Background(), queryOptions{
 		traceIDs: []string{"trace-a", "trace-b"},
-	}, nil, sidx.QueryRequest{}, false, 1)
+	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"trace-a", "trace-b"}, batch.traceIDsOrder, "a limit of 1 must not drop trace-b before it is looked up")
 	require.Equal(t, map[string]int64{"trace-a": 0, "trace-b": 0}, batch.keys)
@@ -91,7 +64,7 @@ func TestBuildVectorizedPhase1TraceBatchStaticDedupsWithoutUsingTheLimit(t *test
 	tr := &trace{vectorized: vtrace.VectorizedConfig{BatchSize: 10, QueryMemoryMiB: 1}}
 	batch, err := tr.buildVectorizedPhase1TraceBatch(context.Background(), queryOptions{
 		traceIDs: []string{"a", "a", "b"},
-	}, nil, sidx.QueryRequest{}, false, 2)
+	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"a", "b"}, batch.traceIDsOrder, "[a,a,b] has two distinct IDs, and a limit of 2 allows both")
 }
@@ -121,7 +94,7 @@ func TestMaterializeBudgetHardStop(t *testing.T) {
 		traceIDs:          []string{"trace1", "trace2", "trace3"},
 	}
 
-	phase1Batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(ctx, qo, nil, sidx.QueryRequest{}, false, 0)
+	phase1Batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(ctx, qo)
 	require.NoError(t, phase1Err)
 
 	sb, sbErr := tr.buildVectorizedScanBatch(ctx, []*tsTable{tst}, qo, phase1Batch)
@@ -168,7 +141,7 @@ func TestMaterializeMetadataPreflight(t *testing.T) {
 		traceIDs:          []string{"trace1", "trace2", "trace3"},
 	}
 
-	phase1Batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(ctx, qo, nil, sidx.QueryRequest{}, false, 0)
+	phase1Batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(ctx, qo)
 	require.NoError(t, phase1Err)
 
 	// First pass: measure cursor[0]'s actual span size with an unlimited budget.
@@ -256,45 +229,6 @@ func TestMaterializeHonorsContextCancel(t *testing.T) {
 	require.Nil(t, batch.cursors, "cancellation must clear batch.cursors after releasing them")
 }
 
-func TestSyncSIDXQuerierToVectorizedIterators(t *testing.T) {
-	iters, err := sidxInstancesToVectorizedIterators(context.Background(), []sidx.SIDX{
-		&fakeSyncSIDX{fakeSIDX: &fakeSIDX{}, responses: []*sidx.QueryResponse{
-			{
-				Keys:    []int64{1},
-				Data:    [][]byte{{0x01, 'a'}},
-				SIDs:    []common.SeriesID{2},
-				PartIDs: []uint64{3},
-			},
-		}},
-	}, sidx.QueryRequest{})
-	require.NoError(t, err)
-	require.Len(t, iters, 1)
-	require.True(t, iters[0].Next())
-	item := iters[0].Val()
-	require.Equal(t, int64(1), item.Key)
-	require.Equal(t, int64(2), item.SeriesID)
-	require.Equal(t, int64(3), item.PartID)
-	require.Equal(t, []byte{0x01, 'a'}, item.Payload)
-	require.NoError(t, iters[0].Close())
-}
-
-func TestSyncSIDXQuerierToVectorizedIteratorsReturnsQueryError(t *testing.T) {
-	_, err := sidxInstancesToVectorizedIterators(context.Background(), []sidx.SIDX{
-		&fakeSyncSIDX{fakeSIDX: &fakeSIDX{}, err: fmt.Errorf("boom")},
-	}, sidx.QueryRequest{})
-	require.Error(t, err)
-}
-
-type fakeSyncSIDX struct {
-	err error
-	*fakeSIDX
-	responses []*sidx.QueryResponse
-}
-
-func (f *fakeSyncSIDX) QuerySync(_ context.Context, _ sidx.QueryRequest) ([]*sidx.QueryResponse, error) {
-	return f.responses, f.err
-}
-
 // TestMaterialize exercises the budget-unbounded direct-assembly path end-to-end:
 // scanned cursors are decoded straight into []*model.TraceResult carrying the
 // on-disk span/spanID/traceID/key data, emitted in phase-1 arrival order. With the
@@ -311,7 +245,7 @@ func TestMaterialize(t *testing.T) {
 		traceIDs:          []string{"trace1", "trace2", "trace3"},
 	}
 
-	phase1Batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(ctx, qo, nil, sidx.QueryRequest{}, false, 0)
+	phase1Batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(ctx, qo)
 	require.NoError(t, phase1Err)
 
 	sb, sbErr := tr.buildVectorizedScanBatch(ctx, []*tsTable{tst}, qo, phase1Batch)
@@ -350,103 +284,26 @@ func mapsKeysForTest(m map[string]struct{}) []string {
 	return out
 }
 
-// fakeSIDXWithSync wraps fakeSIDX (satisfies sidx.SIDX) and adds QuerySync so that
-// sidxInstancesToVectorizedIterators can cast it to syncSIDXQuerier.
-type fakeSIDXWithSync struct {
-	syncErr error
-	*fakeSIDX
-	syncResponses []*sidx.QueryResponse
-}
-
-func (f *fakeSIDXWithSync) QuerySync(_ context.Context, _ sidx.QueryRequest) ([]*sidx.QueryResponse, error) {
-	return f.syncResponses, f.syncErr
-}
-
-type blockingSyncSIDX struct {
-	*fakeSIDXWithSync
-	entered chan struct{}
-	proceed chan struct{}
-}
-
-func (f *blockingSyncSIDX) QuerySync(ctx context.Context, req sidx.QueryRequest) ([]*sidx.QueryResponse, error) {
-	close(f.entered)
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-f.proceed:
+// newTestTraceIndex returns an index with one row for each trace ID, all in series 1.
+func newTestTraceIndex(t *testing.T, keys []int64, traceIDs []string) sidx.SIDX {
+	t.Helper()
+	opts, err := sidx.NewOptions(t.TempDir(), protector.Nop{})
+	require.NoError(t, err)
+	traceIndex, err := sidx.NewSIDX(fs.NewLocalFileSystem(), opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, traceIndex.Close()) })
+	var rows []sidx.WriteRequest
+	for i, key := range keys {
+		rows = append(rows, sidx.WriteRequest{SeriesID: 1, Key: key, Data: encodeTraceIDForTest(traceIDs[i])})
 	}
-	return f.fakeSIDXWithSync.QuerySync(ctx, req)
-}
-
-func TestVectorizedOrderQueryPinsSIDXAndCorePublicationView(t *testing.T) {
-	tst, cleanup := newParityTSTable(t, tsTS1)
-	defer cleanup()
-
-	ctx := context.Background()
-	req := sidx.QueryRequest{Order: &index.OrderBy{Sort: modelv1.Sort_SORT_ASC}}
-	blockingSIDX := &blockingSyncSIDX{
-		fakeSIDXWithSync: &fakeSIDXWithSync{
-			fakeSIDX: &fakeSIDX{},
-			syncResponses: []*sidx.QueryResponse{{
-				Keys:    []int64{1},
-				Data:    [][]byte{encodeTraceIDForTest("trace1")},
-				SIDs:    []common.SeriesID{0},
-				PartIDs: []uint64{0},
-			}},
-		},
-		entered: make(chan struct{}),
-		proceed: make(chan struct{}),
-	}
-	qo := queryOptions{
-		TraceQueryOptions: model.TraceQueryOptions{Order: req.Order},
-		schemaTagTypes:    testSchemaTagTypes,
-	}
-
-	type scanResult struct {
-		batch *scanBatch
-		err   error
-	}
-	resultCh := make(chan scanResult, 1)
-	go func() {
-		// tsdb=nil: this test pins the SIDX/core-publication ordering, not trace-
-		// completion widening, so Phase 2 scans exactly the tables it was given.
-		batch, _, queryErr := newParityTrace().buildConsistentVectorizedScanBatch(
-			ctx, []*tsTable{tst}, qo, []sidx.SIDX{blockingSIDX}, req, true, 0, nil, nil, timestamp.TimeRange{},
-		)
-		resultCh <- scanResult{batch: batch, err: queryErr}
-	}()
-	<-blockingSIDX.entered
-
-	publicationStarted := make(chan struct{})
-	publicationDone := make(chan struct{})
-	go func() {
-		txn := snapshotpkg.NewTransaction()
-		close(publicationStarted)
-		tst.commitSnapshotTransaction(txn)
-		txn.Release()
-		close(publicationDone)
-	}()
-	<-publicationStarted
-	select {
-	case <-publicationDone:
-		t.Fatal("snapshot publication crossed the query between SIDX selection and core snapshot acquisition")
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	close(blockingSIDX.proceed)
-	queryResult := <-resultCh
-	require.NoError(t, queryResult.err)
-	require.NotNil(t, queryResult.batch)
-	releaseVectorizedScanBatch(queryResult.batch)
-	select {
-	case <-publicationDone:
-	case <-time.After(time.Second):
-		t.Fatal("snapshot publication remained blocked after the query acquired core snapshots")
-	}
+	memPart, err := traceIndex.ConvertToMemPart(rows, 1, nil, nil)
+	require.NoError(t, err)
+	traceIndex.IntroduceMemPart(1, memPart)
+	return traceIndex
 }
 
 // TestVectorizedOrderModeSmokeTest exercises the full order-mode vectorized path end-to-end:
-// fake sidx → Phase-1 merge batch → Phase-2 scan → Pull results.
+// index rows → selected traces → core scan → Pull results.
 func TestVectorizedOrderModeSmokeTest(t *testing.T) {
 	tst, cleanup := newParityTSTable(t, tsTS1)
 	defer cleanup()
@@ -455,23 +312,10 @@ func TestVectorizedOrderModeSmokeTest(t *testing.T) {
 
 	ctx := context.Background()
 	req := sidx.QueryRequest{
-		Order: &index.OrderBy{Sort: modelv1.Sort_SORT_ASC},
+		Order: &index.OrderBy{Sort: modelv1.Sort_SORT_ASC}, SeriesIDs: []common.SeriesID{1},
 	}
 
-	// fakeSIDXInst returns trace1 < trace2 < trace3 in ASC key order.
-	// PartIDs=0 won't match any real part; the bloom filter fallback picks them up.
-	fakeSIDXInst := &fakeSIDXWithSync{
-		fakeSIDX: &fakeSIDX{},
-		syncResponses: []*sidx.QueryResponse{
-			{
-				Keys:    []int64{1, 2, 3},
-				Data:    [][]byte{encodeTraceIDForTest("trace1"), encodeTraceIDForTest("trace2"), encodeTraceIDForTest("trace3")},
-				SIDs:    []common.SeriesID{0, 0, 0},
-				PartIDs: []uint64{0, 0, 0},
-			},
-		},
-	}
-
+	traceIndex := newTestTraceIndex(t, []int64{1, 2, 3}, []string{"trace1", "trace2", "trace3"})
 	qo := queryOptions{
 		TraceQueryOptions: model.TraceQueryOptions{
 			TagProjection: allTagProjections,
@@ -480,18 +324,7 @@ func TestVectorizedOrderModeSmokeTest(t *testing.T) {
 		schemaTagTypes: testSchemaTagTypes,
 	}
 
-	// Phase 1: build ordered traceBatch from the fake sidx.
-	batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(ctx, qo, []sidx.SIDX{fakeSIDXInst}, req, true, 0)
-	require.NoError(t, phase1Err)
-	require.ElementsMatch(t, []string{"trace1", "trace2", "trace3"}, batch.traceIDsOrder)
-	require.Equal(t, map[string]int64{"trace1": 1, "trace2": 2, "trace3": 3}, batch.keys)
-
-	// Phase 2: scan parts → load span data.
-	sb, phase2Err := tr.buildVectorizedScanBatch(ctx, []*tsTable{tst}, qo, batch)
-	require.NoError(t, phase2Err)
-	require.NotNil(t, sb)
-
-	result, matErr := newVectorizedTraceQueryResult(ctx, sb, qo, nil, nil, nil, nil)
+	result, matErr := pullOrderResult(ctx, tr, []*tsTable{tst}, qo, traceIndex, req, 0)
 	require.NoError(t, matErr)
 	require.NotNil(t, result)
 	defer result.Release()

@@ -124,6 +124,34 @@ func (bf *BloomFilter) MightContain(item []byte) bool {
 	return true
 }
 
+// Key has the hashes of an item, so testing it against many filters hashes it once.
+type Key [k]uint64
+
+// NewKey returns the key of item.
+func NewKey(item []byte) Key {
+	var key Key
+	h := xxhash.Sum64(item)
+	b := (*[8]byte)(unsafe.Pointer(&h))[:]
+	for i := range key {
+		key[i] = xxhash.Sum64(b)
+		h++
+	}
+	return key
+}
+
+// MightContainKey is MightContain for the item of key.
+func (bf *BloomFilter) MightContainKey(key *Key) bool {
+	bits := bf.bits
+	maxBits := uint64(len(bits)) * 64
+	for _, hi := range key {
+		idx := hi % maxBits
+		if atomic.LoadUint64(&bits[idx/64])&(uint64(1)<<(idx%64)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // ContainsAll checks if all items might be in the Bloom filter.
 // Returns true only if ALL items might be present (subject to false positives).
 func (bf *BloomFilter) ContainsAll(items [][]byte) bool {

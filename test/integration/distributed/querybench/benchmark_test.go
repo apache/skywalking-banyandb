@@ -331,7 +331,7 @@ func startBenchCluster(t *testing.T, cfg Config, additionalLiaisonFlags ...strin
 		closeDataNodes = append(closeDataNodes, setup.DataNode(config, flags...))
 	}
 	if cfg.Engine == engineTrace {
-		setup.PreloadSchemaViaProperty(config, preloadTraceBenchSchema(cfg.ShardNum))
+		setup.PreloadSchemaViaProperty(config, preloadTraceBenchSchema(cfg.ShardNum, traceBenchTTLDays))
 		config.AddLoadedKinds(schema.KindTrace)
 	} else {
 		preload := testmeasure.PreloadSchema

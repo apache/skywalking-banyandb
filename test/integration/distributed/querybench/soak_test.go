@@ -460,7 +460,7 @@ func dumpHeapProfile(t *testing.T, path string) {
 // soak-specific defaults (no profiling, trace engine always).
 func startSoakCluster(t *testing.T, cfg Config) (benchCluster, time.Time, error) {
 	t.Helper()
-	return startSoakClusterWith(t, cfg, clusterFlags(cfg), preloadTraceBenchSchema(cfg.ShardNum), schema.KindTrace)
+	return startSoakClusterWith(t, cfg, clusterFlags(cfg), preloadTraceBenchSchema(cfg.ShardNum, traceBenchTTLDays), schema.KindTrace)
 }
 
 // startSoakClusterWith starts the in-process cluster with the given node flags and preloads one schema kind.

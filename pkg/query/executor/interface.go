@@ -158,3 +158,12 @@ type TraceExecutable interface {
 	Execute(context.Context) (iter.Iterator[model.TraceResult], error)
 	Close()
 }
+
+// TraceStreamExecutable is a trace plan that can hand over its results one by one.
+type TraceStreamExecutable interface {
+	// ExecuteStream calls emit for every result in order and returns when the result is complete or
+	// after the first error, including one from emit. It owns every scan it starts and has released
+	// them all when it returns. The memory charged for a result is refunded once emit returns, unless
+	// emit moved the result's Charge to a new owner.
+	ExecuteStream(ctx context.Context, emit func(model.TraceResult) error) error
+}
