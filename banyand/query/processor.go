@@ -1371,11 +1371,12 @@ func (p *traceQueryProcessor) processTraceResults(resultIterator iter.Iterator[m
 
 	for {
 		result, hasNext := resultIterator.Next()
-		if !hasNext {
-			break
-		}
+		// Iterators report a scan failure with hasNext == false, so check the error first.
 		if result.Error != nil {
 			return nil, result.Error
+		}
+		if !hasNext {
+			break
 		}
 		if result.TID == "" {
 			// Skip spans without trace ID
@@ -1471,11 +1472,12 @@ func (p *traceQueryProcessor) buildFrameTraceResults(resultIterator iter.Iterato
 	var results []model.TraceResult
 	for {
 		result, hasNext := resultIterator.Next()
-		if !hasNext {
-			break
-		}
+		// Iterators report a scan failure with hasNext == false, so check the error first.
 		if result.Error != nil {
 			return nil, result.Error
+		}
+		if !hasNext {
+			break
 		}
 		if result.TID == "" {
 			continue
