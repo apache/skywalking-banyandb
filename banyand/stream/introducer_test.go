@@ -21,7 +21,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -253,80 +255,134 @@ func TestCurrentSnapshotNotBlockedByPersistSnapshot(t *testing.T) {
 }
 
 func TestIntroducePersistFailureAndRecovery(t *testing.T) {
+	operations := []struct {
+		name           string
+		initialPartIDs []uint64
+		wantPartIDs    []uint64
+	}{
+		{name: "file_introduction", initialPartIDs: []uint64{1}, wantPartIDs: []uint64{1, 2}},
+		{name: "flush", initialPartIDs: []uint64{1, 2}, wantPartIDs: []uint64{1, 2}},
+		{name: "merge", initialPartIDs: []uint64{1}, wantPartIDs: []uint64{2}},
+		{name: "sync", initialPartIDs: []uint64{1}, wantPartIDs: []uint64{}},
+	}
 	failureCases := []struct {
 		name           string
 		writeErr       string
-		wantEpoch      uint64
-		wantKeptID     uint64
-		wantRemovedID  uint64
 		writeBeforeErr bool
 	}{
-		{
-			name:          "fail_before_write_preserves_old_part_and_recovers",
-			writeErr:      "simulated pre-rename write failure",
-			wantEpoch:     1,
-			wantKeptID:    1,
-			wantRemovedID: 2,
-		},
-		{
-			name:           "fail_after_rename_preserves_candidate_and_recovers",
-			writeErr:       "simulated post-rename dir sync failure",
-			writeBeforeErr: true,
-			wantEpoch:      2,
-			wantKeptID:     2,
-			wantRemovedID:  1,
-		},
+		{name: "before_write", writeErr: "simulated pre-rename write failure"},
+		{name: "after_rename", writeErr: "simulated post-rename dir sync failure", writeBeforeErr: true},
 	}
 
-	for _, tc := range failureCases {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			localFS := fs.NewLocalFileSystem()
-			initialPW := openTestFilePart(t, localFS, root, 1)
-			mergedPW := openTestFilePart(t, localFS, root, 2)
+	for _, operation := range operations {
+		for _, failure := range failureCases {
+			t.Run(operation.name+"/"+failure.name, func(t *testing.T) {
+				root := t.TempDir()
+				localFS := fs.NewLocalFileSystem()
+				initialPW := openTestFilePart(t, localFS, root, 1)
+				initial := &snapshot{epoch: 1, ref: 1, parts: []*partWrapper{initialPW}}
+				if operation.name == "flush" {
+					mp := generateMemPart()
+					mp.mustInitFromElements(esTS1)
+					mp.partMetadata.ID = 2
+					initial.parts = append(initial.parts, newPartWrapper(mp, openMemPart(mp)))
+				}
 
-			pfs := &snapshotPersistFS{FileSystem: localFS}
-			tst := &tsTable{
-				fileSystem: pfs,
-				root:       root,
-				l:          logger.GetLogger("test-introducer-failure"),
-				snapshot:   &snapshot{epoch: 1, ref: 1, parts: []*partWrapper{initialPW}},
-			}
-			tst.gc.init(tst)
-			tst.persistSnapshot(tst.snapshot)
+				pfs := &snapshotPersistFS{FileSystem: localFS}
+				tst := &tsTable{
+					fileSystem: pfs,
+					root:       root,
+					l:          logger.GetLogger("test-introducer-failure"),
+					snapshot:   initial,
+				}
+				tst.gc.init(tst)
+				defer func() { require.NoError(t, tst.Close()) }()
+				tst.persistSnapshot(initial)
 
-			pfs.writeErr = errors.New(tc.writeErr)
-			pfs.writeBeforeErr = tc.writeBeforeErr
-			require.Panics(t, func() {
-				tst.introduceMerged(&mergerIntroduction{
-					merged:  map[uint64]struct{}{1: {}},
-					newPart: mergedPW,
-					creator: snapshotCreatorMerger,
-				}, 2)
+				var candidate *partWrapper
+				if operation.name != "sync" {
+					candidate = openTestFilePart(t, localFS, root, 2)
+				}
+				pfs.writeErr = errors.New(failure.writeErr)
+				pfs.writeBeforeErr = failure.writeBeforeErr
+				applied := make(chan struct{})
+				require.PanicsWithValue(t, "cannot write data atomically", func() {
+					switch operation.name {
+					case "file_introduction":
+						tst.introducePart(&introduction{part: candidate, applied: applied}, 2)
+					case "flush":
+						tst.introduceFlushed(&flusherIntroduction{flushed: map[uint64]*partWrapper{2: candidate}, applied: applied}, 2)
+					case "merge":
+						tst.introduceMerged(&mergerIntroduction{
+							merged:  map[uint64]struct{}{1: {}},
+							newPart: candidate,
+							creator: snapshotCreatorMerger,
+							applied: applied,
+						}, 2)
+					case "sync":
+						tst.introduceSync(&syncIntroduction{synced: map[uint64]struct{}{1: {}}, applied: applied}, 2)
+					}
+				})
+				select {
+				case <-applied:
+					t.Fatal("failed persistence must not acknowledge the introduction")
+				default:
+				}
+
+				func() {
+					cur := tst.currentSnapshot()
+					require.NotNil(t, cur)
+					defer cur.decRef()
+					require.Same(t, initial, cur)
+					require.Equal(t, uint64(1), cur.epoch)
+					require.Equal(t, operation.initialPartIDs, snapshotPartIDs(cur))
+				}()
+				require.Equal(t, int32(1), atomic.LoadInt32(&initial.ref))
+				for _, pw := range initial.parts {
+					require.False(t, pw.removable.Load())
+					require.Equal(t, int32(1), atomic.LoadInt32(&pw.ref), "failed candidates must release references to retained parts")
+				}
+				if candidate != nil {
+					require.False(t, candidate.removable.Load())
+					require.Zero(t, atomic.LoadInt32(&candidate.ref), "failed candidates must release their file handles")
+				}
+				require.NoError(t, tst.Close())
+				require.DirExists(t, partPath(root, 1), "the previous durable generation must survive unwinding")
+				if candidate != nil {
+					require.DirExists(t, partPath(root, 2), "a visible manifest may reference the candidate")
+				}
+
+				reopened, epoch, initErr := initTSTable(localFS, root, common.Position{}, logger.GetLogger("test-reopen"), streamSnapshotOption(), nil, false)
+				require.NoError(t, initErr)
+				defer func() { require.NoError(t, reopened.Close()) }()
+				wantEpoch, wantPartIDs := uint64(1), operation.initialPartIDs
+				if failure.writeBeforeErr {
+					wantEpoch, wantPartIDs = 2, operation.wantPartIDs
+				}
+				// A flushed part can be recovered under either manifest: both list its
+				// ID, even though the previous snapshot held its in-memory wrapper.
+				require.Equal(t, wantEpoch, epoch)
+				rec := reopened.currentSnapshot()
+				if len(wantPartIDs) == 0 {
+					require.Nil(t, rec)
+				} else {
+					require.NotNil(t, rec)
+					defer rec.decRef()
+					require.ElementsMatch(t, wantPartIDs, snapshotPartIDs(rec))
+					for _, pw := range rec.parts {
+						require.Nil(t, pw.mp)
+						require.Equal(t, uint64(len(esTS1.seriesIDs)), pw.p.partMetadata.TotalCount)
+					}
+				}
+				for _, id := range []uint64{1, 2} {
+					if slices.Contains(wantPartIDs, id) {
+						require.DirExists(t, partPath(root, id))
+					} else {
+						require.NoDirExists(t, partPath(root, id), "restart must clean orphaned parts")
+					}
+				}
 			})
-
-			cur := tst.currentSnapshot()
-			require.NotNil(t, cur)
-			require.Equal(t, uint64(1), cur.epoch)
-			require.Equal(t, []uint64{1}, snapshotPartIDs(cur))
-			require.False(t, initialPW.removable.Load())
-			require.False(t, mergedPW.removable.Load())
-			cur.decRef()
-			require.NoError(t, tst.Close())
-
-			reopened, epoch, initErr := initTSTable(localFS, root, common.Position{}, logger.GetLogger("test-reopen"), streamSnapshotOption(), nil, false)
-			require.NoError(t, initErr)
-			defer func() { require.NoError(t, reopened.Close()) }()
-			require.Equal(t, tc.wantEpoch, epoch)
-			rec := reopened.currentSnapshot()
-			require.NotNil(t, rec)
-			defer rec.decRef()
-			require.Equal(t, []uint64{tc.wantKeptID}, snapshotPartIDs(rec))
-			_, statErr := os.Stat(partPath(root, tc.wantKeptID))
-			require.NoError(t, statErr)
-			_, statErr = os.Stat(partPath(root, tc.wantRemovedID))
-			require.True(t, os.IsNotExist(statErr))
-		})
+		}
 	}
 
 	t.Run("retained_reader_defers_deletion_until_released", func(t *testing.T) {
@@ -375,4 +431,51 @@ func TestIntroducePersistFailureAndRecovery(t *testing.T) {
 		_, statErr = os.Stat(partPath(root, 2))
 		require.NoError(t, statErr)
 	})
+}
+
+func TestIntroduceMemoryPartSkipsPersistence(t *testing.T) {
+	for _, existingSnapshot := range []bool{false, true} {
+		name := "empty_table"
+		if existingSnapshot {
+			name = "existing_snapshot"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			pfs := &snapshotPersistFS{FileSystem: fs.NewLocalFileSystem()}
+			tst := &tsTable{fileSystem: pfs, root: root, l: logger.GetLogger("test-memory-introducer")}
+			tst.gc.init(tst)
+			defer func() { require.NoError(t, tst.Close()) }()
+			wantPartIDs := []uint64{2}
+			if existingSnapshot {
+				initial := openTestFilePart(t, pfs, root, 1)
+				tst.snapshot = &snapshot{epoch: 1, ref: 1, parts: []*partWrapper{initial}}
+				tst.persistSnapshot(tst.snapshot)
+				wantPartIDs = []uint64{1, 2}
+			}
+			pfs.writeErr = errors.New("memory-only introduction must not persist a manifest")
+			mp := generateMemPart()
+			mp.mustInitFromElements(esTS1)
+			mp.partMetadata.ID = 2
+			incoming := newPartWrapper(mp, openMemPart(mp))
+			tst.addPendingDataCount(int64(mp.partMetadata.TotalCount))
+			applied := make(chan struct{})
+			require.NotPanics(t, func() {
+				tst.introducePart(&introduction{part: incoming, applied: applied}, 2)
+			})
+			select {
+			case <-applied:
+			default:
+				t.Fatal("memory-only introduction must acknowledge publication")
+			}
+			current := tst.currentSnapshot()
+			require.NotNil(t, current)
+			defer current.decRef()
+			require.Equal(t, uint64(2), current.epoch)
+			require.Equal(t, wantPartIDs, snapshotPartIDs(current))
+			require.Same(t, incoming, current.parts[len(current.parts)-1])
+			require.Same(t, mp, incoming.mp)
+			require.Zero(t, tst.getPendingDataCount())
+			require.NoFileExists(t, filepath.Join(root, snapshotName(2)))
+		})
+	}
 }
