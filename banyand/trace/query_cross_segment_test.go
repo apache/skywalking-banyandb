@@ -274,6 +274,50 @@ func TestOrderByQueryCompletesSpansAcrossSegmentBoundary(t *testing.T) {
 			"traceCompletionWindow in a third segment (the documented bound)")
 }
 
+// Explicit trace IDs are read in the requested trace ID order, whatever order they are given in.
+func TestTraceIDQueryFollowsTheSortDirection(t *testing.T) {
+	fixture := newCrossSegmentFixture(t, "trace-id-order")
+	defer fixture.cleanup()
+	for i, id := range []string{"t2", "t1", "t3"} {
+		fixture.traceID = id
+		fixture.writeSpan(t, fixture.boundary.Add(time.Duration(-30+i)*time.Second), "span-"+id)
+	}
+	tr := &trace{
+		pm:         protector.Nop{},
+		vectorized: vtrace.VectorizedConfig{BatchSize: 10, QueryMemoryMiB: 100},
+		schema: &databasev1.Trace{
+			Metadata:         &commonv1.Metadata{Name: "trace-id-order", Group: "trace-id-order"},
+			TraceIdTagName:   "trace_id",
+			SpanIdTagName:    "span_id",
+			TimestampTagName: "timestamp",
+		},
+	}
+	tr.tsdb.Store(fixture.tsdb)
+	for _, tc := range []struct {
+		order *index.OrderBy
+		name  string
+		want  []string
+	}{
+		{name: "unspecified", want: []string{"t1", "t2", "t3"}},
+		{name: "ascending", order: &index.OrderBy{Sort: modelv1.Sort_SORT_ASC}, want: []string{"t1", "t2", "t3"}},
+		{name: "descending", order: &index.OrderBy{Sort: modelv1.Sort_SORT_DESC}, want: []string{"t3", "t2", "t1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timeRange := fixture.narrowRange()
+			result, err := tr.Query(context.Background(), model.TraceQueryOptions{
+				TraceIDs: []string{"t3", "t1", "t2"}, TimeRange: &timeRange, Order: tc.order,
+			})
+			require.NoError(t, err)
+			defer result.Release()
+			var got []string
+			for _, r := range collectResults(t, result) {
+				got = append(got, r.TID)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestRangesCover(t *testing.T) {
 	day := func(d int) time.Time { return time.Date(2026, 1, d, 0, 0, 0, 0, time.Local) }
 	segment := timestamp.NewSectionTimeRange

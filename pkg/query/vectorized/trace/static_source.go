@@ -23,6 +23,17 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
 
+const idFormatV1 byte = 0x01
+
+// MergeItem is one Phase-1 trace candidate.
+type MergeItem struct {
+	TraceID  string
+	Payload  []byte
+	Key      int64
+	SeriesID int64
+	PartID   int64
+}
+
 // StaticTraceIDSource emits Phase-1 rows for direct trace-ID lookup mode.
 type StaticTraceIDSource struct {
 	schema    *vectorized.BatchSchema
@@ -73,9 +84,7 @@ func (s *StaticTraceIDSource) NextBatch(ctx context.Context) (*vectorized.Record
 		if s.keys != nil {
 			key = s.keys[traceID]
 		}
-		item := NewMergeItem(key, 0, 0, encodeTraceIDPayload(traceID))
-		item.TraceID = traceID
-		appendMergeItem(batch, item)
+		appendMergeItem(batch, &MergeItem{Key: key, Payload: encodeTraceIDPayload(traceID), TraceID: traceID})
 		s.pos++
 	}
 	return batch, nil
@@ -95,4 +104,13 @@ func encodeTraceIDPayload(traceID string) []byte {
 	out[0] = idFormatV1
 	out = append(out, traceID...)
 	return out
+}
+
+func appendMergeItem(batch *vectorized.RecordBatch, item *MergeItem) {
+	batch.Columns[phase1ColumnKey].(*vectorized.TypedColumn[int64]).Append(item.Key)
+	batch.Columns[phase1ColumnSeriesID].(*vectorized.TypedColumn[int64]).Append(item.SeriesID)
+	batch.Columns[phase1ColumnPartID].(*vectorized.TypedColumn[int64]).Append(item.PartID)
+	batch.Columns[phase1ColumnPayload].(*vectorized.TypedColumn[[]byte]).Append(item.Payload)
+	batch.Columns[phase1ColumnTraceID].(*vectorized.TypedColumn[string]).Append(item.TraceID)
+	batch.Len++
 }

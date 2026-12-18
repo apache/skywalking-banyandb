@@ -1,0 +1,257 @@
+// Licensed to the Apache Software Foundation (ASF) under one or more contributor
+// license agreements. See the NOTICE file distributed with this work for additional
+// information regarding copyright ownership. The ASF licenses this file to you under
+// the Apache License, Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software distributed
+// under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+// CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
+package http
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
+	"github.com/apache/skywalking-banyandb/banyand/liaison/pkg/auth"
+	"github.com/apache/skywalking-banyandb/pkg/test"
+)
+
+const shortWriteTimeout = 500 * time.Millisecond
+
+type scriptedTraceServer struct {
+	tracev1.UnimplementedTraceServiceServer
+	stream func(tracev1.TraceService_StreamQueryServer) error
+	ended  chan struct{}
+}
+
+func (s *scriptedTraceServer) StreamQuery(_ *tracev1.StreamQueryRequest, stream tracev1.TraceService_StreamQueryServer) error {
+	defer close(s.ended)
+	return s.stream(stream)
+}
+
+func (s *scriptedTraceServer) Query(ctx context.Context, _ *tracev1.QueryRequest) (*tracev1.QueryResponse, error) {
+	select {
+	case <-time.After(3 * shortWriteTimeout):
+	case <-ctx.Done():
+	}
+	return &tracev1.QueryResponse{}, nil
+}
+
+func headerEvent() *tracev1.StreamQueryResponse {
+	return &tracev1.StreamQueryResponse{Event: &tracev1.StreamQueryResponse_Header{Header: &modelv1.StreamHeader{EffectiveLimit: 20}}}
+}
+
+func chunkEvent(id string, spanBytes int) *tracev1.StreamQueryResponse {
+	return &tracev1.StreamQueryResponse{Event: &tracev1.StreamQueryResponse_Chunk{Chunk: &tracev1.TraceChunk{Traces: []*tracev1.Trace{
+		{TraceId: id, Spans: []*tracev1.Span{{SpanId: id, Span: make([]byte, spanBytes)}}},
+	}}}}
+}
+
+// startGateway runs the HTTP server with a short write timeout in front of a gRPC server that follows the script.
+func startGateway(t *testing.T, script func(tracev1.TraceService_StreamQueryServer) error) (string, *scriptedTraceServer) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	backend := &scriptedTraceServer{stream: script, ended: make(chan struct{})}
+	grpcServer := grpc.NewServer()
+	tracev1.RegisterTraceServiceServer(grpcServer, backend)
+	go func() { _ = grpcServer.Serve(listener) }()
+	ports, err := test.AllocateFreePorts(1)
+	require.NoError(t, err)
+	gateway := NewServer(auth.InitAuthReloader()).(*server)
+	gateway.host, gateway.port, gateway.grpcAddr = "127.0.0.1", uint32(ports[0]), listener.Addr().String()
+	require.NoError(t, gateway.Validate())
+	require.NoError(t, gateway.PreRun(t.Context()))
+	gateway.srv.WriteTimeout = shortWriteTimeout
+	stopped := gateway.Serve()
+	t.Cleanup(func() {
+		gateway.GracefulStop()
+		<-stopped
+		grpcServer.Stop()
+	})
+	address := net.JoinHostPort(gateway.host, strconv.Itoa(ports[0]))
+	require.Eventually(t, func() bool {
+		conn, dialErr := net.Dial("tcp", address)
+		if dialErr != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	}, 10*time.Second, 10*time.Millisecond)
+	return address, backend
+}
+
+const traceQueryBody = `{"query":{"groups":["g"],"name":"t"}}`
+
+func postStream(ctx context.Context, t *testing.T, address string) *http.Response {
+	t.Helper()
+	target := url.URL{Scheme: "http", Host: address, Path: "/api/v1/trace/data/stream"}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), strings.NewReader(traceQueryBody))
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	return resp
+}
+
+type gatewayLine struct {
+	Result map[string]json.RawMessage `json:"result"`
+	Error  *struct {
+		Message string `json:"message"`
+		Code    int    `json:"code"`
+	} `json:"error"`
+}
+
+func readLine(t *testing.T, r *bufio.Reader) gatewayLine {
+	t.Helper()
+	raw, err := r.ReadBytes('\n')
+	require.NoError(t, err)
+	var line gatewayLine
+	require.NoError(t, json.Unmarshal(raw, &line), string(raw))
+	return line
+}
+
+func requireEnded(t *testing.T, backend *scriptedTraceServer) {
+	t.Helper()
+	select {
+	case <-backend.ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the query behind the gateway is still running")
+	}
+}
+
+func TestStreamRouteOutlivesTheWriteTimeout(t *testing.T) {
+	const chunks = 5
+	next := make(chan struct{})
+	address, backend := startGateway(t, func(stream tracev1.TraceService_StreamQueryServer) error {
+		if err := stream.Send(headerEvent()); err != nil {
+			return err
+		}
+		for i := range chunks {
+			<-next
+			time.Sleep(shortWriteTimeout / 2)
+			if err := stream.Send(chunkEvent(fmt.Sprintf("t%d", i), 10)); err != nil {
+				return err
+			}
+		}
+		return stream.Send(&tracev1.StreamQueryResponse{Event: &tracev1.StreamQueryResponse_Trailer{Trailer: &modelv1.StreamTrailer{
+			Completion: modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED,
+		}}})
+	})
+	resp := postStream(t.Context(), t, address)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	body := bufio.NewReader(resp.Body)
+	require.Contains(t, readLine(t, body).Result, "header")
+	for i := range chunks {
+		// The next chunk is only made after this line arrived, so every event is flushed on its own.
+		next <- struct{}{}
+		line := readLine(t, body)
+		require.Contains(t, string(line.Result["chunk"]), fmt.Sprintf("t%d", i))
+	}
+	require.Contains(t, string(readLine(t, body).Result["trailer"]), "STREAM_COMPLETION_EXHAUSTED")
+	_, err := body.ReadByte()
+	require.ErrorIs(t, err, io.EOF)
+	requireEnded(t, backend)
+}
+
+func TestUnaryRouteKeepsTheWriteTimeout(t *testing.T) {
+	address, _ := startGateway(t, nil)
+	target := url.URL{Scheme: "http", Host: address, Path: "/api/v1/trace/data"}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, target.String(), strings.NewReader(`{"groups":["g"],"name":"t"}`))
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err, "a unary response after the write timeout must not be delivered")
+}
+
+func TestStreamRouteReportsFailures(t *testing.T) {
+	t.Run("after a chunk", func(t *testing.T) {
+		address, backend := startGateway(t, func(stream tracev1.TraceService_StreamQueryServer) error {
+			if err := stream.Send(headerEvent()); err != nil {
+				return err
+			}
+			if err := stream.Send(chunkEvent("t0", 10)); err != nil {
+				return err
+			}
+			return status.Error(codes.Unavailable, "node n1 is lost")
+		})
+		resp := postStream(t.Context(), t, address)
+		defer resp.Body.Close()
+		body := bufio.NewReader(resp.Body)
+		require.Contains(t, readLine(t, body).Result, "header")
+		require.Contains(t, readLine(t, body).Result, "chunk")
+		failure := readLine(t, body)
+		require.Nil(t, failure.Result)
+		require.Equal(t, int(codes.Unavailable), failure.Error.Code)
+		require.Equal(t, "node n1 is lost", failure.Error.Message)
+		requireEnded(t, backend)
+	})
+	t.Run("before the header", func(t *testing.T) {
+		address, backend := startGateway(t, func(tracev1.TraceService_StreamQueryServer) error {
+			return status.Error(codes.PermissionDenied, "permission denied")
+		})
+		resp := postStream(t.Context(), t, address)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusForbidden, resp.StatusCode)
+		requireEnded(t, backend)
+	})
+}
+
+func TestStreamRouteCancelsTheQuery(t *testing.T) {
+	// The query has no end of its own: only its context stops it.
+	endless := func(spanBytes int) func(tracev1.TraceService_StreamQueryServer) error {
+		return func(stream tracev1.TraceService_StreamQueryServer) error {
+			if err := stream.Send(headerEvent()); err != nil {
+				return err
+			}
+			for {
+				if spanBytes == 0 {
+					<-stream.Context().Done()
+					return stream.Context().Err()
+				}
+				if err := stream.Send(chunkEvent("t", spanBytes)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	t.Run("disconnected client", func(t *testing.T) {
+		address, backend := startGateway(t, endless(0))
+		ctx, cancel := context.WithCancel(t.Context())
+		resp := postStream(ctx, t, address)
+		readLine(t, bufio.NewReader(resp.Body))
+		cancel()
+		_ = resp.Body.Close()
+		requireEnded(t, backend)
+	})
+	t.Run("client that stopped reading", func(t *testing.T) {
+		address, backend := startGateway(t, endless(1<<20))
+		resp := postStream(t.Context(), t, address)
+		defer resp.Body.Close()
+		requireEnded(t, backend)
+	})
+}

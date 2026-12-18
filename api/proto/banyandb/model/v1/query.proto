@@ -19,7 +19,9 @@ syntax = "proto3";
 
 package banyandb.model.v1;
 
+import "banyandb/common/v1/trace.proto";
 import "banyandb/model/v1/common.proto";
+import "banyandb/model/v1/write.proto";
 import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1";
@@ -127,4 +129,91 @@ message TagProjection {
 message TimeRange {
   google.protobuf.Timestamp begin = 1;
   google.protobuf.Timestamp end = 2;
+}
+
+// StreamDeduplicationWindow opts into bounded timestamp-distance deduplication.
+message StreamDeduplicationWindow {
+  // Inclusive timestamp distance from the first retained occurrence, in ns.
+  // Zero deduplicates only items at the same timestamp. Presence enables it.
+  uint64 max_timestamp_distance_ns = 1;
+}
+
+// StreamOptions requests chunk sizing, liveness and optional stream deduplication.
+message StreamOptions {
+  // Zero selects the model default. Nonzero values are upper bounds.
+  uint32 max_chunk_rows = 1;
+  // Target serialized StreamQueryResponse size for a chunk event, before gRPC
+  // framing/compression. A single oversized row may exceed this target.
+  // Zero selects 2 MiB. Control events are governed by server message limits.
+  uint64 max_chunk_bytes = 2;
+  // Zero disables progress. Otherwise requests the minimum time between
+  // progress events when no chunk is being sent; the server may increase it.
+  uint32 progress_interval_ms = 3;
+  // Stream-model timestamp order only; absence preserves exact query-wide dedup.
+  // The server accepts this distance exactly or rejects it; it never clamps it.
+  StreamDeduplicationWindow stream_deduplication_window = 4;
+}
+
+// StreamResultSemantics describes how final rows relate to unary Query results.
+enum StreamResultSemantics {
+  STREAM_RESULT_SEMANTICS_UNSPECIFIED = 0;
+  // Same query semantics as unary Query, including its unspecified tie order.
+  STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT = 1;
+  // Trace IDs are merged only within an equal-sort-key run. A trace ID may recur
+  // in a later run when lifecycle stages hold different pieces of the trace.
+  STREAM_RESULT_SEMANTICS_TRACE_EQUAL_KEY_RUNS = 2;
+  // Stream IDs are remembered within a timestamp window; an ID may recur later.
+  STREAM_RESULT_SEMANTICS_STREAM_TIMESTAMP_WINDOW = 3;
+}
+
+// StreamCompletion describes successful completion of the requested result.
+enum StreamCompletion {
+  STREAM_COMPLETION_UNSPECIFIED = 0;
+  // The plan exhausted the result before satisfying the effective public limit.
+  STREAM_COMPLETION_EXHAUSTED = 1;
+  // The effective public limit was satisfied; unread upstream work may remain.
+  STREAM_COMPLETION_LIMIT_REACHED = 2;
+  // Group gating, time clamping or an empty BydbQL statement avoided scanning.
+  STREAM_COMPLETION_SHORT_CIRCUITED = 3;
+}
+
+// StreamHeader is sent exactly once before any chunks or progress.
+message StreamHeader {
+  map<string, Status> group_statuses = 1;
+  bool short_circuit = 2;
+  // Nonzero effective row/byte settings, and the negotiated progress interval.
+  StreamOptions effective_options = 3;
+  StreamResultSemantics result_semantics = 4;
+  // Resolved public result limit after API/language defaults, excluding offset.
+  // Zero means an explicitly empty result, never unlimited.
+  uint64 effective_limit = 5;
+}
+
+// StreamProgress reports cumulative delivery, not a percentage of scan work.
+message StreamProgress {
+  uint32 nodes_total = 1;
+  // Nodes whose internal streams ended successfully; excludes early cancellation.
+  uint32 nodes_done = 2;
+  uint64 rows_sent = 3;
+  uint64 bytes_sent = 4;
+}
+
+// StreamStats describes successfully sent chunk events at the liaison.
+message StreamStats {
+  uint64 rows = 1;
+  uint64 chunks = 2;
+  uint64 bytes = 3;
+  // Number of distinct data nodes with a successfully opened Scan stream.
+  uint32 nodes_queried = 4;
+  // Elapsed time from handler entry to trailer creation, including admission.
+  uint64 duration_ms = 5;
+}
+
+// StreamTrailer is the final application event on successful completion only.
+message StreamTrailer {
+  StreamStats stats = 1;
+  // Present only when QueryRequest.trace is true. Early cancellation can leave
+  // data-node execution traces incomplete; this is diagnostic, not result data.
+  common.v1.Trace trace_query_result = 2;
+  StreamCompletion completion = 3;
 }

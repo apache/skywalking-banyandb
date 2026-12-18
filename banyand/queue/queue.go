@@ -131,6 +131,9 @@ const DefaultScanPrefetch = 2
 // ErrStreamClosed is returned by NodeStream.Next after the stream was closed by its owner.
 var ErrStreamClosed = errors.New("node stream closed")
 
+// ErrScatterFailed is the cause of a streamed query whose node scans could not be opened.
+var ErrScatterFailed = errors.New("cannot open the node scans")
+
 // ErrScanIdleTimeout is the terminal error of a node stream that went silent.
 var ErrScanIdleTimeout = errors.New("scan stream idle timeout")
 

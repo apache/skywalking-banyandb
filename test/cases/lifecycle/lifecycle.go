@@ -1645,4 +1645,9 @@ var _ = ginkgo.Describe("Trace cross-segment migration", ginkgo.Ordered, func() 
 			map[string][]string{"trace-1": {"span-1", "span-2"}, "trace-2": {"span-3"}},
 			"Q5 cross-segment aggregate (2 distinct traces)")
 	})
+
+	ginkgo.It("streams the pieces of a trace that is split over the stages", func() {
+		oldest, _, _ := crossSegmentTimestamps()
+		verifyStreamOverStages(traceGroup, traceResource, oldest)
+	})
 })
