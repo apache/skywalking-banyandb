@@ -433,22 +433,33 @@ func TestSnapshotRemove(t *testing.T) {
 	}
 }
 
-// waitForPersistedSnapshot blocks until a flush has been introduced and its
-// ".snp" manifest persisted. Waiting for the part directory alone is racy: the
-// directory is created by the first line of memPart.mustFlush, before the
-// mem->file introduction reaches the in-memory snapshot and before the manifest
-// is written, so the directory can exist while the snapshot still holds only
-// mem parts and no ".snp" has been persisted.
-func waitForPersistedSnapshot(t *testing.T, fileSystem fs.FileSystem, tabDir string) {
+// waitForPersistedSnapshot blocks until a flush has both persisted its ".snp"
+// manifest and published a disk-backed part into tst's in-memory snapshot.
+func waitForPersistedSnapshot(t *testing.T, tst *tsTable) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		for _, e := range fileSystem.ReadDir(tabDir) {
+		hasManifest := false
+		for _, e := range tst.fileSystem.ReadDir(tst.root) {
 			if !e.IsDir() && filepath.Ext(e.Name()) == snapshotSuffix {
+				hasManifest = true
+				break
+			}
+		}
+		if !hasManifest {
+			return false
+		}
+		snp := tst.currentSnapshot()
+		if snp == nil {
+			return false
+		}
+		defer snp.decRef()
+		for _, pw := range snp.parts {
+			if pw.mp == nil {
 				return true
 			}
 		}
 		return false
-	}, flags.EventuallyTimeout, time.Millisecond, "wait for snapshot manifest to be persisted")
+	}, flags.EventuallyTimeout, time.Millisecond, "wait for snapshot manifest to be persisted and published")
 }
 
 func TestSnapshotFunctionality(t *testing.T) {
@@ -485,7 +496,7 @@ func TestSnapshotFunctionality(t *testing.T) {
 	// Wait until at least one flush has been introduced and persisted, not merely
 	// until a part directory appears (which happens before the mem->file
 	// introduction reaches the snapshot).
-	waitForPersistedSnapshot(t, fileSystem, tabDir)
+	waitForPersistedSnapshot(t, tst)
 
 	snapshotPath := filepath.Join(tmpPath, "snapshot")
 	fileSystem.MkdirIfNotExist(snapshotPath, 0o755)

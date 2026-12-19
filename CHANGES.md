@@ -6,6 +6,7 @@ Release Notes.
 
 ### Bug Fixes
 
+- Persist prepared snapshots outside table reader locks before publishing them in `measure`, `stream`, and `trace`/SIDX, and defer marking obsolete parts removable until persistence succeeds so failed manifest writes cannot delete parts referenced by the last durable snapshot. Fixes [apache/skywalking#14324](https://github.com/apache/skywalking/issues/14324).
 - Forward `listener.CheckHealth()` error message and status in `queue/sub` `handleEOF` on batch writes instead of replying with an empty error and `STATUS_UNSPECIFIED`. Fixes [apache/skywalking#14316](https://github.com/apache/skywalking/issues/14316).
 - Fix data race in `segment.Lookup` against concurrent segment close and guard `measure`, `stream`, and `trace` series-index write paths against nil `IndexDB()` via a shared `storage.SegmentIndexDB` helper. Fixes [apache/skywalking#14315](https://github.com/apache/skywalking/issues/14315).
 - Fix `convert.Float64ToOrderedBytes` encoding -0.0 as all zero bytes, which sorted it below -Inf in the liaison TopN merge and decoded it as NaN. It now checks the sign bit, so -0.0 sorts just below +0.0 and round trips exactly. Fixes [apache/skywalking#14320](https://github.com/apache/skywalking/issues/14320).
