@@ -19,6 +19,7 @@ Release Notes.
 - Fix a trace query over several groups returning a truncated result as a success in a cluster when the scan of one group failed.
 - Fix a trace query by trace IDs with a filter on another tag returning a truncated result as a success in a cluster when a data node failed to read the rest, for example after its time limit.
 - Stop a server from keeping a compression buffer of 8 MiB per CPU once it has merged parts: a zstd input of up to 256 KiB, such as the primary block of a trace part, now uses a small window. The compressed bytes are the same.
+- Upgrade `vite` to 8.3.7 in Canopy and 6.4.6 in MCP, and `semver` to 7.8.6 and 6.3.2 in Canopy, to address GHSA-p4f5-76q4-ffq7 and GHSA-rfgr-cjwv-66j6.
 
 ### Features
 
