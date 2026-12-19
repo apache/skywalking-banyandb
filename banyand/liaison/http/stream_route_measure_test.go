@@ -52,7 +52,7 @@ func TestMeasureStreamRouteOutlivesTheWriteTimeout(t *testing.T) {
 				time.Sleep(shortWriteTimeout / 2)
 				point := &measurev1.DataPoint{Version: int64(i)}
 				if err := stream.Send(&measurev1.StreamQueryResponse{Event: &measurev1.StreamQueryResponse_Chunk{
-					Chunk: &measurev1.MeasureChunk{DataPoints: []*measurev1.DataPoint{point}},
+					Chunk: &measurev1.DataPointChunk{DataPoints: []*measurev1.DataPoint{point}},
 				}}); err != nil {
 					return err
 				}

@@ -52,10 +52,10 @@
 - [banyandb/measure/v1/query.proto](#banyandb_measure_v1_query-proto)
     - [DataPoint](#banyandb-measure-v1-DataPoint)
     - [DataPoint.Field](#banyandb-measure-v1-DataPoint-Field)
+    - [DataPointChunk](#banyandb-measure-v1-DataPointChunk)
     - [InternalDataPoint](#banyandb-measure-v1-InternalDataPoint)
     - [InternalQueryRequest](#banyandb-measure-v1-InternalQueryRequest)
     - [InternalQueryResponse](#banyandb-measure-v1-InternalQueryResponse)
-    - [MeasureChunk](#banyandb-measure-v1-MeasureChunk)
     - [QueryRequest](#banyandb-measure-v1-QueryRequest)
     - [QueryRequest.Aggregation](#banyandb-measure-v1-QueryRequest-Aggregation)
     - [QueryRequest.FieldProjection](#banyandb-measure-v1-QueryRequest-FieldProjection)
@@ -1313,6 +1313,21 @@ DataPoint is stored in Measures
 
 
 
+<a name="banyandb-measure-v1-DataPointChunk"></a>
+
+### DataPointChunk
+DataPointChunk is a part of a streamed measure result. It holds at least one row.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| data_points | [DataPoint](#banyandb-measure-v1-DataPoint) | repeated |  |
+
+
+
+
+
+
 <a name="banyandb-measure-v1-InternalDataPoint"></a>
 
 ### InternalDataPoint
@@ -1359,21 +1374,6 @@ Contains shard information for proper deduplication.
 | data_points | [InternalDataPoint](#banyandb-measure-v1-InternalDataPoint) | repeated | data_points with shard information |
 | trace | [banyandb.common.v1.Trace](#banyandb-common-v1-Trace) |  | trace contains the trace information of the query when trace is enabled |
 | raw_frame_body | [bytes](#bytes) |  | raw_frame_body contains the vectorized raw frame body |
-
-
-
-
-
-
-<a name="banyandb-measure-v1-MeasureChunk"></a>
-
-### MeasureChunk
-MeasureChunk is a part of a streamed query result.
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| data_points | [DataPoint](#banyandb-measure-v1-DataPoint) | repeated | data_points are complete result rows; a data point is never split over two chunks. |
 
 
 
@@ -1568,7 +1568,7 @@ non-OK status and has no trailer.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | header | [banyandb.model.v1.StreamHeader](#banyandb-model-v1-StreamHeader) |  |  |
-| chunk | [MeasureChunk](#banyandb-measure-v1-MeasureChunk) |  |  |
+| chunk | [DataPointChunk](#banyandb-measure-v1-DataPointChunk) |  |  |
 | progress | [banyandb.model.v1.StreamProgress](#banyandb-model-v1-StreamProgress) |  |  |
 | trailer | [banyandb.model.v1.StreamTrailer](#banyandb-model-v1-StreamTrailer) |  |  |
 

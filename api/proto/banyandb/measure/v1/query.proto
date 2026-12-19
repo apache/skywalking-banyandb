@@ -188,9 +188,8 @@ message QueryRequest {
   map<string, int64> group_mod_revisions = 50;
 }
 
-// MeasureChunk is a part of a streamed query result.
-message MeasureChunk {
-  // data_points are complete result rows; a data point is never split over two chunks.
+// DataPointChunk is a part of a streamed measure result. It holds at least one row.
+message DataPointChunk {
   repeated DataPoint data_points = 1;
 }
 
@@ -209,7 +208,7 @@ message StreamQueryResponse {
   oneof event {
     option (validate.required) = true;
     model.v1.StreamHeader header = 1;
-    MeasureChunk chunk = 2;
+    DataPointChunk chunk = 2;
     model.v1.StreamProgress progress = 3;
     model.v1.StreamTrailer trailer = 4;
   }

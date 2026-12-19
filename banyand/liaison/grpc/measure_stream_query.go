@@ -51,7 +51,7 @@ var measureStreamEvents = streamEvents[*measurev1.DataPoint]{
 		return &measurev1.StreamQueryResponse{Event: &measurev1.StreamQueryResponse_Header{Header: h}}
 	},
 	chunk: func(points []*measurev1.DataPoint) proto.Message {
-		return &measurev1.StreamQueryResponse{Event: &measurev1.StreamQueryResponse_Chunk{Chunk: &measurev1.MeasureChunk{DataPoints: points}}}
+		return &measurev1.StreamQueryResponse{Event: &measurev1.StreamQueryResponse_Chunk{Chunk: &measurev1.DataPointChunk{DataPoints: points}}}
 	},
 	progress: func(p *modelv1.StreamProgress) proto.Message {
 		return &measurev1.StreamQueryResponse{Event: &measurev1.StreamQueryResponse_Progress{Progress: p}}
