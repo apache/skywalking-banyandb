@@ -18,7 +18,6 @@
 package measure
 
 import (
-	"bytes"
 	"container/heap"
 	"context"
 	"fmt"
@@ -31,6 +30,7 @@ import (
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/banyand/internal/document"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/index"
@@ -326,22 +326,6 @@ func applyTopNOptions(mqo model.MeasureQueryOptions, result *queryResult) {
 	}
 }
 
-func addArrayProjection(projection map[string]struct{}, key index.FieldKey, typ pbv1.ValueType) map[string]struct{} {
-	if typ != pbv1.ValueTypeStrArr && typ != pbv1.ValueTypeInt64Arr {
-		return projection
-	}
-	if projection == nil {
-		projection = make(map[string]struct{})
-	}
-	projection[key.Marshal()] = struct{}{}
-	return projection
-}
-
-type tagNameWithType struct {
-	fieldName string
-	typ       pbv1.ValueType
-}
-
 func (m *measure) searchSeriesList(ctx context.Context, series []*pbv1.Series, mqo model.MeasureQueryOptions,
 	segments []storage.Segment[*tsTable, option],
 ) (sl []common.SeriesID, tables []*tsTable, tableShardIDs []common.ShardID, caches []storage.Cache, storedIndexValue map[common.SeriesID]map[string]*modelv1.TagValue,
@@ -363,7 +347,7 @@ func (m *measure) searchSeriesListLimited(ctx context.Context, series []*pbv1.Se
 ) {
 	var indexProjection []index.FieldKey
 	var multiValueProjection map[string]struct{}
-	fieldToValueType := make(map[string]tagNameWithType)
+	fieldToValueType := make(map[string]document.TagNameWithType)
 	var projectedEntityOffsets map[string]int
 	newTagProjection = make([]model.TagProjection, 0)
 	is := m.indexSchema.Load().(indexSchema)
@@ -384,10 +368,10 @@ func (m *measure) searchSeriesListLimited(ctx context.Context, series []*pbv1.Se
 				if fields, ok := is.fieldIndexLocation[tp.Family]; ok {
 					if field, ok := fields[n]; ok {
 						indexProjection = append(indexProjection, field.Key)
-						multiValueProjection = addArrayProjection(multiValueProjection, field.Key, field.Type)
-						fieldToValueType[field.Key.Marshal()] = tagNameWithType{
-							fieldName: n,
-							typ:       field.Type,
+						multiValueProjection = document.AddArrayProjection(multiValueProjection, field.Key, field.Type)
+						fieldToValueType[field.Key.Marshal()] = document.TagNameWithType{
+							FieldName: n,
+							Type:      field.Type,
 						}
 						continue TAG
 					}
@@ -429,8 +413,8 @@ func (m *measure) searchSeriesListLimited(ctx context.Context, series []*pbv1.Se
 			// Create segResult for this segment
 			sr := &segResult{
 				SeriesData:   sd,
-				sortedValues: sortedValues,
-				i:            0,
+				SortedValues: sortedValues,
+				I:            0,
 			}
 			segResults = append(segResults, sr)
 
@@ -445,20 +429,20 @@ func (m *measure) searchSeriesListLimited(ctx context.Context, series []*pbv1.Se
 	if needsSorting && len(segResults) > 0 {
 		// Use segResultHeap to sort
 		segHeap := &segResultHeap{
-			results:  segResults,
-			sortDesc: mqo.Order.Sort == modelv1.Sort_SORT_DESC,
+			Results:  segResults,
+			SortDesc: mqo.Order.Sort == modelv1.Sort_SORT_DESC,
 		}
 		heap.Init(segHeap)
 
 		// Extract sorted series IDs
 		for segHeap.Len() > 0 {
 			top := heap.Pop(segHeap).(*segResult)
-			series := top.SeriesList[top.i]
+			series := top.SeriesList[top.I]
 
 			if seriesFilter.Contains(uint64(series.ID)) {
 				// Move to next in this segment
-				top.i++
-				if top.i < len(top.SeriesList) {
+				top.I++
+				if top.I < len(top.SeriesList) {
 					heap.Push(segHeap, top)
 				} else if top.MoreSeries {
 					moreSeries = true
@@ -472,22 +456,22 @@ func (m *measure) searchSeriesListLimited(ctx context.Context, series []*pbv1.Se
 
 			// Build storedIndexValue for this series
 			var fieldResult map[string][]byte
-			if top.Fields != nil && top.i < len(top.Fields) {
-				fieldResult = top.Fields[top.i]
+			if top.Fields != nil && top.I < len(top.Fields) {
+				fieldResult = top.Fields[top.I]
 			}
 			storedIndexValue = m.buildStoredIndexValue(
 				series.ID,
 				series.EntityValues,
 				fieldResult,
-				top.multiValueRow(top.i),
+				top.MultiValueRow(top.I),
 				projectedEntityOffsets,
 				fieldToValueType,
 				storedIndexValue,
 			)
 
 			// Move to next in this segment
-			top.i++
-			if top.i < len(top.SeriesList) {
+			top.I++
+			if top.I < len(top.SeriesList) {
 				heap.Push(segHeap, top)
 			} else if top.MoreSeries {
 				moreSeries = true
@@ -512,7 +496,7 @@ func (m *measure) searchSeriesListLimited(ctx context.Context, series []*pbv1.Se
 					sr.SeriesList[j].ID,
 					sr.SeriesList[j].EntityValues,
 					fieldResult,
-					sr.multiValueRow(j),
+					sr.MultiValueRow(j),
 					projectedEntityOffsets,
 					fieldToValueType,
 					storedIndexValue,
@@ -530,7 +514,7 @@ func (m *measure) buildStoredIndexValue(
 	fieldResult map[string][]byte,
 	multiValues map[string][][]byte,
 	projectedEntityOffsets map[string]int,
-	fieldToValueType map[string]tagNameWithType,
+	fieldToValueType map[string]document.TagNameWithType,
 	storedIndexValue map[common.SeriesID]map[string]*modelv1.TagValue,
 ) map[common.SeriesID]map[string]*modelv1.TagValue {
 	if projectedEntityOffsets == nil && fieldResult == nil {
@@ -554,7 +538,7 @@ func (m *measure) buildStoredIndexValue(
 
 	for f, v := range fieldResult {
 		if tnt, ok := fieldToValueType[f]; ok {
-			tagValues[tnt.fieldName] = mustDecodeIndexedTagValue(tnt.typ, v, multiValues[f])
+			tagValues[tnt.FieldName] = mustDecodeIndexedTagValue(tnt.Type, v, multiValues[f])
 		} else {
 			logger.Panicf("unknown field %s not found in fieldToValueType", f)
 		}
@@ -573,63 +557,48 @@ func (m *measure) buildIndexQueryResult(ctx context.Context, mqo model.MeasureQu
 	}()
 	is := m.indexSchema.Load().(indexSchema)
 	r := &indexSortResult{}
-	var indexProjection []index.FieldKey
-	var multiValueProjection map[string]struct{}
-	for _, tp := range mqo.TagProjection {
-		tagFamilyLocation := tagFamilyLocation{
-			name:                   tp.Family,
-			fieldToValueType:       make(map[string]tagNameWithType),
-			projectedEntityOffsets: make(map[string]int),
-		}
-	TAG:
-		for _, n := range tp.Names {
-			tagFamilyLocation.tagNames = append(tagFamilyLocation.tagNames, n)
-			for i := range m.schema.GetEntity().GetTagNames() {
-				if n == m.schema.GetEntity().GetTagNames()[i] {
-					tagFamilyLocation.projectedEntityOffsets[n] = i
-					continue TAG
-				}
+	projection, projectionErr := document.BuildProjection(m.schema.GetEntity().GetTagNames(), mqo.TagProjection,
+		func(family, tag string) (index.FieldKey, pbv1.ValueType, bool) {
+			if is.fieldIndexLocation == nil {
+				return index.FieldKey{}, 0, false
 			}
-			if is.fieldIndexLocation != nil {
-				if fields, ok := is.fieldIndexLocation[tp.Family]; ok {
-					if field, ok := fields[n]; ok {
-						indexProjection = append(indexProjection, field.Key)
-						multiValueProjection = addArrayProjection(multiValueProjection, field.Key, field.Type)
-						tagFamilyLocation.fieldToValueType[n] = tagNameWithType{
-							fieldName: field.Key.Marshal(),
-							typ:       field.Type,
-						}
-						continue TAG
-					}
-				}
+			fields, ok := is.fieldIndexLocation[family]
+			if !ok {
+				return index.FieldKey{}, 0, false
 			}
-			return nil, fmt.Errorf("tag %s not found in schema", n)
-		}
-		r.tfl = append(r.tfl, tagFamilyLocation)
+			field, ok := fields[tag]
+			if !ok {
+				return index.FieldKey{}, 0, false
+			}
+			return field.Key, field.Type, true
+		})
+	if projectionErr != nil {
+		return nil, projectionErr
 	}
+	r.tfl = projection.TagFamilies
 	opts := storage.IndexSearchOpts{
 		Criteria:             mqo.Criteria,
 		PatternRequests:      mqo.PatternRequests,
 		Fields:               mqo.Fields,
-		IndexModeSubject:     mqo.Name,
+		Subject:              mqo.Name,
 		Order:                mqo.Order,
 		PreloadSize:          preloadSize,
-		Projection:           indexProjection,
-		MultiValueProjection: multiValueProjection,
+		Projection:           projection.IndexProjection,
+		MultiValueProjection: projection.MultiValueProjection,
 		TimeRange:            mqo.TimeRange,
 	}
-	results, searchErr := searchIndexSegments(ctx, segments, mqo, opts)
+	results, searchErr := document.SearchIndexSegments(ctx, segments, mqo.Limit, mqo.Order, opts)
 	if searchErr != nil {
 		return nil, searchErr
 	}
-	r.segResults.results = results
-	if len(r.segResults.results) < 1 {
+	r.segResults.Results = results
+	if len(r.segResults.Results) < 1 {
 		return nilResult, nil
 	}
 
 	// Set sort order based on mqo.Order.Sort
 	if mqo.Order != nil && mqo.Order.Sort == modelv1.Sort_SORT_DESC {
-		r.segResults.sortDesc = true
+		r.segResults.SortDesc = true
 	}
 
 	// G5b — build the columnar BatchSchema once for PullBatch consumers.
@@ -639,165 +608,6 @@ func (m *measure) buildIndexQueryResult(ctx context.Context, mqo model.MeasureQu
 
 	heap.Init(&r.segResults)
 	return r, nil
-}
-
-// indexSegmentSearch is the state of one index-mode query's search over its segments, newest first. It decides which
-// segment the search can skip and when it can stop, for the two kinds of limit that let it: a time-ordered limit prunes the
-// segments that lie beyond the rows already kept, and a limit without an order stops once the newer segments hold enough.
-type indexSegmentSearch struct {
-	order *index.OrderBy
-	// kept holds the timestamps of the rows the time-limited searches kept: they are final, since newer segments already
-	// dropped what they shadow.
-	kept []int64
-	// limit is the query's limit, 0 when it has none.
-	limit int
-	// unorderedRows counts the rows the unordered limited searches kept so far.
-	unorderedRows int
-	// timeLimited is a limit ordered by time: only a time order ranks by the rows' timestamps, which is what lets a segment's
-	// time range prune it, where an index order ranks by a tag value that a segment's time range says nothing about.
-	timeLimited bool
-	// unordered is a limit without an order, which accepts any rows.
-	unordered bool
-}
-
-func newIndexSegmentSearch(mqo model.MeasureQueryOptions) *indexSegmentSearch {
-	limited := mqo.Limit > 0
-	return &indexSegmentSearch{
-		order:       mqo.Order,
-		limit:       mqo.Limit,
-		timeLimited: limited && mqo.Order != nil && mqo.Order.Type == index.OrderByTypeTime,
-		unordered:   limited && mqo.Order == nil,
-	}
-}
-
-// skips reports that no row of a segment spanning rng can rank inside the rows already kept, so it need not be searched.
-func (s *indexSegmentSearch) skips(rng timestamp.TimeRange) bool {
-	return s.timeLimited && segmentCannotBeatKept(rng, s.kept, s.limit, s.order.Sort == modelv1.Sort_SORT_DESC)
-}
-
-// record notes the rows one segment's search kept, and reports that the segments older than it need not be searched: an
-// unordered limit accepts any rows, every row kept so far is unshadowed, and an older segment can only add rows.
-func (s *indexSegmentSearch) record(sr *segResult) (done bool) {
-	if !sr.LimitApplied {
-		return false
-	}
-	if s.timeLimited {
-		s.kept = append(s.kept, sr.Timestamps...)
-	}
-	if s.unordered {
-		s.unorderedRows += len(sr.SeriesList)
-		return s.unorderedRows >= s.limit
-	}
-	return false
-}
-
-// limitFor is the limit to ask the next segment for. An ordered limit asks every segment for its own first rows, which the
-// merge then ranks; an unordered limit accepts any rows, so a segment only has to supply what the newer ones left missing.
-func (s *indexSegmentSearch) limitFor() int {
-	if s.unordered {
-		return s.limit - s.unorderedRows
-	}
-	return s.limit
-}
-
-// searchIndexSegments searches the segments of an index-mode query, newest first, and returns the rows of each segment that
-// kept any. A query with a limit asks each segment for only its first rows that no newer segment shadows; a query without
-// one asks for every row and drops the series a newer segment already returned.
-func searchIndexSegments(ctx context.Context, segments []storage.Segment[*tsTable, option], mqo model.MeasureQueryOptions,
-	opts storage.IndexSearchOpts,
-) ([]*segResult, error) {
-	seriesFilter := make(map[common.SeriesID]struct{})
-	limited := mqo.Limit > 0
-	search := newIndexSegmentSearch(mqo)
-	existing := opts // what a newer segment is asked: the same subject, time range, criteria and patterns
-	var results []*segResult
-	for i := range segments {
-		if search.skips(segments[i].GetTimeRange()) {
-			continue
-		}
-		segOpts := opts
-		if limited {
-			// The search returns only the first Limit rows that no newer segment shadows, in the query's order, so a
-			// series a newer segment holds cannot take a place in the limit.
-			segOpts.Limit = search.limitFor()
-			segOpts.IsShadowed = shadowedByNewer(segments[:i], existing)
-		}
-		sr := &segResult{}
-		var err error
-		sr.SeriesData, sr.sortedValues, err = segments[i].IndexDB().SearchWithoutSeries(ctx, segOpts)
-		if err != nil {
-			return nil, err
-		}
-		for j := 0; j < len(sr.SeriesList) && !sr.LimitApplied; j++ {
-			if _, seen := seriesFilter[sr.SeriesList[j].ID]; seen {
-				sr.remove(j)
-				j--
-				continue
-			}
-			seriesFilter[sr.SeriesList[j].ID] = struct{}{}
-		}
-		if len(sr.SeriesList) < 1 {
-			continue
-		}
-		results = append(results, sr)
-		if search.record(sr) {
-			break
-		}
-	}
-	return results, nil
-}
-
-// shadowedByNewer returns the check an index-mode search runs on its candidates: which identifiers a newer segment
-// already holds for the same query, so that the segment's row is the one that stands and the older one is dropped.
-func shadowedByNewer(newer []storage.Segment[*tsTable, option], opts storage.IndexSearchOpts) func(context.Context, [][]byte) (map[string]struct{}, error) {
-	return func(ctx context.Context, identifiers [][]byte) (map[string]struct{}, error) {
-		shadowed := make(map[string]struct{})
-		remaining := identifiers
-		for i := range newer {
-			if len(remaining) == 0 {
-				break
-			}
-			found, err := newer[i].IndexDB().ExistingIdentifiers(ctx, remaining, opts)
-			if err != nil {
-				return nil, err
-			}
-			if len(found) == 0 {
-				continue
-			}
-			next := remaining[:0:0]
-			for _, id := range remaining {
-				if _, ok := found[string(id)]; ok {
-					shadowed[string(id)] = struct{}{}
-				} else {
-					next = append(next, id)
-				}
-			}
-			remaining = next
-		}
-		return shadowed, nil
-	}
-}
-
-// segmentCannotBeatKept reports that no row of a segment spanning rng can rank inside the first limit of the kept
-// timestamps: they are final (newer segments already dropped what they shadow), and a segment lies entirely beyond the
-// limit-th one. A tie at the limit-th timestamp may still displace it, so only a strictly worse range is pruned.
-func segmentCannotBeatKept(rng timestamp.TimeRange, kept []int64, limit int, desc bool) bool {
-	if len(kept) < limit {
-		return false
-	}
-	sorted := make([]int64, len(kept))
-	copy(sorted, kept)
-	sort.Slice(sorted, func(i, j int) bool {
-		if desc {
-			return sorted[i] > sorted[j]
-		}
-		return sorted[i] < sorted[j]
-	})
-	threshold := sorted[limit-1]
-	if desc {
-		return rng.End.UnixNano() <= threshold
-	}
-	return rng.Start.UnixNano() > threshold
 }
 
 func (m *measure) searchBlocks(ctx context.Context, result *queryResult, sids []common.SeriesID, parts []partRef, qo queryOptions) error {
@@ -1335,34 +1145,54 @@ func (qr *queryResult) merge(storedIndexValue map[common.SeriesID]map[string]*mo
 	return result
 }
 
+type segResult = document.SegResult
+type segResultHeap = document.SegResultHeap
+
+type segRow struct {
+	sr *segResult
+	i  int
+}
+
+func (r segRow) Series() *pbv1.Series { return r.sr.SeriesList[r.i] }
+
+func (r segRow) Timestamp() int64 { return r.sr.Timestamps[r.i] }
+
+func (r segRow) Version() int64 { return r.sr.Versions[r.i] }
+
+func (r segRow) HasFields() bool { return r.sr.Fields != nil }
+
+func (r segRow) Field(name string) []byte { return r.sr.Fields[r.i][name] }
+
+func (r segRow) MultiValues(name string) [][]byte { return r.sr.MultiValues(r.i, name) }
+
 type indexSortResult struct {
 	batchSchema *vectorized.BatchSchema
-	tfl         []tagFamilyLocation
+	tfl         []document.TagFamilyLocation
 	segResults  segResultHeap
 }
 
 // Pull implements model.MeasureQueryResult.
 func (iqr *indexSortResult) Pull() *model.MeasureResult {
-	if len(iqr.segResults.results) < 1 {
+	if len(iqr.segResults.Results) < 1 {
 		return nil
 	}
-	if len(iqr.segResults.results) == 1 {
-		if iqr.segResults.results[0].i >= len(iqr.segResults.results[0].SeriesList) {
+	if len(iqr.segResults.Results) == 1 {
+		if iqr.segResults.Results[0].I >= len(iqr.segResults.Results[0].SeriesList) {
 			return nil
 		}
-		sr := iqr.segResults.results[0]
+		sr := iqr.segResults.Results[0]
 		r := iqr.copyTo(sr)
-		sr.i++
-		if sr.i >= len(sr.SeriesList) {
-			iqr.segResults.results = iqr.segResults.results[:0]
+		sr.I++
+		if sr.I >= len(sr.SeriesList) {
+			iqr.segResults.Results = iqr.segResults.Results[:0]
 		}
 		return r
 	}
 	top := heap.Pop(&iqr.segResults)
 	sr := top.(*segResult)
 	r := iqr.copyTo(sr)
-	sr.i++
-	if sr.i < len(sr.SeriesList) {
+	sr.I++
+	if sr.I < len(sr.SeriesList) {
 		heap.Push(&iqr.segResults, sr)
 	}
 	return r
@@ -1370,140 +1200,6 @@ func (iqr *indexSortResult) Pull() *model.MeasureResult {
 
 func (iqr *indexSortResult) Release() {}
 
-func (iqr *indexSortResult) copyTo(src *segResult) (dest *model.MeasureResult) {
-	index := src.i
-	dest = &model.MeasureResult{
-		SID:        src.SeriesList[index].ID,
-		Timestamps: []int64{src.Timestamps[index]},
-		Versions:   []int64{src.Versions[index]},
-	}
-	for i := range iqr.tfl {
-		tagFamily := model.TagFamily{Name: iqr.tfl[i].name}
-		peo := iqr.tfl[i].projectedEntityOffsets
-		var fr storage.FieldResult
-		if src.Fields != nil {
-			fr = src.Fields[index]
-		}
-		for _, n := range iqr.tfl[i].tagNames {
-			if offset, ok := peo[n]; ok {
-				tagFamily.Tags = append(tagFamily.Tags, model.Tag{
-					Name:   n,
-					Values: []*modelv1.TagValue{src.SeriesList[index].EntityValues[offset]},
-				})
-				continue
-			}
-			if fr == nil {
-				continue
-			}
-			if tnt, ok := iqr.tfl[i].fieldToValueType[n]; ok {
-				tagFamily.Tags = append(tagFamily.Tags, model.Tag{
-					Name:   n,
-					Values: []*modelv1.TagValue{mustDecodeIndexedTagValue(tnt.typ, fr[tnt.fieldName], src.multiValues(index, tnt.fieldName))},
-				})
-			} else {
-				logger.Panicf("unknown field %s not found in fieldToValueType", n)
-			}
-		}
-		dest.TagFamilies = append(dest.TagFamilies, tagFamily)
-	}
-	return dest
-}
-
-type tagFamilyLocation struct {
-	fieldToValueType       map[string]tagNameWithType
-	projectedEntityOffsets map[string]int
-	name                   string
-	tagNames               []string
-}
-
-type segResult struct {
-	sortedValues [][]byte
-	storage.SeriesData
-	i int
-}
-
-func (sr *segResult) multiValueRow(row int) map[string][][]byte {
-	if sr.MultiValueFields == nil {
-		return nil
-	}
-	return sr.MultiValueFields[row]
-}
-
-func (sr *segResult) multiValues(row int, field string) [][]byte {
-	return sr.multiValueRow(row)[field]
-}
-
-func (sr *segResult) remove(i int) {
-	if sr.MultiValueFields != nil {
-		sr.MultiValueFields = append(sr.MultiValueFields[:i], sr.MultiValueFields[i+1:]...)
-	}
-	sr.SeriesList = append(sr.SeriesList[:i], sr.SeriesList[i+1:]...)
-	if sr.Fields != nil {
-		sr.Fields = append(sr.Fields[:i], sr.Fields[i+1:]...)
-	}
-	sr.Timestamps = append(sr.Timestamps[:i], sr.Timestamps[i+1:]...)
-	sr.Versions = append(sr.Versions[:i], sr.Versions[i+1:]...)
-	if sr.TimestampSet != nil {
-		sr.TimestampSet = append(sr.TimestampSet[:i], sr.TimestampSet[i+1:]...)
-	}
-	if sr.VersionSet != nil {
-		sr.VersionSet = append(sr.VersionSet[:i], sr.VersionSet[i+1:]...)
-	}
-	if sr.sortedValues != nil {
-		sr.sortedValues = append(sr.sortedValues[:i], sr.sortedValues[i+1:]...)
-	}
-}
-
-type segResultHeap struct {
-	results  []*segResult
-	sortDesc bool
-}
-
-func (h *segResultHeap) Len() int { return len(h.results) }
-func (h *segResultHeap) Less(i, j int) bool {
-	// Handle NPE - check for nil results or invalid indices
-	if i >= len(h.results) || j >= len(h.results) {
-		return false
-	}
-	if h.results[i] == nil || h.results[j] == nil {
-		return false
-	}
-	if h.results[i].i >= len(h.results[i].SeriesList) || h.results[j].i >= len(h.results[j].SeriesList) {
-		return false
-	}
-
-	// If no sortedValues, compare by SeriesID
-	if h.results[i].sortedValues == nil || h.results[j].sortedValues == nil {
-		if h.sortDesc {
-			return h.results[i].SeriesList[h.results[i].i].ID > h.results[j].SeriesList[h.results[j].i].ID
-		}
-		return h.results[i].SeriesList[h.results[i].i].ID < h.results[j].SeriesList[h.results[j].i].ID
-	}
-
-	// Handle potential index out of bounds for sortedValues
-	if h.results[i].i >= len(h.results[i].sortedValues) || h.results[j].i >= len(h.results[j].sortedValues) {
-		if h.sortDesc {
-			return h.results[i].SeriesList[h.results[i].i].ID > h.results[j].SeriesList[h.results[j].i].ID
-		}
-		return h.results[i].SeriesList[h.results[i].i].ID < h.results[j].SeriesList[h.results[j].i].ID
-	}
-
-	cmp := bytes.Compare(h.results[i].sortedValues[h.results[i].i], h.results[j].sortedValues[h.results[j].i])
-	if h.sortDesc {
-		return cmp > 0
-	}
-	return cmp < 0
-}
-func (h *segResultHeap) Swap(i, j int) { h.results[i], h.results[j] = h.results[j], h.results[i] }
-
-func (h *segResultHeap) Push(x interface{}) {
-	h.results = append(h.results, x.(*segResult))
-}
-
-func (h *segResultHeap) Pop() interface{} {
-	old := h.results
-	n := len(old)
-	x := old[n-1]
-	h.results = old[0 : n-1]
-	return x
+func (iqr *indexSortResult) copyTo(src *segResult) *model.MeasureResult {
+	return document.BuildRow(iqr.tfl, segRow{sr: src, i: src.I}, mustDecodeIndexedTagValue)
 }
