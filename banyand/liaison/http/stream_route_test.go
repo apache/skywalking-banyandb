@@ -72,11 +72,17 @@ func chunkEvent(id string, spanBytes int) *tracev1.StreamQueryResponse {
 // startGateway runs the HTTP server with a short write timeout in front of a gRPC server that follows the script.
 func startGateway(t *testing.T, script func(tracev1.TraceService_StreamQueryServer) error) (string, *scriptedTraceServer) {
 	t.Helper()
+	backend := &scriptedTraceServer{stream: script, ended: make(chan struct{})}
+	return startGatewayWith(t, func(grpcServer *grpc.Server) { tracev1.RegisterTraceServiceServer(grpcServer, backend) }), backend
+}
+
+// startGatewayWith runs the HTTP server with a short write timeout in front of a gRPC server with the services register adds.
+func startGatewayWith(t *testing.T, register func(*grpc.Server)) string {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	backend := &scriptedTraceServer{stream: script, ended: make(chan struct{})}
 	grpcServer := grpc.NewServer()
-	tracev1.RegisterTraceServiceServer(grpcServer, backend)
+	register(grpcServer)
 	go func() { _ = grpcServer.Serve(listener) }()
 	ports, err := test.AllocateFreePorts(1)
 	require.NoError(t, err)
@@ -100,7 +106,7 @@ func startGateway(t *testing.T, script func(tracev1.TraceService_StreamQueryServ
 		_ = conn.Close()
 		return true
 	}, 10*time.Second, 10*time.Millisecond)
-	return address, backend
+	return address
 }
 
 const traceQueryBody = `{"query":{"groups":["g"],"name":"t"}}`
