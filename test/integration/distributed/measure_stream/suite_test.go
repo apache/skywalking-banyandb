@@ -19,6 +19,7 @@
 package measurestream_test
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -27,8 +28,11 @@ import (
 	"github.com/onsi/gomega/gleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/apache/skywalking-banyandb/api/data"
+	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
+	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/banyand/dquery"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/pkg/grpchelper"
@@ -46,6 +50,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 	test_cases "github.com/apache/skywalking-banyandb/test/cases"
 	casesmeasure "github.com/apache/skywalking-banyandb/test/cases/measure"
+	measuredata "github.com/apache/skywalking-banyandb/test/cases/measure/data"
 	integration_distributed "github.com/apache/skywalking-banyandb/test/integration/distributed"
 )
 
@@ -98,6 +103,22 @@ func startFixtureCluster(tinyChunks bool) (helpers.SharedContext, func()) {
 }
 
 var _ = casesmeasure.RegisterStreamTable("Streaming Measures (distributed)")
+
+var _ = ginkgo.Describe("Streamed measure query nodes", func() {
+	ginkgo.It("reports the data nodes it read from", func() {
+		begin := casesmeasure.SharedContext.BaseTime.Add(-20 * time.Minute)
+		streamed, err := measuredata.CollectStream(context.Background(), gomega.Default, casesmeasure.SharedContext.Connection,
+			&measurev1.StreamQueryRequest{Query: &measurev1.QueryRequest{
+				Name: "service_cpm_minute", Groups: []string{"sw_metric"},
+				TagProjection:   &modelv1.TagProjection{TagFamilies: []*modelv1.TagProjection_TagFamily{{Name: "default", Tags: []string{"id"}}}},
+				FieldProjection: &measurev1.QueryRequest_FieldProjection{Names: []string{"total"}},
+				TimeRange:       &modelv1.TimeRange{Begin: timestamppb.New(begin), End: timestamppb.New(begin.Add(25 * time.Minute))},
+			}})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(streamed.DataPoints).NotTo(gomega.BeEmpty())
+		gomega.Expect(streamed.Trailer.GetStats().GetNodesQueried()).To(gomega.BeNumerically("==", 2))
+	})
+})
 
 var _ = ginkgo.Describe("Streamed measure query over tiny scan chunks", ginkgo.Ordered, func() {
 	var (

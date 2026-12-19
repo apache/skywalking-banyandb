@@ -307,6 +307,9 @@ func (ms *measureService) relayDataPoints(ctx context.Context, statuses map[stri
 			err = closeErr
 		}
 	}()
+	if counted, ok := result.(interface{ Nodes() *executor.NodeProgress }); ok {
+		out.nodes = counted.Nodes()
+	}
 	if err = out.sendHeader(ctx, statuses, false, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
 		return err
 	}
@@ -413,8 +416,8 @@ func (r *dataPointRows) Next(ctx context.Context) (bus.Message, error) {
 		}
 		// The reader closes rows when it ends, also when it panics, and sets err before that.
 		r.ended = true
-		if outcome := r.task.Wait(); outcome != nil && outcome.Panicked {
-			return bus.Message{}, fmt.Errorf("the measure stream reader panicked: %v", outcome.PanicValue)
+		if err := r.panicked(); err != nil {
+			return bus.Message{}, err
 		}
 		if r.err != nil {
 			return bus.Message{}, r.err
@@ -428,12 +431,17 @@ func (r *dataPointRows) Next(ctx context.Context) (bus.Message, error) {
 // Close is close without its error, for the bus.NodeStream interface.
 func (r *dataPointRows) Close() { _ = r.close() }
 
-// close stops the reader and waits for it, so the result is no longer in use.
+// close stops the reader and waits for it, so the result is no longer in use. A reader that ended on its own reported
+// its error in Next, and any other error comes from stopping it after the rows that were needed, so only a panic fails.
 func (r *dataPointRows) close() error {
 	r.cancel()
-	r.task.Wait()
-	if r.err != nil && !errors.Is(r.err, context.Canceled) {
-		return r.err
+	return r.panicked()
+}
+
+// panicked waits for the reader and returns an error if it panicked.
+func (r *dataPointRows) panicked() error {
+	if outcome := r.task.Wait(); outcome != nil && outcome.Panicked {
+		return fmt.Errorf("the measure stream reader panicked: %v", outcome.PanicValue)
 	}
 	return nil
 }
