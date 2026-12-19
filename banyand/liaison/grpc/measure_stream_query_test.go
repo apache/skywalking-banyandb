@@ -49,8 +49,11 @@ type pointStep func(ctx context.Context, i int) (*measurev1.DataPoint, error)
 // scriptedMeasureResult plays the in-process result the measure query hands the liaison.
 type scriptedMeasureResult struct {
 	step   pointStep
+	nodes  *executor.NodeProgress
 	closed atomic.Bool
 }
+
+func (r *scriptedMeasureResult) Nodes() *executor.NodeProgress { return r.nodes }
 
 func (*scriptedMeasureResult) Init(context.Context) error { return nil }
 
@@ -389,4 +392,16 @@ func TestMeasureStreamQueryReaderAfterTheLimit(t *testing.T) {
 		require.NoError(t, got.err)
 		require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED, got.trailer.GetCompletion())
 	})
+}
+
+// The trailer reports the data nodes the result read from.
+func TestMeasureStreamQueryReportsTheNodes(t *testing.T) {
+	h := newMeasureStreamHarness(t, numberedPoints(2))
+	h.result.nodes = &executor.NodeProgress{}
+	h.result.nodes.Opened(2)
+	stream, err := h.client.StreamQuery(t.Context(), measureStreamRequest(10))
+	require.NoError(t, err)
+	got := receiveMeasureEvents(t, stream)
+	require.NoError(t, got.err)
+	require.EqualValues(t, 2, got.trailer.GetStats().GetNodesQueried())
 }

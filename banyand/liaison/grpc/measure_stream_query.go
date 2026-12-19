@@ -33,6 +33,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query"
+	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/query/ql"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
@@ -185,6 +186,9 @@ func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.Q
 	}
 	switch result := msg.Data().(type) {
 	case vmeasure.BatchQueryResult:
+		if counted, ok := result.(interface{ Nodes() *executor.NodeProgress }); ok {
+			out.nodes = counted.Nodes()
+		}
 		if err = ms.relayDataPoints(ctx, gatedStatuses, result, out); err != nil {
 			return err
 		}
