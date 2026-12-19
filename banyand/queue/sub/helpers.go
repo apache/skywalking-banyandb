@@ -45,7 +45,7 @@ func (s *server) handleEOF(stream clusterv1.Service_SendServer, topic *bus.Topic
 	}
 	listener := listeners[0]
 	if le := listener.CheckHealth(); le != nil {
-		s.replyWithErrType(stream, writeEntity, le, "", identity, "handler_error")
+		s.replyWithErrStatus(stream, writeEntity, le, le.Error(), identity, "handler_error", le.Status())
 		return
 	}
 	// Tick started immediately before Rev so that started and finished are always paired;

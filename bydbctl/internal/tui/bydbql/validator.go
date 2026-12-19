@@ -41,28 +41,25 @@ func NewParserValidator() *ParserValidator {
 
 // Validate parses a query and reports whether it is syntactically valid BYDBQL.
 func (pv *ParserValidator) Validate(_ context.Context, query string, _ *session.SchemaSnapshot) (session.ValidationReport, error) {
-	checkedAt := pv.now()
+	_, report := pv.parse(query)
+	return report, nil
+}
+
+func (pv *ParserValidator) parse(query string) (*corebydbql.Grammar, session.ValidationReport) {
+	report := session.ValidationReport{CheckedAt: pv.now()}
 	if strings.TrimSpace(query) == "" {
-		return session.ValidationReport{
-			CheckedAt: checkedAt,
-			Valid:     false,
-			Message:   "query is empty",
-		}, nil
+		report.Message = "query is empty"
+		return nil, report
 	}
 	grammar, parseErr := corebydbql.ParseQuery(query)
 	if parseErr != nil {
-		return session.ValidationReport{
-			CheckedAt: checkedAt,
-			Valid:     false,
-			Message:   parseErr.Error(),
-		}, nil
+		report.Message = parseErr.Error()
+		return nil, report
 	}
-	return session.ValidationReport{
-		CheckedAt: checkedAt,
-		Valid:     true,
-		Message:   "syntax validated by pkg/bydbql.ParseQuery",
-		QueryType: queryType(grammar),
-	}, nil
+	report.Valid = true
+	report.Message = "syntax validated by pkg/bydbql.ParseQuery"
+	report.QueryType = queryType(grammar)
+	return grammar, report
 }
 
 func queryType(grammar *corebydbql.Grammar) string {

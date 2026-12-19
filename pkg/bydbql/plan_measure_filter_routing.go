@@ -70,7 +70,7 @@ func legacyWhereNeedsFilter(expression *GrammarOrExpr, fieldOnly func(string) bo
 		case predicate.Having != nil:
 			identifier = predicate.Having.Identifier
 		}
-		if isBuiltinTime(identifier) {
+		if IsBuiltinTime(identifier) {
 			return capability{temporal: true}
 		}
 		name, err := identifier.ToString(false)
