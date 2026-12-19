@@ -171,19 +171,7 @@ func verifyQLWithRequest(ctx context.Context, innerGm gm.Gomega, args helpers.Ar
 	if args.WantErr || args.SkipQL {
 		return
 	}
-	qlContent, err := qlFS.ReadFile("input/" + args.Input + ".ql")
-	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-	qlQueryStr, qlParams, err := helpers.ExtractQL(string(qlContent))
-	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-
-	// Auto-inject stages clause if args.Stages is not empty
-	if len(args.Stages) > 0 {
-		stageClause := " ON " + strings.Join(args.Stages, ", ") + " STAGES"
-		// Use regex to find and replace IN clause with groups
-		// Pattern: IN followed by groups (with or without parentheses)
-		re := regexp.MustCompile(`(?i)\s+IN\s+(\([^)]+\)|[a-zA-Z0-9_-]+(?:\s*,\s*[a-zA-Z0-9_-]+)*)`)
-		qlQueryStr = re.ReplaceAllString(qlQueryStr, " IN $1"+stageClause)
-	}
+	qlQueryStr, qlParams := readQL(innerGm, args)
 
 	ctrl := gomock.NewController(g.GinkgoT())
 	defer ctrl.Finish()
@@ -229,6 +217,24 @@ func verifyQLWithRequest(ctx context.Context, innerGm gm.Gomega, args helpers.Ar
 	innerGm.Expect(bydbqlResp).NotTo(gm.BeNil())
 	_, ok = bydbqlResp.Result.(*bydbqlv1.QueryResponse_MeasureResult)
 	innerGm.Expect(ok).To(gm.BeTrue())
+}
+
+// readQL returns the BydbQL statement of args and its parameters, on the stages of args.
+func readQL(innerGm gm.Gomega, args helpers.Args) (string, []*modelv1.TagValue) {
+	qlContent, err := qlFS.ReadFile("input/" + args.Input + ".ql")
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	qlQueryStr, qlParams, err := helpers.ExtractQL(string(qlContent))
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+
+	// Auto-inject stages clause if args.Stages is not empty
+	if len(args.Stages) > 0 {
+		stageClause := " ON " + strings.Join(args.Stages, ", ") + " STAGES"
+		// Use regex to find and replace IN clause with groups
+		// Pattern: IN followed by groups (with or without parentheses)
+		re := regexp.MustCompile(`(?i)\s+IN\s+(\([^)]+\)|[a-zA-Z0-9_-]+(?:\s*,\s*[a-zA-Z0-9_-]+)*)`)
+		qlQueryStr = re.ReplaceAllString(qlQueryStr, " IN $1"+stageClause)
+	}
+	return qlQueryStr, qlParams
 }
 
 // VerifyFnWithAuth verify whether the query response matches the wanted result with Auth.

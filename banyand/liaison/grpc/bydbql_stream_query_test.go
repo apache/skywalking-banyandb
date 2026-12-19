@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/apache/skywalking-banyandb/api/data"
 	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
@@ -37,6 +38,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
+	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bydbql"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
@@ -70,8 +72,15 @@ func newBydbQLStreamHarness(t *testing.T, script func(context.Context, func(any)
 	registry.EXPECT().TopNAggregationRegistry().Return(topN).AnyTimes()
 	return newStreamQueryHarnessWith(t, script, func(server *grpclib.Server, traces *traceService) {
 		m := newBypassMetrics()
+		// A measure statement reads 3 rows.
+		pipeline := queue.Local()
+		require.NoError(t, pipeline.Subscribe(data.TopicMeasureQuery, &measureResultListener{result: &scriptedMeasureResult{step: numberedPoints(3)}}))
+		measures := &measureService{
+			discoveryService: &discoveryService{groupRepo: &groupRepo{inflight: make(map[string]*groupInflight)}, entityRepo: repo},
+			metrics:          m, l: logger.GetLogger("bydbql-stream-test"), broadcaster: pipeline,
+		}
 		bydbqlv1.RegisterBydbQLServiceServer(server, &bydbQLService{
-			metrics: m, l: logger.GetLogger("bydbql-stream-test"), cache: newPreparedCache(16, 1<<20, m), traceSvc: traces,
+			metrics: m, l: logger.GetLogger("bydbql-stream-test"), cache: newPreparedCache(16, 1<<20, m), traceSvc: traces, measureSvc: measures,
 			transformer: bydbql.NewTransformerWithSource(registry, &entityRepoSchemaSource{measures: repo, streams: repo, traces: repo}),
 		})
 	}, opts...)
@@ -83,6 +92,7 @@ type bydbQLStreamed struct {
 	trailer  *modelv1.StreamTrailer
 	err      error
 	traces   []*tracev1.Trace
+	versions []int64
 	chunks   []*bydbqlv1.StreamQueryResponse
 	progress int
 }
@@ -121,12 +131,18 @@ func streamBydbQL(ctx context.Context, t *testing.T, h *streamQueryHarness, req 
 			require.NotEmpty(t, e.TraceChunk.GetTraces())
 			out.chunks = append(out.chunks, event)
 			out.traces = append(out.traces, e.TraceChunk.GetTraces()...)
+		case *bydbqlv1.StreamQueryResponse_MeasureChunk:
+			require.NotEmpty(t, e.MeasureChunk.GetDataPoints())
+			out.chunks = append(out.chunks, event)
+			for _, point := range e.MeasureChunk.GetDataPoints() {
+				out.versions = append(out.versions, point.GetVersion())
+			}
 		case *bydbqlv1.StreamQueryResponse_Progress:
 			out.progress++
 		case *bydbqlv1.StreamQueryResponse_Trailer:
 			out.trailer = e.Trailer
 		default:
-			t.Fatalf("a trace query sent %T", e)
+			t.Fatalf("a query sent %T", e)
 		}
 	}
 }
@@ -268,8 +284,6 @@ func TestBydbQLStreamQueryRejectsBeforeTheHeader(t *testing.T) {
 		{name: "missing parameter", request: bydbQLStreamRequest(traceStatement + " LIMIT ?"), code: codes.InvalidArgument, message: "failed to bind parameters"},
 		{name: "deduplication window", request: window, code: codes.InvalidArgument, message: "stream_deduplication_window"},
 		{name: "limit window", request: bydbQLStreamRequest(traceStatement + " LIMIT 100000 OFFSET 1"), code: codes.InvalidArgument, message: "maximum window"},
-		{name: "measure", request: bydbQLStreamRequest("SELECT * FROM MEASURE m IN g TIME > '-15m'"), code: codes.Unimplemented, message: "measure"},
-		{name: "measure LIMIT 0", request: bydbQLStreamRequest("SELECT * FROM MEASURE m IN g TIME > '-15m' LIMIT 0"), code: codes.Unimplemented, message: "measure"},
 		{name: "stream", request: bydbQLStreamRequest("SELECT * FROM STREAM s IN g TIME > '-15m'"), code: codes.Unimplemented, message: "stream"},
 		{name: "stream LIMIT 0", request: bydbQLStreamRequest("SELECT * FROM STREAM s IN g TIME > '-15m' LIMIT 0"), code: codes.Unimplemented, message: "stream"},
 		{name: "property", request: bydbQLStreamRequest("SELECT * FROM PROPERTY p IN g"), code: codes.Unimplemented, message: "property"},
@@ -287,6 +301,32 @@ func TestBydbQLStreamQueryRejectsBeforeTheHeader(t *testing.T) {
 			require.Zero(t, h.scan.calls.Load())
 		})
 	}
+}
+
+// A plain measure statement streams the rows of its request in measure chunks, with the default limit of its request.
+func TestBydbQLStreamQueryMeasureRows(t *testing.T) {
+	h := newBydbQLStreamHarness(t, numberedTraces(1, 10))
+	request := bydbQLStreamRequest("SELECT svc FROM MEASURE m IN g TIME > '-15m'")
+	request.Options = &modelv1.StreamOptions{MaxChunkRows: 2}
+	got := streamBydbQL(t.Context(), t, h, request)
+	require.NoError(t, got.err)
+	require.Equal(t, bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_MEASURE, got.header.GetResultType())
+	require.EqualValues(t, defaultMeasureQueryLimit, got.header.GetHeader().GetEffectiveLimit())
+	require.Equal(t, versions(3), got.versions)
+	require.Len(t, got.chunks, 2)
+	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED, got.trailer.GetCompletion())
+}
+
+// A statement with a plan and LIMIT 0 is answered with its type and no row, without a scan, as BydbQLService.Query does.
+func TestBydbQLStreamQueryMeasurePlanLimitZero(t *testing.T) {
+	h := newBydbQLStreamHarness(t, numberedTraces(1, 10))
+	got := streamBydbQL(t.Context(), t, h, bydbQLStreamRequest("SELECT svc AS s FROM MEASURE m IN g TIME > '-15m' LIMIT 0"))
+	require.NoError(t, got.err)
+	require.Equal(t, bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_MEASURE, got.header.GetResultType())
+	require.True(t, got.header.GetHeader().GetShortCircuit())
+	require.Zero(t, got.header.GetHeader().GetEffectiveLimit())
+	require.Empty(t, got.chunks)
+	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED, got.trailer.GetCompletion())
 }
 
 // Query answers a trace statement as before: one response, with the result of the unary trace query.

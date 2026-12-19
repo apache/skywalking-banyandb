@@ -22,7 +22,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
@@ -31,6 +33,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 
+	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/test/helpers"
@@ -59,6 +62,14 @@ type StreamedQuery struct {
 	DataPoints []*measurev1.DataPoint
 }
 
+// measureEvent is one event of a streamed measure result, of MeasureService or of BydbQLService.
+type measureEvent struct {
+	header  *modelv1.StreamHeader
+	trailer *modelv1.StreamTrailer
+	points  []*measurev1.DataPoint
+	size    int
+}
+
 // CollectStream runs a streamed query to its end and checks the order of the events, the bounds of every chunk and the
 // statistics of the trailer. It returns the status error of a failed query, which must not have had a trailer.
 func CollectStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientConn, request *measurev1.StreamQueryRequest) (*StreamedQuery, error) {
@@ -66,12 +77,46 @@ func CollectStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientC
 	if err != nil {
 		return &StreamedQuery{}, err
 	}
-	maxRows := cmp.Or(request.GetOptions().GetMaxChunkRows(), defaultChunkRows)
-	maxBytes := cmp.Or(request.GetOptions().GetMaxChunkBytes(), defaultChunkBytes)
+	result, err := collectEvents(innerGm, request.GetOptions(), func() (measureEvent, error) {
+		event, recvErr := stream.Recv()
+		return measureEvent{header: event.GetHeader(), trailer: event.GetTrailer(), points: event.GetChunk().GetDataPoints(), size: proto.Size(event)}, recvErr
+	})
+	if err != nil {
+		return result, err
+	}
+	expectCompletion(innerGm, result, uint64(cmp.Or(request.GetQuery().GetLimit(), defaultStreamLimit)))
+	return result, nil
+}
+
+// CollectQLStream is CollectStream for a BydbQL measure statement. Its limit is the one of the statement.
+func CollectQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientConn, request *bydbqlv1.StreamQueryRequest) (*StreamedQuery, error) {
+	stream, err := bydbqlv1.NewBydbQLServiceClient(conn).StreamQuery(ctx, request)
+	if err != nil {
+		return &StreamedQuery{}, err
+	}
+	result, err := collectEvents(innerGm, request.GetOptions(), func() (measureEvent, error) {
+		event, recvErr := stream.Recv()
+		if header := event.GetHeader(); header != nil {
+			innerGm.Expect(header.GetResultType()).To(gm.Equal(bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_MEASURE))
+		}
+		return measureEvent{
+			header: event.GetHeader().GetHeader(), trailer: event.GetTrailer(), points: event.GetMeasureChunk().GetDataPoints(), size: proto.Size(event),
+		}, recvErr
+	})
+	if err != nil {
+		return result, err
+	}
+	expectCompletion(innerGm, result, result.Header.GetEffectiveLimit())
+	return result, nil
+}
+
+func collectEvents(innerGm gm.Gomega, options *modelv1.StreamOptions, recv func() (measureEvent, error)) (*StreamedQuery, error) {
+	maxRows := cmp.Or(options.GetMaxChunkRows(), defaultChunkRows)
+	maxBytes := cmp.Or(options.GetMaxChunkBytes(), defaultChunkBytes)
 	result := &StreamedQuery{}
 	var chunks, chunkBytes uint64
 	for {
-		event, recvErr := stream.Recv()
+		event, recvErr := recv()
 		if errors.Is(recvErr, io.EOF) {
 			break
 		}
@@ -80,41 +125,43 @@ func CollectStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientC
 			return result, recvErr
 		}
 		innerGm.Expect(result.Trailer).To(gm.BeNil(), "the trailer must be the last event")
-		if header := event.GetHeader(); header != nil {
+		if event.header != nil {
 			innerGm.Expect(result.Header).To(gm.BeNil(), "the header must be sent once")
-			result.Header = header
+			result.Header = event.header
 			continue
 		}
 		innerGm.Expect(result.Header).NotTo(gm.BeNil(), "the header must be the first event")
-		if trailer := event.GetTrailer(); trailer != nil {
-			result.Trailer = trailer
+		if event.trailer != nil {
+			result.Trailer = event.trailer
 			continue
 		}
-		points := event.GetChunk().GetDataPoints()
-		innerGm.Expect(points).NotTo(gm.BeEmpty(), "a chunk must not be empty, and progress was not requested")
-		innerGm.Expect(len(points)).To(gm.BeNumerically("<=", maxRows))
-		if len(points) > 1 {
-			innerGm.Expect(uint64(proto.Size(event))).To(gm.BeNumerically("<=", maxBytes))
+		innerGm.Expect(event.points).NotTo(gm.BeEmpty(), "a chunk must not be empty, and progress was not requested")
+		innerGm.Expect(len(event.points)).To(gm.BeNumerically("<=", maxRows))
+		if len(event.points) > 1 {
+			innerGm.Expect(uint64(event.size)).To(gm.BeNumerically("<=", maxBytes))
 		}
 		chunks++
-		chunkBytes += uint64(proto.Size(event))
-		result.DataPoints = append(result.DataPoints, points...)
+		chunkBytes += uint64(event.size)
+		result.DataPoints = append(result.DataPoints, event.points...)
 	}
 	innerGm.Expect(result.Trailer).NotTo(gm.BeNil(), "a successful stream must have a trailer")
 	stats := result.Trailer.GetStats()
 	innerGm.Expect(stats.GetRows()).To(gm.Equal(uint64(len(result.DataPoints))))
 	innerGm.Expect(stats.GetChunks()).To(gm.Equal(chunks))
 	innerGm.Expect(stats.GetBytes()).To(gm.Equal(chunkBytes))
-	limit := uint64(cmp.Or(request.GetQuery().GetLimit(), defaultStreamLimit))
-	innerGm.Expect(result.Header.GetEffectiveLimit()).To(gm.Equal(limit))
-	if !result.Header.GetShortCircuit() {
-		completion := modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED
-		if stats.GetRows() == limit {
-			completion = modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED
-		}
-		innerGm.Expect(result.Trailer.GetCompletion()).To(gm.Equal(completion))
-	}
 	return result, nil
+}
+
+func expectCompletion(innerGm gm.Gomega, result *StreamedQuery, limit uint64) {
+	innerGm.Expect(result.Header.GetEffectiveLimit()).To(gm.Equal(limit))
+	if result.Header.GetShortCircuit() {
+		return
+	}
+	completion := modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED
+	if result.Trailer.GetStats().GetRows() == limit {
+		completion = modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED
+	}
+	innerGm.Expect(result.Trailer.GetCompletion()).To(gm.Equal(completion))
 }
 
 // VerifyStreamFn verifies that the streamed query returns the wanted result and that of the unary query, for every
@@ -154,11 +201,47 @@ var VerifyStreamFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext
 		innerGm.Expect(gocmp.Diff(want, got, protocmp.Transform())).To(gm.BeEmpty(),
 			"the streamed result (+) must be the unary result (-), options %v", options)
 	}
+	verifyQLStream(ctx, innerGm, sharedContext.Connection, args, query)
 	traced := proto.Clone(query).(*measurev1.QueryRequest)
 	traced.Trace = true
 	streamed, err := CollectStream(ctx, innerGm, sharedContext.Connection, &measurev1.StreamQueryRequest{Query: traced})
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
 	innerGm.Expect(streamed.Trailer.GetTraceQueryResult().GetSpans()).NotTo(gm.BeEmpty())
+}
+
+// qlTimeClause matches the TIME clause of the .ql files.
+var qlTimeClause = regexp.MustCompile(`(?i)TIME\s*>\s*('[^']*'|\?)`)
+
+// verifyQLStream verifies the BydbQL form of the query in the same way: its stream returns the result of the unary
+// BydbQL query, for every chunk size. The statement runs over the time range of query, where the data is.
+func verifyQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientConn, args helpers.Args, query *measurev1.QueryRequest) {
+	if args.SkipQL {
+		return
+	}
+	statement, params := readQL(innerGm, args)
+	window := qlTimeClause.FindStringIndex(statement)
+	innerGm.Expect(window).NotTo(gm.BeNil(), "no TIME clause in %s", statement)
+	if strings.HasSuffix(statement[:window[1]], "?") {
+		params = params[1:]
+	}
+	request := &bydbqlv1.QueryRequest{Query: statement[:window[0]] + "TIME BETWEEN ? AND ?" + statement[window[1]:], Params: append([]*modelv1.TagValue{
+		{Value: &modelv1.TagValue_Timestamp{Timestamp: query.GetTimeRange().GetBegin()}},
+		{Value: &modelv1.TagValue_Timestamp{Timestamp: query.GetTimeRange().GetEnd()}},
+	}, params...)}
+	unary, err := bydbqlv1.NewBydbQLServiceClient(conn).Query(ctx, request)
+	innerGm.Expect(err).NotTo(gm.HaveOccurred(), request.GetQuery())
+	for _, options := range streamOptionSets {
+		streamed, streamErr := CollectQLStream(ctx, innerGm, conn, &bydbqlv1.StreamQueryRequest{Query: request, Options: options})
+		innerGm.Expect(streamErr).NotTo(gm.HaveOccurred(), "options %v", options)
+		innerGm.Expect(streamed.Header.GetResultSemantics()).To(gm.Equal(modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT))
+		want, got := clonePoints(unary.GetMeasureResult().GetDataPoints()), clonePoints(streamed.DataPoints)
+		if args.DisOrder {
+			slices.SortFunc(want, compareBySeries)
+			slices.SortFunc(got, compareBySeries)
+		}
+		innerGm.Expect(gocmp.Diff(want, got, protocmp.Transform())).To(gm.BeEmpty(),
+			"the streamed BydbQL result (+) must be the unary one (-), options %v: %s", options, request.GetQuery())
+	}
 }
 
 func clonePoints(points []*measurev1.DataPoint) []*measurev1.DataPoint {
