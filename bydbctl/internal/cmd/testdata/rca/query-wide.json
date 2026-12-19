@@ -1,0 +1,434 @@
+{
+  "elements": [
+    {
+      "elementId": "w1",
+      "timestamp": "2026-11-18T10:00:10Z",
+      "tagFamilies": [
+        {
+          "name": "searchable",
+          "tags": [
+            {
+              "key": "node_id",
+              "value": {
+                "str": {
+                  "value": "data-0"
+                }
+              }
+            },
+            {
+              "key": "node_type",
+              "value": {
+                "str": {
+                  "value": "data"
+                }
+              }
+            },
+            {
+              "key": "module",
+              "value": {
+                "str": {
+                  "value": "STREAM"
+                }
+              }
+            },
+            {
+              "key": "level",
+              "value": {
+                "str": {
+                  "value": "error"
+                }
+              }
+            },
+            {
+              "key": "grpc_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17912"
+                }
+              }
+            },
+            {
+              "key": "http_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17913"
+                }
+              }
+            },
+            {
+              "key": "message",
+              "value": {
+                "str": {
+                  "value": "wide row 1 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                }
+              }
+            },
+            {
+              "key": "log_id",
+              "value": {
+                "str": {
+                  "value": "data-0-wide-1"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "data",
+          "tags": [
+            {
+              "key": "fields",
+              "value": {
+                "binaryData": "eyJyb3ciOjF9"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "elementId": "w2",
+      "timestamp": "2026-11-18T10:00:20Z",
+      "tagFamilies": [
+        {
+          "name": "searchable",
+          "tags": [
+            {
+              "key": "node_id",
+              "value": {
+                "str": {
+                  "value": "data-0"
+                }
+              }
+            },
+            {
+              "key": "node_type",
+              "value": {
+                "str": {
+                  "value": "data"
+                }
+              }
+            },
+            {
+              "key": "module",
+              "value": {
+                "str": {
+                  "value": "STREAM"
+                }
+              }
+            },
+            {
+              "key": "level",
+              "value": {
+                "str": {
+                  "value": "error"
+                }
+              }
+            },
+            {
+              "key": "grpc_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17912"
+                }
+              }
+            },
+            {
+              "key": "http_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17913"
+                }
+              }
+            },
+            {
+              "key": "message",
+              "value": {
+                "str": {
+                  "value": "wide row 2 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                }
+              }
+            },
+            {
+              "key": "log_id",
+              "value": {
+                "str": {
+                  "value": "data-0-wide-2"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "data",
+          "tags": [
+            {
+              "key": "fields",
+              "value": {
+                "binaryData": "eyJyb3ciOjJ9"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "elementId": "w3",
+      "timestamp": "2026-11-18T10:00:30Z",
+      "tagFamilies": [
+        {
+          "name": "searchable",
+          "tags": [
+            {
+              "key": "node_id",
+              "value": {
+                "str": {
+                  "value": "data-0"
+                }
+              }
+            },
+            {
+              "key": "node_type",
+              "value": {
+                "str": {
+                  "value": "data"
+                }
+              }
+            },
+            {
+              "key": "module",
+              "value": {
+                "str": {
+                  "value": "STREAM"
+                }
+              }
+            },
+            {
+              "key": "level",
+              "value": {
+                "str": {
+                  "value": "error"
+                }
+              }
+            },
+            {
+              "key": "grpc_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17912"
+                }
+              }
+            },
+            {
+              "key": "http_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17913"
+                }
+              }
+            },
+            {
+              "key": "message",
+              "value": {
+                "str": {
+                  "value": "wide row 3 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                }
+              }
+            },
+            {
+              "key": "log_id",
+              "value": {
+                "str": {
+                  "value": "data-0-wide-3"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "data",
+          "tags": [
+            {
+              "key": "fields",
+              "value": {
+                "binaryData": "eyJyb3ciOjN9"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "elementId": "w4",
+      "timestamp": "2026-11-18T10:00:40Z",
+      "tagFamilies": [
+        {
+          "name": "searchable",
+          "tags": [
+            {
+              "key": "node_id",
+              "value": {
+                "str": {
+                  "value": "data-0"
+                }
+              }
+            },
+            {
+              "key": "node_type",
+              "value": {
+                "str": {
+                  "value": "data"
+                }
+              }
+            },
+            {
+              "key": "module",
+              "value": {
+                "str": {
+                  "value": "STREAM"
+                }
+              }
+            },
+            {
+              "key": "level",
+              "value": {
+                "str": {
+                  "value": "error"
+                }
+              }
+            },
+            {
+              "key": "grpc_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17912"
+                }
+              }
+            },
+            {
+              "key": "http_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17913"
+                }
+              }
+            },
+            {
+              "key": "message",
+              "value": {
+                "str": {
+                  "value": "wide row 4 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                }
+              }
+            },
+            {
+              "key": "log_id",
+              "value": {
+                "str": {
+                  "value": "data-0-wide-4"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "data",
+          "tags": [
+            {
+              "key": "fields",
+              "value": {
+                "binaryData": "eyJyb3ciOjR9"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "elementId": "w5",
+      "timestamp": "2026-11-18T10:00:50Z",
+      "tagFamilies": [
+        {
+          "name": "searchable",
+          "tags": [
+            {
+              "key": "node_id",
+              "value": {
+                "str": {
+                  "value": "data-0"
+                }
+              }
+            },
+            {
+              "key": "node_type",
+              "value": {
+                "str": {
+                  "value": "data"
+                }
+              }
+            },
+            {
+              "key": "module",
+              "value": {
+                "str": {
+                  "value": "STREAM"
+                }
+              }
+            },
+            {
+              "key": "level",
+              "value": {
+                "str": {
+                  "value": "error"
+                }
+              }
+            },
+            {
+              "key": "grpc_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17912"
+                }
+              }
+            },
+            {
+              "key": "http_address",
+              "value": {
+                "str": {
+                  "value": "10.0.0.5:17913"
+                }
+              }
+            },
+            {
+              "key": "message",
+              "value": {
+                "str": {
+                  "value": "wide row 5 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                }
+              }
+            },
+            {
+              "key": "log_id",
+              "value": {
+                "str": {
+                  "value": "data-0-wide-5"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "data",
+          "tags": [
+            {
+              "key": "fields",
+              "value": {
+                "binaryData": "eyJyb3ciOjV9"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
