@@ -6,6 +6,7 @@ Release Notes.
 
 ### Bug Fixes
 
+- Merge FODC proxy self-metrics with agent-collected metrics before encoding `GET /metrics`, stamping proxy identity labels (`node_role="fodc-proxy"` and `pod_name` when available) so shared native-log metric families emit a single `# HELP` / `# TYPE` header instead of failing Prometheus scrapes. Fixes [apache/skywalking#14317](https://github.com/apache/skywalking/issues/14317).
 - Forward `listener.CheckHealth()` error message and status in `queue/sub` `handleEOF` on batch writes instead of replying with an empty error and `STATUS_UNSPECIFIED`. Fixes [apache/skywalking#14316](https://github.com/apache/skywalking/issues/14316).
 - Fix data race in `segment.Lookup` against concurrent segment close and guard `measure`, `stream`, and `trace` series-index write paths against nil `IndexDB()` via a shared `storage.SegmentIndexDB` helper. Fixes [apache/skywalking#14315](https://github.com/apache/skywalking/issues/14315).
 - Fix a stream query with a `HAVING` condition on a string-array tag that has a skipping index returning no rows from blocks whose tag column is dictionary encoded (blocks with at most 256 distinct arrays). The block filter looked up each element in a dictionary of whole arrays, found none, and skipped the block; it now looks the element up inside the stored arrays, as the secondary index (sidx) already does. Fixes [apache/skywalking#14313](https://github.com/apache/skywalking/issues/14313).
