@@ -24,7 +24,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
@@ -61,7 +60,7 @@ func splitPayloadScanBatch(t *testing.T, traceIDs []string, tagSizes []int, quer
 		QueryMemoryMiB: queryMemoryMiB,
 	}
 	buildCtx := context.Background()
-	phase1Batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(buildCtx, qo, nil, sidx.QueryRequest{}, false, 0)
+	phase1Batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(buildCtx, qo)
 	require.NoError(t, phase1Err)
 	batch, batchErr := tr.buildVectorizedScanBatch(buildCtx, []*tsTable{tst}, qo, phase1Batch)
 	require.NoError(t, batchErr)

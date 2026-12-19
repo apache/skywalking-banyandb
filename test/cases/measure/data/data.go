@@ -82,6 +82,18 @@ func verifyWithContext(ctx context.Context, innerGm gm.Gomega, sharedContext hel
 		innerGm.Expect(resp.DataPoints).To(gm.BeEmpty())
 		return
 	}
+	if !expectWanted(innerGm, args, query, resp) {
+		return
+	}
+	query.Trace = true
+	resp, err = c.Query(ctx, query)
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	innerGm.Expect(resp.Trace).NotTo(gm.BeNil())
+	innerGm.Expect(resp.Trace.GetSpans()).NotTo(gm.BeEmpty())
+}
+
+// expectWanted checks resp, the result of query, against the wanted fixture of args.
+func expectWanted(innerGm gm.Gomega, args helpers.Args, query *measurev1.QueryRequest, resp *measurev1.QueryResponse) bool {
 	if args.Want == "" {
 		args.Want = args.Input
 	}
@@ -123,7 +135,7 @@ func verifyWithContext(ctx context.Context, innerGm gm.Gomega, sharedContext hel
 			}
 		}
 	}
-	success := innerGm.Expect(cmp.Equal(resp, want,
+	return innerGm.Expect(cmp.Equal(resp, want,
 		protocmp.IgnoreUnknown(),
 		protocmp.IgnoreFields(&measurev1.DataPoint{}, "timestamp"),
 		protocmp.IgnoreFields(&measurev1.DataPoint{}, "version"),
@@ -142,14 +154,6 @@ func verifyWithContext(ctx context.Context, innerGm gm.Gomega, sharedContext hel
 			}
 			return string(y)
 		})
-	if !success {
-		return
-	}
-	query.Trace = true
-	resp, err = c.Query(ctx, query)
-	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-	innerGm.Expect(resp.Trace).NotTo(gm.BeNil())
-	innerGm.Expect(resp.Trace.GetSpans()).NotTo(gm.BeEmpty())
 }
 
 // VerifyFn verify whether the query response matches the wanted result.
@@ -167,19 +171,7 @@ func verifyQLWithRequest(ctx context.Context, innerGm gm.Gomega, args helpers.Ar
 	if args.WantErr || args.SkipQL {
 		return
 	}
-	qlContent, err := qlFS.ReadFile("input/" + args.Input + ".ql")
-	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-	qlQueryStr, qlParams, err := helpers.ExtractQL(string(qlContent))
-	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-
-	// Auto-inject stages clause if args.Stages is not empty
-	if len(args.Stages) > 0 {
-		stageClause := " ON " + strings.Join(args.Stages, ", ") + " STAGES"
-		// Use regex to find and replace IN clause with groups
-		// Pattern: IN followed by groups (with or without parentheses)
-		re := regexp.MustCompile(`(?i)\s+IN\s+(\([^)]+\)|[a-zA-Z0-9_-]+(?:\s*,\s*[a-zA-Z0-9_-]+)*)`)
-		qlQueryStr = re.ReplaceAllString(qlQueryStr, " IN $1"+stageClause)
-	}
+	qlQueryStr, qlParams := readQL(innerGm, args)
 
 	ctrl := gomock.NewController(g.GinkgoT())
 	defer ctrl.Finish()
@@ -225,6 +217,24 @@ func verifyQLWithRequest(ctx context.Context, innerGm gm.Gomega, args helpers.Ar
 	innerGm.Expect(bydbqlResp).NotTo(gm.BeNil())
 	_, ok = bydbqlResp.Result.(*bydbqlv1.QueryResponse_MeasureResult)
 	innerGm.Expect(ok).To(gm.BeTrue())
+}
+
+// readQL returns the BydbQL statement of args and its parameters, on the stages of args.
+func readQL(innerGm gm.Gomega, args helpers.Args) (string, []*modelv1.TagValue) {
+	qlContent, err := qlFS.ReadFile("input/" + args.Input + ".ql")
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	qlQueryStr, qlParams, err := helpers.ExtractQL(string(qlContent))
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+
+	// Auto-inject stages clause if args.Stages is not empty
+	if len(args.Stages) > 0 {
+		stageClause := " ON " + strings.Join(args.Stages, ", ") + " STAGES"
+		// Use regex to find and replace IN clause with groups
+		// Pattern: IN followed by groups (with or without parentheses)
+		re := regexp.MustCompile(`(?i)\s+IN\s+(\([^)]+\)|[a-zA-Z0-9_-]+(?:\s*,\s*[a-zA-Z0-9_-]+)*)`)
+		qlQueryStr = re.ReplaceAllString(qlQueryStr, " IN $1"+stageClause)
+	}
+	return qlQueryStr, qlParams
 }
 
 // VerifyFnWithAuth verify whether the query response matches the wanted result with Auth.

@@ -124,13 +124,16 @@ const (
 	mStreamQuery    = "/banyandb.stream.v1.StreamService/Query"
 	mMeasureTopN    = "/banyandb.measure.v1.MeasureService/TopN"
 	mTraceQuery     = "/banyandb.trace.v1.TraceService/Query"
+	mTraceStream    = "/banyandb.trace.v1.TraceService/StreamQuery"
+	mMeasureStream  = "/banyandb.measure.v1.MeasureService/StreamQuery"
+	mBydbQLStream   = "/banyandb.bydbql.v1.BydbQLService/StreamQuery"
 	mPropertyQuery  = "/banyandb.property.v1.PropertyService/Query"
 	mPropertyDelete = "/banyandb.property.v1.PropertyService/Delete"
 	mMeasureWrite   = "/banyandb.measure.v1.MeasureService/Write"
 	mTraceWrite     = "/banyandb.trace.v1.TraceService/Write"
 )
 
-// dataMethodOracle is the fixed eleven-method table of issue #14016, read off its ordered
+// dataMethodOracle is the fixed table of the eleven methods of issue #14016 and the streamed trace, measure and BydbQL queries, read off its ordered
 // internal rounds C1-C8 and the design's API policy map. Nothing here is derived from
 // GlobalMethodPolicies(); it is the answer that table has to agree with.
 var dataMethodOracle = []struct {
@@ -142,6 +145,8 @@ var dataMethodOracle = []struct {
 	{method: mMeasureQuery, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopeRepeatedGroups},
 	{method: mMeasureTopN, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopeRepeatedGroups},
 	{method: mTraceQuery, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopeRepeatedGroups},
+	{method: mTraceStream, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopeStreamedQuery},
+	{method: mMeasureStream, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopeStreamedQuery},
 	{method: mPropertyQuery, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopeRepeatedGroups},
 	{method: mPropertyApply, permission: auth.PermissionDataWrite, scope: liaisongrpc.ScopePropertyGroup},
 	{method: mPropertyDelete, permission: auth.PermissionDataWrite, scope: liaisongrpc.ScopeDirectGroup},
@@ -149,6 +154,7 @@ var dataMethodOracle = []struct {
 	{method: mMeasureWrite, permission: auth.PermissionDataWrite, scope: liaisongrpc.ScopeFrameGroups},
 	{method: mTraceWrite, permission: auth.PermissionDataWrite, scope: liaisongrpc.ScopeFrameGroups},
 	{method: mBydbQLQuery, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopePostTransform},
+	{method: mBydbQLStream, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopePostTransform},
 }
 
 func dataSnapshot(t *testing.T, policy string) auth.Snapshot {
@@ -1017,7 +1023,7 @@ func TestDataR6_EveryLiaisonMethodIsActivatedAndBounded(t *testing.T) {
 		}
 	})
 
-	t.Run("the eleven data methods match the issue's oracle", func(t *testing.T) {
+	t.Run("the data methods match the oracle", func(t *testing.T) {
 		classified := 0
 		for _, policy := range table {
 			switch policy.Permission {
@@ -1027,7 +1033,7 @@ func TestDataR6_EveryLiaisonMethodIsActivatedAndBounded(t *testing.T) {
 			}
 		}
 		if classified != len(dataMethodOracle) {
-			t.Errorf("the table classifies %d data methods, want the fixed %d of issue #14016", classified, len(dataMethodOracle))
+			t.Errorf("the table classifies %d data methods, want the fixed %d of the oracle", classified, len(dataMethodOracle))
 		}
 		for _, want := range dataMethodOracle {
 			policy, exists := table.Policy(want.method)

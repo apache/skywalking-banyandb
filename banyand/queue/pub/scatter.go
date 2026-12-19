@@ -34,6 +34,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/grpchelper"
+	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/run"
 )
 
@@ -55,6 +56,9 @@ func (p *pub) Scatter(ctx context.Context, topic bus.Topic, message bus.Message,
 	}
 	if opts.IdleTimeout <= 0 {
 		opts.IdleTimeout = defaultScanIdleTimeout
+	}
+	if opts.ChargeChunks {
+		opts.MaxChunkBytes = query.ReceiveChunkBytes(ctx, opts.MaxChunkBytes, len(nodes))
 	}
 	streams := make([]queue.NodeStream, 0, len(nodes))
 	for _, n := range nodes {
@@ -106,6 +110,7 @@ func (p *pub) openScan(ctx context.Context, node string, topic bus.Topic, messag
 		labels:      [4]string{operation, group, node, info.role},
 		tier:        info.tier,
 		start:       time.Now(),
+		wake:        make(chan struct{}, 1),
 	}
 	execErr := p.connMgr.Execute(node, func(c *client) error {
 		streamCtx, cancel := context.WithCancel(ctx)
@@ -127,6 +132,9 @@ func (p *pub) openScan(ctx context.Context, node string, topic bus.Topic, messag
 		ns.stream = stream
 		ns.cancel = cancel
 		ns.streamCtx = streamCtx
+		if opts.ChargeChunks {
+			ns.lease, _ = query.BudgetLeaseFromContext(streamCtx)
+		}
 		return nil
 	})
 	if execErr != nil {
@@ -146,8 +154,14 @@ func (p *pub) openScan(ctx context.Context, node string, topic bus.Topic, messag
 		ns.cancel()
 		return nil, errors.New("the queue client is closed")
 	}
+	if opts.CancelOnClose {
+		ns.clientClosed = p.closer.CloseNotify()
+	}
 	run.Go(context.Background(), "pub-scan-recv", p.log, func(_ context.Context) { //nolint:contextcheck // the receive loop is bound to the stream context
 		defer p.closer.Done()
+		if opts.CancelOnClose {
+			defer context.AfterFunc(p.closer.Ctx(), ns.cancel)() //nolint:contextcheck // the stream ends with the client
+		}
 		ns.receive()
 	})
 	return ns, nil
@@ -157,23 +171,33 @@ func (p *pub) openScan(ctx context.Context, node string, topic bus.Topic, messag
 // decodes and fills ch, so at most prefetch decoded chunks wait for the consumer.
 type nodeStream struct {
 	streamCtx context.Context
+	// lease pays for the chunks from their arrival until the consumer takes them; it is nil when they are not charged.
+	lease query.BudgetLease
 	// termErr is the terminal error; it is written before ch is closed.
-	termErr     error
-	stream      clusterv1.Service_ScanClient
-	metrics     *pubMetrics
-	cancel      context.CancelFunc
-	ch          chan bus.Message
-	done        chan struct{}
-	closed      chan struct{}
-	start       time.Time
-	labels      [4]string
-	node        string
-	tier        string
-	topic       bus.Topic
-	prefetch    int
-	idleTimeout time.Duration
-	closeOnce   sync.Once
-	idleFired   atomic.Bool
+	termErr error
+	stream  clusterv1.Service_ScanClient
+	metrics *pubMetrics
+	cancel  context.CancelFunc
+	ch      chan bus.Message
+	done    chan struct{}
+	closed  chan struct{}
+	// wake tells a paused receive loop that the consumer came back.
+	wake chan struct{}
+	// clientClosed is set for a stream that ends with the client; it is nil otherwise.
+	clientClosed <-chan struct{}
+	start        time.Time
+	labels       [4]string
+	node         string
+	tier         string
+	topic        bus.Topic
+	prefetch     int
+	idleTimeout  time.Duration
+	// largestCharge is the charge of the largest chunk so far. Only the receive loop uses it.
+	largestCharge uint64
+	closeOnce     sync.Once
+	idleFired     atomic.Bool
+	// wanted is set while the consumer waits for a chunk that is not queued.
+	wanted atomic.Bool
 }
 
 // Node implements queue.NodeStream.
@@ -185,6 +209,15 @@ func (n *nodeStream) Next(ctx context.Context) (bus.Message, error) {
 	case <-n.closed:
 		return bus.Message{}, queue.ErrStreamClosed
 	default:
+	}
+	if n.lease != nil {
+		if len(n.ch) == 0 {
+			n.wanted.Store(true)
+		}
+		select {
+		case n.wake <- struct{}{}:
+		default:
+		}
 	}
 	select {
 	case m, ok := <-n.ch:
@@ -199,12 +232,24 @@ func (n *nodeStream) Next(ctx context.Context) (bus.Message, error) {
 	}
 }
 
-// Close implements queue.NodeStream. It cancels the scan and waits for the receive goroutine.
+// Close implements queue.NodeStream. It cancels the scan, waits for the receive goroutine and
+// returns the charges of the chunks nobody took.
 func (n *nodeStream) Close() {
 	n.closeOnce.Do(func() {
 		close(n.closed)
 		n.cancel()
 		<-n.done
+		for {
+			select {
+			case m, ok := <-n.ch:
+				if ok {
+					m.Charge().Release()
+					continue
+				}
+			default:
+			}
+			return
+		}
 	})
 }
 
@@ -221,14 +266,16 @@ func (n *nodeStream) receive() {
 		n.finish(errReason)
 	}()
 	for {
-		resp, err := n.stream.Recv()
+		resp, charge, err := n.recv(idle)
 		if err != nil {
 			errReason, n.termErr = n.classifyRecvError(err)
+			n.cancel()
 			close(n.ch)
 			return
 		}
 		idle.Reset(n.idleTimeout)
 		if resp.Error != "" {
+			charge.Release()
 			n.termErr = fmt.Errorf("scan on node %s failed: %w", n.node, remoteError(resp.Status, resp.Error))
 			errReason = sendErrReasonServerRejected
 			close(n.ch)
@@ -237,6 +284,7 @@ func (n *nodeStream) receive() {
 		if len(resp.Body) > 0 {
 			msg, decodeErr := n.decode(resp)
 			if decodeErr != nil {
+				charge.Release()
 				n.termErr, errReason = decodeErr, sendErrReasonDecodeError
 				n.cancel()
 				close(n.ch)
@@ -245,9 +293,12 @@ func (n *nodeStream) receive() {
 			// While the consumer lags, the node's silence says nothing about its health:
 			// the heartbeat cannot be read either, so the idle clock is paused.
 			idle.Stop()
+			// Cleared before the hand-over, so a consumer that asks for the next chunk is not forgotten.
+			n.wanted.Store(false)
 			select {
-			case n.ch <- msg:
+			case n.ch <- msg.WithCharge(charge):
 			case <-n.streamCtx.Done():
+				charge.Release()
 				errReason, n.termErr = n.classifyRecvError(n.streamCtx.Err())
 				close(n.ch)
 				return
@@ -261,6 +312,73 @@ func (n *nodeStream) receive() {
 			return
 		}
 	}
+}
+
+// recv receives one response and charges its body before it is decoded or queued. The charge covers
+// the body and its decoded form. A chunk larger than those before it waits here, undecoded, for the room it lacks.
+func (n *nodeStream) recv(idle *time.Timer) (*clusterv1.ScanResponse, *query.HeldCharge, error) {
+	room, err := n.awaitRoom(idle, n.largestCharge)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { room.Release() }()
+	resp, err := n.stream.Recv()
+	if err != nil || n.lease == nil || len(resp.Body) == 0 {
+		return resp, nil, err
+	}
+	size := 2 * uint64(len(resp.Body))
+	if size > n.largestCharge {
+		more, roomErr := n.awaitRoom(idle, size-n.largestCharge)
+		if roomErr != nil {
+			return nil, nil, roomErr
+		}
+		room = room.Join(more)
+		n.largestCharge = size
+	}
+	if err = room.Draw(n.streamCtx, size); err != nil {
+		return nil, nil, fmt.Errorf("cannot hold a chunk of %d bytes: %w", len(resp.Body), err)
+	}
+	return resp, query.HoldCharge(n.streamCtx, size), nil
+}
+
+// awaitRoom reserves size bytes for a chunk the consumer did not ask for yet. While the query has none to spare,
+// it pauses the receive loop until the consumer waits for a chunk, so receiving ahead alone never fails a query.
+// It reserves nothing for a chunk the consumer waits for.
+func (n *nodeStream) awaitRoom(idle *time.Timer, size uint64) (*query.HeldCharge, error) {
+	if n.lease == nil || size == 0 {
+		return nil, nil
+	}
+	for !n.wanted.Load() {
+		if room := n.reserveAhead(size); room != nil {
+			return room, nil
+		}
+		// The node is not silent, this side does not listen.
+		idle.Stop()
+		select {
+		case <-n.wake:
+		case <-n.streamCtx.Done():
+			return nil, n.streamCtx.Err()
+		}
+		idle.Reset(n.idleTimeout)
+	}
+	return nil, nil
+}
+
+// reserveAhead reserves size bytes for a chunk nobody waits for, or returns nil when there is no room for it.
+func (n *nodeStream) reserveAhead(size uint64) *query.HeldCharge {
+	if !query.MayReceiveAhead(n.streamCtx, size) {
+		return nil
+	}
+	if err := query.Charge(n.streamCtx, size); err != nil {
+		return nil
+	}
+	room := query.HoldCharge(n.streamCtx, size)
+	// The receive loops of all nodes charge the same lease, so the rule is checked again with what the others charged meanwhile.
+	if !query.ReceivedAheadFits(n.streamCtx) {
+		room.Release()
+		return nil
+	}
+	return room
 }
 
 func (n *nodeStream) decode(resp *clusterv1.ScanResponse) (bus.Message, error) {
@@ -282,6 +400,8 @@ func (n *nodeStream) classifyRecvError(err error) (string, error) {
 		return sendErrReasonIdleTimeout, fmt.Errorf("node %s sent nothing for %s: %w", n.node, n.idleTimeout, queue.ErrScanIdleTimeout)
 	case isClosed(n.closed):
 		return sendErrReasonStreamCanceled, queue.ErrStreamClosed
+	case isClosed(n.clientClosed):
+		return sendErrReasonStreamCanceled, fmt.Errorf("scan on node %s stopped by shutdown: %w", n.node, queue.ErrStreamClosed)
 	case errors.Is(err, io.EOF):
 		return sendErrReasonRecvError, fmt.Errorf("node %s ended the scan stream without a last chunk: %w", n.node, io.ErrUnexpectedEOF)
 	case n.streamCtx.Err() != nil:
