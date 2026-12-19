@@ -145,7 +145,7 @@ func unmarshalPrimaryBlockMetadata(dst []primaryBlockMetadata, src []byte) ([]pr
 func validatePrimaryBlockMetadata(pms []primaryBlockMetadata) error {
 	for i := 1; i < len(pms); i++ {
 		if pms[i].seriesID < pms[i-1].seriesID {
-			return fmt.Errorf("unexpected primaryBlockMetadata with smaller seriesID=%d after bigger seriesID=%d", &pms[i].seriesID, &pms[i-1].seriesID)
+			return fmt.Errorf("unexpected primaryBlockMetadata with smaller seriesID=%d after bigger seriesID=%d", pms[i].seriesID, pms[i-1].seriesID)
 		}
 	}
 	return nil

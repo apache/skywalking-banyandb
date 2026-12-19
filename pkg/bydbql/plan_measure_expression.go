@@ -80,7 +80,7 @@ func (m *MeasureTemplate) compileExpressions(columns *measureColumns) error {
 			if column.Identifier == nil {
 				return fmt.Errorf("invalid SELECT expression")
 			}
-			if column.TypeSpec == nil && isBuiltinTime(column.Identifier) && column.Alias == nil && !stmt.Distinct {
+			if column.TypeSpec == nil && IsBuiltinTime(column.Identifier) && column.Alias == nil && !stmt.Distinct {
 				continue
 			}
 			expr = &GrammarExpression{Op: "column", Identifier: column.Identifier, TypeSpec: column.TypeSpec}
@@ -162,7 +162,7 @@ func compileMeasureExpression(expr *GrammarExpression, columns *measureColumns, 
 	return compileMeasureExpressionRecipe(expr, columns, func(leaf *GrammarExpression) (ql.Expression, error) {
 		var source vectorized.ColumnDef
 		var err error
-		if leaf.TypeSpec == nil && isBuiltinTime(leaf.Identifier) {
+		if leaf.TypeSpec == nil && IsBuiltinTime(leaf.Identifier) {
 			source = vectorized.ColumnDef{Name: "time", Role: vectorized.RoleTimestamp, Type: vectorized.ColumnTypeInt64}
 		} else {
 			var name string

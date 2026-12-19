@@ -943,6 +943,27 @@ describe('/monitor/snapshot in cluster mode', () => {
     expect(nodes.find((n: { id: string }) => n.id === 'data-1')).toMatchObject({ role: 'data', tier: 'warm', addr: '10.0.5.22:17912', down: {} });
   });
 
+  it('takes a pod\'s tier from its Kubernetes address when topology gives the node no pod_name', async () => {
+    // As a live cluster reports it: data nodes carry `type` and a StatefulSet address, and the FODC
+    // agent registers the same pod again with a pod_name and no address.
+    const live = JSON.stringify({
+      nodes: [
+        { grpc_address: 'liaison-0.liaison-headless.ns:18912', roles: ['ROLE_LIAISON'], labels: { pod_name: 'liaison-0' } },
+        { grpc_address: 'data-0.data-hot-headless.ns:17912', roles: ['ROLE_META', 'ROLE_DATA'], labels: { type: 'hot' } },
+        { roles: [], labels: { pod_name: 'data-0', type: 'hot' } },
+        { grpc_address: 'data-1.data-warm-headless.ns:17912', roles: ['ROLE_DATA'], labels: { type: 'warm' } },
+        { grpc_address: '10.0.9.9:17912', roles: ['ROLE_DATA'], labels: { type: 'cold' } },
+      ],
+    });
+    scrapes([metrics(0), live]);
+    const [res] = await snapshotsAt(0);
+    const nodes = res.json().nodes;
+    expect(nodes.find((n: { id: string }) => n.id === 'data-0')).toMatchObject({ tier: 'hot', addr: 'data-0.data-hot-headless.ns:17912' });
+    expect(nodes.find((n: { id: string }) => n.id === 'data-1')).toMatchObject({ tier: 'warm', down: {} });
+    // An address that is an IP names no pod, so it adds no node.
+    expect(nodes.map((n: { id: string }) => n.id).sort()).toEqual(['data-0', 'data-1', 'liaison-0']);
+  });
+
   it('is an error only when the proxy reports no nodes at all', async () => {
     scrapes(['', JSON.stringify({ nodes: [] })]);
     const [res] = await snapshotsAt(0);

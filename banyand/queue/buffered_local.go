@@ -111,7 +111,7 @@ func rejection(nodeErrs map[string]*common.Error) error {
 		if node == "" {
 			node = "the destination"
 		}
-		return fmt.Errorf("%s refused the batch: %w", node, ce)
+		return fmt.Errorf("%s refused the batch: %w", node, error(ce))
 	}
 	return nil
 }

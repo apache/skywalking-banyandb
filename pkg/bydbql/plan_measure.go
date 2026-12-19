@@ -344,7 +344,7 @@ func requiresMeasurePlan(stmt *GrammarSelectStatement) bool {
 	if stmt.Projection != nil {
 		for _, column := range stmt.Projection.Columns {
 			if column.Alias != nil || column.Aggregate != nil && column.Aggregate.TypeSpec != nil ||
-				(column.TypeSpec == nil && isBuiltinTime(column.Identifier)) {
+				(column.TypeSpec == nil && IsBuiltinTime(column.Identifier)) {
 				return true
 			}
 		}
@@ -398,13 +398,13 @@ func whereHasTime(where *GrammarSelectWhereClause) bool {
 			return orTime(pred.Paren)
 		}
 		if pred.Binary != nil {
-			return isBuiltinTime(pred.Binary.Identifier)
+			return IsBuiltinTime(pred.Binary.Identifier)
 		}
 		if pred.In != nil {
-			return isBuiltinTime(pred.In.Identifier)
+			return IsBuiltinTime(pred.In.Identifier)
 		}
 		if pred.Having != nil {
-			return isBuiltinTime(pred.Having.Identifier)
+			return IsBuiltinTime(pred.Having.Identifier)
 		}
 		return false
 	}
@@ -439,7 +439,8 @@ func whereHasTime(where *GrammarSelectWhereClause) bool {
 	return orTime(where.Expr)
 }
 
-func isBuiltinTime(identifier *GrammarIdentifierPath) bool {
+// IsBuiltinTime reports whether an unquoted, unqualified identifier names the built-in time column.
+func IsBuiltinTime(identifier *GrammarIdentifierPath) bool {
 	return identifier != nil && identifier.QuotedIdent == nil && identifier.First != nil && len(identifier.Rest) == 0 && strings.EqualFold(identifier.First.Value(), "TIME")
 }
 

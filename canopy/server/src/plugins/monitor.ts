@@ -295,6 +295,35 @@ interface TopologyNode {
   readonly labels?: Readonly<Record<string, string>>;
 }
 
+// The pod behind a StatefulSet address such as `data-hot-0.data-hot-headless.ns:17912`; an IP or a
+// bare host name says nothing about the pod.
+function podOfAddress(address?: string): string | undefined {
+  const host = address?.replace(/:\d+$/, '');
+  if (!host || !host.includes('.') || /^[\d.]+$/.test(host)) return undefined;
+  return host.slice(0, host.indexOf('.'));
+}
+
+function mergeTopology(prev: TopologyNode | undefined, next: TopologyNode): TopologyNode {
+  if (!prev) return next;
+  return {
+    grpc_address: prev.grpc_address ?? next.grpc_address,
+    roles: prev.roles?.length ? prev.roles : next.roles,
+    labels: { ...next.labels, ...prev.labels },
+  };
+}
+
+// Topology names a pod by its pod_name label, or, without one, by the first label of a Kubernetes
+// pod address. One pod can appear twice (its node and its FODC agent), each with part of what is
+// known about it, so the entries are merged.
+function topologyByPod(placed: readonly TopologyNode[]): Map<string, TopologyNode> {
+  const where = new Map<string, TopologyNode>();
+  for (const n of placed) {
+    const pod = n.labels?.pod_name ?? podOfAddress(n.grpc_address);
+    if (pod) where.set(pod, mergeTopology(where.get(pod), n));
+  }
+  return where;
+}
+
 const ROLES: Readonly<Record<string, 'liaison' | 'data'>> = { ROLE_LIAISON: 'liaison', ROLE_DATA: 'data' };
 
 export async function registerMonitor(app: FastifyInstance, config: Config): Promise<void> {
@@ -352,8 +381,7 @@ export async function registerMonitor(app: FastifyInstance, config: Config): Pro
     if (byPod.size === 0 && placed.length === 0) {
       return { failure: upstreamError('the FODC proxy reports no BanyanDB nodes', '/metrics', 'cluster') };
     }
-    // Topology names a pod only when the deployment sets a pod_name label, as Kubernetes does.
-    const where = new Map(placed.filter(n => n.labels?.pod_name).map(n => [n.labels!.pod_name, n]));
+    const where = topologyByPod(placed);
     const identity = (pod: string, role: 'liaison' | 'data') =>
       ({ id: pod, role, addr: where.get(pod)?.grpc_address, tier: where.get(pod)?.labels?.type });
     const notReporting = (pod: string, role: 'liaison' | 'data', sinceSeconds?: number) =>

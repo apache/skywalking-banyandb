@@ -53,7 +53,7 @@ type partSyncHandler struct {
 // same shard never share files.
 func (h *partSyncHandler) CreatePartHandler(ctx *queue.ChunkedSyncPartContext) (queue.PartHandler, error) {
 	if err := h.checkDisk(); err != nil {
-		return nil, fmt.Errorf("reject property part %d of group %s: %w", ctx.ID, ctx.Group, err)
+		return nil, fmt.Errorf("reject property part %d of group %s: %w", ctx.ID, ctx.Group, error(err))
 	}
 	if err := os.MkdirAll(h.tempRoot, storage.DirPerm); err != nil {
 		return nil, fmt.Errorf("create property part staging root: %w", err)
@@ -131,7 +131,7 @@ func (p *partSyncContext) FinishSync() (err error) {
 	}
 	// Repair rewrites every staged document into the store, so the disk is checked again.
 	if diskErr := p.handler.checkDisk(); diskErr != nil {
-		return fmt.Errorf("reject repairing property part of group %s: %w", p.group, diskErr)
+		return fmt.Errorf("reject repairing property part of group %s: %w", p.group, error(diskErr))
 	}
 	generation, err := native.OpenReadOnlyGenerationStrict(p.dir)
 	if err != nil {
