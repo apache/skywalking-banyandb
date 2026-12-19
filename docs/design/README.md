@@ -30,6 +30,7 @@ dependency has since been fully removed; see
 - [Streaming API: progressive queries and acknowledged write streams](0.13.0/streaming-api/README.md)
 
 - [Document Index: a first-class document model](0.13.0/document-index/README.md)
+- [Batch TopN aggregation for historical data](0.13.0/batch-topn/README.md)
 
 ## Shipped milestones
 
