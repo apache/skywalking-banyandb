@@ -198,6 +198,7 @@ func (tli *traceLimitIterator) Next() (model.TraceResult, bool) {
 		// Skip results until we reach the offset
 		if tli.currentIndex < tli.offset {
 			tli.currentIndex++
+			result.Charge.Release()
 			continue
 		}
 

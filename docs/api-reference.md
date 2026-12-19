@@ -20,12 +20,22 @@
   
     - [AggregationFunction](#banyandb-model-v1-AggregationFunction)
   
+- [banyandb/model/v1/write.proto](#banyandb_model_v1_write-proto)
+    - [Status](#banyandb-model-v1-Status)
+  
 - [banyandb/model/v1/query.proto](#banyandb_model_v1_query-proto)
     - [Condition](#banyandb-model-v1-Condition)
     - [Condition.MatchOption](#banyandb-model-v1-Condition-MatchOption)
     - [Criteria](#banyandb-model-v1-Criteria)
     - [LogicalExpression](#banyandb-model-v1-LogicalExpression)
     - [QueryOrder](#banyandb-model-v1-QueryOrder)
+    - [StreamDeduplicationWindow](#banyandb-model-v1-StreamDeduplicationWindow)
+    - [StreamHeader](#banyandb-model-v1-StreamHeader)
+    - [StreamHeader.GroupStatusesEntry](#banyandb-model-v1-StreamHeader-GroupStatusesEntry)
+    - [StreamOptions](#banyandb-model-v1-StreamOptions)
+    - [StreamProgress](#banyandb-model-v1-StreamProgress)
+    - [StreamStats](#banyandb-model-v1-StreamStats)
+    - [StreamTrailer](#banyandb-model-v1-StreamTrailer)
     - [Tag](#banyandb-model-v1-Tag)
     - [TagFamily](#banyandb-model-v1-TagFamily)
     - [TagProjection](#banyandb-model-v1-TagProjection)
@@ -36,13 +46,13 @@
     - [Condition.MatchOption.Operator](#banyandb-model-v1-Condition-MatchOption-Operator)
     - [LogicalExpression.LogicalOp](#banyandb-model-v1-LogicalExpression-LogicalOp)
     - [Sort](#banyandb-model-v1-Sort)
-  
-- [banyandb/model/v1/write.proto](#banyandb_model_v1_write-proto)
-    - [Status](#banyandb-model-v1-Status)
+    - [StreamCompletion](#banyandb-model-v1-StreamCompletion)
+    - [StreamResultSemantics](#banyandb-model-v1-StreamResultSemantics)
   
 - [banyandb/measure/v1/query.proto](#banyandb_measure_v1_query-proto)
     - [DataPoint](#banyandb-measure-v1-DataPoint)
     - [DataPoint.Field](#banyandb-measure-v1-DataPoint-Field)
+    - [DataPointChunk](#banyandb-measure-v1-DataPointChunk)
     - [InternalDataPoint](#banyandb-measure-v1-InternalDataPoint)
     - [InternalQueryRequest](#banyandb-measure-v1-InternalQueryRequest)
     - [InternalQueryResponse](#banyandb-measure-v1-InternalQueryResponse)
@@ -55,6 +65,8 @@
     - [QueryRequest.Top](#banyandb-measure-v1-QueryRequest-Top)
     - [QueryResponse](#banyandb-measure-v1-QueryResponse)
     - [QueryResponse.GroupStatusesEntry](#banyandb-measure-v1-QueryResponse-GroupStatusesEntry)
+    - [StreamQueryRequest](#banyandb-measure-v1-StreamQueryRequest)
+    - [StreamQueryResponse](#banyandb-measure-v1-StreamQueryResponse)
   
 - [banyandb/measure/v1/topn.proto](#banyandb_measure_v1_topn-proto)
     - [InternalTopNPartial](#banyandb-measure-v1-InternalTopNPartial)
@@ -118,7 +130,10 @@
     - [QueryResponse](#banyandb-trace-v1-QueryResponse)
     - [QueryResponse.GroupStatusesEntry](#banyandb-trace-v1-QueryResponse-GroupStatusesEntry)
     - [Span](#banyandb-trace-v1-Span)
+    - [StreamQueryRequest](#banyandb-trace-v1-StreamQueryRequest)
+    - [StreamQueryResponse](#banyandb-trace-v1-StreamQueryResponse)
     - [Trace](#banyandb-trace-v1-Trace)
+    - [TraceChunk](#banyandb-trace-v1-TraceChunk)
   
 - [banyandb/bydbql/v1/query.proto](#banyandb_bydbql_v1_query-proto)
     - [QueryRequest](#banyandb-bydbql-v1-QueryRequest)
@@ -814,6 +829,46 @@ Trace is the top level message of a trace.
 
 
 
+<a name="banyandb_model_v1_write-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## banyandb/model/v1/write.proto
+
+
+ 
+
+
+<a name="banyandb-model-v1-Status"></a>
+
+### Status
+Status is the response status for write
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| STATUS_UNSPECIFIED | 0 |  |
+| STATUS_SUCCEED | 1 |  |
+| STATUS_INVALID_TIMESTAMP | 2 |  |
+| STATUS_NOT_FOUND | 3 |  |
+| STATUS_EXPIRED_SCHEMA | 4 |  |
+| STATUS_INTERNAL_ERROR | 5 |  |
+| STATUS_DISK_FULL | 6 |  |
+| STATUS_VERSION_UNSUPPORTED | 7 | Client version not supported |
+| STATUS_VERSION_DEPRECATED | 8 | Client version deprecated but still supported |
+| STATUS_METADATA_REQUIRED | 9 | Metadata is required for the first request |
+| STATUS_SCHEMA_NOT_APPLIED | 10 | Client&#39;s ModRevision is ahead of the server cache; the server waited and timed out. |
+| STATUS_SERVER_BUSY | 11 | The data node is under memory pressure; the batch was not written. |
+| STATUS_RESOURCE_EXHAUSTED | 12 | A query exceeded its memory allowance or the shared query pool. |
+| STATUS_RATE_LIMITED | 13 | The data node&#39;s rate limit cannot admit the batch in time; the batch was not written and may be resent. |
+
+
+ 
+
+ 
+
+ 
+
+
+
 <a name="banyandb_model_v1_query-proto"></a>
 <p align="right"><a href="#top">Top</a></p>
 
@@ -901,6 +956,128 @@ The index_rule_name refers to the name of a index rule bound to the subject.
 | ----- | ---- | ----- | ----------- |
 | index_rule_name | [string](#string) |  |  |
 | sort | [Sort](#banyandb-model-v1-Sort) |  |  |
+
+
+
+
+
+
+<a name="banyandb-model-v1-StreamDeduplicationWindow"></a>
+
+### StreamDeduplicationWindow
+StreamDeduplicationWindow opts into bounded timestamp-distance deduplication.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| max_timestamp_distance_ns | [uint64](#uint64) |  | Inclusive timestamp distance from the first retained occurrence, in ns. Zero deduplicates only items at the same timestamp. Presence enables it. |
+
+
+
+
+
+
+<a name="banyandb-model-v1-StreamHeader"></a>
+
+### StreamHeader
+StreamHeader is sent exactly once before any chunks or progress.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| group_statuses | [StreamHeader.GroupStatusesEntry](#banyandb-model-v1-StreamHeader-GroupStatusesEntry) | repeated |  |
+| short_circuit | [bool](#bool) |  |  |
+| effective_options | [StreamOptions](#banyandb-model-v1-StreamOptions) |  | Nonzero effective row/byte settings, and the negotiated progress interval. |
+| result_semantics | [StreamResultSemantics](#banyandb-model-v1-StreamResultSemantics) |  |  |
+| effective_limit | [uint64](#uint64) |  | Resolved public result limit after API/language defaults, excluding offset. Zero means an explicitly empty result, never unlimited. |
+
+
+
+
+
+
+<a name="banyandb-model-v1-StreamHeader-GroupStatusesEntry"></a>
+
+### StreamHeader.GroupStatusesEntry
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| key | [string](#string) |  |  |
+| value | [Status](#banyandb-model-v1-Status) |  |  |
+
+
+
+
+
+
+<a name="banyandb-model-v1-StreamOptions"></a>
+
+### StreamOptions
+StreamOptions requests chunk sizing, liveness and optional stream deduplication.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| max_chunk_rows | [uint32](#uint32) |  | Zero selects the model default. Nonzero values are upper bounds. |
+| max_chunk_bytes | [uint64](#uint64) |  | Target serialized StreamQueryResponse size for a chunk event, before gRPC framing/compression. A single oversized row may exceed this target. Zero selects 2 MiB. Control events are governed by server message limits. |
+| progress_interval_ms | [uint32](#uint32) |  | Zero disables progress. Otherwise requests the minimum time between progress events when no chunk is being sent; the server may increase it. |
+| stream_deduplication_window | [StreamDeduplicationWindow](#banyandb-model-v1-StreamDeduplicationWindow) |  | Stream-model timestamp order only; absence preserves exact query-wide dedup. The server accepts this distance exactly or rejects it; it never clamps it. |
+
+
+
+
+
+
+<a name="banyandb-model-v1-StreamProgress"></a>
+
+### StreamProgress
+StreamProgress reports cumulative delivery, not a percentage of scan work.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| nodes_total | [uint32](#uint32) |  |  |
+| nodes_done | [uint32](#uint32) |  | Nodes whose internal streams ended successfully; excludes early cancellation. |
+| rows_sent | [uint64](#uint64) |  |  |
+| bytes_sent | [uint64](#uint64) |  |  |
+
+
+
+
+
+
+<a name="banyandb-model-v1-StreamStats"></a>
+
+### StreamStats
+StreamStats describes successfully sent chunk events at the liaison.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| rows | [uint64](#uint64) |  |  |
+| chunks | [uint64](#uint64) |  |  |
+| bytes | [uint64](#uint64) |  |  |
+| nodes_queried | [uint32](#uint32) |  | Number of distinct data nodes with a successfully opened Scan stream. |
+| duration_ms | [uint64](#uint64) |  | Elapsed time from handler entry to trailer creation, including admission. |
+
+
+
+
+
+
+<a name="banyandb-model-v1-StreamTrailer"></a>
+
+### StreamTrailer
+StreamTrailer is the final application event on successful completion only.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| stats | [StreamStats](#banyandb-model-v1-StreamStats) |  |  |
+| trace_query_result | [banyandb.common.v1.Trace](#banyandb-common-v1-Trace) |  | Present only when QueryRequest.trace is true. Early cancellation can leave data-node execution traces incomplete; this is diagnostic, not result data. |
+| completion | [StreamCompletion](#banyandb-model-v1-StreamCompletion) |  |  |
 
 
 
@@ -1058,44 +1235,32 @@ Each item in a string array is seen as a token instead of a query expression.
 | SORT_ASC | 2 |  |
 
 
- 
 
- 
+<a name="banyandb-model-v1-StreamCompletion"></a>
 
- 
-
-
-
-<a name="banyandb_model_v1_write-proto"></a>
-<p align="right"><a href="#top">Top</a></p>
-
-## banyandb/model/v1/write.proto
-
-
- 
-
-
-<a name="banyandb-model-v1-Status"></a>
-
-### Status
-Status is the response status for write
+### StreamCompletion
+StreamCompletion describes successful completion of the requested result.
 
 | Name | Number | Description |
 | ---- | ------ | ----------- |
-| STATUS_UNSPECIFIED | 0 |  |
-| STATUS_SUCCEED | 1 |  |
-| STATUS_INVALID_TIMESTAMP | 2 |  |
-| STATUS_NOT_FOUND | 3 |  |
-| STATUS_EXPIRED_SCHEMA | 4 |  |
-| STATUS_INTERNAL_ERROR | 5 |  |
-| STATUS_DISK_FULL | 6 |  |
-| STATUS_VERSION_UNSUPPORTED | 7 | Client version not supported |
-| STATUS_VERSION_DEPRECATED | 8 | Client version deprecated but still supported |
-| STATUS_METADATA_REQUIRED | 9 | Metadata is required for the first request |
-| STATUS_SCHEMA_NOT_APPLIED | 10 | Client&#39;s ModRevision is ahead of the server cache; the server waited and timed out. |
-| STATUS_SERVER_BUSY | 11 | The data node is under memory pressure; the batch was not written. |
-| STATUS_RESOURCE_EXHAUSTED | 12 | A query exceeded its memory allowance or the shared query pool. |
-| STATUS_RATE_LIMITED | 13 | The data node&#39;s rate limit cannot admit the batch in time; the batch was not written and may be resent. |
+| STREAM_COMPLETION_UNSPECIFIED | 0 |  |
+| STREAM_COMPLETION_EXHAUSTED | 1 | The plan exhausted the result before satisfying the effective public limit. |
+| STREAM_COMPLETION_LIMIT_REACHED | 2 | The effective public limit was satisfied; unread upstream work may remain. |
+| STREAM_COMPLETION_SHORT_CIRCUITED | 3 | Group gating, time clamping or an empty BydbQL statement avoided scanning. |
+
+
+
+<a name="banyandb-model-v1-StreamResultSemantics"></a>
+
+### StreamResultSemantics
+StreamResultSemantics describes how final rows relate to unary Query results.
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| STREAM_RESULT_SEMANTICS_UNSPECIFIED | 0 |  |
+| STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT | 1 | Same query semantics as unary Query, including its unspecified tie order. |
+| STREAM_RESULT_SEMANTICS_TRACE_EQUAL_KEY_RUNS | 2 | Trace IDs are merged only within an equal-sort-key run. A trace ID may recur in a later run when lifecycle stages hold different pieces of the trace. |
+| STREAM_RESULT_SEMANTICS_STREAM_TIMESTAMP_WINDOW | 3 | Stream IDs are remembered within a timestamp window; an ID may recur later. |
 
 
  
@@ -1142,6 +1307,21 @@ DataPoint is stored in Measures
 | ----- | ---- | ----- | ----------- |
 | name | [string](#string) |  |  |
 | value | [banyandb.model.v1.FieldValue](#banyandb-model-v1-FieldValue) |  |  |
+
+
+
+
+
+
+<a name="banyandb-measure-v1-DataPointChunk"></a>
+
+### DataPointChunk
+DataPointChunk is a part of a streamed measure result. It holds at least one row.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| data_points | [DataPoint](#banyandb-measure-v1-DataPoint) | repeated |  |
 
 
 
@@ -1355,6 +1535,42 @@ QueryResponse is the response for a query to the Query module.
 | ----- | ---- | ----- | ----------- |
 | key | [string](#string) |  |  |
 | value | [banyandb.model.v1.Status](#banyandb-model-v1-Status) |  |  |
+
+
+
+
+
+
+<a name="banyandb-measure-v1-StreamQueryRequest"></a>
+
+### StreamQueryRequest
+StreamQueryRequest wraps the unary query with the options of its streamed response.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| query | [QueryRequest](#banyandb-measure-v1-QueryRequest) |  | query is the same request Query accepts, with the same defaults. |
+| options | [banyandb.model.v1.StreamOptions](#banyandb-model-v1-StreamOptions) |  | options requests chunk sizes and progress events. Absence selects the defaults. |
+
+
+
+
+
+
+<a name="banyandb-measure-v1-StreamQueryResponse"></a>
+
+### StreamQueryResponse
+StreamQueryResponse is one event of a streamed query. A successful stream is one header,
+any number of chunks and progress events, and one trailer. A failed stream ends with a
+non-OK status and has no trailer.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| header | [banyandb.model.v1.StreamHeader](#banyandb-model-v1-StreamHeader) |  |  |
+| chunk | [DataPointChunk](#banyandb-measure-v1-DataPointChunk) |  |  |
+| progress | [banyandb.model.v1.StreamProgress](#banyandb-model-v1-StreamProgress) |  |  |
+| trailer | [banyandb.model.v1.StreamTrailer](#banyandb-model-v1-StreamTrailer) |  |  |
 
 
 
@@ -2204,7 +2420,7 @@ QueryRequest is the request contract for query.
 | name | [string](#string) |  | name is the identity of a trace. |
 | time_range | [banyandb.model.v1.TimeRange](#banyandb-model-v1-TimeRange) |  | time_range is a range query with begin/end time of entities in the timeunit of milliseconds. In the context of trace, it represents the range of the `startTime` for spans/segments, it is always recommended to specify time range for performance reason |
 | offset | [uint32](#uint32) |  | offset is used to support pagination, together with the following limit |
-| limit | [uint32](#uint32) |  | limit is used to impose a boundary on the number of spans being returned |
+| limit | [uint32](#uint32) |  | limit is used to impose a boundary on the number of traces being returned, not on the number of their spans. Zero selects the default of 20. |
 | order_by | [banyandb.model.v1.QueryOrder](#banyandb-model-v1-QueryOrder) |  | order_by is given to specify the sort for a tag. So far, only tags in the type of Integer are supported |
 | criteria | [banyandb.model.v1.Criteria](#banyandb-model-v1-Criteria) |  | criteria is the filter criteria. |
 | tag_projection | [string](#string) | repeated | projection can be used to select the names of the tags in the response |
@@ -2284,6 +2500,42 @@ Span is a single operation within a trace.
 
 
 
+<a name="banyandb-trace-v1-StreamQueryRequest"></a>
+
+### StreamQueryRequest
+StreamQueryRequest wraps the unary query with the options of its streamed response.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| query | [QueryRequest](#banyandb-trace-v1-QueryRequest) |  | query is the same request Query accepts, with the same defaults. |
+| options | [banyandb.model.v1.StreamOptions](#banyandb-model-v1-StreamOptions) |  | options requests chunk sizes and progress events. Absence selects the defaults. |
+
+
+
+
+
+
+<a name="banyandb-trace-v1-StreamQueryResponse"></a>
+
+### StreamQueryResponse
+StreamQueryResponse is one event of a streamed query. A successful stream is one header,
+any number of chunks and progress events, and one trailer. A failed stream ends with a
+non-OK status and has no trailer.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| header | [banyandb.model.v1.StreamHeader](#banyandb-model-v1-StreamHeader) |  |  |
+| chunk | [TraceChunk](#banyandb-trace-v1-TraceChunk) |  |  |
+| progress | [banyandb.model.v1.StreamProgress](#banyandb-model-v1-StreamProgress) |  |  |
+| trailer | [banyandb.model.v1.StreamTrailer](#banyandb-model-v1-StreamTrailer) |  |  |
+
+
+
+
+
+
 <a name="banyandb-trace-v1-Trace"></a>
 
 ### Trace
@@ -2294,6 +2546,21 @@ Trace contains all spans that belong to a single trace ID.
 | ----- | ---- | ----- | ----------- |
 | spans | [Span](#banyandb-trace-v1-Span) | repeated | spans is the list of spans that belong to this trace. |
 | trace_id | [string](#string) |  | trace_id is the unique identifier of the trace. |
+
+
+
+
+
+
+<a name="banyandb-trace-v1-TraceChunk"></a>
+
+### TraceChunk
+TraceChunk is a part of a streamed query result.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| traces | [Trace](#banyandb-trace-v1-Trace) | repeated | traces are complete result entries; a trace is never split over two chunks. |
 
 
 
@@ -6753,6 +7020,7 @@ WriteResponse is the response contract for write
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | Query | [QueryRequest](#banyandb-measure-v1-QueryRequest) | [QueryResponse](#banyandb-measure-v1-QueryResponse) |  |
+| StreamQuery | [StreamQueryRequest](#banyandb-measure-v1-StreamQueryRequest) | [StreamQueryResponse](#banyandb-measure-v1-StreamQueryResponse) stream | StreamQuery runs the same query as Query and returns the data points as they are produced. |
 | InternalQuery | [InternalQueryRequest](#banyandb-measure-v1-InternalQueryRequest) | [InternalQueryResponse](#banyandb-measure-v1-InternalQueryResponse) | InternalQuery is used for internal distributed query between liaison and data nodes. Returns InternalQueryResponse with shard information for proper deduplication. |
 | Write | [WriteRequest](#banyandb-measure-v1-WriteRequest) stream | [WriteResponse](#banyandb-measure-v1-WriteResponse) stream |  |
 | TopN | [TopNRequest](#banyandb-measure-v1-TopNRequest) | [TopNResponse](#banyandb-measure-v1-TopNResponse) |  |
@@ -7823,6 +8091,7 @@ TagFamilySpec defines the specification of a tag family.
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | Query | [QueryRequest](#banyandb-trace-v1-QueryRequest) | [QueryResponse](#banyandb-trace-v1-QueryResponse) |  |
+| StreamQuery | [StreamQueryRequest](#banyandb-trace-v1-StreamQueryRequest) | [StreamQueryResponse](#banyandb-trace-v1-StreamQueryResponse) stream | StreamQuery runs the same query as Query and returns the traces as they are merged. |
 | Write | [WriteRequest](#banyandb-trace-v1-WriteRequest) stream | [WriteResponse](#banyandb-trace-v1-WriteResponse) stream |  |
 | DeleteExpiredSegments | [DeleteExpiredSegmentsRequest](#banyandb-trace-v1-DeleteExpiredSegmentsRequest) | [DeleteExpiredSegmentsResponse](#banyandb-trace-v1-DeleteExpiredSegmentsResponse) |  |
 

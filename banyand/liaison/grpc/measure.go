@@ -76,6 +76,8 @@ type measureService struct {
 	writeConfig     *writeSessionConfig
 	writeTimeout    time.Duration
 	maxWaitDuration time.Duration
+	// sendTimeout bounds one blocked Send of StreamQuery. Zero selects the default.
+	sendTimeout time.Duration
 }
 
 func (ms *measureService) setLogger(log *logger.Logger) {
@@ -537,42 +539,12 @@ func (ms *measureService) executeQueryWithRawPlan(ctx context.Context, req *meas
 		}()
 	}
 	defer finalizeEmptyQLCountDistinct(ctx, req, &resp, &err, fromQL, rawPlan)
-	measureReg := schemaRevisionRegistry(ms.metadataRepo)
-	gatedStatuses, shortCircuit := checkQueryGate(req.Groups, req.Name, req.GroupModRevisions,
-		func(name, group string) (int64, bool) {
-			loc, ok := ms.entityRepo.getLocator(identity{name: name, group: group})
-			return resolveQueryGateRevision(measureReg, schema.KindMeasure, group, name, loc.ModRevision, ok)
-		}, ms.maxWaitDuration)
-	recordQueryGateStatuses(ms.metrics, rpcLabelMeasureQuery, gatedStatuses)
+	gatedStatuses, shortCircuit := ms.checkQueryGate(req, rpcLabelMeasureQuery)
 	if shortCircuit {
 		return &measurev1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	// Gate the clamp on the same opt-in trigger as the query gate (GroupModRevisions
-	// non-empty). Schema-aware clients that pass per-group revisions also accept
-	// pre-creation filtering; legacy clients that omit GroupModRevisions retain the
-	// pre-Step-1.6 behavior where data with timestamps preceding CreatedAt is still
-	// returned. This keeps backward compatibility for fixtures that write historical
-	// data into a freshly-created measure.
-	if req.TimeRange != nil && len(req.GroupModRevisions) > 0 {
-		createdAts := make([]time.Time, 0, len(req.Groups))
-		for _, group := range req.Groups {
-			measureEntity, measureOK := ms.entityRepo.getMeasure(identity{name: req.Name, group: group})
-			if measureOK && measureEntity.GetCreatedAt() != nil {
-				createdAts = append(createdAts, measureEntity.GetCreatedAt().AsTime())
-			}
-		}
-		endTime := time.Time{}
-		if req.TimeRange.GetEnd() != nil {
-			endTime = req.TimeRange.GetEnd().AsTime()
-		}
-		originalBegin := req.TimeRange.GetBegin().AsTime()
-		newBegin, rangeEmpty := clampTimeRangeBegin(originalBegin, endTime, createdAts)
-		if rangeEmpty {
-			return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
-		}
-		if newBegin != originalBegin {
-			req.TimeRange.Begin = timestamppb.New(newBegin)
-		}
+	if ms.clampToCreation(req) {
+		return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
 	}
 	if isEmptyRawQuery(rawPlan) {
 		return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
@@ -600,6 +572,51 @@ func (ms *measureService) executeQueryWithRawPlan(ctx context.Context, req *meas
 	}
 	resp, err = measureQueryResponseWithPlan(ctx, msg.Data(), gatedStatuses, rawPlan)
 	return resp, err
+}
+
+// checkQueryGate gates req on the schema revisions of its groups and records the statuses under rpcLabel.
+func (ms *measureService) checkQueryGate(req *measurev1.QueryRequest, rpcLabel string) (map[string]modelv1.Status, bool) {
+	measureReg := schemaRevisionRegistry(ms.metadataRepo)
+	gatedStatuses, shortCircuit := checkQueryGate(req.Groups, req.Name, req.GroupModRevisions,
+		func(name, group string) (int64, bool) {
+			loc, ok := ms.entityRepo.getLocator(identity{name: name, group: group})
+			return resolveQueryGateRevision(measureReg, schema.KindMeasure, group, name, loc.ModRevision, ok)
+		}, ms.maxWaitDuration)
+	recordQueryGateStatuses(ms.metrics, rpcLabel, gatedStatuses)
+	return gatedStatuses, shortCircuit
+}
+
+// clampToCreation moves the begin of req's time range up to the creation of its measures, and reports whether that
+// leaves the range empty.
+func (ms *measureService) clampToCreation(req *measurev1.QueryRequest) bool {
+	// Gate the clamp on the same opt-in trigger as the query gate (GroupModRevisions
+	// non-empty). Schema-aware clients that pass per-group revisions also accept
+	// pre-creation filtering; legacy clients that omit GroupModRevisions retain the
+	// pre-Step-1.6 behavior where data with timestamps preceding CreatedAt is still
+	// returned. This keeps backward compatibility for fixtures that write historical
+	// data into a freshly-created measure.
+	if req.TimeRange != nil && len(req.GroupModRevisions) > 0 {
+		createdAts := make([]time.Time, 0, len(req.Groups))
+		for _, group := range req.Groups {
+			measureEntity, measureOK := ms.entityRepo.getMeasure(identity{name: req.Name, group: group})
+			if measureOK && measureEntity.GetCreatedAt() != nil {
+				createdAts = append(createdAts, measureEntity.GetCreatedAt().AsTime())
+			}
+		}
+		endTime := time.Time{}
+		if req.TimeRange.GetEnd() != nil {
+			endTime = req.TimeRange.GetEnd().AsTime()
+		}
+		originalBegin := req.TimeRange.GetBegin().AsTime()
+		newBegin, rangeEmpty := clampTimeRangeBegin(originalBegin, endTime, createdAts)
+		if rangeEmpty {
+			return true
+		}
+		if newBegin != originalBegin {
+			req.TimeRange.Begin = timestamppb.New(newBegin)
+		}
+	}
+	return false
 }
 
 func measureQueryResponse(ctx context.Context, data any, gatedStatuses map[string]modelv1.Status) (*measurev1.QueryResponse, error) {

@@ -678,6 +678,17 @@ flag. A dead or wedged node is still detected within the idle
 timeout, while a slow but live scan is bounded only by the client's own deadline and by
 cancellation.
 
+**The time limit of a trace scan (as built).** A data node used to end every trace scan after 20 s
+of work, so a stream that delivered traces all the time still failed halfway through a large
+range. A streamed trace scan now has a limit on the time without progress instead, 20 s
+(`query.ScanTimeout`, `pkg/query/scan_clock.go`). Progress is a read: an index block that was read
+or skipped, a block of index metadata, a part that was searched, a block that was decoded. A
+filter that matches nothing for minutes goes on, and a scan whose read hangs ends with the same
+error as before. The time a chunk waits for its receiver does not count, and is no progress either;
+a heartbeat is none. A data node cannot tell the scan of a unary query from that of a stream, so
+the liaison cancels the scans of a unary query of a cluster after 20 s in total, with no
+change on the wire. A standalone server bounds its unary query as before.
+
 ### 6.3 Data flow
 
 ```mermaid
@@ -840,6 +851,26 @@ stream can make no progress for `--stream-query-pressure-timeout` (default 30 s)
 interceptor does today, because admitting them would only add footprints to a node that already
 has too little room. The test in §11.3 runs several streams under pressure at once and asserts
 they all progress.
+
+**Batch sizes follow the protector (trace, as built).** Everything a streamed trace query holds is a batch sized in bytes, anew
+for every batch, by one policy, `pkg/query/stream_batch.go`. A batch is the smallest of its own bound, a quarter of what is left
+of the query's lease, and a quarter of the query's part of the memory the node has left. The lease and the node's memory come
+from the protector, and the admitted queries of a node share what it has left equally. So batches shrink as pressure rises, down
+to one whole trace, and grow again afterwards. The bound is not a target to fill: a batch does not get faster by being larger.
+
+| Batch | Where | Bound |
+|---|---|---|
+| block metadata of the traces looked up together | data node | 2 MiB, or 8 MiB when random trace IDs are scattered over the parts; the first one has at most 256 traces |
+| traces decoded together | data node | 512 KiB |
+| decoded traces that wait for their chunk | data node | 4 MiB, and the rows and bytes the liaison asked for |
+| scan chunk asked from each node | liaison | 4 MiB; with less memory, so much that the chunks of all nodes fit a batch |
+| chunks received ahead | liaison | 2 for each node, while the query holds at most half of its lease |
+| public chunk | liaison | the `max_chunk_rows` and `max_chunk_bytes` of the request; it is sent earlier with less memory |
+
+A batch is charged to the lease until it is given up, with the objects around the decoded content. A trace that does not fit
+fails the query with `RESOURCE_EXHAUSTED`. The size of a scan chunk is asked for once, when the scan starts, so under pressure
+that comes later the liaison stops receiving ahead instead. The identity state of the query and the index blocks at the current
+key are charged too, but they are not batches.
 
 **What streaming does not bound, stated plainly.**
 
@@ -1103,7 +1134,7 @@ and the merged `distributed-querybench.md` goes into the PR.
 |---|---|---|
 | trace tag filter, stream index scan, measure scan, 100k and 1M rows, limit 100 | time to first chunk | below the unary total latency at every cardinality |
 | the same, total latency | streaming against unary | within 10% |
-| list-all, 1M and 2M rows, every engine | completion and the query's incremental memory (peak RSS during the timed phase minus the idle RSS after seeding) | completes; incremental memory flat across cardinalities, within 20% of the 100k run |
+| list-all, 10M rows, every engine | completion; the memory the first, cold streamed scan holds on every server, from heap profiles (live heap allocated by the scan, or growth of the live heap over the idle one, whichever is larger); the peak RSS of every server during that scan minus its idle RSS after seeding | unary is refused or fails; streaming completes with correct results; in every repetition the scan holds at most 64 MiB on every server and no server's RSS grows by more than 25% of `--allowed-bytes` ([why](trace-benchmark.md#the-memory-gate)) |
 | list-all, 1M rows | rows per second end to end | within 10% of the unary rows per second at the largest cardinality unary completes |
 | cancel after first chunk, 1M rows, incremental plans only (trace, stream rows, measure rows and bucketed aggregation) | data-node CPU seconds per query | under 10% of the uncancelled run |
 | write, 1 / 100 / 1,000 rows per flush | rows per second | long-lived stream at or above flush-per-stream at every batch size |

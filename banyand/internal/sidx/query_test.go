@@ -20,6 +20,7 @@ package sidx
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -156,6 +157,75 @@ func TestSIDX_QuerySync_EarlyStopAtMaxBatchSize(t *testing.T) {
 	// The bounded result is the correct ordered top-N: its first MaxBatchSize rows
 	// equal the first MaxBatchSize rows of the uncapped, fully-ordered scan.
 	require.Equal(t, uncappedRows[:maxBatch], cappedRows[:maxBatch])
+}
+
+// TestSIDX_Query_OrderAcrossOverlappingBlocks reads more blocks than one scan batch holds, and the key ranges of all of them
+// overlap. Series s holds the keys s, 1000+s and 2000+s, and series 100 holds the single key 1500.
+func TestSIDX_Query_OrderAcrossOverlappingBlocks(t *testing.T) {
+	s := createTestSIDX(t)
+	defer func() {
+		assert.NoError(t, s.Close())
+	}()
+	ctx := context.Background()
+
+	const seriesCount = 80
+	seriesIDs := []common.SeriesID{100}
+	writeTestData(t, s, []WriteRequest{createTestWriteRequest(100, 1500, "single")}, 44, 100)
+	wantAsc := make([]int64, 0, 3*seriesCount+1)
+	for _, base := range []int64{0, 1000, 2000} {
+		if base == 2000 {
+			wantAsc = append(wantAsc, 1500)
+		}
+		for i := int64(1); i <= seriesCount; i++ {
+			wantAsc = append(wantAsc, base+i)
+		}
+	}
+	for i := int64(1); i <= seriesCount; i++ {
+		series := common.SeriesID(i)
+		seriesIDs = append(seriesIDs, series)
+		writeTestData(t, s, []WriteRequest{
+			createTestWriteRequest(series, i, fmt.Sprintf("first%02d", i)),
+			createTestWriteRequest(series, 1000+i, fmt.Sprintf("second%02d", i)),
+			createTestWriteRequest(series, 2000+i, fmt.Sprintf("third%02d", i)),
+		}, 44, uint64(i))
+	}
+	waitForIntroducerLoop()
+	wantDesc := slices.Clone(wantAsc)
+	slices.Reverse(wantDesc)
+
+	keysOf := func(responses []*QueryResponse) []int64 {
+		var keys []int64
+		for _, response := range responses {
+			keys = append(keys, response.Keys...)
+		}
+		return keys
+	}
+	for _, tt := range []struct {
+		name string
+		want []int64
+		sort modelv1.Sort
+	}{
+		{name: "ascending", sort: modelv1.Sort_SORT_ASC, want: wantAsc},
+		{name: "descending", sort: modelv1.Sort_SORT_DESC, want: wantDesc},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := createTestQueryRequest(seriesIDs...)
+			req.Order = &index.OrderBy{Sort: tt.sort}
+
+			responses, err := s.QuerySync(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, keysOf(responses))
+			require.Equal(t, tt.want, keysOf(collectStreamingRows(ctx, t, s, req)))
+
+			req.MaxBatchSize = 10
+			capped, err := s.QuerySync(ctx, req)
+			require.NoError(t, err)
+			cappedKeys := keysOf(capped)
+			require.GreaterOrEqual(t, len(cappedKeys), 10)
+			require.Equal(t, tt.want[:10], cappedKeys[:10])
+			require.Equal(t, tt.want, keysOf(collectStreamingRows(ctx, t, s, req)))
+		})
+	}
 }
 
 func TestSIDX_Query_EmptyResult(t *testing.T) {

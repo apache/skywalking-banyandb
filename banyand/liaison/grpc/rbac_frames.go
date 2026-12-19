@@ -126,15 +126,63 @@ func (a *frameAuthorizer) RecvMsg(frame any) error {
 	return nil
 }
 
-func (a *frameAuthorizer) currentSnapshot() auth.Snapshot {
-	if a.authorization.Snapshots == nil {
-		return nil
-	}
-	return a.authorization.Snapshots.CurrentSnapshot()
-}
+func (a *frameAuthorizer) currentSnapshot() auth.Snapshot { return a.authorization.currentSnapshot() }
 
 func (a *frameAuthorizer) observe(snapshot auth.Snapshot, decision Decision, reason DecisionReason) {
-	observeDecision(a.authorization.Observer, snapshot, a.authorization.Policy, decision, reason)
+	a.authorization.observe(snapshot, decision, reason)
+}
+
+func (f *FrameAuthorization) currentSnapshot() auth.Snapshot {
+	if f.Snapshots == nil {
+		return nil
+	}
+	return f.Snapshots.CurrentSnapshot()
+}
+
+func (f *FrameAuthorization) observe(snapshot auth.Snapshot, decision Decision, reason DecisionReason) {
+	observeDecision(f.Observer, snapshot, f.Policy, decision, reason)
+}
+
+// streamedQueryAuthorizer authorizes the request of a server-streaming query against the current snapshot before
+// the handler sees it, so a denied query sends nothing and scans nothing.
+type streamedQueryAuthorizer struct {
+	grpclib.ServerStream
+	authorization FrameAuthorization
+}
+
+func (a *streamedQueryAuthorizer) RecvMsg(request any) error {
+	if recvErr := a.ServerStream.RecvMsg(request); recvErr != nil {
+		return recvErr
+	}
+	snapshot := a.authorization.currentSnapshot()
+	if snapshot == nil || !snapshot.RBACEnabled() {
+		return nil
+	}
+	groups, scopeErr := streamedQueryScopes(request)
+	if scopeErr != nil {
+		withholdFrame(request)
+		a.authorization.observe(snapshot, DecisionInvalidRequest, DecisionReasonInvalidRequest)
+		return decisionError(DecisionInvalidRequest)
+	}
+	if !snapshot.Allows(a.authorization.Principal, a.authorization.Policy.Permission, groups...) {
+		withholdFrame(request)
+		a.authorization.observe(snapshot, DecisionDeny, DecisionReasonPermissionMissing)
+		return decisionError(DecisionDeny)
+	}
+	a.authorization.observe(snapshot, DecisionAllow, DecisionReasonGranted)
+	return nil
+}
+
+// streamedQueryScopes returns the groups of the query a streaming request wraps.
+func streamedQueryScopes(request any) ([]string, error) {
+	switch typedRequest := request.(type) {
+	case *tracev1.StreamQueryRequest:
+		return RequestScopes(ScopeRepeatedGroups, typedRequest.GetQuery())
+	case *measurev1.StreamQueryRequest:
+		return RequestScopes(ScopeRepeatedGroups, typedRequest.GetQuery())
+	default:
+		return nil, unresolvableScope(ScopeStreamedQuery, request)
+	}
 }
 
 func withholdFrame(frame any) {
