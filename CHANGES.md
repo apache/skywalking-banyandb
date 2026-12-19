@@ -15,6 +15,7 @@ Release Notes.
 - Fix float64 decimal encoding changing the last digit of some values (such as `641.0/7`): the encoder now decodes each value before returning and reports a lossless-encoding failure when the round trip would differ, so measure float fields, float tags and TopN values fall back to the plain encoding instead of being stored with a changed value. The fallback is logged at debug level. Fixes [apache/skywalking#14291](https://github.com/apache/skywalking/issues/14291).
 - Upgrade the Go toolchain to 1.26.12 and `golang.org/x/net` to v0.64.0 to clear GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039 and GO-2026-7037.
 - Fix `propertyServer.Query` mutating the shared `Property.Tags` slice in place when `TagProjection` is set, preventing a data race with asynchronous read-repair and avoiding silent loss of unprojected tags on lagging replicas. Fixes [apache/skywalking#14321](https://github.com/apache/skywalking/issues/14321).
+- Upgrade `vite` to 8.3.7 in Canopy and 6.4.6 in MCP, and `semver` to 7.8.6 and 6.3.2 in Canopy, to address GHSA-p4f5-76q4-ffq7 and GHSA-rfgr-cjwv-66j6.
 
 ### Features
 
