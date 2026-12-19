@@ -357,3 +357,36 @@ func TestMeasureStreamQueryReaderPanicFailsTheQuery(t *testing.T) {
 	require.Contains(t, got.err.Error(), "a broken result")
 	require.Nil(t, got.trailer)
 }
+
+// The reader reads on after the limit until it is stopped. A panic there still fails the query, while an error that
+// stopping it causes does not fail a result that is complete.
+func TestMeasureStreamQueryReaderAfterTheLimit(t *testing.T) {
+	t.Run("panic", func(t *testing.T) {
+		h := newMeasureStreamHarness(t, func(_ context.Context, i int) (*measurev1.DataPoint, error) {
+			if i == 0 {
+				return &measurev1.DataPoint{Version: 0}, nil
+			}
+			panic("a broken result")
+		})
+		stream, err := h.client.StreamQuery(t.Context(), measureStreamRequest(1))
+		require.NoError(t, err)
+		got := receiveMeasureEvents(t, stream)
+		require.Error(t, got.err)
+		require.Contains(t, got.err.Error(), "a broken result")
+		require.Nil(t, got.trailer)
+	})
+	t.Run("error from the stop", func(t *testing.T) {
+		h := newMeasureStreamHarness(t, func(ctx context.Context, i int) (*measurev1.DataPoint, error) {
+			if i == 0 {
+				return &measurev1.DataPoint{Version: 0}, nil
+			}
+			<-ctx.Done()
+			return nil, errors.New("the node stream was closed")
+		})
+		stream, err := h.client.StreamQuery(t.Context(), measureStreamRequest(1))
+		require.NoError(t, err)
+		got := receiveMeasureEvents(t, stream)
+		require.NoError(t, got.err)
+		require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED, got.trailer.GetCompletion())
+	})
+}
