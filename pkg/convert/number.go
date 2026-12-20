@@ -143,7 +143,8 @@ func BytesToFloat64(b []byte) float64 {
 func Float64ToOrderedBytes(f float64) []byte {
 	bs := make([]byte, 8)
 	bits := math.Float64bits(f)
-	if f >= 0 {
+	// Check the sign bit instead of f >= 0, so -0.0 is treated as negative.
+	if bits&0x8000000000000000 == 0 {
 		bits ^= 0x8000000000000000
 	} else {
 		bits ^= 0xFFFFFFFFFFFFFFFF

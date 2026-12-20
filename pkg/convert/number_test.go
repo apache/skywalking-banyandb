@@ -74,6 +74,7 @@ func TestFloat64ToOrderedBytes_Roundtrip(t *testing.T) {
 		input float64
 	}{
 		{0.0},
+		{math.Copysign(0, -1)},
 		{1.0},
 		{-1.0},
 		{123.456},
@@ -91,7 +92,7 @@ func TestFloat64ToOrderedBytes_Roundtrip(t *testing.T) {
 			encoded := Float64ToOrderedBytes(tc.input)
 			require.Len(t, encoded, 8, "encoded bytes should be 8 bytes long")
 			decoded := OrderedBytesToFloat64(encoded)
-			require.Equal(t, tc.input, decoded, "roundtrip should preserve value")
+			require.Equal(t, math.Float64bits(tc.input), math.Float64bits(decoded), "roundtrip should preserve value")
 		})
 	}
 }
@@ -112,6 +113,11 @@ func TestFloat64ToOrderedBytes_Ordering(t *testing.T) {
 		{-1.0, math.SmallestNonzeroFloat64},
 		{math.Inf(-1), math.Inf(1)},
 		{math.Inf(-1), -100.0},
+		{math.Inf(-1), math.Copysign(0, -1)},
+		{-1.0, math.Copysign(0, -1)},
+		{-math.SmallestNonzeroFloat64, math.Copysign(0, -1)},
+		{math.Copysign(0, -1), 0.0},
+		{math.Copysign(0, -1), 1.0},
 	}
 
 	for _, pair := range pairs {
