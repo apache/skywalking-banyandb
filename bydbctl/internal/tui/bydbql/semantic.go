@@ -27,6 +27,11 @@ import (
 	corebydbql "github.com/apache/skywalking-banyandb/pkg/bydbql"
 )
 
+const (
+	missingTimeMessage  = "TIME clause is required for MEASURE, STREAM, TRACE, and SHOW TOP queries"
+	missingLimitMessage = "LIMIT clause is required for SELECT queries"
+)
+
 var (
 	timeClausePattern  = regexp.MustCompile(`(?i)\bTIME\b`)
 	limitClausePattern = regexp.MustCompile(`(?i)\bLIMIT\s+\d+\b`)
@@ -45,33 +50,33 @@ func NewSemanticValidator() *SemanticValidator {
 }
 
 // Validate parses a query and applies semantic checks when schema context is available.
-func (validator *SemanticValidator) Validate(ctx context.Context, query string, schema *session.SchemaSnapshot) (session.ValidationReport, error) {
-	report, validateErr := validator.parser.Validate(ctx, query, nil)
-	if validateErr != nil || !report.Valid {
-		return report, validateErr
-	}
-	if schema == nil {
+func (validator *SemanticValidator) Validate(_ context.Context, query string, schema *session.SchemaSnapshot) (session.ValidationReport, error) {
+	grammar, report := validator.parser.parse(query)
+	if !report.Valid || schema == nil {
 		return report, nil
 	}
-	if semanticMessage := validator.semanticMessage(query, schema); semanticMessage != "" {
+	if message := semanticMessage(grammar, query, schema); message != "" {
 		report.Valid = false
-		report.Message = semanticMessage
+		report.Message = message
 	}
 	return report, nil
 }
 
-func (validator *SemanticValidator) semanticMessage(query string, schema *session.SchemaSnapshot) string {
-	if resourceMessage := validateResourceIdentity(query, schema); resourceMessage != "" {
+func semanticMessage(grammar *corebydbql.Grammar, query string, schema *session.SchemaSnapshot) string {
+	if resourceMessage := validateResourceIdentity(grammar, schema); resourceMessage != "" {
 		return resourceMessage
 	}
-	if requiresTimeClause(query) && !timeClausePattern.MatchString(query) {
-		return "TIME clause is required for MEASURE, STREAM, TRACE, and SHOW TOP queries"
+	if schema.Type == session.ResourceTypeMeasure && grammar.Select != nil && grammar.Select.Projection.TopN == nil {
+		return validateMeasureSelect(grammar.Select, schema, query)
 	}
-	if requiresLimitClause(query) && !limitClausePattern.MatchString(query) {
-		return "LIMIT clause is required for SELECT queries"
+	if requiresTimeClause(grammar) && !timeClausePattern.MatchString(query) {
+		return missingTimeMessage
+	}
+	if grammar.Select != nil && !limitClausePattern.MatchString(query) {
+		return missingLimitMessage
 	}
 	sortableRules := sortableIndexRuleNames(schema)
-	if orderField := extractOrderByField(query); orderField != "" && len(sortableRules) > 0 {
+	if orderField := extractOrderByField(grammar); orderField != "" && len(sortableRules) > 0 {
 		if !containsIndexedField(sortableRules, orderField) {
 			if suggestion := suggestIndexedField(sortableRules, orderField); suggestion != "" {
 				return fmt.Sprintf("ORDER BY index rule %q is not sortable; use %q or omit ORDER BY", orderField, suggestion)
@@ -79,23 +84,13 @@ func (validator *SemanticValidator) semanticMessage(query string, schema *sessio
 			return fmt.Sprintf("ORDER BY index rule %q is not sortable; omit ORDER BY or choose one of: %s", orderField, strings.Join(sortableRules, ", "))
 		}
 	}
-	if identifierMessage := validateSchemaIdentifiers(query, schema); identifierMessage != "" {
+	if identifierMessage := validateSchemaIdentifiers(grammar, schema); identifierMessage != "" {
 		return identifierMessage
 	}
-	if traceMessage := validateTraceScanBounds(query, schema); traceMessage != "" {
-		return traceMessage
-	}
-	return ""
+	return validateTraceScanBounds(grammar, schema)
 }
 
-func validateResourceIdentity(query string, schema *session.SchemaSnapshot) string {
-	if schema == nil {
-		return ""
-	}
-	grammar, parseErr := corebydbql.ParseQuery(query)
-	if parseErr != nil || grammar == nil {
-		return ""
-	}
+func validateResourceIdentity(grammar *corebydbql.Grammar, schema *session.SchemaSnapshot) string {
 	var resourceType session.ResourceType
 	var resourceName string
 	var groups []string
@@ -123,16 +118,7 @@ func validateResourceIdentity(query string, schema *session.SchemaSnapshot) stri
 	return ""
 }
 
-func requiresLimitClause(query string) bool {
-	grammar, parseErr := corebydbql.ParseQuery(query)
-	return parseErr == nil && grammar != nil && grammar.Select != nil
-}
-
-func requiresTimeClause(query string) bool {
-	grammar, parseErr := corebydbql.ParseQuery(query)
-	if parseErr != nil || grammar == nil {
-		return false
-	}
+func requiresTimeClause(grammar *corebydbql.Grammar) bool {
 	if grammar.TopN != nil {
 		return true
 	}
@@ -143,9 +129,8 @@ func requiresTimeClause(query string) bool {
 	return resourceType != session.ResourceTypeProperty.String()
 }
 
-func extractOrderByField(query string) string {
-	grammar, parseErr := corebydbql.ParseQuery(query)
-	if parseErr != nil || grammar == nil || grammar.Select == nil || grammar.Select.OrderBy == nil {
+func extractOrderByField(grammar *corebydbql.Grammar) string {
+	if grammar.Select == nil || grammar.Select.OrderBy == nil {
 		return ""
 	}
 	orderBy := grammar.Select.OrderBy

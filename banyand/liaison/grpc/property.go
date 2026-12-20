@@ -504,6 +504,7 @@ func (ps *propertyServer) Query(ctx context.Context, req *propertyv1.QueryReques
 		if property.deletedTime > 0 {
 			continue
 		}
+		prop := property.Property
 		if len(req.TagProjection) > 0 {
 			var tags []*modelv1.Tag
 			for _, tag := range property.Tags {
@@ -514,9 +515,16 @@ func (ps *propertyServer) Query(ctx context.Context, req *propertyv1.QueryReques
 					}
 				}
 			}
-			property.Tags = tags
+			// Build a projected copy so we do not mutate the shared Property
+			// handed off to the asynchronous repair queue.
+			prop = &propertyv1.Property{
+				Metadata:  property.Metadata,
+				Id:        property.Id,
+				Tags:      tags,
+				UpdatedAt: property.UpdatedAt,
+			}
 		}
-		result = append(result, property.Property)
+		result = append(result, prop)
 	}
 
 	// Apply limit

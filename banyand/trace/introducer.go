@@ -273,10 +273,29 @@ func (tst *tsTable) introducerLoopWithSync(flushCh chan *flusherIntroduction, me
 	}
 }
 
+func finalizeSnapshotTransaction(
+	txn *snapshotpkg.Transaction,
+	traceTransition *snapshotpkg.Transition[*snapshot],
+	sidxTransitions []*snapshotpkg.Transition[*sidx.Snapshot],
+) {
+	txn.Rollback()
+	for _, t := range sidxTransitions {
+		t.Release()
+	}
+	if traceTransition != nil {
+		traceTransition.Release()
+	}
+	txn.Release()
+}
+
 func (tst *tsTable) introducePart(nextIntroduction *introduction, epoch uint64) {
 	// Create generic transaction
 	txn := snapshotpkg.NewTransaction()
-	defer txn.Release()
+	var traceTransition *snapshotpkg.Transition[*snapshot]
+	var sidxTransitions []*snapshotpkg.Transition[*sidx.Snapshot]
+	defer func() {
+		finalizeSnapshotTransaction(txn, traceTransition, sidxTransitions)
+	}()
 
 	// Prepare trace snapshot transition
 	next := nextIntroduction.part
@@ -286,24 +305,18 @@ func (tst *tsTable) introducePart(nextIntroduction *introduction, epoch uint64) 
 	}
 	partID := next.p.partMetadata.ID
 
-	// Capture the snapshot built by the transaction so we can persist it directly
-	// after commit, without re-acquiring a reference via currentSnapshot().
-	var traceNextSnp *snapshot
-	traceTransition := snapshotpkg.NewTransition(tst, func(cur *snapshot) *snapshot {
+	traceTransition = snapshotpkg.NewTransition(tst, func(cur *snapshot) *snapshot {
 		if cur == nil {
 			cur = new(snapshot)
 		}
 		nextSnp := cur.copyAllTo(epoch)
 		nextSnp.parts = append(nextSnp.parts, next)
 		nextSnp.creator = snapshotCreatorMemPart
-		traceNextSnp = &nextSnp
-		return traceNextSnp
+		return &nextSnp
 	})
-	defer traceTransition.Release()
 	snapshotpkg.AddTransition(txn, traceTransition)
 
 	// Prepare sidx snapshot transitions
-	var sidxTransitions []*snapshotpkg.Transition[*sidx.Snapshot]
 	for name, memPart := range nextIntroduction.sidxReqsMap {
 		sidxInstance := tst.mustGetOrCreateSidx(name)
 		prepareFunc := sidxInstance.PrepareMemPart(partID, memPart)
@@ -318,19 +331,15 @@ func (tst *tsTable) introducePart(nextIntroduction *introduction, epoch uint64) 
 		sidxTransitions = append(sidxTransitions, sidxTransition)
 		snapshotpkg.AddTransition(txn, sidxTransition)
 	}
-	defer func() {
-		for _, t := range sidxTransitions {
-			t.Release()
-		}
-	}()
+
+	// Persist snapshot before publishing for file-backed introductions so readers never
+	// observe an unpersisted snapshot and the part survives restart.
+	// memPart introductions skip persist because the flusher persists after mem→file conversion.
+	if next.mp == nil {
+		tst.persistSnapshot(traceTransition.Next())
+	}
 
 	tst.commitSnapshotTransaction(txn)
-
-	// Persist snapshot for file-backed introductions so the part survives restart.
-	// memPart introductions skip persist because the flusher persists after mem→file conversion.
-	if next.mp == nil && traceNextSnp != nil {
-		tst.persistSnapshot(traceNextSnp)
-	}
 
 	if nextIntroduction.applied != nil {
 		close(nextIntroduction.applied)
@@ -372,10 +381,14 @@ func (tst *tsTable) introduceFlushed(nextIntroduction *flusherIntroduction, epoc
 
 	// Create generic transaction
 	txn := snapshotpkg.NewTransaction()
-	defer txn.Release()
+	var traceTransition *snapshotpkg.Transition[*snapshot]
+	var sidxTransitions []*snapshotpkg.Transition[*sidx.Snapshot]
+	defer func() {
+		finalizeSnapshotTransaction(txn, traceTransition, sidxTransitions)
+	}()
 
 	// Prepare trace snapshot transition
-	traceTransition := snapshotpkg.NewTransition(tst, func(cur *snapshot) *snapshot {
+	traceTransition = snapshotpkg.NewTransition(tst, func(cur *snapshot) *snapshot {
 		if cur == nil {
 			tst.l.Panic().Msg("current snapshot is nil")
 		}
@@ -383,11 +396,9 @@ func (tst *tsTable) introduceFlushed(nextIntroduction *flusherIntroduction, epoc
 		nextSnp.creator = snapshotCreatorFlusher
 		return &nextSnp
 	})
-	defer traceTransition.Release()
 	snapshotpkg.AddTransition(txn, traceTransition)
 
 	// Prepare sidx snapshot transitions
-	var sidxTransitions []*snapshotpkg.Transition[*sidx.Snapshot]
 	for name, sidxFlusherIntroduced := range nextIntroduction.sidxFlusherIntroduced {
 		sidxInstance := tst.mustGetSidx(name)
 		prepareFunc := sidxInstance.PrepareFlushed(sidxFlusherIntroduced)
@@ -395,20 +406,9 @@ func (tst *tsTable) introduceFlushed(nextIntroduction *flusherIntroduction, epoc
 		sidxTransitions = append(sidxTransitions, sidxTransition)
 		snapshotpkg.AddTransition(txn, sidxTransition)
 	}
-	defer func() {
-		for _, t := range sidxTransitions {
-			t.Release()
-		}
-	}()
 
+	tst.persistSnapshot(traceTransition.Next())
 	tst.commitSnapshotTransaction(txn)
-
-	// Persist snapshot after commit
-	cur := tst.currentSnapshot()
-	if cur != nil {
-		defer cur.decRef()
-		tst.persistSnapshot(cur)
-	}
 
 	if nextIntroduction.applied != nil {
 		close(nextIntroduction.applied)
@@ -425,10 +425,13 @@ func (tst *tsTable) introduceFlushedForSync(nextIntroduction *flusherIntroductio
 
 	// Create generic transaction
 	txn := snapshotpkg.NewTransaction()
-	defer txn.Release()
+	var traceTransition *snapshotpkg.Transition[*snapshot]
+	var sidxTransitions []*snapshotpkg.Transition[*sidx.Snapshot]
+	defer func() {
+		finalizeSnapshotTransaction(txn, traceTransition, sidxTransitions)
+	}()
 
 	// Prepare sidx snapshot transitions first for visibility ordering
-	var sidxTransitions []*snapshotpkg.Transition[*sidx.Snapshot]
 	for name, sidxFlusherIntroduced := range nextIntroduction.sidxFlusherIntroduced {
 		sidxInstance := tst.mustGetSidx(name)
 		prepareFunc := sidxInstance.PrepareFlushed(sidxFlusherIntroduced)
@@ -436,14 +439,9 @@ func (tst *tsTable) introduceFlushedForSync(nextIntroduction *flusherIntroductio
 		sidxTransitions = append(sidxTransitions, sidxTransition)
 		snapshotpkg.AddTransition(txn, sidxTransition)
 	}
-	defer func() {
-		for _, t := range sidxTransitions {
-			t.Release()
-		}
-	}()
 
 	// Prepare trace snapshot transition
-	traceTransition := snapshotpkg.NewTransition(tst, func(cur *snapshot) *snapshot {
+	traceTransition = snapshotpkg.NewTransition(tst, func(cur *snapshot) *snapshot {
 		if cur == nil {
 			tst.l.Panic().Msg("current snapshot is nil")
 		}
@@ -451,17 +449,10 @@ func (tst *tsTable) introduceFlushedForSync(nextIntroduction *flusherIntroductio
 		nextSnp.creator = snapshotCreatorFlusher
 		return &nextSnp
 	})
-	defer traceTransition.Release()
 	snapshotpkg.AddTransition(txn, traceTransition)
 
+	tst.persistSnapshot(traceTransition.Next())
 	tst.commitSnapshotTransaction(txn)
-
-	// Persist snapshot after commit
-	cur := tst.currentSnapshot()
-	if cur != nil {
-		defer cur.decRef()
-		tst.persistSnapshot(cur)
-	}
 
 	if nextIntroduction.applied != nil {
 		close(nextIntroduction.applied)
@@ -505,10 +496,15 @@ func (tst *tsTable) introduceMerged(nextIntroduction *mergerIntroduction, epoch 
 	}
 	// Create generic transaction
 	txn := snapshotpkg.NewTransaction()
-	defer txn.Release()
+	var traceTransition *snapshotpkg.Transition[*snapshot]
+	var sidxTransitions []*snapshotpkg.Transition[*sidx.Snapshot]
+	var sidxMergeIntros []*sidx.MergerIntroduction
+	defer func() {
+		finalizeSnapshotTransaction(txn, traceTransition, sidxTransitions)
+	}()
 
 	// Prepare trace snapshot transition
-	traceTransition := snapshotpkg.NewTransition(tst, func(cur *snapshot) *snapshot {
+	traceTransition = snapshotpkg.NewTransition(tst, func(cur *snapshot) *snapshot {
 		if cur == nil {
 			tst.l.Panic().Msg("current snapshot is nil")
 		}
@@ -517,31 +513,23 @@ func (tst *tsTable) introduceMerged(nextIntroduction *mergerIntroduction, epoch 
 		nextSnp.creator = nextIntroduction.creator
 		return &nextSnp
 	})
-	defer traceTransition.Release()
 	snapshotpkg.AddTransition(txn, traceTransition)
 
 	// Prepare sidx snapshot transitions
-	var sidxTransitions []*snapshotpkg.Transition[*sidx.Snapshot]
 	for name, sidxMergerIntroduced := range nextIntroduction.sidxMergerIntroduced {
 		sidxInstance := tst.mustGetSidx(name)
 		prepareFunc := sidxInstance.PrepareMerged(sidxMergerIntroduced)
 		sidxTransition := snapshotpkg.NewTransition(sidxInstance, prepareFunc)
 		sidxTransitions = append(sidxTransitions, sidxTransition)
+		sidxMergeIntros = append(sidxMergeIntros, sidxMergerIntroduced)
 		snapshotpkg.AddTransition(txn, sidxTransition)
 	}
-	defer func() {
-		for _, t := range sidxTransitions {
-			t.Release()
-		}
-	}()
 
+	tst.persistSnapshot(traceTransition.Next())
 	tst.commitSnapshotTransaction(txn)
-
-	// Persist snapshot after commit
-	cur := tst.currentSnapshot()
-	if cur != nil {
-		defer cur.decRef()
-		tst.persistSnapshot(cur)
+	traceTransition.Current().markRemoved(nextIntroduction.merged)
+	for i, sidxTransition := range sidxTransitions {
+		sidxMergeIntros[i].MarkRemoved(sidxTransition.Current())
 	}
 
 	if nextIntroduction.applied != nil {
@@ -554,10 +542,13 @@ func (tst *tsTable) introduceSync(nextIntroduction *syncIntroduction, epoch uint
 
 	// Create generic transaction
 	txn := snapshotpkg.NewTransaction()
-	defer txn.Release()
+	var traceTransition *snapshotpkg.Transition[*snapshot]
+	var sidxTransitions []*snapshotpkg.Transition[*sidx.Snapshot]
+	defer func() {
+		finalizeSnapshotTransaction(txn, traceTransition, sidxTransitions)
+	}()
 
 	// Prepare sidx snapshot transitions
-	var sidxTransitions []*snapshotpkg.Transition[*sidx.Snapshot]
 	allSidx := tst.getAllSidx()
 	for _, sidxInstance := range allSidx {
 		prepareFunc := sidxInstance.PrepareSynced(synced)
@@ -565,14 +556,9 @@ func (tst *tsTable) introduceSync(nextIntroduction *syncIntroduction, epoch uint
 		sidxTransitions = append(sidxTransitions, sidxTransition)
 		snapshotpkg.AddTransition(txn, sidxTransition)
 	}
-	defer func() {
-		for _, t := range sidxTransitions {
-			t.Release()
-		}
-	}()
 
 	// Prepare trace snapshot transition
-	traceTransition := snapshotpkg.NewTransition(tst, func(cur *snapshot) *snapshot {
+	traceTransition = snapshotpkg.NewTransition(tst, func(cur *snapshot) *snapshot {
 		if cur == nil {
 			tst.l.Panic().Msg("current snapshot is nil")
 		}
@@ -580,16 +566,13 @@ func (tst *tsTable) introduceSync(nextIntroduction *syncIntroduction, epoch uint
 		nextSnp.creator = snapshotCreatorSyncer
 		return &nextSnp
 	})
-	defer traceTransition.Release()
 	snapshotpkg.AddTransition(txn, traceTransition)
 
+	tst.persistSnapshot(traceTransition.Next())
 	tst.commitSnapshotTransaction(txn)
-
-	// Persist snapshot after commit
-	cur := tst.currentSnapshot()
-	if cur != nil {
-		defer cur.decRef()
-		tst.persistSnapshot(cur)
+	traceTransition.Current().markRemoved(synced)
+	for _, sidxTransition := range sidxTransitions {
+		sidxTransition.Current().MarkRemoved(synced)
 	}
 
 	if nextIntroduction.applied != nil {

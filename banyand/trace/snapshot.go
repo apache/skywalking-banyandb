@@ -147,17 +147,21 @@ func (s *snapshot) remove(nextEpoch uint64, merged map[uint64]struct{}) snapshot
 	var result snapshot
 	result.epoch = nextEpoch
 	result.ref = 1
-	var removedCount int
 	for i := 0; i < len(s.parts); i++ {
 		if _, ok := merged[s.parts[i].ID()]; !ok {
 			s.parts[i].incRef()
 			result.parts = append(result.parts, s.parts[i])
-			continue
 		}
-		s.parts[i].removable.Store(true)
-		removedCount++
 	}
 	return result
+}
+
+func (s *snapshot) markRemoved(removed map[uint64]struct{}) {
+	for i := range s.parts {
+		if _, ok := removed[s.parts[i].ID()]; ok {
+			s.parts[i].removable.Store(true)
+		}
+	}
 }
 
 func getDisjointParts(parts []*part, asc bool) [][]*part {
