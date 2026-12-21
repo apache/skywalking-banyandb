@@ -23,7 +23,6 @@ const maxBydbQLLength = 4096;
 const identifierPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 const allowedResourceTypes = ['groups', 'streams', 'measures', 'traces', 'properties'] as const;
 const allowedQueryHintResourceTypes = ['stream', 'measure', 'trace', 'property'] as const;
-const disallowedQueryTokenPatterns = [/[;]/, /--/, /\/\*/, /\*\//];
 const allowedQueryPrefixPatterns = [/^\s*SELECT\b/i, /^\s*SHOW\s+TOP\b/i];
 
 const maxParamCount = 64;
@@ -114,16 +113,41 @@ function validateQueryHintResourceType(rawValue: string): (typeof allowedQueryHi
   return value as (typeof allowedQueryHintResourceTypes)[number];
 }
 
+function validateBydbQLTokens(value: string): void {
+  let quote: "'" | '"' | undefined;
+
+  for (let i = 0; i < value.length; i++) {
+    const char = value[i];
+    if (quote !== undefined) {
+      // Match checkParenDepth in pkg/bydbql/parser.go for both quote styles.
+      if (char === '\\') {
+        i++;
+      } else if (char === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+    if (char === ';' || value.startsWith('--', i) || value.startsWith('/*', i) || value.startsWith('*/', i)) {
+      throw new Error('BydbQL contains unsupported multi-statement or comment syntax');
+    }
+  }
+
+  if (quote !== undefined) {
+    throw new Error('BydbQL contains an unterminated quoted value');
+  }
+}
+
 export function validateBydbQL(rawValue: string): string {
   const value = validateTextInput('BydbQL', rawValue, maxBydbQLLength);
   if (!allowedQueryPrefixPatterns.some((pattern) => pattern.test(value))) {
     throw new Error('BydbQL must be a read-only SELECT or SHOW TOP query');
   }
-  for (const disallowedPattern of disallowedQueryTokenPatterns) {
-    if (disallowedPattern.test(value)) {
-      throw new Error('BydbQL contains unsupported multi-statement or comment syntax');
-    }
-  }
+  validateBydbQLTokens(value);
 
   return value;
 }
