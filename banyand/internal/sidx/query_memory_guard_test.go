@@ -16,6 +16,7 @@ package sidx
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/apache/skywalking-banyandb/pkg/query"
@@ -35,15 +36,20 @@ func (*tinySIDXLease) Limit() uint64         { return 1024 }
 func (l *tinySIDXLease) Used() uint64        { return 1024 - l.remaining }
 func (*tinySIDXLease) Owner() any            { return "sidx-test" }
 
-func TestBuildCursorsForBatchSyncChargesBeforeBlockDecode(t *testing.T) {
-	s := &sidx{}
+func TestQueryCursorChargesBeforeBlockDecode(t *testing.T) {
+	s := createTestSIDX(t)
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	writeTestData(t, s, []WriteRequest{createTestWriteRequest(1, 1, strings.Repeat("x", 2048))}, 44, 1)
 	ctx := query.WithBudgetLease(context.Background(), &tinySIDXLease{remaining: 1024})
-	batch := &blockScanResultBatch{bss: []blockScanResult{{bm: blockMetadata{uncompressedSize: 1 << 20}}}}
-	cursors, err := s.buildCursorsForBatchSync(ctx, batch, nil, QueryRequest{}, true, &batchMetrics{})
+	responses, err := s.QuerySync(ctx, createTestQueryRequest(1))
 	if err == nil {
 		t.Fatal("expected oversized block charge failure")
 	}
-	if cursors != nil {
-		t.Fatalf("expected no cursors, got %d", len(cursors))
+	if responses != nil {
+		t.Fatalf("expected no responses, got %d", len(responses))
 	}
 }

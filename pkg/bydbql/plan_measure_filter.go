@@ -107,7 +107,7 @@ func legacyFilterPredicate(predicate *GrammarPredicate) (*GrammarExpression, err
 		if comparison == nil {
 			return nil, fmt.Errorf("MATCH mixed with residual WHERE expressions is not supported")
 		}
-		if isBuiltinTime(predicate.Binary.Identifier) {
+		if IsBuiltinTime(predicate.Binary.Identifier) {
 			return &GrammarExpression{Op: "time_compare", Temporal: comparison}, nil
 		}
 		if comparison.Value.Now != nil || comparison.Adjustment != nil {
@@ -169,7 +169,7 @@ func normalizeFilterTime(expression *GrammarExpression) (*GrammarExpression, err
 	if expression.Op == "clock" || expression.Op == "time_adjust" {
 		return nil, fmt.Errorf("now() and INTERVAL require a time comparison")
 	}
-	if isTimeFilterComparison(expression) {
+	if IsTimeFilterComparison(expression) {
 		value, adjustment, ok := filterTimeValue(expression.Args[1])
 		if ok {
 			if adjustment != nil {
@@ -192,13 +192,14 @@ func normalizeFilterTime(expression *GrammarExpression) (*GrammarExpression, err
 	return &copied, nil
 }
 
-func isTimeFilterComparison(expression *GrammarExpression) bool {
+// IsTimeFilterComparison reports whether a comparison has the built-in time column on its left.
+func IsTimeFilterComparison(expression *GrammarExpression) bool {
 	switch expression.Op {
 	case "=", "!=", "<", "<=", ">", ">=":
 	default:
 		return false
 	}
-	return len(expression.Args) == 2 && expression.Args[0].Op == "column" && expression.Args[0].TypeSpec == nil && isBuiltinTime(expression.Args[0].Identifier)
+	return len(expression.Args) == 2 && expression.Args[0].Op == "column" && expression.Args[0].TypeSpec == nil && IsBuiltinTime(expression.Args[0].Identifier)
 }
 
 func filterTimeValue(expression *GrammarExpression) (*GrammarValue, *GrammarIntervalAdjustment, bool) {

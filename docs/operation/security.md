@@ -229,7 +229,7 @@ method policy used by direct gRPC and grpc-gateway calls:
 - `schema:read` and `schema:write` cover group and resource-schema operations,
   including schema-barrier waits. Group lists are filtered to the caller's
   visible groups.
-- `data:read` covers Stream, Measure, Trace and Property queries, Measure TopN,
+- `data:read` covers Stream, Measure, Trace and Property queries, the streamed Trace query, Measure TopN,
   and ByDBQL queries after they are transformed into their native request.
   Every group in a multi-group query must be permitted; BanyanDB never returns
   only the allowed subset.

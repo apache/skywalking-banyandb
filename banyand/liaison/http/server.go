@@ -241,7 +241,7 @@ func (p *server) PreRun(ctx context.Context) error {
 		Addr:              p.listenAddr,
 		Handler:           p.handlerWrapper,
 		ReadHeaderTimeout: 3 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       60 * time.Second,
 	}
 	if p.tls {
@@ -330,6 +330,8 @@ func (p *server) initGRPCClient() error {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 
+	opts = append(opts, grpc.WithStreamInterceptor(receiveWholeChunks))
+
 	// Create health check client
 	p.grpcMu.Lock()
 	ctx := p.grpcCtx
@@ -393,7 +395,7 @@ func (p *server) initGRPCClient() error {
 	}))
 
 	// Mount the gateway mux to the HTTP server
-	newMux.Mount("/api", http.StripPrefix("/api", p.gwMux))
+	newMux.Mount("/api", http.StripPrefix("/api", streamRoutes(p.gwMux, p.srv.WriteTimeout)))
 
 	p.handlerWrapper.Store(newMux)
 
