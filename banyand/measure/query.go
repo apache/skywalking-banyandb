@@ -1145,8 +1145,10 @@ func (qr *queryResult) merge(storedIndexValue map[common.SeriesID]map[string]*mo
 	return result
 }
 
-type segResult = document.SegResult
-type segResultHeap = document.SegResultHeap
+type (
+	segResult     = document.SegResult
+	segResultHeap = document.SegResultHeap
+)
 
 type segRow struct {
 	sr *segResult

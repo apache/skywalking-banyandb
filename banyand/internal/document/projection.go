@@ -47,9 +47,9 @@ type TagFamilyLocation struct {
 
 // Projection is the resolved tag projection of an index query.
 type Projection struct {
+	MultiValueProjection map[string]struct{}
 	TagFamilies          []TagFamilyLocation
 	IndexProjection      []index.FieldKey
-	MultiValueProjection map[string]struct{}
 }
 
 // BuildProjection resolves tagProjections against entityTagNames and resolve. Entity tags
