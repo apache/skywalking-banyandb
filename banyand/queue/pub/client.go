@@ -201,6 +201,10 @@ func (p *pub) checkWritable(ctx context.Context, n string, topic bus.Topic) (boo
 	if err == nil {
 		return true, nil
 	}
+	// A canceled health-check request must not change destination membership.
+	if ctx.Err() != nil {
+		return false, err
+	}
 	h, hasHandler := p.handlers[topic]
 	if hasHandler {
 		h.OnDelete(c.md)
