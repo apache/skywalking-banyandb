@@ -230,6 +230,36 @@ func TestTagFamilyFiltersHaving(t *testing.T) {
 	}
 }
 
+// wrappedDictionaryFilter ensures callers use the Filter interface rather than
+// relying on a concrete dictionary filter type.
+type wrappedDictionaryFilter struct {
+	*filter.DictionaryFilter
+}
+
+func TestTagFamilyFiltersDictionaryMembership(t *testing.T) {
+	array := encoding.MarshalVarArray(nil, []byte("a"))
+	array = encoding.MarshalVarArray(array, []byte("b"))
+	for _, tc := range []struct {
+		name      string
+		values    [][]byte
+		valueType pbv1.ValueType
+	}{
+		{name: "array", valueType: pbv1.ValueTypeStrArr, values: [][]byte{array}},
+		{name: "scalar", valueType: pbv1.ValueTypeStr, values: [][]byte{[]byte("a"), []byte("b")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			df := &filter.DictionaryFilter{}
+			df.Set(tc.values, tc.valueType)
+			tff := tagFamilyFilter{"tag": &tagFilter{filter: &wrappedDictionaryFilter{df}}}
+			tfs := &tagFamilyFilters{tagFamilyFilters: []*tagFamilyFilter{&tff}}
+			assert.True(t, tfs.Eq("tag", "a"))
+			assert.False(t, tfs.Eq("tag", "missing"))
+			assert.True(t, tfs.Having("tag", []string{"missing", "b"}))
+			assert.False(t, tfs.Having("tag", []string{"missing", "absent"}))
+		})
+	}
+}
+
 func TestTagFamilyFiltersHavingWithoutBloomFilter(t *testing.T) {
 	assert := assert.New(t)
 

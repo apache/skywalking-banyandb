@@ -17,9 +17,31 @@
 
 package http
 
+import (
+	"net/textproto"
+	"strings"
+
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
+)
+
 // IdentityHeaders returns the request headers that carry a caller identity across the
 // grpc-gateway boundary. The gateway turns each of them into gRPC metadata, so a request
 // arriving from the network must never be allowed to set one itself.
 func IdentityHeaders() []string {
 	return []string{"Grpc-Metadata-Username", "Grpc-Metadata-Password"}
+}
+
+// IdentityHeaderMatcher is the incoming header matcher of the gateway mux. Besides the
+// permanent HTTP headers that grpc-gateway maps by default, it forwards exactly the
+// IdentityHeaders as the lower-case `username` and `password` gRPC metadata keys. Any other
+// `Grpc-Metadata-*` header is dropped, unlike grpc-gateway's legacy matching, so a client
+// cannot set an arbitrary metadata key.
+func IdentityHeaderMatcher(key string) (string, bool) {
+	canonical := textproto.CanonicalMIMEHeaderKey(key)
+	for _, header := range IdentityHeaders() {
+		if canonical == header {
+			return strings.ToLower(strings.TrimPrefix(header, runtime.MetadataHeaderPrefix)), true
+		}
+	}
+	return runtime.DefaultHeaderMatcher(key)
 }

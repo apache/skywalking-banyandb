@@ -52,7 +52,7 @@ if [[ ! -r "${HOST_BINARY}.source.sha256" || "$(cat "${HOST_BINARY}.source.sha25
 fi
 BINARY_SHA=$(sha256sum "${HOST_BINARY}" | cut -d ' ' -f 1)
 CONTAINER_BINARY="/work/${HOST_BINARY#"${REPO_ROOT}/"}"
-IMAGE=${DQB_DOCKER_IMAGE:-banyandb-distributed-querybench:go1.26}
+IMAGE=${DQB_DOCKER_IMAGE:-banyandb-distributed-querybench:go1.27}
 REPORT_ROOT=${DQB_T17_REPORT_ROOT:-.omx/bench-reports/qlb-t17-${MODE}-final}
 mkdir -p "${REPORT_ROOT}"
 REPORT_ROOT=$(realpath "${REPORT_ROOT}")

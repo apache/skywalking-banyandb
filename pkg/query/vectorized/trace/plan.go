@@ -17,10 +17,7 @@
 
 package trace
 
-import (
-	itersort "github.com/apache/skywalking-banyandb/pkg/iter/sort"
-	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
-)
+import "github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 
 // Phase1Plan holds the executable Phase-1 pipeline and its carry-forward operator.
 type Phase1Plan struct {
@@ -28,27 +25,12 @@ type Phase1Plan struct {
 	Carry    *DistinctTraceID
 }
 
-// BuildMergePhase1 builds the ordered sidx Phase-1 pipeline.
-func BuildMergePhase1(iters []itersort.Iterator[*MergeItem], desc bool, maxTraceSize uint32, batchSize int) (*Phase1Plan, error) {
-	source := NewSortedMerge(iters, desc, batchSize)
-	return buildPhase1(source, true, maxTraceSize)
-}
-
 // BuildStaticPhase1 builds the traceID lookup Phase-1 pipeline.
 func BuildStaticPhase1(traceIDs []string, keys map[string]int64, maxTraceSize uint32, batchSize int) (*Phase1Plan, error) {
 	source := NewStaticTraceIDSource(traceIDs, keys, batchSize)
-	return buildPhase1(source, false, maxTraceSize)
-}
-
-func buildPhase1(source vectorized.PullOperator, decode bool, maxTraceSize uint32) (*Phase1Plan, error) {
 	schema := source.OutputSchema()
 	limitCarry := NewLimitedDistinctTraceID(schema, maxTraceSize)
-	builder := vectorized.NewPipelineBuilder().From(source)
-	if decode {
-		builder.Apply(NewIDDecode(schema))
-	}
-	builder.Apply(limitCarry)
-	pipeline, buildErr := builder.Build()
+	pipeline, buildErr := vectorized.NewPipelineBuilder().From(source).Apply(limitCarry).Build()
 	if buildErr != nil {
 		return nil, buildErr
 	}

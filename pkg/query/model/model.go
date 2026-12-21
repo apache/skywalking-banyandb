@@ -24,6 +24,7 @@ import (
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/index/native"
+	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
@@ -266,7 +267,9 @@ func (t *TraceQueryOptions) CopyFrom(other *TraceQueryOptions) {
 
 // TraceResult is the result of a query.
 type TraceResult struct {
-	Error      error
+	Error error
+	// Charge is the query memory a streamed result holds. It is nil for other results.
+	Charge     *query.HeldCharge
 	TID        string
 	Spans      [][]byte
 	SpanIDs    []string

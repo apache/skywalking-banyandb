@@ -100,7 +100,8 @@ message QueryRequest {
   model.v1.TimeRange time_range = 3;
   // offset is used to support pagination, together with the following limit
   uint32 offset = 4;
-  // limit is used to impose a boundary on the number of spans being returned
+  // limit is used to impose a boundary on the number of traces being returned, not on the number of their spans.
+  // Zero selects the default of 20.
   uint32 limit = 5;
   // order_by is given to specify the sort for a tag. So far, only tags in the type of Integer are supported
   model.v1.QueryOrder order_by = 6;
@@ -119,4 +120,31 @@ message QueryRequest {
   // values are the client's known mod_revision for that group. Empty map or value 0
   // means "don't gate". A group not listed in the map is not gated.
   map<string, int64> group_mod_revisions = 50;
+}
+
+// TraceChunk is a part of a streamed query result.
+message TraceChunk {
+  // traces are complete result entries; a trace is never split over two chunks.
+  repeated Trace traces = 1;
+}
+
+// StreamQueryRequest wraps the unary query with the options of its streamed response.
+message StreamQueryRequest {
+  // query is the same request Query accepts, with the same defaults.
+  QueryRequest query = 1 [(validate.rules).message.required = true];
+  // options requests chunk sizes and progress events. Absence selects the defaults.
+  model.v1.StreamOptions options = 2;
+}
+
+// StreamQueryResponse is one event of a streamed query. A successful stream is one header,
+// any number of chunks and progress events, and one trailer. A failed stream ends with a
+// non-OK status and has no trailer.
+message StreamQueryResponse {
+  oneof event {
+    option (validate.required) = true;
+    model.v1.StreamHeader header = 1;
+    TraceChunk chunk = 2;
+    model.v1.StreamProgress progress = 3;
+    model.v1.StreamTrailer trailer = 4;
+  }
 }

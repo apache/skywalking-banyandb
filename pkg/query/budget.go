@@ -90,13 +90,24 @@ func BudgetLeaseFromContext(ctx context.Context) (BudgetLease, bool) {
 // ChargeResponse reserves estimated encoding and transport-copy space before a
 // protobuf response is serialized. Non-protobuf replies have no payload charge.
 func ChargeResponse(ctx context.Context, response any) error {
+	_, err := ChargeResponseSize(ctx, response)
+	return err
+}
+
+// ChargeResponseSize is ChargeResponse that also returns the charged bytes, so a stream can
+// refund each response once it is sent.
+func ChargeResponseSize(ctx context.Context, response any) (uint64, error) {
 	if _, admitted := BudgetLeaseFromContext(ctx); !admitted {
-		return nil
+		return 0, nil
 	}
 	message, isProto := response.(proto.Message)
 	if !isProto {
-		return nil
+		return 0, nil
 	}
 	const encodingCopies = 2
-	return Charge(ctx, uint64(proto.Size(message))*encodingCopies)
+	size := uint64(proto.Size(message)) * encodingCopies
+	if err := Charge(ctx, size); err != nil {
+		return 0, err
+	}
+	return size, nil
 }

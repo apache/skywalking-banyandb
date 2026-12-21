@@ -1522,6 +1522,7 @@ func (b *traceFrameBuilder) build(result *model.TraceResult) model.TraceResult {
 		Key:     result.Key,
 		Spans:   result.Spans,
 		SpanIDs: result.SpanIDs,
+		Charge:  result.Charge,
 	}
 	if queryCriteria.GetExcludeSpan() {
 		// A nil span is encoded as an empty one, so the frame layout does not change.

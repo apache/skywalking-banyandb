@@ -565,12 +565,20 @@ func (p *DistributedPlan) ExecuteBatches(ctx context.Context) (result *BatchResu
 	return p.executeAggStream(ctx, set, queryRequest, target)
 }
 
-// streamsBuckets reports whether the request is a time-bucketed group-by that is reduced bucket by bucket: a
-// single-group aggregation over a part-scan measure without Top. Index-mode measures have no ascending-timestamp
-// guarantee, and Top and the multi-group schema merge need every partial, so those reduce after the scan.
+// streamsBuckets reports whether the request is a time-bucketed group-by that is reduced bucket by bucket: an
+// aggregation over part-scan measures without Top. Index-mode measures have no ascending-timestamp guarantee and Top
+// needs every partial, so those reduce after the scan. Several groups stream too: their partials are reshaped onto
+// the layout planned before the scan, and a bucket is only finished once every group's scans have passed it.
 func (p *DistributedPlan) streamsBuckets(req *measurev1.QueryRequest) bool {
-	return req.GetAgg() != nil && req.GetGroupBy().GetTimeBucket() != nil && req.GetTop() == nil &&
-		len(req.GetGroups()) <= 1 && len(p.measureSchemas) > 0 && !p.measureSchemas[0].GetIndexMode()
+	if req.GetAgg() == nil || req.GetGroupBy().GetTimeBucket() == nil || req.GetTop() != nil || len(p.measureSchemas) == 0 {
+		return false
+	}
+	for _, schema := range p.measureSchemas {
+		if schema.GetIndexMode() {
+			return false
+		}
+	}
+	return true
 }
 
 // openGroupScans opens one scan per group. For aggregation queries it returns the partial layout each group emits.
@@ -620,7 +628,7 @@ func (p *DistributedPlan) executeAggStream(ctx context.Context, set *scanSet, re
 	tracker := vectorized.QueryMemoryTracker(ctx, int64(p.cfg.QueryMemoryMiB)*1024*1024)
 	if p.streamsBuckets(req) {
 		return p.executeBucketStream(ctx, set, req, func() *vmeasure.PartialReducer {
-			return vmeasure.NewPartialReducer(nil, reduce.keyTagFamily, reduce.keyTagNames, true, reduce.aggSpecs, p.cfg.BatchSize, tracker)
+			return reduce.newReducer(target, p.cfg.BatchSize, tracker)
 		})
 	}
 	reduceSpan, reduceSpanCtx := startTraceSpan(ctx, "reduce-raw-frames")

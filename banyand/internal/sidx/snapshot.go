@@ -248,22 +248,33 @@ func (s *Snapshot) merge(nextParts map[uint64]*partWrapper) *Snapshot {
 	return &result
 }
 
-// remove creates a new snapshot by removing specified parts.
+// remove creates a new snapshot by removing specified parts without marking them
+// removable yet. Call MarkRemoved on the source snapshot after persistence and
+// publication succeed.
 func (s *Snapshot) remove(toRemove map[uint64]struct{}) *Snapshot {
 	var result Snapshot
 	result.ref = 1
 
 	// Copy parts except those being removed
 	for _, pw := range s.parts {
-		if _, shouldRemove := toRemove[pw.ID()]; !shouldRemove {
-			if pw.acquire() {
-				result.parts = append(result.parts, pw)
-				continue
-			}
-			continue
+		if _, shouldRemove := toRemove[pw.ID()]; !shouldRemove && pw.acquire() {
+			result.parts = append(result.parts, pw)
 		}
-		pw.markForRemoval()
 	}
 
 	return &result
+}
+
+// MarkRemoved marks the parts whose IDs are in removed for physical deletion
+// once their reference counts drop to zero. Call only after the replacement
+// snapshot has been persisted and published.
+func (s *Snapshot) MarkRemoved(removed map[uint64]struct{}) {
+	if s == nil {
+		return
+	}
+	for _, pw := range s.parts {
+		if _, ok := removed[pw.ID()]; ok {
+			pw.markForRemoval()
+		}
+	}
 }

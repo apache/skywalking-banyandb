@@ -93,6 +93,10 @@ func (qr *queryResult) loadBlockData(tmpBlock *block, p *part, bm *blockMetadata
 		return false
 	}
 
+	if qr.request.omitTags && qr.request.TagFilter == nil {
+		return len(tmpBlock.userKeys) > 0
+	}
+
 	// Use shared tagsToLoad map, or determine available tags for this block
 	var tagsToLoad map[string]struct{}
 	if len(qr.tagsToLoad) > 0 {

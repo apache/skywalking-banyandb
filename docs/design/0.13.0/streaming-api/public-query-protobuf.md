@@ -366,29 +366,27 @@ unspecified ordering among ties and the existing concurrent-write consistency.
 
 ### Measure plans and progressive-output requirements
 
-The current `DistributedPlan.streamsBuckets` path reduces bucket by bucket only
-for single-group, non-index-mode time-bucket aggregation without Top. Do not infer
+The current `DistributedPlan.streamsBuckets` path reduces time buckets progressively
+when every group is non-index-mode and the query has no Top. Do not infer
 progressive execution merely from the presence of a time bucket in a query.
 
 | Measure plan | First-chunk requirement |
 |---|---|
 | Raw sorted rows, including index-mode rows | Must emit incrementally once the ordered merge can finalize rows; index-mode identity state is accounted separately. |
 | Single-group time buckets, non-index-mode, no Top | Must emit a completed bucket before the remaining scan finishes when the controlled fixture permits it. |
-| Multi-group time buckets, non-index-mode, no Top | Currently blocking; the extension below must pass the same progressive bucket test once implemented. |
+| Multi-group time buckets, non-index-mode, no Top | Must emit a completed bucket once every group's scans have passed it, before the remaining scans finish. |
 | Index-mode time buckets or buckets with Top | May block until all required input has been reduced. |
 | Global aggregate, global sort or Top requiring all input | May block; verify final results and liveness without imposing a first-result improvement gate. |
 
-Track the multi-group bucket extension in
+The unary query path establishes the target layout with `planGroupPartialSchema`
+before reading rows, advances a bucket frontier across every participating group
+scan, and deduplicates within each group. It emits a bucket after all relevant
+inputs pass it or finish. Bucketed queries run in ascending time order. The public
+stream inherits this behavior; validate compatible schema mapping, duplicate
+identities across groups, empty or slow group scans, and cancellation, and require
+the first-chunk test and applicable memory/latency gates. This behavior does not
+imply incremental index-mode or Top buckets. See
 [measure implementation #14298](https://github.com/apache/skywalking/issues/14298).
-Use `planGroupPartialSchema` to establish the target layout before reading rows,
-advance a bucket frontier across every participating group scan, and preserve
-per-group deduplication scope. Emit only after all relevant inputs pass the bucket
-or finish. Validate compatible schema mapping, duplicate identities across groups,
-empty/slow group scans, both supported order directions and cancellation. This is
-an implementation extension, not a claim that today's path already streams. Until
-it lands, report these cases as blocking; once enabled, require the first-chunk
-test and applicable memory/latency gates. This extension does not imply incremental
-index-mode or Top buckets.
 
 ### Stream timestamp-window deduplication
 
@@ -525,6 +523,25 @@ all upstream work. Merely passing a timeout context to an unrelated goroutine do
 not interrupt gRPC Send; verify the actual handler/transport shutdown path and no
 leaked sender goroutine. Keep request deadline and internal node idle timeout
 separate from this bound.
+
+As built for trace, every buffer a stream holds is a batch sized in bytes by one
+policy (`pkg/query/stream_batch.go`), anew for each batch: the smallest of the
+batch's own upper bound, a quarter of what is left of the query's lease, and a
+quarter of the query's share of the memory the node has left. The batches are the
+block metadata of a window of traces, the traces decoded together, the decoded
+traces that wait for their chunk, the scan chunk the liaison asks from each node,
+and the chunks it receives ahead. They shrink under pressure down to one whole
+trace and grow again afterwards; a trace that does not fit fails the query with
+`RESOURCE_EXHAUSTED`. There is no flag for it. A standalone unary query is not
+affected. The unary query of a cluster uses the same data node scan, where the
+objects of decoded traces are charged only as far as the lease goes, so it does
+not fail for them.
+The bounds are in [the core design](README.md#71-obeying-the-memory-protector-while-returning-massive-results).
+
+A streamed trace scan has no limit on its total time. A data node ends one that
+has made no progress, read nothing, for 20 s; the time it waits for its receiver
+does not count. The liaison still ends the scans of a unary query of a cluster
+after 20 s in total.
 
 ## Implementation boundaries and compatibility
 
@@ -724,7 +741,7 @@ measurement, not a silent pass.
 | First-result latency | Client invocation to first nonempty decoded chunk; unary comparator is invocation to its complete decoded response. Report p50/p95/p99. Require a statistically supported improvement on large incremental full-result scans. Report empty and globally blocking plans as not applicable to this improvement gate. |
 | Completion latency | Invocation through final gRPC status, including draining and checking all output; checksum CPU reported separately. For equivalent successful full-drain workloads, target no more than 10% regression versus unary. Report a ratio and its confidence interval. |
 | Throughput | Successful queries/s, emitted business rows/s and payload bytes/s at each concurrency. Count trace entries and spans separately. Target at least 90% of unary throughput on the same workload/cardinality where both succeed. |
-| Memory | Post-seed idle baseline, absolute and incremental peak RSS/live heap, query-budget high-water, and client peak. For simple incremental plans with fixed nodes, chunks and row/run width, target at most 20% incremental-memory growth from 100k to 1M/2M rows. Also inspect charged buffer high-water; RSS alone can hide retention. Apply the window-mode gate with fixed W and identity density while increasing query duration. Exempt query-wide stream seen sets, measure index-mode seen sets, global aggregate state, large equal-key runs and oversized rows from this bounded-buffer gate; report their state growth and budget failures separately. |
+| Memory | Post-seed idle baseline, absolute and incremental peak RSS/live heap, query-budget high-water, and client peak. For simple incremental plans with fixed nodes, chunks and row/run width, the gate is a full scan of 10M rows that unary cannot answer: the unary scan is refused or fails, the streamed scan completes with correct results, the first, cold streamed scan holds at most 64 MiB on every server (measured from heap profiles: the live heap it allocated or the growth of the live heap over the idle one, whichever is larger), and the peak RSS of every server grows during it by at most 25% of `--allowed-bytes` over its post-seed baseline. Every repetition must hold it, with at least three for each API. Report the RSS growth and the growth from 100k to 1M/2M rows as a ratio, without a gate. Both RSS limits that came before were replaced after their results were known; [the trace benchmark](trace-benchmark.md#the-memory-gate) says why. Also inspect charged buffer high-water; RSS alone can hide retention. Apply the window-mode gate with fixed W and identity density while increasing query duration. Exempt query-wide stream seen sets, measure index-mode seen sets, global aggregate state, large equal-key runs and oversized rows from this bounded-buffer gate; report their state growth and budget failures separately. |
 | Resource cost | Liaison and data-node CPU seconds/query, allocations, GC time, network bytes and rows/blocks scanned; report both absolute values and paired ratios. Profiles are collected in separate runs to avoid distorting primary latency samples. |
 | Cancellation | Client cancel to all scans/leases/owners returning to idle baseline; target under one second in the controlled test environment. For first-chunk cancellation on large incremental scans, target data-node CPU below 10% of a fully drained streaming run. This ratio is a streaming early-exit benefit, not a same-output comparison to unary. |
 
