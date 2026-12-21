@@ -84,6 +84,14 @@ func queryStatus(err error) error {
 	if err == nil {
 		return nil
 	}
+	if known := knownQueryStatus(err); known != nil {
+		return known
+	}
+	return err
+}
+
+// knownQueryStatus returns the status of a context, request or resource failure, or nil for any other error.
+func knownQueryStatus(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return status.FromContextError(err).Err()
 	}
@@ -94,7 +102,7 @@ func queryStatus(err error) error {
 		errors.Is(err, vectorized.ErrMemoryBudgetExceeded) {
 		return status.Error(codes.ResourceExhausted, err.Error())
 	}
-	return err
+	return nil
 }
 
 // Unordered Property queries use the limit only as a stopping condition, not a

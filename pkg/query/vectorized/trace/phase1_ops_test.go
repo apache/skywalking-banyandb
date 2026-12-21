@@ -26,27 +26,6 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
 
-func TestIDDecode(t *testing.T) {
-	batch := phase1TestBatch([]*MergeItem{
-		NewMergeItem(1, 10, 100, append([]byte{idFormatV1}, []byte("trace-a")...)),
-		NewMergeItem(2, 20, 200, append([]byte{idFormatV1}, []byte("trace-b")...)),
-	})
-	op := NewIDDecode(batch.Schema)
-	require.NoError(t, op.Init(context.Background()))
-	require.NoError(t, op.Process(context.Background(), batch))
-	require.Equal(t, []string{"trace-a", "trace-b"}, phase1TraceIDs(batch).Data())
-	require.NoError(t, op.Close())
-}
-
-func TestIDDecodeRejectsMalformedPayload(t *testing.T) {
-	batch := phase1TestBatch([]*MergeItem{
-		NewMergeItem(1, 10, 100, []byte{0xff, 'x'}),
-	})
-	op := NewIDDecode(batch.Schema)
-	require.NoError(t, op.Init(context.Background()))
-	require.Error(t, op.Process(context.Background(), batch))
-}
-
 func TestDistinctTraceIDCarriesPartAndKey(t *testing.T) {
 	batch := phase1TestBatch([]*MergeItem{
 		{Key: 10, SeriesID: 1, PartID: 100, Payload: []byte("a"), TraceID: "trace-a"},
@@ -64,9 +43,9 @@ func TestDistinctTraceIDCarriesPartAndKey(t *testing.T) {
 
 func TestLimitSelectsFirstMaxRows(t *testing.T) {
 	batch := phase1TestBatch([]*MergeItem{
-		NewMergeItem(1, 1, 1, []byte("a")),
-		NewMergeItem(2, 1, 1, []byte("b")),
-		NewMergeItem(3, 1, 1, []byte("c")),
+		{Key: 1, SeriesID: 1, PartID: 1, Payload: []byte("a")},
+		{Key: 2, SeriesID: 1, PartID: 1, Payload: []byte("b")},
+		{Key: 3, SeriesID: 1, PartID: 1, Payload: []byte("c")},
 	})
 	op := NewLimit(batch.Schema, 2)
 	require.NoError(t, op.Init(context.Background()))
@@ -76,8 +55,8 @@ func TestLimitSelectsFirstMaxRows(t *testing.T) {
 
 func TestLimitZeroIsUnbounded(t *testing.T) {
 	batch := phase1TestBatch([]*MergeItem{
-		NewMergeItem(1, 1, 1, []byte("a")),
-		NewMergeItem(2, 1, 1, []byte("b")),
+		{Key: 1, SeriesID: 1, PartID: 1, Payload: []byte("a")},
+		{Key: 2, SeriesID: 1, PartID: 1, Payload: []byte("b")},
 	})
 	op := NewLimit(batch.Schema, 0)
 	require.NoError(t, op.Init(context.Background()))

@@ -279,6 +279,7 @@ func GlobalMethodPolicies() MethodPolicyTable {
 		permissionPolicy("/banyandb.measure.v1.MeasureService/TopN", auth.PermissionDataRead, ScopeRepeatedGroups),
 		permissionPolicy("/banyandb.measure.v1.MeasureService/Write", auth.PermissionDataWrite, ScopeFrameGroups),
 		permissionPolicy("/banyandb.trace.v1.TraceService/Query", auth.PermissionDataRead, ScopeRepeatedGroups),
+		permissionPolicy("/banyandb.trace.v1.TraceService/StreamQuery", auth.PermissionDataRead, ScopeStreamedQuery),
 		permissionPolicy("/banyandb.trace.v1.TraceService/Write", auth.PermissionDataWrite, ScopeFrameGroups),
 		permissionPolicy("/banyandb.property.v1.PropertyService/Query", auth.PermissionDataRead, ScopeRepeatedGroups),
 		permissionPolicy("/banyandb.property.v1.PropertyService/Apply", auth.PermissionDataWrite, ScopePropertyGroup),
@@ -536,36 +537,42 @@ func NewAuthorizationStreamInterceptor(
 		}
 		handlerContext := ContextWithSnapshot(context.WithValue(stream.Context(), principalContextKey{}, principal), snapshot)
 		trustedStream := &principalServerStream{ServerStream: stream, ctx: handlerContext}
+		// The streams that are decided by what they receive are wrapped even while RBAC is off, so a later
+		// hot-enable applies to the ones already open. The wrappers do nothing until then.
+		authorizedStream := authorizeReceived(trustedStream, FrameAuthorization{
+			Snapshots: reloader,
+			Observer:  observer,
+			Principal: principal,
+			Policy:    policy,
+		})
 		if !snapshot.RBACEnabled() {
-			// Still wrap write streams so a later hot-enable of RBAC authorizes
-			// frames on already-open streams. FrameAuthorizer is a no-op while RBAC is off.
-			if policy.Scope == ScopeFrameGroups {
-				return handler(server, NewFrameAuthorizer(trustedStream, FrameAuthorization{
-					Snapshots: reloader,
-					Observer:  observer,
-					Principal: principal,
-					Policy:    policy,
-				}))
-			}
-			return handler(server, trustedStream)
+			return handler(server, authorizedStream)
 		}
 
 		decision, reason := table.Authorize(snapshot, principal, info.FullMethod, nil)
-		if classified && (policy.Scope != ScopeFrameGroups || decision != DecisionAllow) {
+		if classified && (!decidedOnReceive(policy.Scope) || decision != DecisionAllow) {
 			observeDecision(observer, snapshot, policy, decision, reason)
 		}
 		if decision != DecisionAllow {
 			return decisionError(decision)
 		}
-		if policy.Scope == ScopeFrameGroups {
-			return handler(server, NewFrameAuthorizer(trustedStream, FrameAuthorization{
-				Snapshots: reloader,
-				Observer:  observer,
-				Principal: principal,
-				Policy:    policy,
-			}))
-		}
-		return handler(server, trustedStream)
+		return handler(server, authorizedStream)
+	}
+}
+
+// decidedOnReceive reports whether a stream's scopes are in the messages it receives.
+func decidedOnReceive(scope ScopeFamily) bool {
+	return scope == ScopeFrameGroups || scope == ScopeStreamedQuery
+}
+
+func authorizeReceived(stream grpclib.ServerStream, authorization FrameAuthorization) grpclib.ServerStream {
+	switch authorization.Policy.Scope {
+	case ScopeFrameGroups:
+		return NewFrameAuthorizer(stream, authorization)
+	case ScopeStreamedQuery:
+		return &streamedQueryAuthorizer{ServerStream: stream, authorization: authorization}
+	default:
+		return stream
 	}
 }
 
