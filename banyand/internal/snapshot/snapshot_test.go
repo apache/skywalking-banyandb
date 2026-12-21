@@ -970,3 +970,35 @@ func TestGetTransitionPool_ConcurrentFirstUseRegistersOnce(t *testing.T) {
 	raceFirstUse[*raceSnapshot[[15]int]](t)
 	raceFirstUse[*raceSnapshot[[16]int]](t)
 }
+
+func TestTransition_CurrentAndNext(t *testing.T) {
+	before := getSnapshotPoolRefCounts()
+	defer func() { assertSnapshotPoolsNoLeak(t, before) }()
+
+	initial := &mockSnapshot{id: 1}
+	initial.IncRef()
+	manager := &mockManager{snapshot: initial}
+
+	var prepared *mockSnapshot
+	transition := NewTransition(manager, func(cur *mockSnapshot) *mockSnapshot {
+		prepared = &mockSnapshot{id: cur.id + 1}
+		prepared.IncRef()
+		return prepared
+	})
+	defer transition.Release()
+
+	if transition.Current() != initial {
+		t.Fatalf("expected Current() to return initial snapshot")
+	}
+	if transition.Next() != prepared {
+		t.Fatalf("expected Next() to return prepared snapshot")
+	}
+
+	transition.Rollback()
+	if initial.RefCount() != 1 {
+		t.Fatalf("expected initial ref count 1 after rollback, got %d", initial.RefCount())
+	}
+	if prepared.RefCount() != 0 {
+		t.Fatalf("expected prepared ref count 0 after rollback, got %d", prepared.RefCount())
+	}
+}

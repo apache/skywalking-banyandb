@@ -38,7 +38,10 @@ import (
 	"github.com/apache/skywalking-banyandb/fodc/proxy/internal/pressure"
 	"github.com/apache/skywalking-banyandb/fodc/proxy/internal/registry"
 	"github.com/apache/skywalking-banyandb/pkg/config"
+	"github.com/apache/skywalking-banyandb/pkg/host"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	"github.com/apache/skywalking-banyandb/pkg/meter"
+	"github.com/apache/skywalking-banyandb/pkg/meter/prom"
 	"github.com/apache/skywalking-banyandb/pkg/panicdiag"
 	"github.com/apache/skywalking-banyandb/pkg/version"
 )
@@ -131,12 +134,17 @@ func runProxy(cmd *cobra.Command, _ []string) error {
 	// The proxy's own logs, written through a liaison's public write API: it
 	// sits beside no BanyanDB node. Its counters are served on /metrics.
 	selfMetrics := prometheus.NewRegistry()
+	selfLabels := meter.LabelPairs{"node_role": "fodc-proxy"}
+	if podName := host.PodName(); podName != "" {
+		selfLabels["pod_name"] = podName
+	}
+	selfScope := nativelog.Scope.ConstLabels(selfLabels)
 	nativeLogDest.Public = true
 	stopProducer, producerErr := nativelog.RunProducer(nativelog.ProducerConfig{
 		Native:      &logging.Native,
 		NodeType:    "fodc-proxy",
 		Destination: nativeLogDest,
-		Gauges:      nativelog.PrometheusGauges(selfMetrics),
+		Gauges:      prom.NewProvider(selfScope, selfMetrics).Gauge,
 	})
 	if producerErr != nil {
 		return producerErr
