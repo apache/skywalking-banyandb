@@ -142,6 +142,18 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 		})
 		return
 	}
+	if !expectWanted(innerGm, args, resp) {
+		return
+	}
+	query.Trace = true
+	resp, err = c.Query(ctx, query)
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	innerGm.Expect(resp.TraceQueryResult).NotTo(gm.BeNil())
+	innerGm.Expect(resp.TraceQueryResult.GetSpans()).NotTo(gm.BeEmpty())
+}
+
+// expectWanted compares resp with the wanted result of args. It normalizes the order of the spans of resp in place.
+func expectWanted(innerGm gm.Gomega, args helpers.Args, resp *tracev1.QueryResponse) bool {
 	if args.Want == "" {
 		args.Want = args.Input
 	}
@@ -191,7 +203,7 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 	var extra []cmp.Option
 	extra = append(extra, protocmp.IgnoreUnknown(),
 		protocmp.Transform())
-	success := innerGm.Expect(cmp.Equal(resp, want,
+	return innerGm.Expect(cmp.Equal(resp, want,
 		extra...)).
 		To(gm.BeTrue(), func() string {
 			var j []byte
@@ -206,14 +218,6 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 			}
 			return string(y)
 		})
-	if !success {
-		return
-	}
-	query.Trace = true
-	resp, err = c.Query(ctx, query)
-	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-	innerGm.Expect(resp.TraceQueryResult).NotTo(gm.BeNil())
-	innerGm.Expect(resp.TraceQueryResult.GetSpans()).NotTo(gm.BeEmpty())
 }
 
 // compareSpans orders spans by their bytes, then by span ID, which tells apart spans whose bytes were excluded.

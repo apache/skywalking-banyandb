@@ -85,6 +85,8 @@ type traceService struct {
 	writeConfig     *writeSessionConfig
 	writeTimeout    time.Duration
 	maxWaitDuration time.Duration
+	// sendTimeout bounds one blocked Send of StreamQuery. Zero selects the default.
+	sendTimeout time.Duration
 }
 
 func (s *traceService) setLogger(log *logger.Logger) {

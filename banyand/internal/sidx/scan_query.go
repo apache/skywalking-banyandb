@@ -182,7 +182,7 @@ func (s *sidx) scanPart(ctx context.Context, pw *partWrapper, req ScanQueryReque
 			}
 		}
 
-		if s.loadBlockCursor(bc, tmpBlock, blockScanResult{
+		if loadBlockCursor(s.l, bc, tmpBlock, blockScanResult{
 			p:  p,
 			bm: *pi.curBlock,
 		}, tagsToLoad, qr, s.pm, nil) {
