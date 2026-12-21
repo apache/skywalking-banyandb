@@ -47,6 +47,8 @@ type fakeNodeStream struct {
 	name   string
 	chunks []any
 	next   int
+	// delay is the time each chunk takes.
+	delay  time.Duration
 	closed atomic.Bool
 	// block makes Next wait for the context once the chunks are exhausted.
 	block bool
@@ -56,6 +58,11 @@ func (f *fakeNodeStream) Node() string { return f.name }
 
 func (f *fakeNodeStream) Next(ctx context.Context) (bus.Message, error) {
 	if f.next < len(f.chunks) {
+		select {
+		case <-ctx.Done():
+			return bus.Message{}, ctx.Err()
+		case <-time.After(f.delay):
+		}
 		chunk := f.chunks[f.next]
 		f.next++
 		return bus.NewMessageWithNode(1, f.name, chunk), nil

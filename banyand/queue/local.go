@@ -150,10 +150,13 @@ func (s localSink) Send(ctx context.Context, chunk bus.Message) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// The queue keeps the payload after Send, so its charge waits with it for the consumer.
+	charge := chunk.Charge().Move()
 	select {
-	case s.ch <- chunk:
+	case s.ch <- chunk.WithCharge(charge):
 		return nil
 	case <-ctx.Done():
+		charge.Release()
 		return ctx.Err()
 	}
 }
@@ -202,6 +205,7 @@ func (n *localNodeStream) Close() {
 }
 
 func releaseChunk(m bus.Message) {
+	m.Charge().Release()
 	if r, ok := m.Data().(interface{ Release() }); ok {
 		r.Release()
 	}

@@ -39,7 +39,7 @@ var (
 )
 
 func init() {
-	r := make(map[int]*zstd.Encoder)
+	r := make(map[encoderKey]*zstd.Encoder)
 	av.Store(r)
 
 	var err error
@@ -54,28 +54,39 @@ func Decompress(dst, src []byte) ([]byte, error) {
 	return decoder.DecodeAll(src, dst)
 }
 
+// smallBlockSize is the largest input that is compressed with a small window. Once an encoder has seen an input of more than
+// one zstd block, which is 64 KiB at the fastest level, it keeps a buffer of twice its window, 8 MiB or more with the default
+// one, for as long as the process runs. There is an encoder for each CPU, and the primary blocks of the parts are only a
+// little larger than 64 and 128 KiB. A window that covers the input gives the same output.
+const smallBlockSize = 256 << 10
+
+type encoderKey struct {
+	level int
+	small bool
+}
+
 // Compress compresses the src into dst.
 func Compress(dst, src []byte, compressionLevel int) []byte {
-	e := getEncoder(compressionLevel)
+	e := getEncoder(encoderKey{level: compressionLevel, small: len(src) <= smallBlockSize})
 	return e.EncodeAll(src, dst)
 }
 
-func getEncoder(compressionLevel int) *zstd.Encoder {
-	r := av.Load().(map[int]*zstd.Encoder)
-	e := r[compressionLevel]
+func getEncoder(key encoderKey) *zstd.Encoder {
+	r := av.Load().(map[encoderKey]*zstd.Encoder)
+	e := r[key]
 	if e != nil {
 		return e
 	}
 
 	mu.Lock()
-	r1 := av.Load().(map[int]*zstd.Encoder)
-	if e = r1[compressionLevel]; e == nil {
-		e = newEncoder(compressionLevel)
-		r2 := make(map[int]*zstd.Encoder)
+	r1 := av.Load().(map[encoderKey]*zstd.Encoder)
+	if e = r1[key]; e == nil {
+		e = newEncoder(key)
+		r2 := make(map[encoderKey]*zstd.Encoder)
 		for k, v := range r1 {
 			r2[k] = v
 		}
-		r2[compressionLevel] = e
+		r2[key] = e
 		av.Store(r2)
 	}
 	mu.Unlock()
@@ -83,11 +94,15 @@ func getEncoder(compressionLevel int) *zstd.Encoder {
 	return e
 }
 
-func newEncoder(compressionLevel int) *zstd.Encoder {
-	level := zstd.EncoderLevelFromZstd(compressionLevel)
-	e, err := zstd.NewWriter(nil,
+func newEncoder(key encoderKey) *zstd.Encoder {
+	opts := []zstd.EOption{
 		zstd.WithEncoderCRC(false), // Disable CRC for performance reasons.
-		zstd.WithEncoderLevel(level))
+		zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(key.level)),
+	}
+	if key.small {
+		opts = append(opts, zstd.WithWindowSize(smallBlockSize), zstd.WithLowerEncoderMem(true))
+	}
+	e, err := zstd.NewWriter(nil, opts...)
 	if err != nil {
 		logger.Panicf("failed to create ZSTD writer: %v", err)
 	}
