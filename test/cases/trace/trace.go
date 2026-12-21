@@ -151,4 +151,14 @@ func RegisterTable(description string) bool {
 	}}, traceEntries...)...)
 }
 
+// RegisterStreamTable registers the trace test table against the streamed query, which must return what the unary
+// query and the fixtures do. Suites opt in, because every entry runs once for each chunk size.
+func RegisterStreamTable(description string) bool {
+	return g.DescribeTable(description, append([]any{func(args helpers.Args) {
+		gm.Eventually(func(innerGm gm.Gomega) {
+			trace_test_data.VerifyStreamFn(innerGm, SharedContext, args)
+		}, flags.EventuallyTimeout).Should(gm.Succeed())
+	}}, traceEntries...)...)
+}
+
 var _ = RegisterTable("Scanning Traces")

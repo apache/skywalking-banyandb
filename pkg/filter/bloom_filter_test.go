@@ -55,6 +55,26 @@ func TestBloomFilter(t *testing.T) {
 	}
 }
 
+func TestBloomFilterKeyMatchesItem(t *testing.T) {
+	// A small filter with many items has false positives, which must be the same too.
+	bf := NewBloomFilter(40)
+	for i := range 200 {
+		bf.Add([]byte(fmt.Sprintf("in-%d", i)))
+	}
+	positives := 0
+	for i := range 2000 {
+		for _, item := range [][]byte{[]byte(fmt.Sprintf("in-%d", i)), []byte(fmt.Sprintf("out-%d", i))} {
+			key := NewKey(item)
+			assert.Equal(t, bf.MightContain(item), bf.MightContainKey(&key), "%s", item)
+			if bf.MightContainKey(&key) {
+				positives++
+			}
+		}
+	}
+	assert.Greater(t, positives, 200)
+	assert.Less(t, positives, 4000)
+}
+
 func TestBloomFilterResetClearsBits(t *testing.T) {
 	assert := assert.New(t)
 

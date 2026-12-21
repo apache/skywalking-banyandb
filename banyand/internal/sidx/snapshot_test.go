@@ -737,3 +737,32 @@ func TestSnapshotReplacement_MemoryLeaksPrevention(t *testing.T) {
 	// 3. Memory profiling tools don't report leaks (run with memory profiler)
 	// 4. Reference counting properly cleans up old snapshots
 }
+
+func TestSnapshot_RemoveDefersMarkRemoved(t *testing.T) {
+	pw1 := newPartWrapper(nil, &part{partMetadata: &partMetadata{ID: 1}})
+	pw2 := newPartWrapper(nil, &part{partMetadata: &partMetadata{ID: 2}})
+	cur := &Snapshot{
+		parts: []*partWrapper{pw1, pw2},
+		ref:   1,
+	}
+
+	removed := map[uint64]struct{}{1: {}}
+	next := cur.remove(removed)
+	if len(next.parts) != 1 || next.parts[0].ID() != 2 {
+		t.Fatalf("expected next snapshot to retain only part 2, got %d parts", len(next.parts))
+	}
+	if pw1.removable.Load() {
+		t.Fatal("remove must not mark obsolete part removable during preparation")
+	}
+	if pw2.removable.Load() {
+		t.Fatal("retained part must not be marked removable")
+	}
+
+	cur.MarkRemoved(removed)
+	if !pw1.removable.Load() {
+		t.Fatal("MarkRemoved must mark removed part removable")
+	}
+	if pw2.removable.Load() {
+		t.Fatal("MarkRemoved must not mark retained part removable")
+	}
+}

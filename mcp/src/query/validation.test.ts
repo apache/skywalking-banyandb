@@ -32,6 +32,20 @@ describe('validateBydbQL (read-only first gate)', () => {
     );
   });
 
+  it.each([
+    "SELECT latency FROM sw_metric.endpoint_cpm TIME > '-30m' WHERE endpoint = '/api/v1/a--b' LIMIT 10",
+    "SELECT * FROM STREAM sw IN default WHERE path = 'a;b'",
+    "SELECT endpoint FROM g.m WHERE endpoint LIKE 'foo/*bar'",
+    'SELECT * FROM STREAM sw IN default WHERE path = "a*/b"',
+    "SHOW TOP 10 FROM MEASURE m IN g WHERE path = 'a;--/*b*/' ORDER BY DESC",
+    `SELECT * FROM STREAM sw IN default WHERE path = 'a"b;--' AND name = "c'd/*"`,
+    String.raw`SELECT * FROM STREAM sw IN default WHERE name = 'it\'s;--ok'`,
+    String.raw`SELECT * FROM STREAM sw IN default WHERE name = "a\";--b"`,
+    String.raw`SELECT * FROM STREAM sw IN default WHERE name = 'a\\;b'`,
+  ])('preserves statement and comment markers inside quoted values: %s', (query) => {
+    expect(validateBydbQL(`  ${query}  `)).toBe(query);
+  });
+
   it('rejects non-read-only statements', () => {
     expect(() => validateBydbQL('DELETE FROM STREAM sw IN default')).toThrow(
       'BydbQL must be a read-only SELECT or SHOW TOP query',
@@ -39,15 +53,32 @@ describe('validateBydbQL (read-only first gate)', () => {
     expect(() => validateBydbQL('DROP STREAM sw')).toThrow('BydbQL must be a read-only SELECT or SHOW TOP query');
   });
 
-  it('rejects statement terminators and comment syntax', () => {
-    expect(() => validateBydbQL('SELECT * FROM STREAM sw IN default;')).toThrow(
-      'BydbQL contains unsupported multi-statement or comment syntax',
-    );
-    expect(() => validateBydbQL('SELECT * FROM STREAM sw IN default -- comment')).toThrow(
-      'BydbQL contains unsupported multi-statement or comment syntax',
-    );
-    expect(() => validateBydbQL('SELECT * FROM STREAM sw IN default /* comment */')).toThrow(
-      'BydbQL contains unsupported multi-statement or comment syntax',
+  it.each([
+    ';',
+    ' -- comment',
+    ' /* comment */',
+    " WHERE path = 'a;b'; SELECT * FROM STREAM sw IN default",
+    ' WHERE path = "a--b" -- comment',
+    " WHERE path = 'a/*b' /*",
+    " WHERE path = 'abc' */",
+    String.raw` WHERE path = 'foo\\' ; DROP STREAM sw`,
+    " WHERE path = 'foo''bar'; DROP STREAM sw",
+  ])('rejects statement and comment markers outside quoted values: %s', (suffix) => {
+    const query = `SELECT * FROM STREAM sw IN default${suffix}`;
+    expect(() => validateBydbQL(query)).toThrow('BydbQL contains unsupported multi-statement or comment syntax');
+  });
+
+  it.each(["'abc", '"abc', "'abc;--", String.raw`'foo\'`, "'abc\\", String.raw`'foo\' ; DROP STREAM sw`])(
+    'rejects an unterminated quoted value: %s',
+    (value) => {
+      const query = `SELECT * FROM STREAM sw IN default WHERE path = ${value}`;
+      expect(() => validateBydbQL(query)).toThrow('BydbQL contains an unterminated quoted value');
+    },
+  );
+
+  it('rejects control characters inside quoted values', () => {
+    expect(() => validateBydbQL("SELECT * FROM STREAM sw IN default WHERE path = 'a\0b'")).toThrow(
+      'BydbQL contains unsupported control characters',
     );
   });
 
