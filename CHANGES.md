@@ -6,8 +6,10 @@ Release Notes.
 
 ### Bug Fixes
 
+- Persist prepared snapshots outside table reader locks before publishing them in `measure`, `stream`, and `trace`/SIDX, and defer marking obsolete parts removable until persistence succeeds so failed manifest writes cannot delete parts referenced by the last durable snapshot. Fixes [apache/skywalking#14324](https://github.com/apache/skywalking/issues/14324).
 - Forward `listener.CheckHealth()` error message and status in `queue/sub` `handleEOF` on batch writes instead of replying with an empty error and `STATUS_UNSPECIFIED`. Fixes [apache/skywalking#14316](https://github.com/apache/skywalking/issues/14316).
 - Fix data race in `segment.Lookup` against concurrent segment close and guard `measure`, `stream`, and `trace` series-index write paths against nil `IndexDB()` via a shared `storage.SegmentIndexDB` helper. Fixes [apache/skywalking#14315](https://github.com/apache/skywalking/issues/14315).
+- Fix `convert.Float64ToOrderedBytes` encoding -0.0 as all zero bytes, which sorted it below -Inf in the liaison TopN merge and decoded it as NaN. It now checks the sign bit, so -0.0 sorts just below +0.0 and round trips exactly. Fixes [apache/skywalking#14320](https://github.com/apache/skywalking/issues/14320).
 - Fix a stream query with a `HAVING` condition on a string-array tag that has a skipping index returning no rows from blocks whose tag column is dictionary encoded (blocks with at most 256 distinct arrays). The block filter looked up each element in a dictionary of whole arrays, found none, and skipped the block; it now looks the element up inside the stored arrays, as the secondary index (sidx) already does. Fixes [apache/skywalking#14313](https://github.com/apache/skywalking/issues/14313).
 - Fix `convert.ParseSize` returning a negative size with no error for sizes beyond int64 (such as `10000PB`), and parse a whole number of bytes exactly so `9223372036854775807` is no longer rounded to a negative value. Fixes [apache/skywalking#14289](https://github.com/apache/skywalking/issues/14289).
 - Prevent gRPC startup from panicking when a TLS or auth reloader fails, and release resources on early shutdown. Fixes [apache/skywalking#14306](https://github.com/apache/skywalking/issues/14306).
@@ -20,6 +22,12 @@ Release Notes.
 - Fix a trace query by trace IDs with a filter on another tag returning a truncated result as a success in a cluster when a data node failed to read the rest, for example after its time limit.
 - Stop a server from keeping a compression buffer of 8 MiB per CPU once it has merged parts: a zstd input of up to 256 KiB, such as the primary block of a trace part, now uses a small window. The compressed bytes are the same.
 - Upgrade `vite` to 8.3.7 in Canopy and 6.4.6 in MCP, and `semver` to 7.8.6 and 6.3.2 in Canopy, to address GHSA-p4f5-76q4-ffq7 and GHSA-rfgr-cjwv-66j6.
+- Merge FODC proxy self-metrics with agent-collected metrics before encoding `GET /metrics`, stamping proxy identity labels (`node_role="fodc-proxy"` and `pod_name` when available) so shared native-log metric families emit a single `# HELP` / `# TYPE` header instead of failing Prometheus scrapes. Fixes [apache/skywalking#14317](https://github.com/apache/skywalking/issues/14317).
+- Fix an ordered trace query returning traces out of order, or the wrong ones under a limit, when the index holds more blocks with overlapping key ranges than one scan batch reads, as it does with many series. The index query now keeps a key back until no unread block can precede it.
+- Fix a trace query by trace IDs ignoring a descending sort on a data node.
+- Fix a trace query over several groups returning a truncated result as a success in a cluster when the scan of one group failed.
+- Fix a trace query by trace IDs with a filter on another tag returning a truncated result as a success in a cluster when a data node failed to read the rest, for example after its time limit.
+- Stop a server from keeping a compression buffer of 8 MiB per CPU once it has merged parts: a zstd input of up to 256 KiB, such as the primary block of a trace part, now uses a small window. The compressed bytes are the same.
 
 ### Features
 

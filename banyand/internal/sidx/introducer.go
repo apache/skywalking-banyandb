@@ -95,6 +95,12 @@ func (i *MergerIntroduction) ReleaseNewPart() {
 	}
 }
 
+// MarkRemoved marks the merged parts in cur for physical deletion once their
+// reference counts drop to zero.
+func (i *MergerIntroduction) MarkRemoved(cur *Snapshot) {
+	cur.MarkRemoved(i.merged)
+}
+
 func (i *MergerIntroduction) reset() {
 	for k := range i.merged {
 		delete(i.merged, k)
@@ -162,6 +168,7 @@ func (s *sidx) IntroduceMerged(nextIntroduction *MergerIntroduction) func() {
 	nextSnp.parts = append(nextSnp.parts, nextIntroduction.newPart)
 
 	s.replaceSnapshot(nextSnp)
+	cur.MarkRemoved(nextIntroduction.merged)
 	return cur.decRef
 }
 
@@ -173,6 +180,7 @@ func (s *sidx) IntroduceSynced(partIDsToSync map[uint64]struct{}) func() {
 	}
 	nextSnp := cur.remove(partIDsToSync)
 	s.replaceSnapshot(nextSnp)
+	cur.MarkRemoved(partIDsToSync)
 	return cur.decRef
 }
 
