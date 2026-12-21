@@ -81,8 +81,8 @@ func newNativeLogSelfRegistry(t *testing.T) *prometheus.Registry {
 }
 
 type nativeLogAgentRequestSender struct {
-	aggregator  *metrics.Aggregator
-	agentReg    *registry.AgentRegistry
+	aggregator *metrics.Aggregator
+	agentReg   *registry.AgentRegistry
 }
 
 func (s *nativeLogAgentRequestSender) RequestMetrics(agentID string, _, _ *time.Time) error {
@@ -120,16 +120,23 @@ func (s *nativeLogAgentRequestSender) RequestMetrics(agentID string, _, _ *time.
 		return m
 	}
 
-	return s.aggregator.ProcessMetricsFromAgent(context.Background(), agentID, agentInfo, &fodcv1.StreamMetricsRequest{
+	request := &fodcv1.StreamMetricsRequest{
 		Metrics: []*fodcv1.Metric{
 			{Name: "banyandb_stream_tst_total_written", Type: fodcv1.MetricType_METRIC_TYPE_COUNTER, Description: "total written", Labels: labels(), Value: 100},
 			{Name: nativeLogMetricNames[0], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "written", Labels: labels(), Value: writtenVal},
 			{Name: nativeLogMetricNames[1], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "dropped", Labels: labels("reason", "queue_full"), Value: droppedQueueFull},
-			{Name: nativeLogMetricNames[1], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "dropped", Labels: labels("reason", "publish_failed"), Value: droppedPublishFailed},
+			{
+				Name:        nativeLogMetricNames[1],
+				Type:        fodcv1.MetricType_METRIC_TYPE_GAUGE,
+				Description: "dropped",
+				Labels:      labels("reason", "publish_failed"),
+				Value:       droppedPublishFailed,
+			},
 			{Name: nativeLogMetricNames[2], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "buffer bytes", Labels: labels("state", "queued"), Value: queuedBytes},
 			{Name: nativeLogMetricNames[2], Type: fodcv1.MetricType_METRIC_TYPE_GAUGE, Description: "buffer bytes", Labels: labels("state", "in_flight"), Value: inFlightBytes},
 		},
-	})
+	}
+	return s.aggregator.ProcessMetricsFromAgent(context.Background(), agentID, agentInfo, request)
 }
 
 func newCollidingSelfAndAgentServer(t *testing.T) *Server {

@@ -268,7 +268,7 @@ func familyToAggregatedMetrics(family *dto.MetricFamily, now time.Time) []*metri
 				Value:       metric.GetUntyped().GetValue(),
 				Timestamp:   now,
 			})
-		case dto.MetricType_HISTOGRAM:
+		case dto.MetricType_HISTOGRAM, dto.MetricType_GAUGE_HISTOGRAM:
 			hist := metric.GetHistogram()
 			hasInf := false
 			for _, bucket := range hist.GetBucket() {
@@ -369,7 +369,8 @@ func dtoMetricTypeToString(mt dto.MetricType) string {
 		return "gauge"
 	case dto.MetricType_SUMMARY:
 		return "summary"
-	case dto.MetricType_HISTOGRAM:
+	case dto.MetricType_HISTOGRAM, dto.MetricType_GAUGE_HISTOGRAM:
+		// The Prometheus text format renders gauge histograms as histograms.
 		return "histogram"
 	case dto.MetricType_UNTYPED:
 		return "untyped"

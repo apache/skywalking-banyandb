@@ -102,11 +102,19 @@ others="$(printf '%s\n' "${rows}" | sed '/^$/d' | sort -u | { grep -vE ':fodc-(a
 [ -z "${others}" ] || fail "rows of other processes: ${others}"
 
 written() {
+  local expected_role=${4:-} expected_pod=${5:-}
   kx exec "$1" -c "$2" -- wget -qO- "$3" 2>/dev/null |
-    awk '$1 == "banyandb_logging_native_log_written_total" { print ($2 > 0) ? "yes" : "no" }'
+    awk -v expected_role="${expected_role}" -v expected_pod="${expected_pod}" '
+      BEGIN { metric = "banyandb_logging_native_log_written_total" }
+      ($1 == metric || index($1, metric "{") == 1) && $2 > 0 {
+        if (expected_role != "" && index($1, "node_role=\"" expected_role "\"") == 0) next
+        if (expected_pod != "" && index($1, "pod_name=\"" expected_pod "\"") == 0) next
+        found = 1
+      }
+      END { print found ? "yes" : "no" }'
 }
 [ "$(written "deployment/banyandb-data" fodc-agent http://127.0.0.1:9090/metrics)" = "yes" ] || fail "the data node's agent reports nothing written"
 [ "$(written "deployment/banyandb-liaison" fodc-agent http://127.0.0.1:9090/metrics)" = "yes" ] || fail "the liaison's agent reports nothing written"
-[ "$(written "${PROXY_DEPLOY}" "${PROXY_CONTAINER}" http://127.0.0.1:17913/metrics)" = "yes" ] || fail "the proxy reports nothing written"
+[ "$(written "${PROXY_DEPLOY}" "${PROXY_CONTAINER}" http://127.0.0.1:17913/metrics fodc-proxy "${proxy_pod}")" = "yes" ] || fail "the proxy reports nothing written"
 
 emit "PASS"
