@@ -18,10 +18,13 @@
 package query
 
 import (
+	"bytes"
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -37,6 +40,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/query/logical"
 	logical_stream "github.com/apache/skywalking-banyandb/pkg/query/logical/stream"
+	"github.com/apache/skywalking-banyandb/pkg/query/model"
 	"github.com/apache/skywalking-banyandb/pkg/query/tracelabels"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 	vstream "github.com/apache/skywalking-banyandb/pkg/query/vectorized/stream"
@@ -190,24 +194,340 @@ func (p *streamQueryProcessor) streamPlanChunks(ctx context.Context, plan logica
 	return pumpStreamBatches(ctx, batches, stage, window, chunker)
 }
 
-// streamMergeChunks runs a multi-group query. Its cross-group merge is element-level, so
-// the merged elements are cut into proto chunks.
+// streamMergeChunks streams a multi-group query without materializing the full
+// response. Each group's iterator already yields sorted rows, so a k-way merge
+// preserves global order, cross-group dedup, and per-group tag schemas in one pass.
 func (p *streamQueryProcessor) streamMergeChunks(ctx context.Context, merge *logical_stream.VecMerge, queryCriteria *streamv1.QueryRequest,
 	chunker *streamChunker,
 ) (int, error) {
-	_, msg := p.tryVecMergeDispatch(ctx, merge, queryCriteria, time.Now().UnixNano())
-	switch d := msg.Data().(type) {
-	case *streamv1.QueryResponse:
-		for _, chunk := range splitElementChunks(d.Elements, chunker.maxRows, chunker.maxBytes) {
-			if sendErr := chunker.sendResponse(ctx, chunk); sendErr != nil {
-				return 0, sendErr
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+	if merge.Limit == 0 || len(merge.Groups) == 0 {
+		return 0, nil
+	}
+	streamName := queryCriteria.GetName()
+	cursors, mergeHeap, openErr := openStreamMergeCursors(ctx, merge, streamName)
+	if openErr != nil {
+		return 0, openErr
+	}
+	defer closeStreamMergeCursors(cursors)
+
+	var (
+		cur     []*streamv1.Element
+		curSize uint64
+		skipped uint64
+		emitted uint64
+		sent    int
+		last    *streamMergeCursor
+	)
+	flush := func() error {
+		if len(cur) == 0 {
+			return nil
+		}
+		batchLen := len(cur)
+		resp := &streamv1.QueryResponse{Elements: cur}
+		cur, curSize = nil, 0
+		if sendErr := chunker.sendResponse(ctx, resp); sendErr != nil {
+			return sendErr
+		}
+		sent += batchLen
+		return nil
+	}
+	seen := make(map[uint64]struct{})
+	offset := uint64(merge.Offset)
+	limit := uint64(merge.Limit)
+
+	for emitted < limit {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return sent, ctxErr
+		}
+		// Advance the previous winner here rather than right after popping, so a full
+		// chunk flushes and limit/cancel exits return without pulling another batch.
+		if last != nil {
+			ok, advErr := last.advance(ctx, streamName)
+			if advErr != nil {
+				return sent, advErr
+			}
+			if ok {
+				heap.Push(mergeHeap, last)
+			}
+			last = nil
+		}
+		if mergeHeap.Len() == 0 {
+			break
+		}
+		top := heap.Pop(mergeHeap).(*streamMergeCursor)
+		last = top
+
+		id := top.elementID()
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if skipped < offset {
+			skipped++
+			continue
+		}
+		element, buildErr := top.materialize()
+		if buildErr != nil {
+			return sent, streamFailure(fmt.Errorf("materialize vectorized stream elements for stream %s: %w", streamName, buildErr))
+		}
+		est := uint64(proto.Size(element))
+		if len(cur) > 0 && chunker.maxBytes > 0 && curSize+est > chunker.maxBytes {
+			if sendErr := flush(); sendErr != nil {
+				return sent, sendErr
 			}
 		}
-		return len(d.Elements), nil
-	case *common.Error:
-		return 0, d
+		cur = append(cur, element)
+		curSize += est
+		emitted++
+		if (chunker.maxRows > 0 && len(cur) >= chunker.maxRows) || (chunker.maxBytes > 0 && curSize >= chunker.maxBytes) {
+			if sendErr := flush(); sendErr != nil {
+				return sent, sendErr
+			}
+		}
+	}
+	if sendErr := flush(); sendErr != nil {
+		return sent, sendErr
+	}
+	return sent, nil
+}
+
+func openStreamMergeCursors(ctx context.Context, merge *logical_stream.VecMerge, streamName string) ([]*streamMergeCursor, *streamMergeHeap, error) {
+	cursors := make([]*streamMergeCursor, 0, len(merge.Groups))
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			closeStreamMergeCursors(cursors)
+		}
+	}()
+	requireOrderKey := !merge.SortByTime
+	mergeHeap := &streamMergeHeap{
+		cursors:     make([]*streamMergeCursor, 0, len(merge.Groups)),
+		useOrderKey: requireOrderKey,
+		desc:        merge.Desc,
+	}
+	for groupIdx, group := range merge.Groups {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, ctxErr
+		}
+		it, schema, openErr := group.Scan.OpenVectorized(ctx)
+		if openErr != nil {
+			return nil, nil, streamFailure(fmt.Errorf("execute the vectorized query plan for stream %s: %w", streamName, openErr))
+		}
+		if schema == nil || it == nil {
+			if it != nil {
+				_ = it.Close()
+			}
+			continue
+		}
+		// Keep each group's own projected schema so schema-evolved groups emit only the
+		// tags they define, avoiding cross-group alignment copies and null-tag stripping.
+		_, outSchema := projectStreamFrameSchema(schema, group.Criteria.HiddenTags, group.Scan.HiddenOrderTag())
+		c := &streamMergeCursor{
+			group:           group,
+			projection:      vstream.ProjectionFromBatchSchema(&vectorized.RecordBatch{Schema: outSchema}),
+			iter:            it,
+			groupIdx:        groupIdx,
+			requireOrderKey: requireOrderKey,
+		}
+		cursors = append(cursors, c)
+		ok, advErr := c.advance(ctx, streamName)
+		if advErr != nil {
+			return nil, nil, advErr
+		}
+		if ok {
+			mergeHeap.cursors = append(mergeHeap.cursors, c)
+		}
+	}
+	heap.Init(mergeHeap)
+	succeeded = true
+	return cursors, mergeHeap, nil
+}
+
+func closeStreamMergeCursors(cursors []*streamMergeCursor) {
+	for _, c := range cursors {
+		c.close()
+	}
+}
+
+type streamMergeCursor struct {
+	group           logical_stream.VecMergeGroup
+	iter            executor.BatchIterator
+	batch           *vectorized.RecordBatch
+	projection      []model.TagProjection
+	groupIdx        int
+	active          int
+	row             int
+	tsIdx           int
+	elemIdx         int
+	orderIdx        int
+	requireOrderKey bool
+}
+
+func (c *streamMergeCursor) close() {
+	if c.batch != nil {
+		c.batch.ReleaseOwners()
+		c.batch = nil
+	}
+	if c.iter != nil {
+		_ = c.iter.Close()
+		c.iter = nil
+	}
+}
+
+func (c *streamMergeCursor) advance(ctx context.Context, streamName string) (bool, error) {
+	if c.batch != nil && c.active+1 < c.batch.ActiveLen() {
+		c.active++
+		c.row = c.active
+		if c.batch.Selection != nil {
+			c.row = int(c.batch.Selection[c.active])
+		}
+		return true, nil
+	}
+	if c.batch != nil {
+		c.batch.ReleaseOwners()
+		c.batch = nil
+	}
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+		batch, nextErr := c.iter.NextBatch(ctx)
+		if nextErr != nil {
+			return false, streamFailure(fmt.Errorf("execute the vectorized query plan for stream %s: %w", streamName, nextErr))
+		}
+		if batch == nil {
+			// Release this group's iterator and memory lease as soon as it finishes,
+			// rather than pinning them until the slowest group completes.
+			c.close()
+			return false, nil
+		}
+		if batch.ActiveLen() == 0 {
+			batch.ReleaseOwners()
+			continue
+		}
+		if c.group.HasFilter && !c.group.Criteria.PreMerged {
+			if filterErr := filterStreamBatches(ctx, batch.Schema, c.group.Scan.ProjectionTags(), c.group.Criteria, []*vectorized.RecordBatch{batch}); filterErr != nil {
+				batch.ReleaseOwners()
+				return false, streamFailure(fmt.Errorf("filter the vectorized stream batches for stream %s: %w", streamName, filterErr))
+			}
+			if batch.ActiveLen() == 0 {
+				batch.ReleaseOwners()
+				continue
+			}
+		}
+		tsIdx, elemIdx, orderIdx := batch.Schema.TimestampIndex(), batch.Schema.ElementIDIndex(), batch.Schema.OrderKeyIndex()
+		if tsIdx < 0 || elemIdx < 0 {
+			batch.ReleaseOwners()
+			return false, fmt.Errorf("merge the vectorized stream batches for stream %s: batch schema missing timestamp or elementID column", streamName)
+		}
+		if c.requireOrderKey && orderIdx < 0 {
+			batch.ReleaseOwners()
+			return false, fmt.Errorf("merge the vectorized stream batches for stream %s: index-ordered stream batch lacks an order key column", streamName)
+		}
+		c.batch = batch
+		c.tsIdx = tsIdx
+		c.elemIdx = elemIdx
+		c.orderIdx = orderIdx
+		c.active = 0
+		c.row = 0
+		if batch.Selection != nil {
+			c.row = int(batch.Selection[0])
+		}
+		return true, nil
+	}
+}
+
+func (c *streamMergeCursor) elementID() uint64 {
+	raw := c.batch.Columns[c.elemIdx].(*vectorized.TypedColumn[int64]).Data()[c.row]
+	return vstream.ColumnToElementID(raw)
+}
+
+func (c *streamMergeCursor) materialize() (*streamv1.Element, error) {
+	element, err := vstream.BuildElementFromBatchRow(c.batch, c.projection, c.row)
+	if err != nil {
+		return nil, err
+	}
+	if c.batch.Owners.Len() != 0 {
+		element = detachStreamElement(element)
+	}
+	return element, nil
+}
+
+// detachStreamElement copies borrowed tag strings before the cursor advances and
+// releases the batch's owners while emitted elements still live in the chunker or sink.
+func detachStreamElement(element *streamv1.Element) *streamv1.Element {
+	cloned := proto.CloneOf(element)
+	for _, family := range cloned.GetTagFamilies() {
+		for _, tag := range family.GetTags() {
+			if str := tag.GetValue().GetStr(); str != nil {
+				str.Value = strings.Clone(str.Value)
+			}
+			if arr := tag.GetValue().GetStrArray(); arr != nil {
+				for i, str := range arr.Value {
+					arr.Value[i] = strings.Clone(str)
+				}
+			}
+		}
+	}
+	return cloned
+}
+
+type streamMergeHeap struct {
+	cursors     []*streamMergeCursor
+	useOrderKey bool
+	desc        bool
+}
+
+func (h *streamMergeHeap) Len() int { return len(h.cursors) }
+
+func (h *streamMergeHeap) Less(i, j int) bool {
+	a, b := h.cursors[i], h.cursors[j]
+	cmp := compareMergeCursors(a, b, h.useOrderKey)
+	if cmp == 0 {
+		// Break equal-key ties by group order in both directions to match SortedMerge's
+		// arrival-order stability on the unary path.
+		return a.groupIdx < b.groupIdx
+	}
+	if h.desc {
+		return cmp > 0
+	}
+	return cmp < 0
+}
+
+func (h *streamMergeHeap) Swap(i, j int) {
+	h.cursors[i], h.cursors[j] = h.cursors[j], h.cursors[i]
+}
+
+func (h *streamMergeHeap) Push(x any) {
+	h.cursors = append(h.cursors, x.(*streamMergeCursor))
+}
+
+func (h *streamMergeHeap) Pop() any {
+	n := len(h.cursors) - 1
+	item := h.cursors[n]
+	h.cursors[n] = nil
+	h.cursors = h.cursors[:n]
+	return item
+}
+
+func compareMergeCursors(a, b *streamMergeCursor, useOrderKey bool) int {
+	if useOrderKey {
+		ak := a.batch.Columns[a.orderIdx].(*vectorized.TypedColumn[[]byte]).Data()[a.row]
+		bk := b.batch.Columns[b.orderIdx].(*vectorized.TypedColumn[[]byte]).Data()[b.row]
+		return bytes.Compare(ak, bk)
+	}
+	at := a.batch.Columns[a.tsIdx].(*vectorized.TypedColumn[int64]).Data()[a.row]
+	bt := b.batch.Columns[b.tsIdx].(*vectorized.TypedColumn[int64]).Data()[b.row]
+	switch {
+	case at < bt:
+		return -1
+	case at > bt:
+		return 1
 	default:
-		return 0, fmt.Errorf("unexpected multi-group stream result type %T", d)
+		return 0
 	}
 }
 
@@ -294,37 +614,6 @@ func encodeStreamElements(batch *vectorized.RecordBatch) (any, error) {
 		return nil, fmt.Errorf("materialize vectorized stream elements: %w", err)
 	}
 	return &streamv1.QueryResponse{Elements: elements}, nil
-}
-
-// splitElementChunks cuts elements into responses bounded by a row count and the proto size.
-// An element that alone exceeds the byte cap goes in its own response. It returns one empty
-// response for no elements, so the query trace always has a response to ride on.
-func splitElementChunks(elements []*streamv1.Element, maxRows int, maxBytes uint64) []*streamv1.QueryResponse {
-	var out []*streamv1.QueryResponse
-	var cur []*streamv1.Element
-	var size uint64
-	flush := func() {
-		if len(cur) > 0 {
-			out = append(out, &streamv1.QueryResponse{Elements: cur})
-			cur, size = nil, 0
-		}
-	}
-	for _, element := range elements {
-		est := uint64(proto.Size(element))
-		if len(cur) > 0 && size+est > maxBytes {
-			flush()
-		}
-		cur = append(cur, element)
-		size += est
-		if len(cur) >= maxRows || size >= maxBytes {
-			flush()
-		}
-	}
-	flush()
-	if len(out) == 0 {
-		out = append(out, &streamv1.QueryResponse{})
-	}
-	return out
 }
 
 // streamChunker groups dense batches into chunks bounded by a row count and an estimated
