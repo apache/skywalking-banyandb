@@ -52,8 +52,7 @@ const (
 	measureSlowRun  = 10 * time.Millisecond
 )
 
-// TestMeasureStreamCompare compares the unary and the streamed measure query on the same data, as TestTraceStreamCompare
-// does for traces.
+// TestMeasureStreamCompare compares unary and streamed measure queries on the same data.
 func TestMeasureStreamCompare(t *testing.T) {
 	runStreamCompareReport(t, engineMeasure, "10000,100000,1000000", runMeasureStreamCompare)
 }

@@ -105,8 +105,7 @@ var VerifyStreamFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext
 	innerGm.Expect(streamed.Trailer.GetTraceQueryResult().GetSpans()).NotTo(gm.BeEmpty())
 }
 
-// expectStreamed compares a streamed result with the fixture and with the unary result of the same query. It returns
-// false when the fixture check failed, as expectWanted does.
+// expectStreamed checks a streamed result against the fixture and the unary result; false if the fixture check failed.
 func expectStreamed(innerGm gm.Gomega, args helpers.Args, query *measurev1.QueryRequest, unary []*measurev1.DataPoint,
 	streamed *StreamedQuery, options *modelv1.StreamOptions,
 ) bool {

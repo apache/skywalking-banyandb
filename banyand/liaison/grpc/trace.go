@@ -508,7 +508,7 @@ var emptyTraceQueryResponse = &tracev1.QueryResponse{Traces: make([]*tracev1.Tra
 // applyClamp rewrites req.TimeRange.Begin to schema.CreatedAt for schema-aware
 // queries (those carrying GroupModRevisions). Returns true when the clamped
 // range is empty, in which case the caller should short-circuit with an empty
-// response. clampQueryTimeRange has the rationale of the GroupModRevisions opt-in.
+// response.
 func (s *traceService) applyClamp(req *tracev1.QueryRequest) bool {
 	return clampQueryTimeRange(req.TimeRange, req.GroupModRevisions, req.Groups, func(group string) *timestamppb.Timestamp {
 		trace, _ := s.entityRepo.getTrace(identity{name: req.Name, group: group})

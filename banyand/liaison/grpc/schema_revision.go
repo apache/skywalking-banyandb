@@ -25,12 +25,8 @@ import (
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 )
 
-// clampQueryTimeRange moves the begin of timeRange up to the latest creation of the schema in groups, and reports
-// whether that leaves the range empty. createdAt returns the creation of the schema in a group, nil when unknown.
-//
-// The clamp has the opt-in of the query gate: a non-empty groupModRevisions. Schema-aware clients that pass per-group
-// revisions also accept that data older than the schema is filtered out. Legacy clients that omit them still get
-// that data, which keeps fixtures working that write historical data into a freshly created schema.
+// clampQueryTimeRange moves the range begin up to the schema creation and reports whether the range is empty.
+// Only clients that send groupModRevisions opt in; legacy clients still get data older than the schema.
 func clampQueryTimeRange(timeRange *modelv1.TimeRange, groupModRevisions map[string]int64, groups []string,
 	createdAt func(group string) *timestamppb.Timestamp,
 ) bool {

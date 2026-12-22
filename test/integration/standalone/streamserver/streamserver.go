@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Package streamserver starts the standalone server the streamed query suites run their cases on.
+// Package streamserver starts the standalone server of the streamed query suites.
 package streamserver
 
 import (
@@ -39,8 +39,7 @@ import (
 	test_cases "github.com/apache/skywalking-banyandb/test/cases"
 )
 
-// Start starts a standalone server and writes the fixtures. It returns the context the cases read and the address of the
-// HTTP gateway. The suite's cleanup stops the server and checks that no goroutine or pooled object leaked.
+// Start starts a standalone server with the fixtures and returns the case context and the gateway address.
 func Start() (helpers.SharedContext, string) {
 	gomega.Expect(logger.Init(logger.Logging{Env: "dev", Level: flags.LogLevel})).To(gomega.Succeed())
 	pool.EnableStackTracking(true)
@@ -54,7 +53,7 @@ func Start() (helpers.SharedContext, string) {
 	addr, httpAddr, closeServer := setup.ClosableStandalone(setup.PropertyClusterConfig(setup.NewDiscoveryFileWriter(tmpDir)), path, ports)
 	conn, err := grpchelper.Conn(addr, 10*time.Second, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	// Registered before the fixtures are written, so a failed write still stops the server.
+	// Before the fixtures, so a failed write still stops the server.
 	ginkgo.DeferCleanup(func() {
 		gomega.Expect(conn.Close()).To(gomega.Succeed())
 		closeServer()

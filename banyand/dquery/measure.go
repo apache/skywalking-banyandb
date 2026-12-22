@@ -152,7 +152,7 @@ func (p *measureQueryProcessor) Rev(ctx context.Context, message bus.Message) (r
 	var scatterer bus.Scatterer = chunkCapScatterer{Scatterer: p.scatterer, maxBytes: uint64(p.maxChunkBytes), maxRows: p.maxChunkRowsMeasure}
 	var nodes *executor.NodeProgress
 	if batchMode {
-		// A batch query, the vectorized unary one and the streamed one, reports the data nodes it reads from.
+		// Batch queries, unary and streamed, report the data nodes they read.
 		nodes = &executor.NodeProgress{}
 		scatterer = newNodeProgressScatterer(scatterer, nodes)
 	}
