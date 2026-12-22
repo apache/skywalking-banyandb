@@ -65,19 +65,13 @@ func (ms *measureService) StreamQuery(request *measurev1.StreamQueryRequest, str
 		return status.Error(codes.InvalidArgument, "query request is nil")
 	}
 	return ms.streamQuery(stream.Context(), req, measureStreamCall{
-		start:   start,
-		options: request.GetOptions(),
-		events:  measureStreamEvents,
-		send:    func(event proto.Message) error { return stream.Send(event.(*measurev1.StreamQueryResponse)) },
+		streamCall: newStreamCall(start, request.GetOptions(), measureStreamEvents, stream.Send),
 	})
 }
 
-// measureStreamCall is one streamed measure query: how its events are made and sent, and what BydbQL adds to the request.
+// measureStreamCall is one streamed measure query: how its events are sent, and what BydbQL adds to the request.
 type measureStreamCall struct {
-	start   time.Time
-	options *modelv1.StreamOptions
-	send    func(proto.Message) error
-	events  streamEvents[*measurev1.DataPoint]
+	streamCall[*measurev1.DataPoint]
 	// plan is the compiled plan of a BydbQL statement, run over the rows as in BydbQLService.Query. It is nil for MeasureService.
 	plan *ql.RawPlan
 	// fromQL is set for a BydbQL statement. Without a plan, its empty count distinct is one row of zero.
@@ -87,11 +81,8 @@ type measureStreamCall struct {
 // streamQuery runs an authorized query and sends its events with the call.
 func (ms *measureService) streamQuery(ctx context.Context, req *measurev1.QueryRequest, call measureStreamCall) error {
 	q := streamQuery[*measurev1.DataPoint]{
-		start:        call.start,
+		streamCall:   call.streamCall,
 		req:          req,
-		options:      call.options,
-		send:         call.send,
-		events:       call.events,
 		model:        "measure",
 		defaultLimit: vmeasure.DefaultLimit,
 		defaultRows:  defaultMeasureStreamRows,

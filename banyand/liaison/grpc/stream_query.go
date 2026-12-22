@@ -434,20 +434,29 @@ type streamQueryDeps struct {
 
 // streamQuery is one streamed query of a model.
 type streamQuery[R proto.Message] struct {
-	start   time.Time
-	req     streamedQueryRequest
-	options *modelv1.StreamOptions
-	send    func(proto.Message) error
-	events  streamEvents[R]
-	// window, when set, gives the limit and offset in place of req: a BydbQL plan applies its own after its operators.
-	window func() (limit, offset uint32)
+	streamCall[R]
+	req streamedQueryRequest
 	// model labels the metrics and the access log.
 	model string
 	// defaultLimit is the limit of a request that sets none; defaultRows is the default chunk size.
 	defaultLimit uint32
 	defaultRows  uint32
-	// empty is set when the statement asks for no row. A request has no way to say so: its limit of zero is the default.
-	empty bool
+}
+
+// streamCall is how one RPC delivers the events of a streamed query of any model.
+type streamCall[R proto.Message] struct {
+	start   time.Time
+	options *modelv1.StreamOptions
+	send    func(proto.Message) error
+	events  streamEvents[R]
+	// window, when set, gives the limit and offset in place of the request: a BydbQL statement applies its own. A limit
+	// of zero asks for no row, which a request cannot say: its limit of zero is the default.
+	window func() (limit, offset uint32)
+}
+
+// newStreamCall is the call of an RPC whose stream sends responses of type M.
+func newStreamCall[R, M proto.Message](start time.Time, options *modelv1.StreamOptions, events streamEvents[R], send func(M) error) streamCall[R] {
+	return streamCall[R]{start: start, options: options, events: events, send: func(event proto.Message) error { return send(event.(M)) }}
 }
 
 // runStreamQuery admits a streamed query, keeps its groups, metrics and access log, and runs body with its result stream.
@@ -457,19 +466,15 @@ func runStreamQuery[R proto.Message](ctx context.Context, d streamQueryDeps, q s
 	if q.options.GetStreamDeduplicationWindow() != nil {
 		return status.Error(codes.InvalidArgument, "stream_deduplication_window applies to stream queries only")
 	}
-	var limit uint32
-	if !q.empty {
-		var offset uint32
-		limit, offset = cmp.Or(q.req.GetLimit(), q.defaultLimit), q.req.GetOffset()
-		if q.window != nil {
-			limit, offset = q.window()
-		}
-		var release func()
-		if ctx, release, err = admitStreamQuery(ctx, d.queryBudget, limit, offset); err != nil {
-			return err
-		}
-		defer release()
+	limit, offset := cmp.Or(q.req.GetLimit(), q.defaultLimit), q.req.GetOffset()
+	if q.window != nil {
+		limit, offset = q.window()
 	}
+	ctx, release, err := admitStreamQuery(ctx, d.queryBudget, limit, offset)
+	if err != nil {
+		return err
+	}
+	defer release()
 	releaseGroups, err := d.groupRepo.acquireGroups(q.req.GetGroups())
 	if err != nil {
 		return err

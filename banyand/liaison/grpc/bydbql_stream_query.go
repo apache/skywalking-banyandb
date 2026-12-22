@@ -70,13 +70,11 @@ func (b *bydbQLService) StreamQuery(request *bydbqlv1.StreamQueryRequest, stream
 	}
 	switch result.Type {
 	case bydbql.QueryTypeTrace:
-		return b.traceSvc.streamQuery(ctx, result.QueryRequest.(*tracev1.QueryRequest), traceStreamCall{
-			start:   call.start,
-			options: request.GetOptions(),
-			events:  bydbQLTraceStreamEvents,
-			send:    func(event proto.Message) error { return stream.Send(event.(*bydbqlv1.StreamQueryResponse)) },
-			empty:   result.Empty,
-		})
+		traceCall := newStreamCall(call.start, request.GetOptions(), bydbQLTraceStreamEvents, stream.Send)
+		if result.Empty {
+			traceCall.window = func() (uint32, uint32) { return 0, 0 }
+		}
+		return b.traceSvc.streamQuery(ctx, result.QueryRequest.(*tracev1.QueryRequest), traceCall)
 	case bydbql.QueryTypeMeasure:
 		measureReq := result.QueryRequest.(*measurev1.QueryRequest)
 		// The checks and the plan of queryQLMeasure, run incrementally.
@@ -84,12 +82,9 @@ func (b *bydbQLService) StreamQuery(request *bydbqlv1.StreamQueryRequest, stream
 			return planQueryStatus(err)
 		}
 		return b.measureSvc.streamQuery(ctx, measureReq, measureStreamCall{
-			start:   call.start,
-			options: request.GetOptions(),
-			events:  bydbQLMeasureStreamEvents,
-			send:    func(event proto.Message) error { return stream.Send(event.(*bydbqlv1.StreamQueryResponse)) },
-			plan:    rawPlan,
-			fromQL:  true,
+			streamCall: newStreamCall(call.start, request.GetOptions(), bydbQLMeasureStreamEvents, stream.Send),
+			plan:       rawPlan,
+			fromQL:     true,
 		})
 	default:
 		return status.Errorf(codes.Unimplemented, "%s queries cannot be streamed, use BydbQLService.Query", result.Type)
