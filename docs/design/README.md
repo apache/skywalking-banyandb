@@ -30,6 +30,7 @@ dependency has since been fully removed; see
 - [Streaming API: progressive queries and acknowledged write streams](0.13.0/streaming-api/README.md)
 
 - [Document Index: a first-class document model](0.13.0/document-index/README.md)
+- [RCA evidence collection: bounded native-log export](0.13.0/rca/README.md)
 
 ## Shipped milestones
 
