@@ -17,10 +17,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	grpclib "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -440,6 +442,26 @@ func TestMeasureStreamQueryNoNode(t *testing.T) {
 	require.Empty(t, got.versions)
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED, got.trailer.GetCompletion())
 	require.Zero(t, got.trailer.GetStats().GetNodesQueried())
+}
+
+// With no data node, every traced unary query gets its own empty response with its own trace.
+func TestMeasureQueryNoNodeTraced(t *testing.T) {
+	h := newMeasureStreamHarness(t, numberedPoints(3))
+	h.svc.broadcaster = noNodeClient{Client: h.svc.broadcaster}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := measureStreamRequest(10).GetQuery()
+			req.Trace = true
+			resp, err := h.svc.Query(t.Context(), req)
+			assert.NoError(t, err)
+			assert.Empty(t, resp.GetDataPoints())
+			assert.NotEmpty(t, resp.GetTrace().GetSpans())
+		}()
+	}
+	wg.Wait()
 }
 
 // endlessPoints never ends, and each point is large enough for flow control to block the sender soon.
