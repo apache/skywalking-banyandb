@@ -31,13 +31,14 @@ import (
 
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
-	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
 	"github.com/apache/skywalking-banyandb/pkg/test/helpers"
 )
 
 const (
-	defaultChunkRows  = 1024
-	defaultChunkBytes = 2 << 20
+	// defaultStreamLimit is the limit of a request that sets none, as docs/interacting/client.md documents it.
+	defaultStreamLimit = 100
+	defaultChunkRows   = 1024
+	defaultChunkBytes  = 2 << 20
 )
 
 // StreamedQuery is the checked result of one successful streamed query.
@@ -54,15 +55,21 @@ func CollectStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientC
 	if err != nil {
 		return &StreamedQuery{}, err
 	}
-	result, err := helpers.CollectStreamEvents(innerGm, helpers.StreamContract{
-		Options: request.GetOptions(), DefaultChunkRows: defaultChunkRows, DefaultChunkBytes: defaultChunkBytes,
-		Limit: uint64(cmp.Or(request.GetQuery().GetLimit(), vmeasure.DefaultLimit)),
-	}, func() (*helpers.StreamEvent[*measurev1.DataPoint], error) {
+	return collectEvents(innerGm, request.GetOptions(), uint64(cmp.Or(request.GetQuery().GetLimit(), defaultStreamLimit)), func() (*measureEvent, error) {
 		event, recvErr := stream.Recv()
-		return &helpers.StreamEvent[*measurev1.DataPoint]{
+		return &measureEvent{
 			Header: event.GetHeader(), Trailer: event.GetTrailer(), Rows: event.GetChunk().GetDataPoints(), Size: uint64(proto.Size(event)),
 		}, recvErr
 	})
+}
+
+// measureEvent is one event of either measure API.
+type measureEvent = helpers.StreamEvent[*measurev1.DataPoint]
+
+func collectEvents(innerGm gm.Gomega, options *modelv1.StreamOptions, limit uint64, recv func() (*measureEvent, error)) (*StreamedQuery, error) {
+	result, err := helpers.CollectStreamEvents(innerGm, helpers.StreamContract{
+		Options: options, DefaultChunkRows: defaultChunkRows, DefaultChunkBytes: defaultChunkBytes, Limit: limit,
+	}, recv)
 	return &StreamedQuery{Header: result.Header, Trailer: result.Trailer, DataPoints: result.Rows}, err
 }
 
@@ -87,27 +94,38 @@ var VerifyStreamFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext
 	for _, options := range helpers.StreamOptionSets {
 		streamed, streamErr := CollectStream(ctx, innerGm, sharedContext.Connection, &measurev1.StreamQueryRequest{Query: query, Options: options})
 		innerGm.Expect(streamErr).NotTo(gm.HaveOccurred(), "options %v", options)
-		innerGm.Expect(streamed.Header.GetResultSemantics()).To(gm.Equal(modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT))
-		if args.WantEmpty {
-			innerGm.Expect(streamed.DataPoints).To(gm.BeEmpty())
-			continue
-		}
-		if !expectWanted(innerGm, args, query, &measurev1.QueryResponse{DataPoints: clonePoints(streamed.DataPoints)}) {
+		if !expectStreamed(innerGm, args, query, unary.GetDataPoints(), streamed, options) {
 			return
 		}
-		want, got := clonePoints(unary.GetDataPoints()), clonePoints(streamed.DataPoints)
-		if args.DisOrder {
-			slices.SortFunc(want, compareBySeries)
-			slices.SortFunc(got, compareBySeries)
-		}
-		innerGm.Expect(gocmp.Diff(want, got, protocmp.Transform())).To(gm.BeEmpty(),
-			"the streamed result (+) must be the unary result (-), options %v", options)
 	}
 	traced := proto.Clone(query).(*measurev1.QueryRequest)
 	traced.Trace = true
 	streamed, err := CollectStream(ctx, innerGm, sharedContext.Connection, &measurev1.StreamQueryRequest{Query: traced})
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
 	innerGm.Expect(streamed.Trailer.GetTraceQueryResult().GetSpans()).NotTo(gm.BeEmpty())
+}
+
+// expectStreamed compares a streamed result with the fixture and with the unary result of the same query. It returns
+// false when the fixture check failed, as expectWanted does.
+func expectStreamed(innerGm gm.Gomega, args helpers.Args, query *measurev1.QueryRequest, unary []*measurev1.DataPoint,
+	streamed *StreamedQuery, options *modelv1.StreamOptions,
+) bool {
+	innerGm.Expect(streamed.Header.GetResultSemantics()).To(gm.Equal(modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT))
+	if args.WantEmpty {
+		innerGm.Expect(streamed.DataPoints).To(gm.BeEmpty())
+		return true
+	}
+	if !expectWanted(innerGm, args, query, &measurev1.QueryResponse{DataPoints: clonePoints(streamed.DataPoints)}) {
+		return false
+	}
+	want, got := clonePoints(unary), clonePoints(streamed.DataPoints)
+	if args.DisOrder {
+		slices.SortFunc(want, compareBySeries)
+		slices.SortFunc(got, compareBySeries)
+	}
+	innerGm.Expect(gocmp.Diff(want, got, protocmp.Transform())).To(gm.BeEmpty(),
+		"the streamed result (+) must be the unary result (-), options %v", options)
+	return true
 }
 
 func clonePoints(points []*measurev1.DataPoint) []*measurev1.DataPoint {
