@@ -36,7 +36,8 @@ const (
 )
 
 func isStreamQueryMethod(fullMethod string) bool {
-	return fullMethod == tracev1.TraceService_StreamQuery_FullMethodName || fullMethod == measurev1.MeasureService_StreamQuery_FullMethodName ||
+	return fullMethod == tracev1.TraceService_StreamQuery_FullMethodName ||
+		fullMethod == measurev1.MeasureService_StreamQuery_FullMethodName ||
 		fullMethod == bydbqlv1.BydbQLService_StreamQuery_FullMethodName
 }
 

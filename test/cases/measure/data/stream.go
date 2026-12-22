@@ -20,11 +20,7 @@ package data
 import (
 	"cmp"
 	"context"
-	"errors"
-	"io"
-	"regexp"
 	"slices"
-	"strings"
 	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
@@ -36,38 +32,20 @@ import (
 	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
 	"github.com/apache/skywalking-banyandb/pkg/test/helpers"
 )
 
 const (
-	defaultStreamLimit = 100
-	defaultChunkRows   = 1024
-	defaultChunkBytes  = 2 << 20
+	defaultChunkRows  = 1024
+	defaultChunkBytes = 2 << 20
 )
-
-// streamOptionSets are the chunk sizes every streamed query is checked with. The result must not depend on them.
-var streamOptionSets = []*modelv1.StreamOptions{
-	nil,
-	{MaxChunkRows: 1},
-	{MaxChunkRows: 7},
-	{MaxChunkBytes: 1 << 10},
-	{MaxChunkBytes: 64 << 10},
-	{MaxChunkRows: 2, MaxChunkBytes: 1 << 10},
-}
 
 // StreamedQuery is the checked result of one successful streamed query.
 type StreamedQuery struct {
 	Header     *modelv1.StreamHeader
 	Trailer    *modelv1.StreamTrailer
 	DataPoints []*measurev1.DataPoint
-}
-
-// measureEvent is one event of a streamed measure result, of MeasureService or of BydbQLService.
-type measureEvent struct {
-	header  *modelv1.StreamHeader
-	trailer *modelv1.StreamTrailer
-	points  []*measurev1.DataPoint
-	size    int
 }
 
 // CollectStream runs a streamed query to its end and checks the order of the events, the bounds of every chunk and the
@@ -77,91 +55,36 @@ func CollectStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientC
 	if err != nil {
 		return &StreamedQuery{}, err
 	}
-	result, err := collectEvents(innerGm, request.GetOptions(), func() (measureEvent, error) {
+	result, err := helpers.CollectStreamEvents(innerGm, helpers.StreamContract{
+		Options: request.GetOptions(), DefaultChunkRows: defaultChunkRows, DefaultChunkBytes: defaultChunkBytes,
+		Limit: uint64(cmp.Or(request.GetQuery().GetLimit(), vmeasure.DefaultLimit)),
+	}, func() (*helpers.StreamEvent[*measurev1.DataPoint], error) {
 		event, recvErr := stream.Recv()
-		return measureEvent{header: event.GetHeader(), trailer: event.GetTrailer(), points: event.GetChunk().GetDataPoints(), size: proto.Size(event)}, recvErr
+		return &helpers.StreamEvent[*measurev1.DataPoint]{
+			Header: event.GetHeader(), Trailer: event.GetTrailer(), Rows: event.GetChunk().GetDataPoints(), Size: uint64(proto.Size(event)),
+		}, recvErr
 	})
-	if err != nil {
-		return result, err
-	}
-	expectCompletion(innerGm, result, uint64(cmp.Or(request.GetQuery().GetLimit(), defaultStreamLimit)))
-	return result, nil
+	return &StreamedQuery{Header: result.Header, Trailer: result.Trailer, DataPoints: result.Rows}, err
 }
 
-// CollectQLStream is CollectStream for a BydbQL measure statement. Its limit is the one of the statement.
+// CollectQLStream is CollectStream for a BydbQL measure statement, which applies its own limit.
 func CollectQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientConn, request *bydbqlv1.StreamQueryRequest) (*StreamedQuery, error) {
 	stream, err := bydbqlv1.NewBydbQLServiceClient(conn).StreamQuery(ctx, request)
 	if err != nil {
 		return &StreamedQuery{}, err
 	}
-	result, err := collectEvents(innerGm, request.GetOptions(), func() (measureEvent, error) {
+	result, err := helpers.CollectStreamEvents(innerGm, helpers.StreamContract{
+		Options: request.GetOptions(), DefaultChunkRows: defaultChunkRows, DefaultChunkBytes: defaultChunkBytes,
+	}, func() (*helpers.StreamEvent[*measurev1.DataPoint], error) {
 		event, recvErr := stream.Recv()
 		if header := event.GetHeader(); header != nil {
 			innerGm.Expect(header.GetResultType()).To(gm.Equal(bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_MEASURE))
 		}
-		return measureEvent{
-			header: event.GetHeader().GetHeader(), trailer: event.GetTrailer(), points: event.GetMeasureChunk().GetDataPoints(), size: proto.Size(event),
+		return &helpers.StreamEvent[*measurev1.DataPoint]{
+			Header: event.GetHeader().GetHeader(), Trailer: event.GetTrailer(), Rows: event.GetMeasureChunk().GetDataPoints(), Size: uint64(proto.Size(event)),
 		}, recvErr
 	})
-	if err != nil {
-		return result, err
-	}
-	expectCompletion(innerGm, result, result.Header.GetEffectiveLimit())
-	return result, nil
-}
-
-func collectEvents(innerGm gm.Gomega, options *modelv1.StreamOptions, recv func() (measureEvent, error)) (*StreamedQuery, error) {
-	maxRows := cmp.Or(options.GetMaxChunkRows(), defaultChunkRows)
-	maxBytes := cmp.Or(options.GetMaxChunkBytes(), defaultChunkBytes)
-	result := &StreamedQuery{}
-	var chunks, chunkBytes uint64
-	for {
-		event, recvErr := recv()
-		if errors.Is(recvErr, io.EOF) {
-			break
-		}
-		if recvErr != nil {
-			innerGm.Expect(result.Trailer).To(gm.BeNil(), "a failed stream must not have a trailer")
-			return result, recvErr
-		}
-		innerGm.Expect(result.Trailer).To(gm.BeNil(), "the trailer must be the last event")
-		if event.header != nil {
-			innerGm.Expect(result.Header).To(gm.BeNil(), "the header must be sent once")
-			result.Header = event.header
-			continue
-		}
-		innerGm.Expect(result.Header).NotTo(gm.BeNil(), "the header must be the first event")
-		if event.trailer != nil {
-			result.Trailer = event.trailer
-			continue
-		}
-		innerGm.Expect(event.points).NotTo(gm.BeEmpty(), "a chunk must not be empty, and progress was not requested")
-		innerGm.Expect(len(event.points)).To(gm.BeNumerically("<=", maxRows))
-		if len(event.points) > 1 {
-			innerGm.Expect(uint64(event.size)).To(gm.BeNumerically("<=", maxBytes))
-		}
-		chunks++
-		chunkBytes += uint64(event.size)
-		result.DataPoints = append(result.DataPoints, event.points...)
-	}
-	innerGm.Expect(result.Trailer).NotTo(gm.BeNil(), "a successful stream must have a trailer")
-	stats := result.Trailer.GetStats()
-	innerGm.Expect(stats.GetRows()).To(gm.Equal(uint64(len(result.DataPoints))))
-	innerGm.Expect(stats.GetChunks()).To(gm.Equal(chunks))
-	innerGm.Expect(stats.GetBytes()).To(gm.Equal(chunkBytes))
-	return result, nil
-}
-
-func expectCompletion(innerGm gm.Gomega, result *StreamedQuery, limit uint64) {
-	innerGm.Expect(result.Header.GetEffectiveLimit()).To(gm.Equal(limit))
-	if result.Header.GetShortCircuit() {
-		return
-	}
-	completion := modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED
-	if result.Trailer.GetStats().GetRows() == limit {
-		completion = modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED
-	}
-	innerGm.Expect(result.Trailer.GetCompletion()).To(gm.Equal(completion))
+	return &StreamedQuery{Header: result.Header, Trailer: result.Trailer, DataPoints: result.Rows}, err
 }
 
 // VerifyStreamFn verifies that the streamed query returns the wanted result and that of the unary query, for every
@@ -182,7 +105,7 @@ var VerifyStreamFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext
 	}
 	unary, err := measurev1.NewMeasureServiceClient(sharedContext.Connection).Query(ctx, query)
 	innerGm.Expect(err).NotTo(gm.HaveOccurred(), query.String())
-	for _, options := range streamOptionSets {
+	for _, options := range helpers.StreamOptionSets {
 		streamed, streamErr := CollectStream(ctx, innerGm, sharedContext.Connection, &measurev1.StreamQueryRequest{Query: query, Options: options})
 		innerGm.Expect(streamErr).NotTo(gm.HaveOccurred(), "options %v", options)
 		innerGm.Expect(streamed.Header.GetResultSemantics()).To(gm.Equal(modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT))
@@ -209,9 +132,6 @@ var VerifyStreamFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext
 	innerGm.Expect(streamed.Trailer.GetTraceQueryResult().GetSpans()).NotTo(gm.BeEmpty())
 }
 
-// qlTimeClause matches the TIME clause of the .ql files.
-var qlTimeClause = regexp.MustCompile(`(?i)TIME\s*>\s*('[^']*'|\?)`)
-
 // verifyQLStream verifies the BydbQL form of the query in the same way: its stream returns the result of the unary
 // BydbQL query, for every chunk size. The statement runs over the time range of query, where the data is.
 func verifyQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientConn, args helpers.Args, query *measurev1.QueryRequest) {
@@ -219,18 +139,12 @@ func verifyQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.Client
 		return
 	}
 	statement, params := readQL(innerGm, args)
-	window := qlTimeClause.FindStringIndex(statement)
-	innerGm.Expect(window).NotTo(gm.BeNil(), "no TIME clause in %s", statement)
-	if strings.HasSuffix(statement[:window[1]], "?") {
-		params = params[1:]
-	}
-	request := &bydbqlv1.QueryRequest{Query: statement[:window[0]] + "TIME BETWEEN ? AND ?" + statement[window[1]:], Params: append([]*modelv1.TagValue{
-		{Value: &modelv1.TagValue_Timestamp{Timestamp: query.GetTimeRange().GetBegin()}},
-		{Value: &modelv1.TagValue_Timestamp{Timestamp: query.GetTimeRange().GetEnd()}},
-	}, params...)}
+	statement, params, err := helpers.QLOverTimeRange(statement, params, query.GetTimeRange())
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	request := &bydbqlv1.QueryRequest{Query: statement, Params: params}
 	unary, err := bydbqlv1.NewBydbQLServiceClient(conn).Query(ctx, request)
 	innerGm.Expect(err).NotTo(gm.HaveOccurred(), request.GetQuery())
-	for _, options := range streamOptionSets {
+	for _, options := range helpers.StreamOptionSets {
 		streamed, streamErr := CollectQLStream(ctx, innerGm, conn, &bydbqlv1.StreamQueryRequest{Query: request, Options: options})
 		innerGm.Expect(streamErr).NotTo(gm.HaveOccurred(), "options %v", options)
 		innerGm.Expect(streamed.Header.GetResultSemantics()).To(gm.Equal(modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT))
@@ -252,7 +166,7 @@ func clonePoints(points []*measurev1.DataPoint) []*measurev1.DataPoint {
 	return out
 }
 
-// compareBySeries orders the rows of a query whose order is unspecified, as the unary check does.
+// compareBySeries orders the rows of a query whose order is unspecified, for the unary and the streamed checks.
 func compareBySeries(a, b *measurev1.DataPoint) int {
 	if a.Sid != b.Sid {
 		return cmp.Compare(a.Sid, b.Sid)

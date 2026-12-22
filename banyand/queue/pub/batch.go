@@ -274,6 +274,7 @@ func (bp *batchPublisher) Publish(ctx context.Context, topic bus.Topic, messages
 		if bp.hasMigrationMetrics() {
 			bp.pub.migrationMetrics.totalBatchStarted.Inc(1, batchOp, batchGroup, node, batchInfo.role, batchInfo.tier)
 		}
+		// Buffer the one terminal result so cancellation cannot drop it before Close collects it.
 		bp.f.events = append(bp.f.events, make(chan batchEvent, 1))
 		_ = sendData()
 		nodeName := node
@@ -373,6 +374,7 @@ func (bp *batchPublisher) listenBatchResponse(ctx context.Context, s clusterv1.S
 	// ctx.Done() fires before any Recv; do NOT tick batch finished/latency here.
 	select {
 	case <-ctx.Done():
+		bc <- batchEvent{n: curNode, contextErr: ctx.Err()}
 		return
 	default:
 	}
@@ -396,15 +398,18 @@ func (bp *batchPublisher) listenBatchResponse(ctx context.Context, s clusterv1.S
 		if bp.hasMigrationMetrics() {
 			bp.pub.migrationMetrics.totalErr.Inc(1, operation, group, curNode, info.role, info.tier, sendErrReasonRecvError)
 		}
+		// A caller stopping its own request says nothing about the destination's health.
+		// Use the caller context: the stream context also closes when the connection fails.
+		if contextErr := ctx.Err(); contextErr != nil {
+			bc <- batchEvent{n: curNode, contextErr: contextErr}
+			return
+		}
 		if grpchelper.IsFailoverError(errRecv) {
 			// Record circuit breaker failure before creating failover event
 			if bp.pub != nil {
 				bp.pub.connMgr.RecordFailure(curNode, errRecv)
 			}
-			select {
-			case bc <- batchEvent{n: curNode, e: common.NewErrorWithStatus(modelv1.Status_STATUS_INTERNAL_ERROR, errRecv.Error())}:
-			case <-ctx.Done():
-			}
+			bc <- batchEvent{n: curNode, e: common.NewErrorWithStatus(modelv1.Status_STATUS_INTERNAL_ERROR, errRecv.Error())}
 		}
 		return
 	}
@@ -438,10 +443,7 @@ func (bp *batchPublisher) listenBatchResponse(ctx context.Context, s clusterv1.S
 	}
 	// Always surface a batchEvent for any non-empty resp.Error so that Close() exposes
 	// the rejection to the caller.
-	select {
-	case bc <- batchEvent{n: curNode, e: ce}:
-	case <-ctx.Done():
-	}
+	bc <- batchEvent{n: curNode, e: ce}
 }
 
 func (bp *batchPublisher) Close() (cee map[string]*common.Error, err error) {
@@ -485,30 +487,42 @@ func (bp *batchPublisher) Close() (cee map[string]*common.Error, err error) {
 	if len(batchEvents) < 1 {
 		return nil, err
 	}
+	cee = make(map[string]*common.Error, len(batchEvents))
+	for n, be := range batchEvents {
+		if be.contextErr != nil {
+			err = multierr.Append(err, fmt.Errorf("batch for node %s: %w", n, be.contextErr))
+		}
+		if be.e != nil {
+			cee[n] = be.e
+		}
+	}
+	if len(cee) < 1 {
+		return nil, err
+	}
 	if bp.pub.closer.AddRunning() {
 		run.Go(context.Background(), "batch-failover", bp.pub.log, func(ctx context.Context) {
 			defer bp.pub.closer.Done()
-			for n, e := range batchEvents {
-				// Record circuit breaker failure before failover
-				bp.pub.connMgr.RecordFailure(n, e.e)
-				if bp.topic == nil {
-					bp.pub.failover(ctx, n, e.e, apidata.TopicCommon)
+			for n, event := range batchEvents {
+				if event.e == nil {
 					continue
 				}
-				bp.pub.failover(ctx, n, e.e, *bp.topic)
+				// Record circuit breaker failure before failover
+				bp.pub.connMgr.RecordFailure(n, event.e)
+				if bp.topic == nil {
+					bp.pub.failover(ctx, n, event.e, apidata.TopicCommon)
+					continue
+				}
+				bp.pub.failover(ctx, n, event.e, *bp.topic)
 			}
 		})
-	}
-	cee = make(map[string]*common.Error, len(batchEvents))
-	for n, be := range batchEvents {
-		cee[n] = be.e
 	}
 	return cee, err
 }
 
 type batchEvent struct {
-	e *common.Error
-	n string
+	e          *common.Error
+	contextErr error
+	n          string
 }
 
 type batchFuture struct {
@@ -529,7 +543,14 @@ func (b *batchFuture) get() map[string]batchEvent {
 				func() {
 					mux.Lock()
 					defer mux.Unlock()
-					b.l.Error().Str("err_msg", evt.e.Error()).Str("code", modelv1.Status_name[int32(evt.e.Status())]).Msgf("node %s returns error", evt.n)
+					if evt.e != nil {
+						b.l.Error().Str("err_msg", evt.e.Error()).Str("code", modelv1.Status_name[int32(evt.e.Status())]).Msgf("node %s returns error", evt.n)
+					}
+					previous := b.errors[evt.n]
+					evt.contextErr = multierr.Append(previous.contextErr, evt.contextErr)
+					if evt.e == nil {
+						evt.e = previous.e
+					}
 					b.errors[evt.n] = evt
 				}()
 			}

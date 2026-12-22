@@ -21,12 +21,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"time"
 
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
-	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query"
@@ -84,7 +82,7 @@ func (p *traceQueryProcessor) RevStream(ctx context.Context, message bus.Message
 	spanCount := 0
 	err = plan.(executor.TraceStreamExecutable).ExecuteStream(executor.WithDistributedExecutionContext(ctx, &distributedContext{
 		Broadcaster:   p.broadcaster,
-		Scatterer:     progressScatterer{Scatterer: scatterer, nodes: nodes},
+		Scatterer:     newNodeProgressScatterer(scatterer, nodes, true),
 		timeRange:     queryCriteria.TimeRange,
 		nodeSelectors: nodeSelectors,
 	}), func(result model.TraceResult) error {
@@ -116,38 +114,4 @@ func traceStreamSemantics(queryCriteria *tracev1.QueryRequest, nodeSelectors map
 		return modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT
 	}
 	return modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_TRACE_EQUAL_KEY_RUNS
-}
-
-// progressScatterer reports the opened and the finished node streams, and lets them end with the client.
-type progressScatterer struct {
-	bus.Scatterer
-	nodes *executor.NodeProgress
-}
-
-func (s progressScatterer) Scatter(ctx context.Context, topic bus.Topic, message bus.Message, opts bus.ScatterOptions) ([]bus.NodeStream, error) {
-	opts.CancelOnClose = true
-	streams, err := s.Scatterer.Scatter(ctx, topic, message, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", queue.ErrScatterFailed, err)
-	}
-	s.nodes.Opened(uint32(len(streams)))
-	for i := range streams {
-		streams[i] = &progressNodeStream{NodeStream: streams[i], nodes: s.nodes}
-	}
-	return streams, nil
-}
-
-type progressNodeStream struct {
-	bus.NodeStream
-	nodes    *executor.NodeProgress
-	finished bool
-}
-
-func (s *progressNodeStream) Next(ctx context.Context) (bus.Message, error) {
-	msg, err := s.NodeStream.Next(ctx)
-	if errors.Is(err, io.EOF) && !s.finished {
-		s.finished = true
-		s.nodes.Finished()
-	}
-	return msg, err
 }

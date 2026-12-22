@@ -86,69 +86,29 @@ type traceStreamCall struct {
 }
 
 // streamQuery runs an authorized query and sends its events with the call.
-func (s *traceService) streamQuery(ctx context.Context, req *tracev1.QueryRequest, call traceStreamCall) (err error) {
-	if call.options.GetStreamDeduplicationWindow() != nil {
-		return status.Error(codes.InvalidArgument, "stream_deduplication_window applies to stream queries only")
-	}
-	var limit uint32
-	if !call.empty {
-		if limit = req.GetLimit(); limit == 0 {
-			limit = defaultTraceQueryLimit
-		}
-		var release func()
-		if ctx, release, err = admitStreamQuery(ctx, s.queryBudget, limit, req.GetOffset()); err != nil {
-			return err
-		}
-		defer release()
-	}
-	releaseGroups, err := s.groupRepo.acquireGroups(req.Groups)
-	if err != nil {
-		return err
-	}
-	defer releaseGroups()
-	for _, g := range req.Groups {
-		s.metrics.totalStarted.Inc(1, g, "trace", streamQueryMethod)
-	}
-	defer func() { s.recordStreamQuery(req, call.start, err) }()
+func (s *traceService) streamQuery(ctx context.Context, req *tracev1.QueryRequest, call traceStreamCall) error {
 	if req.GetTimeRange() == nil {
 		req.TimeRange = timestamp.DefaultTimeRange
 	}
-	if err = timestamp.CheckTimeRange(req.GetTimeRange()); err != nil {
-		return status.Errorf(codes.InvalidArgument, "%v is invalid :%s", req.GetTimeRange(), err)
-	}
-
-	sender := newStreamSender(ctx, s.l, s.streamSendTimeout(), call.send)
-	defer sender.close()
-	out := &resultStream[*tracev1.Trace]{
-		start:    call.start,
-		events:   call.events,
-		sender:   sender,
-		settings: newStreamSettings(call.options, defaultTraceStreamRows),
-		limit:    uint64(limit),
-	}
-	return streamScanStatus(ctx, s.streamTraces(ctx, req, out))
+	return runStreamQuery(ctx, s.streamDeps(), streamQuery[*tracev1.Trace]{
+		start:        call.start,
+		req:          req,
+		options:      call.options,
+		send:         call.send,
+		events:       call.events,
+		model:        "trace",
+		defaultLimit: defaultTraceQueryLimit,
+		defaultRows:  defaultTraceStreamRows,
+		empty:        call.empty,
+	}, func(ctx context.Context, out *resultStream[*tracev1.Trace]) error {
+		return s.streamTraces(ctx, req, out)
+	})
 }
 
-func (s *traceService) streamSendTimeout() time.Duration {
-	if s.sendTimeout > 0 {
-		return s.sendTimeout
-	}
-	return defaultStreamSendTimeout
-}
-
-func (s *traceService) recordStreamQuery(req *tracev1.QueryRequest, start time.Time, err error) {
-	duration := time.Since(start)
-	for _, g := range req.Groups {
-		s.metrics.totalFinished.Inc(1, g, "trace", streamQueryMethod)
-		if err != nil {
-			s.metrics.totalErr.Inc(1, g, "trace", streamQueryMethod)
-		}
-		s.metrics.totalLatency.Inc(duration.Seconds(), g, "trace", streamQueryMethod)
-	}
-	if s.queryAccessLog != nil {
-		if errAccessLog := s.queryAccessLog.WriteQuery("trace", start, duration, req, err); errAccessLog != nil {
-			s.l.Error().Err(errAccessLog).Msg("query access log error")
-		}
+func (s *traceService) streamDeps() streamQueryDeps {
+	return streamQueryDeps{
+		l: s.l, metrics: s.metrics, queryBudget: s.queryBudget, groupRepo: s.groupRepo,
+		accessLog: s.queryAccessLog, sendTimeout: s.sendTimeout,
 	}
 }
 

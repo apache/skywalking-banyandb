@@ -42,6 +42,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/bydbql"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
+	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
 )
 
 const traceStatement = "SELECT () FROM TRACE t IN g TIME > '-15m'"
@@ -311,7 +312,7 @@ func TestBydbQLStreamQueryMeasureRows(t *testing.T) {
 	got := streamBydbQL(t.Context(), t, h, request)
 	require.NoError(t, got.err)
 	require.Equal(t, bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_MEASURE, got.header.GetResultType())
-	require.EqualValues(t, defaultMeasureQueryLimit, got.header.GetHeader().GetEffectiveLimit())
+	require.EqualValues(t, vmeasure.DefaultLimit, got.header.GetHeader().GetEffectiveLimit())
 	require.Equal(t, versions(3), got.versions)
 	require.Len(t, got.chunks, 2)
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED, got.trailer.GetCompletion())

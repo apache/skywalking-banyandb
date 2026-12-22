@@ -24,9 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"regexp"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -102,24 +100,8 @@ func expectWanted(innerGm gm.Gomega, args helpers.Args, query *measurev1.QueryRe
 	want := &measurev1.QueryResponse{}
 	helpers.UnmarshalYAML(ww, want)
 	if args.DisOrder {
-		slices.SortFunc(want.DataPoints, func(a, b *measurev1.DataPoint) int {
-			if a.Sid != b.Sid {
-				if a.Sid < b.Sid {
-					return -1
-				}
-				return 1
-			}
-			return a.Timestamp.AsTime().Compare(b.Timestamp.AsTime())
-		})
-		slices.SortFunc(resp.DataPoints, func(a, b *measurev1.DataPoint) int {
-			if a.Sid != b.Sid {
-				if a.Sid < b.Sid {
-					return -1
-				}
-				return 1
-			}
-			return a.Timestamp.AsTime().Compare(b.Timestamp.AsTime())
-		})
+		slices.SortFunc(want.DataPoints, compareBySeries)
+		slices.SortFunc(resp.DataPoints, compareBySeries)
 	}
 	// Version/Sid describe a single stored row, so this only holds for a
 	// non-aggregated result (raw scan or raw GroupBy's first-seen-row
@@ -221,20 +203,9 @@ func verifyQLWithRequest(ctx context.Context, innerGm gm.Gomega, args helpers.Ar
 
 // readQL returns the BydbQL statement of args and its parameters, on the stages of args.
 func readQL(innerGm gm.Gomega, args helpers.Args) (string, []*modelv1.TagValue) {
-	qlContent, err := qlFS.ReadFile("input/" + args.Input + ".ql")
+	statement, params, err := helpers.ReadQL(qlFS, args)
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-	qlQueryStr, qlParams, err := helpers.ExtractQL(string(qlContent))
-	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-
-	// Auto-inject stages clause if args.Stages is not empty
-	if len(args.Stages) > 0 {
-		stageClause := " ON " + strings.Join(args.Stages, ", ") + " STAGES"
-		// Use regex to find and replace IN clause with groups
-		// Pattern: IN followed by groups (with or without parentheses)
-		re := regexp.MustCompile(`(?i)\s+IN\s+(\([^)]+\)|[a-zA-Z0-9_-]+(?:\s*,\s*[a-zA-Z0-9_-]+)*)`)
-		qlQueryStr = re.ReplaceAllString(qlQueryStr, " IN $1"+stageClause)
-	}
-	return qlQueryStr, qlParams
+	return statement, params
 }
 
 // VerifyFnWithAuth verify whether the query response matches the wanted result with Auth.
