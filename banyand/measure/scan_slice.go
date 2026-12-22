@@ -33,7 +33,7 @@ import (
 // A time-ordered scan merges every series whose blocks overlap in time. A block cannot be
 // decoded in part, so a merge over blocks that are much wider than the query window (the
 // blocks of a merged part span hours) opens every series at once and keeps the in-range rows
-// of all of them live. When that does not fit the query's budget, the merge unit is cut into
+// of all of them live. When that leaves too little of the query's budget, the merge unit is cut into
 // consecutive time slices. Each slice merges the rows of its own time range from fresh
 // cursors, releases them, then the next slice starts. A block that spans several slices is
 // decoded once per slice, which is the price of not keeping its rows.
@@ -41,8 +41,7 @@ import (
 // The slice width is derived from block metadata and the budget, not configured: it is the
 // widest slice for which the cursors it opens fit the slice budget. When even maxMergeSlices
 // slices miss that budget but fit the whole allowance, the unit is cut into maxMergeSlices
-// slices. A unit that fits whole, which is every narrow query, is not sliced and runs exactly
-// as before.
+// slices. A unit that fits with room to spare, which is every narrow query, is not sliced.
 
 const (
 	// maxMergeSlices bounds the repeated decoding of one block.
@@ -52,10 +51,10 @@ const (
 	sliceBudgetShare = 2
 )
 
-// scanSliceBudget derives, from the query's allowances, what a merge unit may keep live before it
-// is cut into slices (need) and what one slice may keep live once it is (target). Both are 0 when
-// there is no allowance to derive them from. A unit is sliced only when it would not fit the
-// whole allowance: slicing costs repeated decodes, so a merge that fits runs as it always did.
+// scanSliceBudget derives, from the query's allowances, the most a merge unit may keep live (need)
+// and what one slice may keep live once it is cut (target). Both are 0 when
+// there is no allowance to derive them from. Slicing costs repeated decodes, so a merge that
+// fits with room to spare is not sliced.
 func scanSliceBudget(ctx context.Context, tracker *vectorized.MemoryTracker, workspace int64) (need, target int64) {
 	limit := tracker.Limit()
 	if lease, ok := query.BudgetLeaseFromContext(ctx); ok && lease.Limit() > 0 && int64(lease.Limit()) < limit {
@@ -93,7 +92,7 @@ func sliceCost(cursors []*blockCursor, perRow uint64, width int64) uint64 {
 }
 
 // sliceWidth returns the width in nanoseconds of the slices a unit over [lo, hi] is cut into,
-// or 0 when it should not be sliced: it already fits, or slicing cannot make it fit. The width
+// or 0 when it should not be sliced: it fits with room to spare, or slicing cannot make it fit. The width
 // is the widest whose cost fits the slice budget; when even maxMergeSlices slices miss that
 // but fit need, the whole allowance, it is the width of maxMergeSlices slices.
 func sliceWidth(cursors []*blockCursor, perRow uint64, need, budget, lo, hi int64) int64 {
@@ -101,7 +100,8 @@ func sliceWidth(cursors []*blockCursor, perRow uint64, need, budget, lo, hi int6
 	if budget <= 0 || span <= 1 || len(cursors) < 2 {
 		return 0
 	}
-	if sliceCost(cursors, perRow, span) <= uint64(need) {
+	// The rest of the query shares the allowance, so a whole merge leaves an eighth of it free.
+	if sliceCost(cursors, perRow, span) <= uint64(need-need/8) {
 		return 0
 	}
 	minWidth := (span + maxMergeSlices - 1) / maxMergeSlices
@@ -217,14 +217,13 @@ func sliceCloneBytes(bc *blockCursor) int64 {
 
 // sliceMergeUnit cuts a merge unit into time slices when it does not fit the slice budget.
 // It returns the units that replace it, in visiting order, or nil to keep the unit as is.
-// The cursors of the replaced unit are released.
+// The cursors of the replaced unit are released. alone tells that the scan has no other unit.
 //
 // Every slice is cloned up front, so the clones of all slices are live at once: each clone is
 // charged its sliceCloneBytes to the query's tracker, and the charge goes when the clone is
-// released. A unit whose clones do not fit is not sliced: whole it does not fit either, so the
-// query fails, as it did before time slicing, with the tracker's exhaustion error, recorded as a
-// rejection. The unit then keeps its cursors.
-func sliceMergeUnit(unit *scanUnit, budget *scanBudget, desc bool, stats *scanStats) ([]scanUnit, error) {
+// released. When the clones do not fit, the query fails with the tracker's exhaustion error,
+// recorded as a rejection, and the unit keeps its cursors.
+func sliceMergeUnit(unit *scanUnit, budget *scanBudget, desc, alone bool, stats *scanStats) ([]scanUnit, error) {
 	if budget == nil || budget.shared == nil || len(unit.windows) < 2 {
 		return nil, nil
 	}
@@ -276,6 +275,13 @@ func sliceMergeUnit(unit *scanUnit, budget *scanBudget, desc bool, stats *scanSt
 				clones++
 			}
 		}
+	}
+	// A merge that fits on its own is cut only when the slices should need clearly less, as they decode blocks again.
+	// The clones of one unit would also take the room of the others, so it has to be the only one.
+	perRow, need := budget.perRowBytes(), budget.sliceNeed
+	if sliceCost(cursors, perRow, hi-lo+1) <= uint64(need) &&
+		(!alone || !budget.shared.Refunds() || sliceCost(cursors, perRow, width) > uint64(budget.sliceBudget) || charge > need/4) {
+		return nil, nil
 	}
 	if err := budget.shared.Reserve(charge); err != nil {
 		return nil, budget.rejected(fmt.Errorf("cannot cut a merge of %d cursors into %d time slices: their %d clones need %d bytes: %w",

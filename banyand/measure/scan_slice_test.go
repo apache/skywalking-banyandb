@@ -132,7 +132,7 @@ func TestSlicedOrWholeMergeFitsItsDecodeReservations(t *testing.T) {
 	clones := int64(len(unit.windows)) * maxMergeSlices * sliceCloneBytes(unit.windows[0].cursors[0])
 	b.shared = vectorized.NewMemoryTracker(b.sliceNeed + clones)
 	var stats scanStats
-	units, err := sliceMergeUnit(&unit, b, false, &stats)
+	units, err := sliceMergeUnit(&unit, b, false, true, &stats)
 	require.NoError(t, err)
 	if units == nil {
 		units = []scanUnit{unit}
@@ -188,7 +188,8 @@ func TestSliceWidth(t *testing.T) {
 	require.Zero(t, sliceWidth(cursors[:1], perRow, 1, 1, lo, hi), "one cursor")
 	require.Zero(t, sliceWidth(cursors, perRow, 1, 0, lo, hi), "no slice budget")
 	require.Zero(t, sliceWidth(cursors, perRow, 1, 1, lo, lo), "a one-nanosecond span")
-	require.Zero(t, sliceWidth(cursors, perRow, whole, whole/2, lo, hi), "the unit fits the allowance")
+	require.Zero(t, sliceWidth(cursors, perRow, whole*8/7+1, whole/2, lo, hi), "the unit fits with an eighth to spare")
+	require.Positive(t, sliceWidth(cursors, perRow, whole*9/8, cost(span/2), lo, hi), "the unit leaves less than an eighth")
 	minWidth := int64(span / maxMergeSlices)
 	require.Zero(t, sliceWidth(cursors, perRow, cost(minWidth)-1, cost(minWidth)-1, lo, hi), "no width fits")
 
@@ -224,7 +225,7 @@ func TestSliceMergeUnit(t *testing.T) {
 
 	unit, cursors := newUnit(1)
 	var stats scanStats
-	units, err := sliceMergeUnit(&unit, budget, false, &stats)
+	units, err := sliceMergeUnit(&unit, budget, false, true, &stats)
 	require.NoError(t, err)
 	require.Nil(t, units, "a unit of one window is not sliced")
 	require.Equal(t, cursors, unit.windows[0].cursors, "and keeps its cursors")
@@ -239,7 +240,7 @@ func TestSliceMergeUnit(t *testing.T) {
 		width := sliceWidth(cursors, perRow, budget.sliceNeed, budget.sliceBudget, lo, hi)
 		require.Positive(t, width)
 		stats = scanStats{}
-		units, err = sliceMergeUnit(&unit, budget, desc, &stats)
+		units, err = sliceMergeUnit(&unit, budget, desc, true, &stats)
 		require.NoError(t, err)
 		require.Len(t, units, int((hi-lo+width)/width), "desc=%v", desc)
 		require.EqualValues(t, 1, stats.slicedUnits)
@@ -307,6 +308,125 @@ func liveResult(t *testing.T, fx *fxFixture, q *fxQuery, limit uint64) (*queryRe
 	result.budget = newScanBudget(1<<30, result.dp)
 	require.NoError(t, result.budget.attachShared(ctx, len(result.batchSchema.Columns), 1024, len(result.data)))
 	return result, sync.OnceFunc(result.Release)
+}
+
+// The rest of the query holds memory too, so a merge that only just fits has to be sliced.
+func TestMergeLeavesRoomForTheRestOfTheQuery(t *testing.T) {
+	const rows, series = 100, 170
+	var part fxPart
+	for sid := common.SeriesID(1); sid <= series; sid++ {
+		part = append(part, fxRange{sid: sid, from: 1, to: rows, version: 1})
+	}
+	fx := newFixture(t, part)
+	result, closeResult := liveResult(t, fx, prefetchQuery(1, rows, true, true), 16<<20)
+	defer closeResult()
+	need := result.budget.sliceNeed
+	cost := int64(sliceCost(result.data, result.budget.perRowBytes(), rows))
+	require.LessOrEqual(t, cost, need, "the merge alone fits")
+	held := need / 8
+	require.Greater(t, cost+held, need, "but not next to the rest of the query")
+	require.NoError(t, result.budget.shared.Reserve(held))
+	defer result.budget.shared.Release(held)
+
+	got, err := drainRowsErr(result)
+	require.NoError(t, err)
+	require.Len(t, got, series*rows)
+}
+
+// A merge that only just fits still runs whole when slices would not surely save memory.
+func TestTightMergeStaysWholeWhenSlicingDoesNotPay(t *testing.T) {
+	verifyNoScanLeaks(t)
+	const minute = int64(60_000_000_000)
+	monotonic := vectorized.QueryMemoryTracker(vectorized.WithQueryMemoryTracker(
+		query.WithBudgetLease(t.Context(), &scanReuseLease{limit: 1 << 30}), 1<<30), 0)
+	for _, tt := range []struct {
+		tracker *vectorized.MemoryTracker
+		name    string
+		blocks  int
+		rows    uint64
+		encoded uint64
+		columns int
+		sliced  bool
+	}{
+		{name: "slices save enough", blocks: 400, rows: 100, encoded: 4 << 10, sliced: true},
+		{name: "the lease keeps every charge", tracker: monotonic, blocks: 400, rows: 100, encoded: 4 << 10},
+		{name: "a slice misses its budget", blocks: 2, rows: 100, encoded: 1 << 20},
+		{name: "the clones take too much", blocks: 400, rows: 100, encoded: 4 << 10, columns: 1000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var unit scanUnit
+			var cursors []*blockCursor
+			for i := range tt.blocks {
+				bc := generateBlockCursor()
+				bc.bm.seriesID, bc.bm.count, bc.bm.uncompressedSizeBytes = common.SeriesID(i+1), tt.rows, tt.encoded
+				bc.bm.field.columnMetadata = make([]columnMetadata, tt.columns)
+				bc.bm.timestamps.min, bc.bm.timestamps.max = 0, int64(tt.rows)*minute
+				bc.minTimestamp, bc.maxTimestamp = 0, int64(tt.rows)*minute
+				cursors = append(cursors, bc)
+				unit.windows = append(unit.windows, seriesWindow{cursors: []*blockCursor{bc}, sid: bc.bm.seriesID, maxTS: bc.maxTimestamp})
+			}
+			b := &scanBudget{rowBytes: 48, tel: new(scanTelemetry), shared: tt.tracker}
+			b.sliceNeed = int64(sliceCost(cursors, b.perRowBytes(), int64(tt.rows)*minute+1)) * 100 / 95
+			b.sliceBudget = b.sliceNeed / sliceBudgetShare
+			if b.shared == nil {
+				b.shared = vectorized.NewMemoryTracker(b.sliceNeed)
+			}
+			var stats scanStats
+			units, err := sliceMergeUnit(&unit, b, false, true, &stats)
+			require.NoError(t, err)
+			require.Equal(t, tt.sliced, units != nil, "slices: %d", stats.slices)
+			for _, u := range append(units, unit) {
+				for _, w := range u.windows {
+					releaseCursors(w.cursors)
+				}
+			}
+			require.Zero(t, b.shared.Used())
+		})
+	}
+}
+
+// Slicing blocks this short saves nothing, so their merge has to run whole to succeed.
+func TestTightMergeOfShortBlocksSucceeds(t *testing.T) {
+	const rows, series = 30, 295
+	var part fxPart
+	for sid := common.SeriesID(1); sid <= series; sid++ {
+		part = append(part, fxRange{sid: sid, from: 1, to: rows, version: 1})
+	}
+	result, closeResult := liveResult(t, newFixture(t, part), prefetchQuery(1, rows, true, true), 16<<20)
+	defer closeResult()
+	cost, need := int64(sliceCost(result.data, result.budget.perRowBytes(), rows)), result.budget.sliceNeed
+	require.LessOrEqual(t, cost, need)
+	require.Greater(t, cost, need-need/8, "the merge only just fits")
+	got, err := drainRowsErr(result)
+	require.NoError(t, err)
+	require.Len(t, got, series*rows)
+}
+
+// The slices of one merge must not take the memory the scan's other merges need.
+func TestTightMergesOfOneScanSucceed(t *testing.T) {
+	const rows, units = 60, 8
+	var parts []fxPart
+	for u := range int64(units) {
+		from := 1 + u*(rows+5)
+		sid := common.SeriesID(2*u + 1)
+		parts = append(parts, fxPart{{sid: sid, from: from, to: from + rows - 1, version: 1}, {sid: sid + 1, from: from, to: from + rows - 1, version: 1}})
+	}
+	// The limit puts some of the merges above seven eighths of the allowance and some below.
+	result, closeResult := liveResult(t, newFixture(t, parts...), prefetchQuery(1, units*(rows+5), true, true), 2303525)
+	defer closeResult()
+	need, tight := result.budget.sliceNeed, 0
+	for u := range units {
+		cost := int64(sliceCost(result.data[2*u:2*u+2], result.budget.perRowBytes(), rows))
+		require.LessOrEqual(t, cost, need)
+		if cost > need-need/8 {
+			tight++
+		}
+	}
+	require.Positive(t, tight)
+	require.Less(t, tight, units)
+	got, err := drainRowsErr(result)
+	require.NoError(t, err)
+	require.Len(t, got, 2*units*rows)
 }
 
 // TestMeasureTimeSlicedMerge prints, for a time-ordered scan of many series whose blocks share one

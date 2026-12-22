@@ -210,7 +210,7 @@ func sliceUnits(units []scanUnit, budget *scanBudget, desc bool, stats *scanStat
 	var out []scanUnit
 	changed := false
 	for i := range units {
-		replacement, err := sliceMergeUnit(&units[i], budget, desc, stats)
+		replacement, err := sliceMergeUnit(&units[i], budget, desc, len(units) == 1, stats)
 		if err != nil {
 			if !changed {
 				return units, err

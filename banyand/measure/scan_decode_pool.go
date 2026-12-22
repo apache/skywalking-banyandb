@@ -472,8 +472,8 @@ type scanBudget struct {
 	workspace int64
 	rowBytes  uint64
 	columns   uint64
-	// sliceNeed is what a time-ordered merge may keep live before it is cut into time slices, and
-	// sliceBudget what one slice may keep live; zero disables slicing (see sliceMergeUnit).
+	// sliceNeed is the most a time-ordered merge may keep live, and sliceBudget what one time slice
+	// of it may keep live; zero disables slicing (see sliceMergeUnit).
 	sliceNeed     int64
 	sliceBudget   int64
 	quota         int64
