@@ -285,6 +285,7 @@ func GlobalMethodPolicies() MethodPolicyTable {
 		permissionPolicy("/banyandb.property.v1.PropertyService/Apply", auth.PermissionDataWrite, ScopePropertyGroup),
 		permissionPolicy("/banyandb.property.v1.PropertyService/Delete", auth.PermissionDataWrite, ScopeDirectGroup),
 		permissionPolicy("/banyandb.bydbql.v1.BydbQLService/Query", auth.PermissionDataRead, ScopePostTransform),
+		permissionPolicy("/banyandb.bydbql.v1.BydbQLService/StreamQuery", auth.PermissionDataRead, ScopePostTransform),
 	}
 	for _, service := range []string{
 		"StreamRegistryService", "MeasureRegistryService", "TraceRegistryService", "IndexRuleRegistryService",
@@ -560,9 +561,10 @@ func NewAuthorizationStreamInterceptor(
 	}
 }
 
-// decidedOnReceive reports whether a stream's scopes are in the messages it receives.
+// decidedOnReceive reports whether a stream's scopes are in the messages it receives. The decision is recorded where it
+// is made: by the stream's wrapper, or by the handler that transforms the statement.
 func decidedOnReceive(scope ScopeFamily) bool {
-	return scope == ScopeFrameGroups || scope == ScopeStreamedQuery
+	return scope == ScopeFrameGroups || scope == ScopeStreamedQuery || scope == ScopePostTransform
 }
 
 func authorizeReceived(stream grpclib.ServerStream, authorization FrameAuthorization) grpclib.ServerStream {
@@ -571,6 +573,8 @@ func authorizeReceived(stream grpclib.ServerStream, authorization FrameAuthoriza
 		return NewFrameAuthorizer(stream, authorization)
 	case ScopeStreamedQuery:
 		return &streamedQueryAuthorizer{ServerStream: stream, authorization: authorization}
+	case ScopePostTransform:
+		return &transformedQueryStream{ServerStream: stream, ctx: stream.Context(), snapshots: authorization.Snapshots}
 	default:
 		return stream
 	}

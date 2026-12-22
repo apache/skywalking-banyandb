@@ -61,24 +61,46 @@ var traceStreamEvents = streamEvents[*tracev1.Trace]{
 }
 
 // StreamQuery runs the query of Query and sends its traces as the merge completes them.
-func (s *traceService) StreamQuery(request *tracev1.StreamQueryRequest, stream tracev1.TraceService_StreamQueryServer) (err error) {
+func (s *traceService) StreamQuery(request *tracev1.StreamQueryRequest, stream tracev1.TraceService_StreamQueryServer) error {
 	start := time.Now()
 	req := request.GetQuery()
 	if req == nil {
 		return status.Error(codes.InvalidArgument, "query request is nil")
 	}
-	if request.GetOptions().GetStreamDeduplicationWindow() != nil {
+	return s.streamQuery(stream.Context(), req, traceStreamCall{
+		start:   start,
+		options: request.GetOptions(),
+		events:  traceStreamEvents,
+		send:    func(event proto.Message) error { return stream.Send(event.(*tracev1.StreamQueryResponse)) },
+	})
+}
+
+// traceStreamCall is how one RPC delivers the result of a streamed trace query.
+type traceStreamCall struct {
+	start   time.Time
+	options *modelv1.StreamOptions
+	send    func(proto.Message) error
+	events  streamEvents[*tracev1.Trace]
+	// empty is set when the statement asks for no row. A request has no way to say so: its limit of zero is the default.
+	empty bool
+}
+
+// streamQuery runs an authorized query and sends its events with the call.
+func (s *traceService) streamQuery(ctx context.Context, req *tracev1.QueryRequest, call traceStreamCall) (err error) {
+	if call.options.GetStreamDeduplicationWindow() != nil {
 		return status.Error(codes.InvalidArgument, "stream_deduplication_window applies to stream queries only")
 	}
-	limit := req.GetLimit()
-	if limit == 0 {
-		limit = defaultTraceQueryLimit
+	var limit uint32
+	if !call.empty {
+		if limit = req.GetLimit(); limit == 0 {
+			limit = defaultTraceQueryLimit
+		}
+		var release func()
+		if ctx, release, err = admitStreamQuery(ctx, s.queryBudget, limit, req.GetOffset()); err != nil {
+			return err
+		}
+		defer release()
 	}
-	ctx, release, err := admitStreamQuery(stream.Context(), s.queryBudget, limit, req.GetOffset())
-	if err != nil {
-		return err
-	}
-	defer release()
 	releaseGroups, err := s.groupRepo.acquireGroups(req.Groups)
 	if err != nil {
 		return err
@@ -87,7 +109,7 @@ func (s *traceService) StreamQuery(request *tracev1.StreamQueryRequest, stream t
 	for _, g := range req.Groups {
 		s.metrics.totalStarted.Inc(1, g, "trace", streamQueryMethod)
 	}
-	defer func() { s.recordStreamQuery(req, start, err) }()
+	defer func() { s.recordStreamQuery(req, call.start, err) }()
 	if req.GetTimeRange() == nil {
 		req.TimeRange = timestamp.DefaultTimeRange
 	}
@@ -95,15 +117,13 @@ func (s *traceService) StreamQuery(request *tracev1.StreamQueryRequest, stream t
 		return status.Errorf(codes.InvalidArgument, "%v is invalid :%s", req.GetTimeRange(), err)
 	}
 
-	sender := newStreamSender(ctx, s.l, s.streamSendTimeout(), func(event proto.Message) error {
-		return stream.Send(event.(*tracev1.StreamQueryResponse))
-	})
+	sender := newStreamSender(ctx, s.l, s.streamSendTimeout(), call.send)
 	defer sender.close()
 	out := &resultStream[*tracev1.Trace]{
-		start:    start,
-		events:   traceStreamEvents,
+		start:    call.start,
+		events:   call.events,
 		sender:   sender,
-		settings: newStreamSettings(request.GetOptions(), defaultTraceStreamRows),
+		settings: newStreamSettings(call.options, defaultTraceStreamRows),
 		limit:    uint64(limit),
 	}
 	return streamScanStatus(ctx, s.streamTraces(ctx, req, out))
@@ -161,7 +181,8 @@ func (s *traceService) streamTraces(ctx context.Context, req *tracev1.QueryReque
 			return resolveQueryGateRevision(traceReg, schema.KindTrace, group, name, loc.ModRevision, ok)
 		}, s.maxWaitDuration)
 	recordQueryGateStatuses(s.metrics, rpcLabelTraceStreamQuery, gatedStatuses)
-	if shortCircuit || s.applyClamp(req) {
+	// The limit is zero only for a statement that asks for no row.
+	if shortCircuit || out.limit == 0 || s.applyClamp(req) {
 		// Nothing is scanned, and the empty result is the one of the unary query.
 		if err = out.sendHeader(ctx, gatedStatuses, true, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
 			return err

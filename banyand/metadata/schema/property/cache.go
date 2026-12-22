@@ -280,6 +280,19 @@ func (c *schemaCache) GetAllEntries() map[string]*cacheEntry {
 	return result
 }
 
+// GetEntriesByGroup snapshots the live children of a group.
+func (c *schemaCache) GetEntriesByGroup(group string) []*cacheEntry {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var entries []*cacheEntry
+	for _, entry := range c.entries {
+		if entry.group == group {
+			entries = append(entries, entry)
+		}
+	}
+	return entries
+}
+
 // GetEntriesByKind returns entries filtered by kind.
 func (c *schemaCache) GetEntriesByKind(kind schema.Kind) map[string]*cacheEntry {
 	c.mu.RLock()
