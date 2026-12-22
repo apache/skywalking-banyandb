@@ -118,47 +118,18 @@ func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.Q
 	if req.Trace {
 		out.startTrace(ctx, req, "measure-grpc", "response_data_point_count")
 	}
-	shortCircuited := func(statuses map[string]modelv1.Status) error {
-		// Nothing is scanned, and the empty result is the one of the unary query.
-		return out.shortCircuit(ctx, statuses)
-	}
-	// complete adds what the unary query adds to an empty result: the row of an empty count distinct of BydbQL.
-	complete := func(resp *measurev1.QueryResponse) *measurev1.QueryResponse {
-		if call.fromQL && call.plan == nil {
-			return completeEmptyQLCountDistinct(req, resp)
-		}
-		return resp
-	}
-	// whole sends a result the query has completed at once. scanned is false when nothing was read for it.
-	whole := func(resp *measurev1.QueryResponse, scanned bool) error {
-		resp = complete(resp)
-		if !scanned && len(resp.GetDataPoints()) == 0 {
-			return shortCircuited(resp.GetGroupStatuses())
-		}
-		if err := out.sendHeader(ctx, resp.GetGroupStatuses(), false, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
-			return err
-		}
-		for _, point := range resp.GetDataPoints() {
-			if out.limitReached() {
-				break
-			}
-			if err := out.add(ctx, point); err != nil {
-				return err
-			}
-		}
-		return out.complete(ctx, resp.GetTrace())
-	}
+	running := measureStream{req: req, call: call, out: out}
 	plan := call.plan
 	gatedStatuses, shortCircuit := ms.gateQuery(req, rpcLabelMeasureStreamQuery)
 	if shortCircuit {
-		return whole(&measurev1.QueryResponse{GroupStatuses: gatedStatuses}, false)
+		return running.whole(ctx, &measurev1.QueryResponse{GroupStatuses: gatedStatuses}, false)
 	}
 	resp, scanned, err := ms.completedResult(ctx, req, plan, gatedStatuses)
 	if err != nil {
 		return err
 	}
 	if resp != nil {
-		return whole(resp, scanned)
+		return running.whole(ctx, resp, scanned)
 	}
 	feat, err := ms.broadcaster.Publish(ctx, data.TopicMeasureQuery,
 		bus.NewMessage(bus.MessageID(out.start.UnixNano()), measureBatchRequest(req, plan)))
@@ -172,7 +143,7 @@ func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.Q
 		if emptyErr != nil {
 			return emptyErr
 		}
-		return whole(resp, true)
+		return running.whole(ctx, resp, true)
 	}
 	if err != nil {
 		return err
@@ -185,7 +156,7 @@ func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.Q
 		}
 		if out.rows+uint64(len(out.pending)) == 0 {
 			// Only a row the unary query adds to an empty result can be due here.
-			for _, point := range complete(&measurev1.QueryResponse{GroupStatuses: gatedStatuses}).GetDataPoints() {
+			for _, point := range running.complete(&measurev1.QueryResponse{GroupStatuses: gatedStatuses}).GetDataPoints() {
 				if err = out.add(ctx, point); err != nil {
 					return err
 				}
@@ -217,6 +188,42 @@ func (ms *measureService) completedResult(ctx context.Context, req *measurev1.Qu
 		return resp, true, err
 	}
 	return nil, false, nil
+}
+
+// measureStream is one running streamed measure query.
+type measureStream struct {
+	req  *measurev1.QueryRequest
+	out  *resultStream[*measurev1.DataPoint]
+	call measureStreamCall
+}
+
+// complete adds what the unary query adds to an empty result: the row of an empty count distinct of BydbQL.
+func (s measureStream) complete(resp *measurev1.QueryResponse) *measurev1.QueryResponse {
+	if s.call.fromQL && s.call.plan == nil {
+		return completeEmptyQLCountDistinct(s.req, resp)
+	}
+	return resp
+}
+
+// whole sends a result the query has completed at once. scanned is false when nothing was read for it.
+func (s measureStream) whole(ctx context.Context, resp *measurev1.QueryResponse, scanned bool) error {
+	resp = s.complete(resp)
+	if !scanned && len(resp.GetDataPoints()) == 0 {
+		// Nothing is scanned, and the empty result is the one of the unary query.
+		return s.out.shortCircuit(ctx, resp.GetGroupStatuses())
+	}
+	if err := s.out.sendHeader(ctx, resp.GetGroupStatuses(), false, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
+		return err
+	}
+	for _, point := range resp.GetDataPoints() {
+		if s.out.limitReached() {
+			break
+		}
+		if err := s.out.add(ctx, point); err != nil {
+			return err
+		}
+	}
+	return s.out.complete(ctx, resp.GetTrace())
 }
 
 // relayDataPoints sends the header and then the data points of result until it ends or the limit is reached.
