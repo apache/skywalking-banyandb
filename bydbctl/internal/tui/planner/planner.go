@@ -524,6 +524,9 @@ func filterColumn(columnName string, schema session.SchemaSnapshot) (session.Sch
 	if columnErr != nil {
 		return session.SchemaColumn{}, columnErr
 	}
+	if schema.Type == session.ResourceTypeMeasure && column.Kind == session.SchemaColumnField {
+		return column, nil
+	}
 	if column.Kind != session.SchemaColumnTag && column.Kind != session.SchemaColumnEntityTag {
 		return session.SchemaColumn{}, diagnosticError("FILTER_COLUMN_NOT_TAG", "/filter/column", fmt.Sprintf("filter column %q must be a tag", columnName))
 	}
@@ -619,22 +622,35 @@ func compileOrder(order *Order, schema session.SchemaSnapshot) (string, error) {
 			return sortableIndex.RuleName + " " + string(order.Direction), nil
 		}
 	}
-	if len(schema.SortableIndexes) == 0 {
-		column, columnErr := typedColumn(indexRuleName, schema)
-		if columnErr == nil && column.Indexed {
-			return column.Name + " " + string(order.Direction), nil
-		}
+	column, columnErr := typedColumn(indexRuleName, schema)
+	if columnErr == nil && isSortableColumn(column, schema) {
+		return column.Name + " " + string(order.Direction), nil
 	}
 	allowedRules := []string{"TIME"}
 	for _, sortableIndex := range schema.SortableIndexes {
 		allowedRules = append(allowedRules, sortableIndex.RuleName)
 	}
-	return "", diagnosticError(
-		"ORDER_INDEX_NOT_SORTABLE",
-		"/order_by/index_rule",
-		fmt.Sprintf("ORDER BY index rule %q is not sortable", indexRuleName),
-		allowedRules...,
-	)
+	message := fmt.Sprintf("ORDER BY index rule %q is not sortable", indexRuleName)
+	if schema.Type == session.ResourceTypeMeasure {
+		message = fmt.Sprintf("ORDER BY %q requires TIME, a sortable index rule, or a scalar measure column", indexRuleName)
+	}
+	return "", diagnosticError("ORDER_INDEX_NOT_SORTABLE", "/order_by/index_rule", message, allowedRules...)
+}
+
+func isSortableColumn(column session.SchemaColumn, schema session.SchemaSnapshot) bool {
+	if schema.Type != session.ResourceTypeMeasure {
+		return len(schema.SortableIndexes) == 0 && column.Indexed
+	}
+	// The liaison can sort scalar measure columns independently of native index rules.
+	if column.Kind != session.SchemaColumnField && column.Kind != session.SchemaColumnTag && column.Kind != session.SchemaColumnEntityTag {
+		return false
+	}
+	switch column.Type {
+	case session.SchemaValueTypeInt, session.SchemaValueTypeFloat, session.SchemaValueTypeString, session.SchemaValueTypeBinary, session.SchemaValueTypeTimestamp:
+		return true
+	default:
+		return false
+	}
 }
 
 func compileLimit(limit int) (int, error) {
