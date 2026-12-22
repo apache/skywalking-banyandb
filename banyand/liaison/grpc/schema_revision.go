@@ -25,8 +25,9 @@ import (
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 )
 
-// clampQueryTimeRange moves the range begin up to the schema creation and reports whether the range is empty.
-// Only clients that send groupModRevisions opt in; legacy clients still get data older than the schema.
+// clampQueryTimeRange moves the range begin up to the latest schema creation in groups and reports whether the range
+// is empty. It is opt-in via groupModRevisions, so legacy clients and fixtures that write old data into a new schema
+// still get that data.
 func clampQueryTimeRange(timeRange *modelv1.TimeRange, groupModRevisions map[string]int64, groups []string,
 	createdAt func(group string) *timestamppb.Timestamp,
 ) bool {

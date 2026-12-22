@@ -64,7 +64,7 @@ type streamEnds struct {
 	err     error
 }
 
-// walkStream reads the rest of a stream and checks the event order. onEvent gets every event.
+// walkStream reads the rest of a stream and checks the event grammar. onEvent gets every event.
 func walkStream[R streamResponse](t *testing.T, ends *streamEnds, recv func() (R, error), rows func(R) int, onEvent func(R)) {
 	t.Helper()
 	for {

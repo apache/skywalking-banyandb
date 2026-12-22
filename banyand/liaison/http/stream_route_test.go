@@ -130,7 +130,7 @@ func (s *measureEventStream) Send(event *tracev1.StreamQueryResponse) error {
 	return s.stream.Send(out)
 }
 
-// streamRoute is a streaming route of the gateway. payloads returns the payload size of every row of a chunk.
+// streamRoute is a streaming route of the gateway. payloads returns the payload size of every span in a chunk.
 type streamRoute struct {
 	payloads func(t *testing.T, chunk json.RawMessage) []int
 	name     string
