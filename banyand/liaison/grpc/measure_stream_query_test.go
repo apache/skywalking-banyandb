@@ -17,7 +17,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,9 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	grpclib "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/apache/skywalking-banyandb/api/data"
@@ -42,7 +39,6 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/partition"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
-	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
 )
 
 // pointStep returns the i-th data point of a scripted result; (nil, nil) ends it.
@@ -153,24 +149,9 @@ func newMeasureStreamHarness(t *testing.T, step pointStep) *measureStreamHarness
 	h.svc = svc
 	server := grpclib.NewServer(grpclib.StatsHandler(queryAdmissionStatsHandler{}))
 	measurev1.RegisterMeasureServiceServer(server, svc)
-	listener := bufconn.Listen(1 << 20)
-	served := make(chan struct{})
-	go func() {
-		defer close(served)
-		_ = server.Serve(listener)
-	}()
-	conn, err := grpclib.NewClient("passthrough:///bufnet", grpclib.WithTransportCredentials(insecure.NewCredentials()),
-		grpclib.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
-	require.NoError(t, err)
-	h.client = measurev1.NewMeasureServiceClient(conn)
-	t.Cleanup(func() {
-		_ = conn.Close()
-		server.Stop()
-		<-served
-		require.Eventually(t, func() bool {
-			return h.budget.Reserved() == 0 && !senderRunning()
-		}, 10*time.Second, 5*time.Millisecond, "sender and memory must be released")
-	})
+	h.client = measurev1.NewMeasureServiceClient(serveBufconn(t, server, func() bool {
+		return h.budget.Reserved() == 0 && !senderRunning()
+	}))
 	return h
 }
 
@@ -193,9 +174,7 @@ func numberedPoints(n int) pointStep {
 }
 
 type receivedMeasureStream struct {
-	header   *modelv1.StreamHeader
-	trailer  *modelv1.StreamTrailer
-	err      error
+	streamEnds
 	versions []int64
 	chunks   int
 }
@@ -208,36 +187,17 @@ func receiveMeasureEvents(t *testing.T, stream measurev1.MeasureService_StreamQu
 // continueMeasureEvents receives the rest of a stream whose first events the test read itself.
 func continueMeasureEvents(t *testing.T, stream measurev1.MeasureService_StreamQueryClient, out *receivedMeasureStream) *receivedMeasureStream {
 	t.Helper()
-	for {
-		event, err := stream.Recv()
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				out.err = err
-				require.Nil(t, out.trailer, "a failed stream must have no trailer")
+	walkStream(t, &out.streamEnds, stream.Recv, func(e *measurev1.StreamQueryResponse) int { return len(e.GetChunk().GetDataPoints()) },
+		func(e *measurev1.StreamQueryResponse) {
+			if e.GetChunk() == nil {
+				return
 			}
-			return out
-		}
-		require.Nil(t, out.trailer, "no event may follow the trailer")
-		switch e := event.GetEvent().(type) {
-		case *measurev1.StreamQueryResponse_Header:
-			require.Nil(t, out.header, "the header must come once")
-			out.header = e.Header
-		case *measurev1.StreamQueryResponse_Chunk:
-			require.NotNil(t, out.header, "the header must come first")
-			require.NotEmpty(t, e.Chunk.GetDataPoints())
 			out.chunks++
-			for _, point := range e.Chunk.GetDataPoints() {
+			for _, point := range e.GetChunk().GetDataPoints() {
 				out.versions = append(out.versions, point.GetVersion())
 			}
-		case *measurev1.StreamQueryResponse_Progress:
-			require.NotNil(t, out.header, "the header must come first")
-		case *measurev1.StreamQueryResponse_Trailer:
-			require.NotNil(t, out.header, "the header must come first")
-			out.trailer = e.Trailer
-		default:
-			t.Fatalf("unrecognized event %T", e)
-		}
-	}
+		})
+	return out
 }
 
 func versions(n int) []int64 {
@@ -252,8 +212,7 @@ func TestMeasureStreamQueryChunksAndCompletes(t *testing.T) {
 	h := newMeasureStreamHarness(t, numberedPoints(10))
 	req := measureStreamRequest(50)
 	req.Options = &modelv1.StreamOptions{MaxChunkRows: 4}
-	stream, err := h.client.StreamQuery(t.Context(), req)
-	require.NoError(t, err)
+	stream := h.open(t.Context(), t, req)
 	got := receiveMeasureEvents(t, stream)
 	require.NoError(t, got.err)
 	require.Equal(t, versions(10), got.versions)
@@ -265,14 +224,16 @@ func TestMeasureStreamQueryChunksAndCompletes(t *testing.T) {
 	require.Eventually(t, h.result.closed.Load, 5*time.Second, 5*time.Millisecond, "the result must be closed")
 }
 
+// documentedMeasureLimit is the limit of a request that sets none, as docs/interacting/client.md documents it.
+const documentedMeasureLimit = 100
+
 func TestMeasureStreamQueryDefaultLimit(t *testing.T) {
 	h := newMeasureStreamHarness(t, numberedPoints(150))
-	stream, err := h.client.StreamQuery(t.Context(), measureStreamRequest(0))
-	require.NoError(t, err)
+	stream := h.open(t.Context(), t, measureStreamRequest(0))
 	got := receiveMeasureEvents(t, stream)
 	require.NoError(t, got.err)
-	require.Equal(t, uint64(100), got.header.GetEffectiveLimit(), "a query without a limit gets the one of the unary query")
-	require.Len(t, got.versions, 100)
+	require.Equal(t, uint64(documentedMeasureLimit), got.header.GetEffectiveLimit(), "a query without a limit gets the one of the unary query")
+	require.Len(t, got.versions, documentedMeasureLimit)
 }
 
 func TestMeasureStreamQueryDeliversBeforeTheResultEnds(t *testing.T) {
@@ -295,8 +256,7 @@ func TestMeasureStreamQueryDeliversBeforeTheResultEnds(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	stream, err := h.client.StreamQuery(ctx, measureStreamRequest(10))
-	require.NoError(t, err)
+	stream := h.open(ctx, t, measureStreamRequest(10))
 	event, err := stream.Recv()
 	require.NoError(t, err)
 	header := event.GetHeader()
@@ -306,7 +266,7 @@ func TestMeasureStreamQueryDeliversBeforeTheResultEnds(t *testing.T) {
 	require.Equal(t, []*measurev1.DataPoint{{Version: 0}}, event.GetChunk().GetDataPoints(),
 		"the first row is sent while the result still waits")
 	close(gate)
-	got := continueMeasureEvents(t, stream, &receivedMeasureStream{header: header})
+	got := continueMeasureEvents(t, stream, &receivedMeasureStream{streamEnds: streamEnds{header: header}})
 	require.NoError(t, got.err)
 	require.Equal(t, []int64{1}, got.versions)
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED, got.trailer.GetCompletion())
@@ -323,8 +283,7 @@ func TestMeasureStreamQueryLimitStopsTheResult(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	stream, err := h.client.StreamQuery(ctx, measureStreamRequest(3))
-	require.NoError(t, err)
+	stream := h.open(ctx, t, measureStreamRequest(3))
 	got := receiveMeasureEvents(t, stream)
 	require.NoError(t, got.err)
 	require.Equal(t, versions(3), got.versions)
@@ -339,8 +298,7 @@ func TestMeasureStreamQueryFailsWhenTheResultFails(t *testing.T) {
 		}
 		return nil, errors.New("a data node failed")
 	})
-	stream, err := h.client.StreamQuery(t.Context(), measureStreamRequest(10))
-	require.NoError(t, err)
+	stream := h.open(t.Context(), t, measureStreamRequest(10))
 	got := receiveMeasureEvents(t, stream)
 	require.Error(t, got.err, "a failed result must not end as if it were complete")
 	require.Contains(t, got.err.Error(), "a data node failed")
@@ -357,9 +315,8 @@ func TestMeasureStreamQueryRejectsBadRequests(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			stream, err := h.client.StreamQuery(t.Context(), req)
-			require.NoError(t, err)
-			_, err = stream.Recv()
+			stream := h.open(t.Context(), t, req)
+			_, err := stream.Recv()
 			require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
 		})
 	}
@@ -372,8 +329,7 @@ func TestMeasureStreamQueryReaderPanicFailsTheQuery(t *testing.T) {
 		}
 		panic("a broken result")
 	})
-	stream, err := h.client.StreamQuery(t.Context(), measureStreamRequest(10))
-	require.NoError(t, err)
+	stream := h.open(t.Context(), t, measureStreamRequest(10))
 	got := receiveMeasureEvents(t, stream)
 	require.Error(t, got.err, "a panic must fail the query instead of ending it short")
 	require.Contains(t, got.err.Error(), "a broken result")
@@ -390,8 +346,7 @@ func TestMeasureStreamQueryReaderAfterTheLimit(t *testing.T) {
 			}
 			panic("a broken result")
 		})
-		stream, err := h.client.StreamQuery(t.Context(), measureStreamRequest(1))
-		require.NoError(t, err)
+		stream := h.open(t.Context(), t, measureStreamRequest(1))
 		got := receiveMeasureEvents(t, stream)
 		require.Error(t, got.err)
 		require.Contains(t, got.err.Error(), "a broken result")
@@ -405,8 +360,7 @@ func TestMeasureStreamQueryReaderAfterTheLimit(t *testing.T) {
 			<-ctx.Done()
 			return nil, errors.New("the node stream was closed")
 		})
-		stream, err := h.client.StreamQuery(t.Context(), measureStreamRequest(1))
-		require.NoError(t, err)
+		stream := h.open(t.Context(), t, measureStreamRequest(1))
 		got := receiveMeasureEvents(t, stream)
 		require.NoError(t, got.err)
 		require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED, got.trailer.GetCompletion())
@@ -418,16 +372,15 @@ func TestMeasureStreamQueryReportsTheNodes(t *testing.T) {
 	h := newMeasureStreamHarness(t, numberedPoints(2))
 	h.result.nodes = &executor.NodeProgress{}
 	h.result.nodes.Opened(2)
-	stream, err := h.client.StreamQuery(t.Context(), measureStreamRequest(10))
-	require.NoError(t, err)
+	stream := h.open(t.Context(), t, measureStreamRequest(10))
 	got := receiveMeasureEvents(t, stream)
 	require.NoError(t, got.err)
 	require.EqualValues(t, 2, got.trailer.GetStats().GetNodesQueried())
 }
 
-func openMeasureStream(t *testing.T, h *measureStreamHarness, req *measurev1.StreamQueryRequest) measurev1.MeasureService_StreamQueryClient {
+func (h *measureStreamHarness) open(ctx context.Context, t *testing.T, req *measurev1.StreamQueryRequest) measurev1.MeasureService_StreamQueryClient {
 	t.Helper()
-	stream, err := h.client.StreamQuery(t.Context(), req)
+	stream, err := h.client.StreamQuery(ctx, req)
 	require.NoError(t, err)
 	return stream
 }
@@ -453,12 +406,12 @@ func TestMeasureStreamQueryShortCircuit(t *testing.T) {
 			req.Query.Trace = true
 			req.Query.GroupModRevisions = map[string]int64{"g": tc.known}
 			req.Query.TimeRange = &modelv1.TimeRange{Begin: timestamppb.New(begin), End: timestamppb.New(begin.Add(time.Minute))}
-			got := receiveMeasureEvents(t, openMeasureStream(t, h, req))
+			got := receiveMeasureEvents(t, h.open(t.Context(), t, req))
 			require.NoError(t, got.err)
 			require.Zero(t, h.listener.scans.Load(), "nothing may be scanned")
 			require.True(t, got.header.GetShortCircuit())
 			require.Equal(t, map[string]modelv1.Status{"g": tc.status}, got.header.GetGroupStatuses())
-			require.Equal(t, uint64(vmeasure.DefaultLimit), got.header.GetEffectiveLimit())
+			require.Equal(t, uint64(documentedMeasureLimit), got.header.GetEffectiveLimit())
 			require.Zero(t, got.chunks)
 			require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED, got.trailer.GetCompletion())
 			require.NotNil(t, got.trailer.GetTraceQueryResult())
@@ -470,7 +423,7 @@ func TestMeasureStreamQueryShortCircuit(t *testing.T) {
 func TestMeasureStreamQueryNoNode(t *testing.T) {
 	h := newMeasureStreamHarness(t, numberedPoints(3))
 	h.svc.broadcaster = noNodeClient{Client: h.svc.broadcaster}
-	got := receiveMeasureEvents(t, openMeasureStream(t, h, measureStreamRequest(10)))
+	got := receiveMeasureEvents(t, h.open(t.Context(), t, measureStreamRequest(10)))
 	require.NoError(t, got.err)
 	require.False(t, got.header.GetShortCircuit())
 	require.Empty(t, got.versions)
@@ -491,7 +444,7 @@ func endlessPoints(size int) pointStep {
 func TestMeasureStreamQueryBlockedSend(t *testing.T) {
 	h := newMeasureStreamHarness(t, endlessPoints(64<<10))
 	h.svc.sendTimeout = 300 * time.Millisecond
-	stream := openMeasureStream(t, h, measureStreamRequest(100000))
+	stream := h.open(t.Context(), t, measureStreamRequest(100000))
 	_, err := stream.Recv()
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {

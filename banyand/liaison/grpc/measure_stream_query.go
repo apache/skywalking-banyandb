@@ -27,13 +27,10 @@ import (
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
-	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
-	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
-	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/query/ql"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
@@ -127,42 +124,12 @@ func (ms *measureService) streamDeps() streamQueryDeps {
 func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.QueryRequest, call measureStreamCall,
 	out *resultStream[*measurev1.DataPoint],
 ) error {
-	var tracer *query.Tracer
-	var span *query.Span
 	if req.Trace {
-		tracer, _ = query.NewTracer(ctx, out.start.Format(time.RFC3339Nano))
-		span, _ = tracer.StartSpan(ctx, "measure-grpc")
-		span.Tag("request", convert.BytesToString(logger.Proto(req)))
-	}
-	// trailer completes the execution trace and sends the trailer. nodeTrace is missing when nothing was scanned.
-	trailer := func(stats *modelv1.StreamStats, completion modelv1.StreamCompletion, nodeTrace *commonv1.Trace) error {
-		var executionTrace *commonv1.Trace
-		if span != nil {
-			span.Tagf("response_data_point_count", "%d", out.rows)
-			if nodeTrace != nil {
-				span.AddSubTrace(nodeTrace)
-			}
-			span.Stop()
-			executionTrace = tracer.ToProto()
-		}
-		return out.sender.send(ctx, out.events.trailer(&modelv1.StreamTrailer{
-			Stats: stats, TraceQueryResult: executionTrace, Completion: completion,
-		}))
-	}
-	finish := func(nodeTrace *commonv1.Trace) error {
-		stats, completion, err := out.finish(ctx)
-		if err != nil {
-			return err
-		}
-		return trailer(stats, completion, nodeTrace)
+		out.startTrace(ctx, req, "measure-grpc", "response_data_point_count")
 	}
 	shortCircuited := func(statuses map[string]modelv1.Status) error {
 		// Nothing is scanned, and the empty result is the one of the unary query.
-		if err := out.sendHeader(ctx, statuses, true, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
-			return err
-		}
-		return trailer(&modelv1.StreamStats{DurationMs: uint64(time.Since(out.start).Milliseconds())},
-			modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED, nil)
+		return out.shortCircuit(ctx, statuses)
 	}
 	// complete adds what the unary query adds to an empty result: the row of an empty count distinct of BydbQL.
 	complete := func(resp *measurev1.QueryResponse) *measurev1.QueryResponse {
@@ -188,7 +155,7 @@ func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.Q
 				return err
 			}
 		}
-		return finish(resp.GetTrace())
+		return out.complete(ctx, resp.GetTrace())
 	}
 	plan := call.plan
 	gatedStatuses, shortCircuit := ms.gateQuery(req, rpcLabelMeasureStreamQuery)
@@ -235,7 +202,7 @@ func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.Q
 				}
 			}
 		}
-		return finish(result.QueryTrace())
+		return out.complete(ctx, result.QueryTrace())
 	case *common.Error:
 		return dataNodeQueryError(result)
 	case error:

@@ -25,6 +25,7 @@ import (
 
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
+	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query"
@@ -82,7 +83,7 @@ func (p *traceQueryProcessor) RevStream(ctx context.Context, message bus.Message
 	spanCount := 0
 	err = plan.(executor.TraceStreamExecutable).ExecuteStream(executor.WithDistributedExecutionContext(ctx, &distributedContext{
 		Broadcaster:   p.broadcaster,
-		Scatterer:     newNodeProgressScatterer(scatterer, nodes, true),
+		Scatterer:     newNodeProgressScatterer(clientScatterer{scatterer}, nodes),
 		timeRange:     queryCriteria.TimeRange,
 		nodeSelectors: nodeSelectors,
 	}), func(result model.TraceResult) error {
@@ -114,4 +115,19 @@ func traceStreamSemantics(queryCriteria *tracev1.QueryRequest, nodeSelectors map
 		return modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT
 	}
 	return modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_TRACE_EQUAL_KEY_RUNS
+}
+
+// clientScatterer lets the node streams of a streamed trace query end with the client, which may read for as long as it
+// likes, and marks a failed open as one.
+type clientScatterer struct {
+	bus.Scatterer
+}
+
+func (s clientScatterer) Scatter(ctx context.Context, topic bus.Topic, message bus.Message, opts bus.ScatterOptions) ([]bus.NodeStream, error) {
+	opts.CancelOnClose = true
+	streams, err := s.Scatterer.Scatter(ctx, topic, message, opts)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", queue.ErrScatterFailed, err)
+	}
+	return streams, nil
 }

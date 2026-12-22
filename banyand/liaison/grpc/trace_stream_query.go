@@ -31,9 +31,6 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
-	"github.com/apache/skywalking-banyandb/pkg/convert"
-	"github.com/apache/skywalking-banyandb/pkg/logger"
-	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
@@ -114,26 +111,9 @@ func (s *traceService) streamDeps() streamQueryDeps {
 
 // streamTraces gates and runs the query, sending every event from the header to the trailer.
 func (s *traceService) streamTraces(ctx context.Context, req *tracev1.QueryRequest, out *resultStream[*tracev1.Trace]) (err error) {
-	var tracer *query.Tracer
-	var span *query.Span
 	if req.Trace {
-		tracer, _ = query.NewTracer(ctx, out.start.Format(time.RFC3339Nano))
-		span, _ = tracer.StartSpan(ctx, "trace-grpc")
-		span.Tag("request", convert.BytesToString(logger.Proto(req)))
+		out.startTrace(ctx, req, "trace-grpc", "response_trace_count")
 	}
-	// executionTrace completes the execution trace of the trailer. nodeTrace is missing when nothing was scanned.
-	executionTrace := func(nodeTrace *commonv1.Trace) *commonv1.Trace {
-		if span == nil {
-			return nil
-		}
-		span.Tagf("response_trace_count", "%d", out.rows)
-		if nodeTrace != nil {
-			span.AddSubTrace(nodeTrace)
-		}
-		span.Stop()
-		return tracer.ToProto()
-	}
-
 	traceReg := schemaRevisionRegistry(s.metadataRepo)
 	gatedStatuses, shortCircuit := checkQueryGate(req.Groups, req.Name, req.GroupModRevisions,
 		func(name, group string) (int64, bool) {
@@ -144,14 +124,7 @@ func (s *traceService) streamTraces(ctx context.Context, req *tracev1.QueryReque
 	// The limit is zero only for a statement that asks for no row.
 	if shortCircuit || out.limit == 0 || s.applyClamp(req) {
 		// Nothing is scanned, and the empty result is the one of the unary query.
-		if err = out.sendHeader(ctx, gatedStatuses, true, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
-			return err
-		}
-		return out.sender.send(ctx, out.events.trailer(&modelv1.StreamTrailer{
-			Stats:            &modelv1.StreamStats{DurationMs: uint64(time.Since(out.start).Milliseconds())},
-			TraceQueryResult: executionTrace(nil),
-			Completion:       modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED,
-		}))
+		return out.shortCircuit(ctx, gatedStatuses)
 	}
 
 	// One message is prefetched. It waits with the charge of its producer, which the rows take over when they are added.
@@ -170,13 +143,7 @@ func (s *traceService) streamTraces(ctx context.Context, req *tracev1.QueryReque
 	if err != nil {
 		return err
 	}
-	stats, completion, err := out.finish(ctx)
-	if err != nil {
-		return err
-	}
-	return out.sender.send(ctx, out.events.trailer(&modelv1.StreamTrailer{
-		Stats: stats, TraceQueryResult: executionTrace(nodeTrace), Completion: completion,
-	}))
+	return out.complete(ctx, nodeTrace)
 }
 
 // relayTraces sends the header once the query is planned and then its traces, until the query ends or the limit is

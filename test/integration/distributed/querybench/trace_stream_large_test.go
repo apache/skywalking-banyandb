@@ -152,7 +152,7 @@ func runStreamLarge(t *testing.T, dir, api string, repeat int, report *streamLar
 		t.Fatal(err)
 	}
 	kills := oomKills()
-	cluster := startStreamCompareCluster(t, logDir, streamLargeTTLDays)
+	cluster := startStreamCompareCluster(t, logDir, traceCompareModel(streamLargeTTLDays))
 	defer cluster.stop()
 	cfg := Config{
 		Engine: engineTrace, Cardinality: report.Spans, SpansPerTrace: defaultSpansPerTrace, SpanDist: spanDistUniform,

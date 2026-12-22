@@ -33,6 +33,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
+	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/banyand/liaison/pkg/auth"
@@ -90,17 +91,101 @@ func (s *bydbQLEventStream) Send(event *tracev1.StreamQueryResponse) error {
 	return s.stream.Send(out)
 }
 
-// streamRoute is one of the streaming routes of the gateway.
+// scriptedMeasureServer follows the script of the trace server with the events of a measure query: a trace becomes a
+// data point with the trace ID as a tag and the span as a binary field.
+type scriptedMeasureServer struct {
+	measurev1.UnimplementedMeasureServiceServer
+	trace *scriptedTraceServer
+}
+
+func (s *scriptedMeasureServer) StreamQuery(_ *measurev1.StreamQueryRequest, stream measurev1.MeasureService_StreamQueryServer) error {
+	return s.trace.StreamQuery(nil, &measureEventStream{ServerStream: stream, stream: stream})
+}
+
+type measureEventStream struct {
+	grpc.ServerStream
+	stream measurev1.MeasureService_StreamQueryServer
+}
+
+func (s *measureEventStream) Send(event *tracev1.StreamQueryResponse) error {
+	out := &measurev1.StreamQueryResponse{}
+	switch e := event.GetEvent().(type) {
+	case *tracev1.StreamQueryResponse_Header:
+		out.Event = &measurev1.StreamQueryResponse_Header{Header: e.Header}
+	case *tracev1.StreamQueryResponse_Chunk:
+		points := make([]*measurev1.DataPoint, 0, len(e.Chunk.GetTraces()))
+		for _, trace := range e.Chunk.GetTraces() {
+			points = append(points, &measurev1.DataPoint{
+				TagFamilies: []*modelv1.TagFamily{{Name: "default", Tags: []*modelv1.Tag{{
+					Key: "trace_id", Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: trace.GetTraceId()}}},
+				}}}},
+				Fields: []*measurev1.DataPoint_Field{{
+					Name: "span", Value: &modelv1.FieldValue{Value: &modelv1.FieldValue_BinaryData{BinaryData: trace.GetSpans()[0].GetSpan()}},
+				}},
+			})
+		}
+		out.Event = &measurev1.StreamQueryResponse_Chunk{Chunk: &measurev1.DataPointChunk{DataPoints: points}}
+	case *tracev1.StreamQueryResponse_Trailer:
+		out.Event = &measurev1.StreamQueryResponse_Trailer{Trailer: e.Trailer}
+	}
+	return s.stream.Send(out)
+}
+
+// streamRoute is one of the streaming routes of the gateway. payloads returns the bytes of the span of every row of
+// a chunk, as the route encodes it.
 type streamRoute struct {
-	name  string
-	path  string
-	body  string
-	chunk string
+	payloads func(t *testing.T, chunk json.RawMessage) []int
+	name     string
+	path     string
+	body     string
+	chunk    string
 }
 
 var streamQueryRoutes = []streamRoute{
-	{name: "trace", path: "/api/v1/trace/data/stream", body: `{"query":{"groups":["g"],"name":"t"}}`, chunk: "chunk"},
-	{name: "bydbql", path: "/api/v1/bydbql/query/stream", body: `{"query":{"query":"SELECT () FROM TRACE t IN g"}}`, chunk: "traceChunk"},
+	{name: "trace", path: "/api/v1/trace/data/stream", body: `{"query":{"groups":["g"],"name":"t"}}`, chunk: "chunk", payloads: tracePayloads},
+	{
+		name: "bydbql", path: "/api/v1/bydbql/query/stream", body: `{"query":{"query":"SELECT () FROM TRACE t IN g"}}`,
+		chunk: "traceChunk", payloads: tracePayloads,
+	},
+	{name: "measure", path: "/api/v1/measure/data/stream", body: `{"query":{"groups":["g"],"name":"m"}}`, chunk: "chunk", payloads: measurePayloads},
+}
+
+func tracePayloads(t *testing.T, raw json.RawMessage) []int {
+	var chunk struct {
+		Traces []struct {
+			Spans []struct {
+				Span []byte `json:"span"`
+			} `json:"spans"`
+		} `json:"traces"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &chunk))
+	var sizes []int
+	for _, trace := range chunk.Traces {
+		for _, span := range trace.Spans {
+			sizes = append(sizes, len(span.Span))
+		}
+	}
+	return sizes
+}
+
+func measurePayloads(t *testing.T, raw json.RawMessage) []int {
+	var chunk struct {
+		DataPoints []struct {
+			Fields []struct {
+				Value struct {
+					BinaryData []byte `json:"binaryData"`
+				} `json:"value"`
+			} `json:"fields"`
+		} `json:"dataPoints"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &chunk))
+	var sizes []int
+	for _, point := range chunk.DataPoints {
+		for _, field := range point.Fields {
+			sizes = append(sizes, len(field.Value.BinaryData))
+		}
+	}
+	return sizes
 }
 
 // onStreamRoutes runs the test on every streaming route: they differ in the messages only.
@@ -127,6 +212,7 @@ func startGateway(t *testing.T, script func(tracev1.TraceService_StreamQueryServ
 	return startGatewayWith(t, func(grpcServer *grpc.Server) {
 		tracev1.RegisterTraceServiceServer(grpcServer, backend)
 		bydbqlv1.RegisterBydbQLServiceServer(grpcServer, &scriptedBydbQLServer{trace: backend})
+		measurev1.RegisterMeasureServiceServer(grpcServer, &scriptedMeasureServer{trace: backend})
 	}), backend
 }
 

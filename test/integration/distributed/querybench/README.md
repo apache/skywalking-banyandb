@@ -154,6 +154,24 @@ The scans ask for `math.MaxInt32` traces, which lists all of them, because a lim
 
 `DQB_STREAM_LARGE_SPANS` tries the test with less data, which never passes the gate. The report is `trace-stream-large.json` and `trace-stream-large.md`.
 
+### Streamed against unary measure queries
+
+`DQB_ENGINE=measure DQB_STREAM_COMPARE=1` runs `TestMeasureStreamCompare`, the same comparison for `MeasureService.Query` and `StreamQuery`, with the servers, repetitions and report of the trace one:
+
+```sh
+DQB_ENGINE=measure DQB_STREAM_COMPARE=1 DQB_CARDINALITIES=10000,100000,1000000 ./run-docker.sh --cpus 4 --memory 6g
+```
+
+The data is the one of the matrix: a point per second and entity of `sw_metric.service_cpm_minute`, in 16 services. The cases are:
+
+- `window_100`: 100 raw rows, the default limit. The check counts the rows, as which rows come first is up to the engine.
+- `full`: every raw row with both tags and fields. Above 100,000 rows it lists all of them.
+- `buckets`: the sum of `value` by service in buckets of 10 seconds.
+- `buckets_slow_node`: the same, with the second data node stopped for 30 ms of every 40 ms while a call runs, as a node that gets a quarter of the CPU it needs.
+- `full_memory`: the full streamed scan that runs before every other query, for the memory growth.
+
+Every result but the window is checked against the generated data with a checksum that does not depend on the order of the rows. The report is `measure-stream-compare.json` and `measure-stream-compare.md`, with the columns of the trace report and the bytes every role allocated per query. [Measure StreamQuery benchmark](../../../../docs/design/0.13.0/streaming-api/measure-benchmark.md) has the published results.
+
 ## Output layout
 
 Reports default to `.omx/bench-reports/distributed-query/`:
