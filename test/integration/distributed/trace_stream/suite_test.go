@@ -20,33 +20,18 @@ package tracestream_test
 
 import (
 	"testing"
-	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"github.com/onsi/gomega/gleak"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 
-	"github.com/apache/skywalking-banyandb/api/data"
-	"github.com/apache/skywalking-banyandb/banyand/dquery"
-	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
-	"github.com/apache/skywalking-banyandb/pkg/grpchelper"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/pool"
-	"github.com/apache/skywalking-banyandb/pkg/test"
 	"github.com/apache/skywalking-banyandb/pkg/test/flags"
 	"github.com/apache/skywalking-banyandb/pkg/test/gmatcher"
-	"github.com/apache/skywalking-banyandb/pkg/test/helpers"
-	test_measure "github.com/apache/skywalking-banyandb/pkg/test/measure"
-	test_property "github.com/apache/skywalking-banyandb/pkg/test/property"
-	"github.com/apache/skywalking-banyandb/pkg/test/setup"
-	test_stream "github.com/apache/skywalking-banyandb/pkg/test/stream"
-	test_trace "github.com/apache/skywalking-banyandb/pkg/test/trace"
-	"github.com/apache/skywalking-banyandb/pkg/timestamp"
-	test_cases "github.com/apache/skywalking-banyandb/test/cases"
 	casestrace "github.com/apache/skywalking-banyandb/test/cases/trace"
 	integration_distributed "github.com/apache/skywalking-banyandb/test/integration/distributed"
+	"github.com/apache/skywalking-banyandb/test/integration/distributed/streamcluster"
 )
 
 func TestTraceStream(t *testing.T) {
@@ -60,7 +45,7 @@ var _ = ginkgo.BeforeSuite(func() {
 	gomega.Expect(logger.Init(logger.Logging{Env: "dev", Level: flags.LogLevel})).To(gomega.Succeed())
 	pool.EnableStackTracking(true)
 	goods = gleak.Goroutines()
-	shared, closeCluster := startFixtureCluster(false)
+	shared, closeCluster := streamcluster.Start(false)
 	ginkgo.DeferCleanup(func() {
 		closeCluster()
 		gomega.Eventually(gleak.Goroutines, flags.EventuallyTimeout).ShouldNot(gleak.HaveLeaked(goods))
@@ -70,55 +55,8 @@ var _ = ginkgo.BeforeSuite(func() {
 	casestrace.SharedContext = shared
 })
 
-// startFixtureCluster starts two data nodes and a liaison and writes the fixtures. With tinyChunks, the liaison asks the
-// data nodes for chunks of one trace or about 1 KiB, so every fixture takes many chunks per node.
-func startFixtureCluster(tinyChunks bool) (helpers.SharedContext, func()) {
-	tmpDir, tmpDirCleanup, err := test.NewSpace()
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	config := setup.PropertyClusterConfig(setup.NewDiscoveryFileWriter(tmpDir))
-	closeDataNode0 := setup.DataNode(config)
-	closeDataNode1 := setup.DataNode(config)
-	setup.PreloadSchemaViaProperty(config, test_stream.PreloadSchema, test_measure.PreloadSchema, test_trace.PreloadSchema, test_property.PreloadSchema)
-	config.AddLoadedKinds(schema.KindStream, schema.KindMeasure, schema.KindTrace)
-	if tinyChunks {
-		dquery.SetNextChunkLimits(1, 1, 1, 1<<10)
-	}
-	liaisonAddr, closeLiaison := setup.LiaisonNode(config)
-	conn, err := grpchelper.Conn(liaisonAddr, 10*time.Second, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	now := timestamp.NowMilli().Truncate(time.Minute)
-	test_cases.Initialize(liaisonAddr, now)
-	return helpers.SharedContext{Connection: conn, BaseTime: now}, func() {
-		gomega.Expect(conn.Close()).To(gomega.Succeed())
-		closeLiaison()
-		closeDataNode0()
-		closeDataNode1()
-		tmpDirCleanup()
-	}
-}
-
 var _ = casestrace.RegisterStreamTable("Streaming Traces (distributed)")
 
-var _ = ginkgo.Describe("Streamed trace query over tiny scan chunks", ginkgo.Ordered, func() {
-	var (
-		saved        helpers.SharedContext
-		closeCluster func()
-		startScans   int64
-		startChunks  int64
-	)
-	ginkgo.BeforeAll(func() {
-		saved = casestrace.SharedContext
-		startScans, startChunks = data.ScanStartedCount(), data.ScanChunkCount()
-		casestrace.SharedContext, closeCluster = startFixtureCluster(true)
-	})
-	ginkgo.AfterAll(func() {
-		casestrace.SharedContext = saved
-		if closeCluster != nil {
-			closeCluster()
-		}
-		gomega.Expect(data.ScanChunkCount()-startChunks).To(gomega.BeNumerically(">", data.ScanStartedCount()-startScans),
-			"tiny chunk caps did not split any node result into several chunks")
-	})
-
+var _ = streamcluster.DescribeTinyChunks("Streamed trace query over tiny scan chunks", &casestrace.SharedContext, func() {
 	casestrace.RegisterStreamTable("Streaming Traces (distributed, tiny chunks)")
 })
