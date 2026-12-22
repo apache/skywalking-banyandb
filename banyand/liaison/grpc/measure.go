@@ -593,34 +593,10 @@ func (ms *measureService) gateRevision() func(name, group string) (int64, bool) 
 // applyClamp moves the begin of req's time range up to the creation of its measures, and reports whether that
 // leaves the range empty.
 func (ms *measureService) applyClamp(req *measurev1.QueryRequest) bool {
-	// Gate the clamp on the same opt-in trigger as the query gate (GroupModRevisions
-	// non-empty). Schema-aware clients that pass per-group revisions also accept
-	// pre-creation filtering; legacy clients that omit GroupModRevisions retain the
-	// pre-Step-1.6 behavior where data with timestamps preceding CreatedAt is still
-	// returned. This keeps backward compatibility for fixtures that write historical
-	// data into a freshly-created measure.
-	if req.TimeRange != nil && len(req.GroupModRevisions) > 0 {
-		createdAts := make([]time.Time, 0, len(req.Groups))
-		for _, group := range req.Groups {
-			measureEntity, measureOK := ms.entityRepo.getMeasure(identity{name: req.Name, group: group})
-			if measureOK && measureEntity.GetCreatedAt() != nil {
-				createdAts = append(createdAts, measureEntity.GetCreatedAt().AsTime())
-			}
-		}
-		endTime := time.Time{}
-		if req.TimeRange.GetEnd() != nil {
-			endTime = req.TimeRange.GetEnd().AsTime()
-		}
-		originalBegin := req.TimeRange.GetBegin().AsTime()
-		newBegin, rangeEmpty := clampTimeRangeBegin(originalBegin, endTime, createdAts)
-		if rangeEmpty {
-			return true
-		}
-		if newBegin != originalBegin {
-			req.TimeRange.Begin = timestamppb.New(newBegin)
-		}
-	}
-	return false
+	return clampQueryTimeRange(req.TimeRange, req.GroupModRevisions, req.Groups, func(group string) *timestamppb.Timestamp {
+		measure, _ := ms.entityRepo.getMeasure(identity{name: req.Name, group: group})
+		return measure.GetCreatedAt()
+	})
 }
 
 func measureQueryResponse(ctx context.Context, data any, gatedStatuses map[string]modelv1.Status) (*measurev1.QueryResponse, error) {
