@@ -39,8 +39,10 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	"github.com/apache/skywalking-banyandb/pkg/partition"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
+	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
 )
 
 // pointStep returns the i-th data point of a scripted result; (nil, nil) ends it.
@@ -104,23 +106,39 @@ func (*scriptedPoints) Close() error { return nil }
 type measureResultListener struct {
 	*bus.UnImplementedHealthyListener
 	result *scriptedMeasureResult
+	scans  atomic.Int32
 }
 
 func (l *measureResultListener) Rev(context.Context, bus.Message) bus.Message {
+	l.scans.Add(1)
 	return bus.NewMessage(1, l.result)
 }
 
+// noNodeClient answers a query the way the cluster does when no data node holds the measure.
+type noNodeClient struct{ queue.Client }
+
+func (noNodeClient) Publish(context.Context, bus.Topic, ...bus.Message) (bus.Future, error) {
+	return noNodeFuture{}, nil
+}
+
+type noNodeFuture struct{ bus.Future }
+
+func (noNodeFuture) Get() (bus.Message, error) { return bus.Message{}, io.EOF }
+
 type measureStreamHarness struct {
-	client measurev1.MeasureServiceClient
-	result *scriptedMeasureResult
-	budget *protector.QueryBudget
+	client   measurev1.MeasureServiceClient
+	result   *scriptedMeasureResult
+	budget   *protector.QueryBudget
+	svc      *measureService
+	listener *measureResultListener
 }
 
 func newMeasureStreamHarness(t *testing.T, step pointStep) *measureStreamHarness {
 	t.Helper()
 	h := &measureStreamHarness{result: &scriptedMeasureResult{step: step}, budget: protector.NewQueryBudget(&protector.Nop{})}
 	pipeline := queue.Local()
-	require.NoError(t, pipeline.Subscribe(data.TopicMeasureQuery, &measureResultListener{result: h.result}))
+	h.listener = &measureResultListener{result: h.result}
+	require.NoError(t, pipeline.Subscribe(data.TopicMeasureQuery, h.listener))
 	svc := &measureService{
 		discoveryService: &discoveryService{
 			groupRepo:  &groupRepo{inflight: make(map[string]*groupInflight)},
@@ -132,6 +150,7 @@ func newMeasureStreamHarness(t *testing.T, step pointStep) *measureStreamHarness
 		l:           logger.GetLogger("measure-stream-query-test"),
 	}
 	svc.entityRepo.measureMap = make(map[identity]*databasev1.Measure)
+	h.svc = svc
 	server := grpclib.NewServer(grpclib.StatsHandler(queryAdmissionStatsHandler{}))
 	measurev1.RegisterMeasureServiceServer(server, svc)
 	listener := bufconn.Listen(1 << 20)
@@ -404,4 +423,88 @@ func TestMeasureStreamQueryReportsTheNodes(t *testing.T) {
 	got := receiveMeasureEvents(t, stream)
 	require.NoError(t, got.err)
 	require.EqualValues(t, 2, got.trailer.GetStats().GetNodesQueried())
+}
+
+func openMeasureStream(t *testing.T, h *measureStreamHarness, req *measurev1.StreamQueryRequest) measurev1.MeasureService_StreamQueryClient {
+	t.Helper()
+	stream, err := h.client.StreamQuery(t.Context(), req)
+	require.NoError(t, err)
+	return stream
+}
+
+func TestMeasureStreamQueryShortCircuit(t *testing.T) {
+	begin := time.Now().Add(-2 * time.Hour).Truncate(time.Millisecond)
+	for _, tc := range []struct {
+		name   string
+		known  int64
+		status modelv1.Status
+	}{
+		{name: "gate", known: 3, status: modelv1.Status_STATUS_EXPIRED_SCHEMA},
+		{name: "clamp", known: 7, status: modelv1.Status_STATUS_SUCCEED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMeasureStreamHarness(t, numberedPoints(10))
+			key := identity{name: "m", group: "g"}
+			h.svc.entityRepo.measureMap[key] = &databasev1.Measure{
+				Metadata: &commonv1.Metadata{Name: "m", Group: "g", ModRevision: 7}, CreatedAt: timestamppb.Now(),
+			}
+			h.svc.entityRepo.entitiesMap[key] = partition.Locator{ModRevision: 7}
+			req := measureStreamRequest(0)
+			req.Query.Trace = true
+			req.Query.GroupModRevisions = map[string]int64{"g": tc.known}
+			req.Query.TimeRange = &modelv1.TimeRange{Begin: timestamppb.New(begin), End: timestamppb.New(begin.Add(time.Minute))}
+			got := receiveMeasureEvents(t, openMeasureStream(t, h, req))
+			require.NoError(t, got.err)
+			require.Zero(t, h.listener.scans.Load(), "nothing may be scanned")
+			require.True(t, got.header.GetShortCircuit())
+			require.Equal(t, map[string]modelv1.Status{"g": tc.status}, got.header.GetGroupStatuses())
+			require.Equal(t, uint64(vmeasure.DefaultLimit), got.header.GetEffectiveLimit())
+			require.Zero(t, got.chunks)
+			require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED, got.trailer.GetCompletion())
+			require.NotNil(t, got.trailer.GetTraceQueryResult())
+		})
+	}
+}
+
+// No data node holds the measure: the stream is the empty result of the unary query.
+func TestMeasureStreamQueryNoNode(t *testing.T) {
+	h := newMeasureStreamHarness(t, numberedPoints(3))
+	h.svc.broadcaster = noNodeClient{Client: h.svc.broadcaster}
+	got := receiveMeasureEvents(t, openMeasureStream(t, h, measureStreamRequest(10)))
+	require.NoError(t, got.err)
+	require.False(t, got.header.GetShortCircuit())
+	require.Empty(t, got.versions)
+	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED, got.trailer.GetCompletion())
+	require.Zero(t, got.trailer.GetStats().GetNodesQueried())
+}
+
+// endlessPoints never ends, and each point is large enough for flow control to block the sender soon.
+func endlessPoints(size int) pointStep {
+	return func(_ context.Context, i int) (*measurev1.DataPoint, error) {
+		return &measurev1.DataPoint{Version: int64(i), Fields: []*measurev1.DataPoint_Field{{
+			Name: "f", Value: &modelv1.FieldValue{Value: &modelv1.FieldValue_BinaryData{BinaryData: make([]byte, size)}},
+		}}}, nil
+	}
+}
+
+// The client reads the header and then nothing, so the server's Send blocks until the send timeout ends the stream.
+func TestMeasureStreamQueryBlockedSend(t *testing.T) {
+	h := newMeasureStreamHarness(t, endlessPoints(64<<10))
+	h.svc.sendTimeout = 300 * time.Millisecond
+	stream := openMeasureStream(t, h, measureStreamRequest(100000))
+	_, err := stream.Recv()
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return h.budget.Reserved() == 0 && !senderRunning()
+	}, 10*time.Second, 5*time.Millisecond, "the stalled stream must release its sender and memory")
+	for err == nil {
+		_, err = stream.Recv()
+	}
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+}
+
+func TestStreamedQueryScopesOfMeasure(t *testing.T) {
+	scopes, err := streamedQueryScopes(&measurev1.StreamQueryRequest{Query: &measurev1.QueryRequest{Groups: []string{"g", "h"}}})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"g", "h"}, scopes)
 }
