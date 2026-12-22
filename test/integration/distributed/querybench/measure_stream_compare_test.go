@@ -268,7 +268,7 @@ func runMeasureStreamCompare(t *testing.T, dir string, points, repeat int, repor
 	}, 10*time.Minute, time.Second).Should(gomega.Succeed())
 	client := measurev1.NewMeasureServiceClient(cluster.conn)
 	cases := measureCompareCases(points, base, cluster.servers[1])
-	full := cases[1]
+	full, buckets := cases[1], cases[2]
 	if err := cluster.recordSeededRSS(); err != nil {
 		t.Fatal(err)
 	}
@@ -276,10 +276,12 @@ func runMeasureStreamCompare(t *testing.T, dir string, points, repeat int, repor
 	memory := full
 	memory.name, memory.cold = caseFullMemory, true
 	samples := []streamCompareSample{runStreamCompareCase(ctx, t, cluster, memory.run(client, modeStreaming), modeStreaming, points, repeat, report.CaseSeconds)}
+	// The sums of the buckets cover every point. A full scan is no check: from 50,000 points a node on it is over the
+	// memory budget of a query in both modes, --allowed-bytes / queryPoolFraction / queryMaxFraction in banyand/protector.
 	gomega.Eventually(func() error {
-		got, _, err := callMeasure(ctx, client, full.query, modeStreaming)
-		if err == nil && got != full.want {
-			err = fmt.Errorf("the data is not complete yet: got %d rows, want %d", got.rows, full.want.rows)
+		got, _, err := callMeasure(ctx, client, buckets.query, modeUnary)
+		if err == nil && got != buckets.want {
+			err = fmt.Errorf("the data is not complete yet: got %d buckets, want %d with other sums", got.rows, buckets.want.rows)
 		}
 		return err
 	}, 2*time.Minute, time.Second).Should(gomega.Succeed())
