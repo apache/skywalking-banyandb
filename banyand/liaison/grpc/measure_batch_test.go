@@ -81,6 +81,8 @@ func (r *failingBatchResult) NextBatch(context.Context) (*vectorized.RecordBatch
 }
 func (r *failingBatchResult) Close() error              { r.closed = true; return nil }
 func (*failingBatchResult) QueryTrace() *commonv1.Trace { return nil }
+
+func (*failingBatchResult) Nodes() *executor.NodeProgress { return nil }
 func (r *failingBatchResult) NativeIteratorFrom(ctx context.Context, source vectorized.PullOperator) (executor.MIterator, error) {
 	_, err := source.NextBatch(ctx)
 	return nil, err

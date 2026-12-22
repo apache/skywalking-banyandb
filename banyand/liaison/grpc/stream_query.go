@@ -29,11 +29,13 @@ import (
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
+	"github.com/apache/skywalking-banyandb/pkg/accesslog"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/run"
+	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
 const (
@@ -353,4 +355,102 @@ func (s *resultStream[R]) finish(ctx context.Context) (*modelv1.StreamStats, mod
 		NodesQueried: s.nodes.Total(),
 		DurationMs:   uint64(time.Since(s.start).Milliseconds()),
 	}, completion, nil
+}
+
+// streamedQueryRequest is the unary request a streamed query wraps.
+type streamedQueryRequest interface {
+	proto.Message
+	GetGroups() []string
+	GetLimit() uint32
+	GetOffset() uint32
+	GetTimeRange() *modelv1.TimeRange
+}
+
+// streamQueryDeps are the parts of a model's service that every streamed query uses.
+type streamQueryDeps struct {
+	l           *logger.Logger
+	metrics     *metrics
+	queryBudget *protector.QueryBudget
+	groupRepo   *groupRepo
+	accessLog   accesslog.Log
+	// sendTimeout bounds one blocked send. Zero selects the default.
+	sendTimeout time.Duration
+}
+
+// streamQuery is one streamed query of a model.
+type streamQuery[R proto.Message] struct {
+	start   time.Time
+	req     streamedQueryRequest
+	options *modelv1.StreamOptions
+	send    func(proto.Message) error
+	events  streamEvents[R]
+	// model labels the metrics and the access log.
+	model string
+	// defaultLimit is the limit of a request that sets none; defaultRows is the default chunk size.
+	defaultLimit uint32
+	defaultRows  uint32
+	// empty is set when the statement asks for no row. A request has no way to say so: its limit of zero is the default.
+	empty bool
+}
+
+// runStreamQuery admits a streamed query, keeps its groups, metrics and access log, and runs body with its result stream.
+func runStreamQuery[R proto.Message](ctx context.Context, d streamQueryDeps, q streamQuery[R],
+	body func(context.Context, *resultStream[R]) error,
+) (err error) {
+	if q.options.GetStreamDeduplicationWindow() != nil {
+		return status.Error(codes.InvalidArgument, "stream_deduplication_window applies to stream queries only")
+	}
+	var limit uint32
+	if !q.empty {
+		if limit = q.req.GetLimit(); limit == 0 {
+			limit = q.defaultLimit
+		}
+		var release func()
+		if ctx, release, err = admitStreamQuery(ctx, d.queryBudget, limit, q.req.GetOffset()); err != nil {
+			return err
+		}
+		defer release()
+	}
+	releaseGroups, err := d.groupRepo.acquireGroups(q.req.GetGroups())
+	if err != nil {
+		return err
+	}
+	defer releaseGroups()
+	for _, g := range q.req.GetGroups() {
+		d.metrics.totalStarted.Inc(1, g, q.model, streamQueryMethod)
+	}
+	defer func() { d.record(q.model, q.req, q.start, err) }()
+	if err = timestamp.CheckTimeRange(q.req.GetTimeRange()); err != nil {
+		return status.Errorf(codes.InvalidArgument, "%v is invalid :%s", q.req.GetTimeRange(), err)
+	}
+	timeout := d.sendTimeout
+	if timeout <= 0 {
+		timeout = defaultStreamSendTimeout
+	}
+	sender := newStreamSender(ctx, d.l, timeout, q.send)
+	defer sender.close()
+	out := &resultStream[R]{
+		start:    q.start,
+		events:   q.events,
+		sender:   sender,
+		settings: newStreamSettings(q.options, q.defaultRows),
+		limit:    uint64(limit),
+	}
+	return streamScanStatus(ctx, body(ctx, out))
+}
+
+func (d streamQueryDeps) record(model string, req streamedQueryRequest, start time.Time, err error) {
+	duration := time.Since(start)
+	for _, g := range req.GetGroups() {
+		d.metrics.totalFinished.Inc(1, g, model, streamQueryMethod)
+		if err != nil {
+			d.metrics.totalErr.Inc(1, g, model, streamQueryMethod)
+		}
+		d.metrics.totalLatency.Inc(duration.Seconds(), g, model, streamQueryMethod)
+	}
+	if d.accessLog != nil {
+		if errAccessLog := d.accessLog.WriteQuery(model, start, duration, req, err); errAccessLog != nil {
+			d.l.Error().Err(errAccessLog).Msg("query access log error")
+		}
+	}
 }

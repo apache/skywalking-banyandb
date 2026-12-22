@@ -539,11 +539,11 @@ func (ms *measureService) executeQueryWithRawPlan(ctx context.Context, req *meas
 		}()
 	}
 	defer finalizeEmptyQLCountDistinct(ctx, req, &resp, &err, fromQL, rawPlan)
-	gatedStatuses, shortCircuit := ms.checkQueryGate(req, rpcLabelMeasureQuery)
+	gatedStatuses, shortCircuit := ms.gateQuery(req, rpcLabelMeasureQuery)
 	if shortCircuit {
 		return &measurev1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	if ms.clampToCreation(req) {
+	if ms.applyClamp(req) {
 		return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
 	}
 	if isEmptyRawQuery(rawPlan) {
@@ -574,21 +574,25 @@ func (ms *measureService) executeQueryWithRawPlan(ctx context.Context, req *meas
 	return resp, err
 }
 
-// checkQueryGate gates req on the schema revisions of its groups and records the statuses under rpcLabel.
-func (ms *measureService) checkQueryGate(req *measurev1.QueryRequest, rpcLabel string) (map[string]modelv1.Status, bool) {
-	measureReg := schemaRevisionRegistry(ms.metadataRepo)
-	gatedStatuses, shortCircuit := checkQueryGate(req.Groups, req.Name, req.GroupModRevisions,
-		func(name, group string) (int64, bool) {
-			loc, ok := ms.entityRepo.getLocator(identity{name: name, group: group})
-			return resolveQueryGateRevision(measureReg, schema.KindMeasure, group, name, loc.ModRevision, ok)
-		}, ms.maxWaitDuration)
+// gateQuery gates req on the schema revisions of its groups and records the statuses under rpcLabel.
+func (ms *measureService) gateQuery(req *measurev1.QueryRequest, rpcLabel string) (map[string]modelv1.Status, bool) {
+	gatedStatuses, shortCircuit := checkQueryGate(req.Groups, req.Name, req.GroupModRevisions, ms.gateRevision(), ms.maxWaitDuration)
 	recordQueryGateStatuses(ms.metrics, rpcLabel, gatedStatuses)
 	return gatedStatuses, shortCircuit
 }
 
-// clampToCreation moves the begin of req's time range up to the creation of its measures, and reports whether that
+// gateRevision resolves the schema revision of a measure for the query gate.
+func (ms *measureService) gateRevision() func(name, group string) (int64, bool) {
+	registry := schemaRevisionRegistry(ms.metadataRepo)
+	return func(name, group string) (int64, bool) {
+		locator, found := ms.entityRepo.getLocator(identity{name: name, group: group})
+		return resolveQueryGateRevision(registry, schema.KindMeasure, group, name, locator.ModRevision, found)
+	}
+}
+
+// applyClamp moves the begin of req's time range up to the creation of its measures, and reports whether that
 // leaves the range empty.
-func (ms *measureService) clampToCreation(req *measurev1.QueryRequest) bool {
+func (ms *measureService) applyClamp(req *measurev1.QueryRequest) bool {
 	// Gate the clamp on the same opt-in trigger as the query gate (GroupModRevisions
 	// non-empty). Schema-aware clients that pass per-group revisions also accept
 	// pre-creation filtering; legacy clients that omit GroupModRevisions retain the
@@ -649,38 +653,49 @@ func collectMeasureBatches(ctx context.Context, result vmeasure.BatchQueryResult
 			err = closeErr
 		}
 	}()
+	resp := &measurev1.QueryResponse{}
+	if err = forEachDataPoint(ctx, result, scan, func(point *measurev1.DataPoint) error {
+		resp.DataPoints = append(resp.DataPoints, point)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	resp.Trace = result.QueryTrace()
+	return resp, nil
+}
+
+// forEachDataPoint reads the data points of result through scan and hands each to emit. The iterator is closed when
+// it returns, so the query trace of result is complete.
+func forEachDataPoint(ctx context.Context, result vmeasure.BatchQueryResult, scan vectorized.PullOperator,
+	emit func(*measurev1.DataPoint) error,
+) (err error) {
 	iter, err := result.NativeIteratorFrom(ctx, scan)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() {
 		if closeErr := iter.Close(); err == nil {
 			err = closeErr
 		}
 	}()
-	resp := &measurev1.QueryResponse{}
 	for iter.Next() {
 		if err = ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		current := iter.Current()
-		if len(current) > 0 {
-			resp.DataPoints = append(resp.DataPoints, current[0].GetDataPoint())
+		if len(current) == 0 {
+			continue
+		}
+		if err = emit(current[0].GetDataPoint()); err != nil {
+			return err
 		}
 	}
 	if errIterator, ok := iter.(interface{ Err() error }); ok {
 		if err = errIterator.Err(); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	if err = ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err = iter.Close(); err != nil {
-		return nil, err
-	}
-	resp.Trace = result.QueryTrace()
-	return resp, nil
+	return ctx.Err()
 }
 
 func (ms *measureService) TopN(ctx context.Context, topNRequest *measurev1.TopNRequest) (resp *measurev1.TopNResponse, err error) {

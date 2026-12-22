@@ -33,17 +33,13 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query"
-	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/query/ql"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
 	"github.com/apache/skywalking-banyandb/pkg/run"
-	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
 const (
-	// defaultMeasureQueryLimit is the limit of a query that sets none, as the measure plans apply it.
-	defaultMeasureQueryLimit uint32 = 100
 	defaultMeasureStreamRows uint32 = 1024
 )
 
@@ -63,68 +59,30 @@ var measureStreamEvents = streamEvents[*measurev1.DataPoint]{
 }
 
 // StreamQuery runs the query of Query and sends its data points as the query produces them.
-func (ms *measureService) StreamQuery(request *measurev1.StreamQueryRequest, stream measurev1.MeasureService_StreamQueryServer) (err error) {
+func (ms *measureService) StreamQuery(request *measurev1.StreamQueryRequest, stream measurev1.MeasureService_StreamQueryServer) error {
 	start := time.Now()
 	req := request.GetQuery()
 	if req == nil {
 		return status.Error(codes.InvalidArgument, "query request is nil")
 	}
-	if request.GetOptions().GetStreamDeduplicationWindow() != nil {
-		return status.Error(codes.InvalidArgument, "stream_deduplication_window applies to stream queries only")
-	}
-	limit := req.GetLimit()
-	if limit == 0 {
-		limit = defaultMeasureQueryLimit
-	}
-	ctx, release, err := admitStreamQuery(stream.Context(), ms.queryBudget, limit, req.GetOffset())
-	if err != nil {
-		return err
-	}
-	defer release()
-	ctx = vectorized.WithQueryMemoryScope(ctx)
-	releaseGroups, err := ms.groupRepo.acquireGroups(req.Groups)
-	if err != nil {
-		return err
-	}
-	defer releaseGroups()
-	for _, g := range req.Groups {
-		ms.metrics.totalStarted.Inc(1, g, "measure", streamQueryMethod)
-	}
-	defer func() { ms.recordStreamQuery(req, start, err) }()
-	if err = timestamp.CheckTimeRange(req.GetTimeRange()); err != nil {
-		return status.Errorf(codes.InvalidArgument, "%v is invalid :%s", req.GetTimeRange(), err)
-	}
-	timeout := ms.sendTimeout
-	if timeout <= 0 {
-		timeout = defaultStreamSendTimeout
-	}
-	sender := newStreamSender(ctx, ms.l, timeout, func(event proto.Message) error {
-		return stream.Send(event.(*measurev1.StreamQueryResponse))
+	return runStreamQuery(stream.Context(), ms.streamDeps(), streamQuery[*measurev1.DataPoint]{
+		start:        start,
+		req:          req,
+		options:      request.GetOptions(),
+		send:         func(event proto.Message) error { return stream.Send(event.(*measurev1.StreamQueryResponse)) },
+		events:       measureStreamEvents,
+		model:        "measure",
+		defaultLimit: vmeasure.DefaultLimit,
+		defaultRows:  defaultMeasureStreamRows,
+	}, func(ctx context.Context, out *resultStream[*measurev1.DataPoint]) error {
+		return ms.streamDataPoints(vectorized.WithQueryMemoryScope(ctx), req, out)
 	})
-	defer sender.close()
-	out := &resultStream[*measurev1.DataPoint]{
-		start:    start,
-		events:   measureStreamEvents,
-		sender:   sender,
-		settings: newStreamSettings(request.GetOptions(), defaultMeasureStreamRows),
-		limit:    uint64(limit),
-	}
-	return streamScanStatus(ctx, ms.streamDataPoints(ctx, req, out))
 }
 
-func (ms *measureService) recordStreamQuery(req *measurev1.QueryRequest, start time.Time, err error) {
-	duration := time.Since(start)
-	for _, g := range req.Groups {
-		ms.metrics.totalFinished.Inc(1, g, "measure", streamQueryMethod)
-		if err != nil {
-			ms.metrics.totalErr.Inc(1, g, "measure", streamQueryMethod)
-		}
-		ms.metrics.totalLatency.Inc(duration.Seconds(), g, "measure", streamQueryMethod)
-	}
-	if ms.queryAccessLog != nil {
-		if errAccessLog := ms.queryAccessLog.WriteQuery("measure", start, duration, req, err); errAccessLog != nil {
-			ms.l.Error().Err(errAccessLog).Msg("query access log error")
-		}
+func (ms *measureService) streamDeps() streamQueryDeps {
+	return streamQueryDeps{
+		l: ms.l, metrics: ms.metrics, queryBudget: ms.queryBudget, groupRepo: ms.groupRepo,
+		accessLog: ms.queryAccessLog, sendTimeout: ms.sendTimeout,
 	}
 }
 
@@ -159,8 +117,8 @@ func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.Q
 		}
 		return trailer(stats, completion, nodeTrace)
 	}
-	gatedStatuses, shortCircuit := ms.checkQueryGate(req, rpcLabelMeasureStreamQuery)
-	if shortCircuit || ms.clampToCreation(req) {
+	gatedStatuses, shortCircuit := ms.gateQuery(req, rpcLabelMeasureStreamQuery)
+	if shortCircuit || ms.applyClamp(req) {
 		// Nothing is scanned, and the empty result is the one of the unary query.
 		if err := out.sendHeader(ctx, gatedStatuses, true, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
 			return err
@@ -186,9 +144,7 @@ func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.Q
 	}
 	switch result := msg.Data().(type) {
 	case vmeasure.BatchQueryResult:
-		if counted, ok := result.(interface{ Nodes() *executor.NodeProgress }); ok {
-			out.nodes = counted.Nodes()
-		}
+		out.nodes = result.Nodes()
 		if err = ms.relayDataPoints(ctx, gatedStatuses, result, out); err != nil {
 			return err
 		}
@@ -258,33 +214,15 @@ func startDataPointRows(ctx context.Context, log *logger.Logger, result vmeasure
 
 func readDataPoints(ctx context.Context, result vmeasure.BatchQueryResult, scan vectorized.PullOperator,
 	rows chan<- *measurev1.DataPoint,
-) (err error) {
-	iter, err := result.NativeIteratorFrom(ctx, scan)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if closeErr := iter.Close(); err == nil {
-			err = closeErr
-		}
-	}()
-	for iter.Next() {
-		current := iter.Current()
-		if len(current) == 0 {
-			continue
-		}
+) error {
+	return forEachDataPoint(ctx, result, scan, func(point *measurev1.DataPoint) error {
 		select {
-		case rows <- current[0].GetDataPoint():
+		case rows <- point:
+			return nil
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-	}
-	if errIterator, ok := iter.(interface{ Err() error }); ok {
-		if err = errIterator.Err(); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
+	})
 }
 
 func (r *dataPointRows) Node() string { return "" }

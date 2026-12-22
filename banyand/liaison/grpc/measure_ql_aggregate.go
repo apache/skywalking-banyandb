@@ -31,7 +31,6 @@ import (
 	"github.com/apache/skywalking-banyandb/api/data"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
-	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/ql"
@@ -175,12 +174,7 @@ func (ms *measureService) executeNativeAggregate(ctx context.Context, request *m
 }
 
 func (ms *measureService) checkNativeAggregateGate(request *measurev1.QueryRequest) error {
-	registry := schemaRevisionRegistry(ms.metadataRepo)
-	statuses, shortCircuit := checkQueryGate(request.Groups, request.Name, request.GroupModRevisions,
-		func(name, group string) (int64, bool) {
-			locator, found := ms.entityRepo.getLocator(identity{name: name, group: group})
-			return resolveQueryGateRevision(registry, schema.KindMeasure, group, name, locator.ModRevision, found)
-		}, ms.maxWaitDuration)
+	statuses, shortCircuit := checkQueryGate(request.Groups, request.Name, request.GroupModRevisions, ms.gateRevision(), ms.maxWaitDuration)
 	if shortCircuit {
 		return status.Errorf(codes.FailedPrecondition, "native aggregate branch failed its revision gate: %v", statuses)
 	}
