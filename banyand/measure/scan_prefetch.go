@@ -25,7 +25,8 @@ import (
 
 // Prefetch (measure scan path v2, step 4b).
 //
-// The scan knows, before it reads a row, every cursor it will decode and the order
+// The scan knows, before it reads a row, every cursor it will decode (those of a time slice,
+// when it reaches the slice) and the order
 // it will ask for them: units in order, segments of a window in order, and inside a
 // merge the cursors in the order of their first readable timestamp. The prefetcher
 // holds that sequence and asks the node's decodePool to decode the next few cursors
@@ -82,6 +83,8 @@ type prefetcher struct {
 	budget *scanBudget
 	qm     *queryMetrics
 	stats  *scanStats
+	// workers is the pool of the scan; pool is nil while there is nothing to decode ahead.
+	workers *decodePool
 	// load is the scan's decode function, read when a decode is requested.
 	load *cursorLoader
 	// wake is signaled by the scan's decodes as they end.
@@ -109,24 +112,31 @@ func newPrefetcher(ctx context.Context, pool *decodePool, budget *scanBudget, qm
 	if budget == nil {
 		budget = newScanBudget(-1, nil)
 	}
-	if len(cursors) < 2 {
-		pool = nil
-	}
 	pf := &prefetcher{
-		ctx: ctx, pool: pool, budget: budget, qm: qm, stats: stats, load: load, desc: desc,
+		ctx: ctx, workers: pool, budget: budget, qm: qm, stats: stats, load: load, desc: desc,
 		depth: prefetchMinDepth,
-		items: make([]prefetchItem, len(cursors)),
 	}
 	if pool != nil {
 		pf.wake = make(chan struct{}, 1)
 	}
+	pf.reset(cursors)
+	return pf
+}
+
+// reset plans the decodes of cursors once every cursor planned before was taken or given up. The items are new, as the
+// cursors taken before still use the reservations of theirs.
+func (pf *prefetcher) reset(cursors []*blockCursor) {
+	pf.items, pf.head, pf.next, pf.stalled = make([]prefetchItem, len(cursors)), 0, 0, false
+	pf.pool = pf.workers
+	if len(cursors) < 2 {
+		pf.pool = nil
+	}
 	for i, bc := range cursors {
 		pf.items[i].bc = bc
 		pf.items[i].size = bc.bm.uncompressedSizeBytes
-		pf.items[i].res.sharedBytes = budget.sharedBlockBytes(bc)
+		pf.items[i].res.sharedBytes = pf.budget.sharedBlockBytes(bc)
 		pf.items[i].res.cursor = bc
 	}
-	return pf
 }
 
 // orderPending sorts cursors the way a timeMerge orders its pending cursors: by the

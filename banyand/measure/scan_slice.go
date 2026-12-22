@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"unsafe"
 
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
@@ -215,24 +216,87 @@ func sliceCloneBytes(bc *blockCursor) int64 {
 	return n + allocBytes(int64(len(bc.bm.field.columnMetadata))*columnMetadataBytes)
 }
 
+// slicedMerge is a merge unit that was cut into time slices. It keeps the unit's cursors, undecoded, until the last slice
+// has cloned them.
+type slicedMerge struct {
+	budget  *scanBudget
+	windows []seriesWindow
+	// left is how many slices were not opened yet.
+	left int
+}
+
+// mergeSlice is one time slice of a merge.
+type mergeSlice struct {
+	of     *slicedMerge
+	lo, hi int64
+}
+
+func (sl *mergeSlice) overlaps(bc *blockCursor) bool {
+	return bc.bm.timestamps.max >= sl.lo && bc.bm.timestamps.min <= sl.hi
+}
+
+// openSlice makes the cursors of a unit that is a time slice, when the scan reaches it. Each clone is charged its
+// sliceCloneBytes to the query's tracker until it is released, so only the slices in use take memory. When the clones
+// do not fit, the query fails with the tracker's exhaustion error, recorded as a rejection.
+func (u *scanUnit) openSlice() error {
+	sl := u.slice
+	var charge, clones int64
+	for i := range sl.of.windows {
+		for _, bc := range sl.of.windows[i].cursors {
+			if sl.overlaps(bc) {
+				charge += sliceCloneBytes(bc)
+				clones++
+			}
+		}
+	}
+	budget := sl.of.budget
+	if err := budget.shared.Reserve(charge); err != nil {
+		return budget.rejected(fmt.Errorf("the %d cursors of a time slice need %d bytes: %w", clones, charge, err), rejectOther)
+	}
+	for i := range sl.of.windows {
+		w := &sl.of.windows[i]
+		var cursors []*blockCursor
+		for _, bc := range w.cursors {
+			if !sl.overlaps(bc) {
+				continue
+			}
+			c := cloneForSlice(bc, sl.lo, sl.hi)
+			c.sliceTracker, c.sliceCharge = budget.shared, sliceCloneBytes(bc)
+			cursors = append(cursors, c)
+		}
+		if len(cursors) > 0 {
+			u.windows = append(u.windows, seriesWindow{cursors: cursors, sid: w.sid, minTS: max(w.minTS, sl.lo), maxTS: min(w.maxTS, sl.hi)})
+		}
+	}
+	u.slice = nil
+	sl.of.left--
+	if sl.of.left == 0 {
+		sl.of.release()
+	}
+	return nil
+}
+
+// release releases the cursors of the merge that was cut. It is idempotent.
+func (m *slicedMerge) release() {
+	for i := range m.windows {
+		releaseCursors(m.windows[i].cursors)
+	}
+	m.windows = nil
+}
+
 // sliceMergeUnit cuts a merge unit into time slices when it does not fit the slice budget.
 // It returns the units that replace it, in visiting order, or nil to keep the unit as is.
-// The cursors of the replaced unit are released. alone tells that the scan has no other unit.
-//
-// Every slice is cloned up front, so the clones of all slices are live at once: each clone is
-// charged its sliceCloneBytes to the query's tracker, and the charge goes when the clone is
-// released. When the clones do not fit, the query fails with the tracker's exhaustion error,
-// recorded as a rejection, and the unit keeps its cursors.
-func sliceMergeUnit(unit *scanUnit, budget *scanBudget, desc, alone bool, stats *scanStats) ([]scanUnit, error) {
+// The slices take over the cursors of the replaced unit.
+func sliceMergeUnit(unit *scanUnit, budget *scanBudget, desc bool, stats *scanStats) []scanUnit {
 	if budget == nil || budget.shared == nil || len(unit.windows) < 2 {
-		return nil, nil
+		return nil
 	}
 	var cursors []*blockCursor
 	for i := range unit.windows {
 		cursors = append(cursors, unit.windows[i].cursors...)
 	}
 	if len(cursors) < 2 {
-		return nil, nil
+		return nil
 	}
 	lo, hi := cursors[0].minTimestamp, cursors[0].maxTimestamp
 	first, last := int64(math.MaxInt64), int64(math.MinInt64)
@@ -242,81 +306,44 @@ func sliceMergeUnit(unit *scanUnit, budget *scanBudget, desc, alone bool, stats 
 	lo, hi = max(lo, first), min(hi, last)
 	width := sliceWidth(cursors, budget.perRowBytes(), budget.sliceNeed, budget.sliceBudget, lo, hi)
 	if width == 0 {
-		return nil, nil
+		return nil
 	}
-	var slices [][2]int64
+	of := &slicedMerge{budget: budget}
+	var units []scanUnit
+	var mostClones int64
 	for from := lo; from <= hi; {
 		to := hi
 		if hi-from >= width {
 			to = from + width - 1
 		}
-		slices = append(slices, [2]int64{from, to})
+		sl := &mergeSlice{of: of, lo: from, hi: to}
+		var clones int64
+		for _, bc := range cursors {
+			if sl.overlaps(bc) {
+				clones += sliceCloneBytes(bc)
+			}
+		}
+		if clones > 0 {
+			units = append(units, scanUnit{slice: sl})
+		}
+		mostClones = max(mostClones, clones)
 		if to == hi {
 			break
 		}
 		from = to + 1
 	}
 	if desc {
-		for i, j := 0, len(slices)-1; i < j; i, j = i+1, j-1 {
-			slices[i], slices[j] = slices[j], slices[i]
-		}
-	}
-	overlaps := func(bc *blockCursor, sl [2]int64) bool {
-		return bc.bm.timestamps.max >= sl[0] && bc.bm.timestamps.min <= sl[1]
-	}
-	cloneBytes := make(map[*blockCursor]int64, len(cursors))
-	var charge, clones int64
-	for _, bc := range cursors {
-		size := sliceCloneBytes(bc)
-		cloneBytes[bc] = size
-		for _, sl := range slices {
-			if overlaps(bc, sl) {
-				charge += size
-				clones++
-			}
-		}
+		slices.Reverse(units)
 	}
 	// A merge that fits on its own is cut only when the slices should need clearly less, as they decode blocks again.
-	// The clones of one unit would also take the room of the others, so it has to be the only one.
 	perRow, need := budget.perRowBytes(), budget.sliceNeed
 	if sliceCost(cursors, perRow, hi-lo+1) <= uint64(need) &&
-		(!alone || !budget.shared.Refunds() || sliceCost(cursors, perRow, width) > uint64(budget.sliceBudget) || charge > need/4) {
-		return nil, nil
+		(!budget.shared.Refunds() || sliceCost(cursors, perRow, width) > uint64(budget.sliceBudget) || mostClones > need/4) {
+		return nil
 	}
-	if err := budget.shared.Reserve(charge); err != nil {
-		return nil, budget.rejected(fmt.Errorf("cannot cut a merge of %d cursors into %d time slices: their %d clones need %d bytes: %w",
-			len(cursors), len(slices), clones, charge, err), rejectOther)
-	}
-	units := make([]scanUnit, 0, len(slices))
-	for _, sl := range slices {
-		var windows []seriesWindow
-		for i := range unit.windows {
-			w := &unit.windows[i]
-			var clones []*blockCursor
-			for _, bc := range w.cursors {
-				if !overlaps(bc, sl) {
-					continue
-				}
-				c := cloneForSlice(bc, sl[0], sl[1])
-				c.sliceTracker, c.sliceCharge = budget.shared, cloneBytes[bc]
-				clones = append(clones, c)
-			}
-			if len(clones) > 0 {
-				windows = append(windows, seriesWindow{
-					cursors: clones, sid: w.sid,
-					minTS: max(w.minTS, sl[0]), maxTS: min(w.maxTS, sl[1]),
-				})
-			}
-		}
-		if len(windows) > 0 {
-			units = append(units, scanUnit{windows: windows})
-		}
-	}
-	for i := range unit.windows {
-		releaseCursors(unit.windows[i].cursors)
-		unit.windows[i].cursors = nil
-	}
+	of.windows, of.left = unit.windows, len(units)
+	unit.windows = nil
 	stats.slicedUnits++
 	stats.slices += int64(len(units))
-	return units, nil
+	return units
 }

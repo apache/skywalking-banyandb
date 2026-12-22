@@ -127,17 +127,19 @@ func TestSlicedOrWholeMergeFitsItsDecodeReservations(t *testing.T) {
 	// The allowance is what the two cursors keep once decoded: no room for a decode's expansion.
 	b.sliceNeed = 2 * sharedRetainedBytes(perRow, 360, 360, encoded)
 	b.sliceBudget = b.sliceNeed / sliceBudgetShare
-	// Plus room for the clones of the most slices, which stay charged until they are released.
+	// Plus room for the clones of a slice, which stay charged until they are released.
 	unit := newUnit()
-	clones := int64(len(unit.windows)) * maxMergeSlices * sliceCloneBytes(unit.windows[0].cursors[0])
+	clones := int64(len(unit.windows)) * sliceCloneBytes(unit.windows[0].cursors[0])
 	b.shared = vectorized.NewMemoryTracker(b.sliceNeed + clones)
 	var stats scanStats
-	units, err := sliceMergeUnit(&unit, b, false, true, &stats)
-	require.NoError(t, err)
+	units := sliceMergeUnit(&unit, b, false, &stats)
 	if units == nil {
 		units = []scanUnit{unit}
 	}
 	for _, u := range units {
+		if u.slice != nil {
+			require.NoError(t, u.openSlice())
+		}
 		var held int64
 		for _, w := range u.windows {
 			for _, bc := range w.cursors {
@@ -225,8 +227,7 @@ func TestSliceMergeUnit(t *testing.T) {
 
 	unit, cursors := newUnit(1)
 	var stats scanStats
-	units, err := sliceMergeUnit(&unit, budget, false, true, &stats)
-	require.NoError(t, err)
+	units := sliceMergeUnit(&unit, budget, false, &stats)
 	require.Nil(t, units, "a unit of one window is not sliced")
 	require.Equal(t, cursors, unit.windows[0].cursors, "and keeps its cursors")
 	require.EqualValues(t, 1, cursors[0].refs.Load())
@@ -240,16 +241,16 @@ func TestSliceMergeUnit(t *testing.T) {
 		width := sliceWidth(cursors, perRow, budget.sliceNeed, budget.sliceBudget, lo, hi)
 		require.Positive(t, width)
 		stats = scanStats{}
-		units, err = sliceMergeUnit(&unit, budget, desc, true, &stats)
-		require.NoError(t, err)
+		units = sliceMergeUnit(&unit, budget, desc, &stats)
 		require.Len(t, units, int((hi-lo+width)/width), "desc=%v", desc)
 		require.EqualValues(t, 1, stats.slicedUnits)
 		require.EqualValues(t, len(units), stats.slices)
+		require.Nil(t, unit.windows, "the slices took over the cursors")
+		for i := range units {
+			require.NoError(t, units[i].openSlice())
+		}
 		for _, bc := range cursors {
 			require.Zero(t, bc.refs.Load(), "the replaced unit's cursors are released")
-		}
-		for _, w := range unit.windows {
-			require.Nil(t, w.cursors)
 		}
 		// The slices cover [lo, hi] in order, without gaps or overlaps, and are visited from the
 		// newest for a descending scan.
@@ -372,10 +373,12 @@ func TestTightMergeStaysWholeWhenSlicingDoesNotPay(t *testing.T) {
 				b.shared = vectorized.NewMemoryTracker(b.sliceNeed)
 			}
 			var stats scanStats
-			units, err := sliceMergeUnit(&unit, b, false, true, &stats)
-			require.NoError(t, err)
+			units := sliceMergeUnit(&unit, b, false, &stats)
 			require.Equal(t, tt.sliced, units != nil, "slices: %d", stats.slices)
 			for _, u := range append(units, unit) {
+				if u.slice != nil {
+					require.NoError(t, u.openSlice())
+				}
 				for _, w := range u.windows {
 					releaseCursors(w.cursors)
 				}
@@ -427,6 +430,24 @@ func TestTightMergesOfOneScanSucceed(t *testing.T) {
 	got, err := drainRowsErr(result)
 	require.NoError(t, err)
 	require.Len(t, got, 2*units*rows)
+}
+
+// Every tight merge of a scan is sliced when that saves enough, not only the one of a scan that has no other.
+func TestTightMergesOfOneScanAreSliced(t *testing.T) {
+	const rows, series, units = 240, 40, 3
+	var part fxPart
+	for i := range int64(units * series) {
+		from := 1 + i/series*(rows+5)
+		part = append(part, fxRange{sid: common.SeriesID(i + 1), from: from, to: from + rows - 1, version: 1})
+	}
+	result, closeResult := liveResult(t, newFixture(t, part), prefetchQuery(1, units*(rows+5), true, true), 128<<20)
+	defer closeResult()
+	result.budget.sliceNeed = int64(sliceCost(result.data[:series], result.budget.perRowBytes(), rows)) * 100 / 95
+	result.budget.sliceBudget = result.budget.sliceNeed / sliceBudgetShare
+	got, err := drainRowsErr(result)
+	require.NoError(t, err)
+	require.Len(t, got, units*series*rows)
+	require.EqualValues(t, units, result.scan.stats.slicedUnits)
 }
 
 // TestMeasureTimeSlicedMerge prints, for a time-ordered scan of many series whose blocks share one

@@ -912,7 +912,7 @@ func TestScanSequenceMatchesTheOrderCursorsAreDecoded(t *testing.T) {
 			qr.dp = nil
 			require.True(t, qr.useWindowScan())
 			var want, got []key
-			for _, bc := range qr.scan.sequence() {
+			for _, bc := range qr.scan.sequence(qr.scan.units) {
 				want = append(want, keyOf(bc))
 			}
 			qr.scan.load = func(ctx context.Context, bc *blockCursor, desc bool) (bool, error) {
