@@ -62,6 +62,12 @@ jobs:
           download-artifacts: 'true'
           setup-node: 'false'
           setup-docker: 'false'
+          # Test jobs compile Go on the host. Do not share their immutable cache
+          # key with generation or Docker-only jobs that can save an empty cache.
+          # Including this workflow also bypasses the existing empty main cache.
+          go-cache-dependency-path: |
+            go.sum
+            .github/workflows/test.yml
       - name: Cache tools
         uses: actions/cache@v6
         id: cache-tool
