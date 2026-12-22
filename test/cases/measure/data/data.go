@@ -102,24 +102,8 @@ func expectWanted(innerGm gm.Gomega, args helpers.Args, query *measurev1.QueryRe
 	want := &measurev1.QueryResponse{}
 	helpers.UnmarshalYAML(ww, want)
 	if args.DisOrder {
-		slices.SortFunc(want.DataPoints, func(a, b *measurev1.DataPoint) int {
-			if a.Sid != b.Sid {
-				if a.Sid < b.Sid {
-					return -1
-				}
-				return 1
-			}
-			return a.Timestamp.AsTime().Compare(b.Timestamp.AsTime())
-		})
-		slices.SortFunc(resp.DataPoints, func(a, b *measurev1.DataPoint) int {
-			if a.Sid != b.Sid {
-				if a.Sid < b.Sid {
-					return -1
-				}
-				return 1
-			}
-			return a.Timestamp.AsTime().Compare(b.Timestamp.AsTime())
-		})
+		slices.SortFunc(want.DataPoints, compareBySeries)
+		slices.SortFunc(resp.DataPoints, compareBySeries)
 	}
 	// Version/Sid describe a single stored row, so this only holds for a
 	// non-aggregated result (raw scan or raw GroupBy's first-seen-row
