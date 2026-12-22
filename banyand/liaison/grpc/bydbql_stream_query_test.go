@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -348,35 +349,60 @@ func TestBydbQLStreamQueryMeasureNoNodeAggregate(t *testing.T) {
 }
 
 // A planned statement with rows runs its operators over the scanned rows: ORDER BY sorts them and LIMIT cuts them.
+// Without LIMIT, it returns every row, as BydbQLService.Query does, so its effective limit is the list-all one.
 func TestBydbQLStreamQueryMeasurePlanRows(t *testing.T) {
-	h := newBydbQLStreamHarness(t, nil, nil)
+	for _, tc := range []struct {
+		name       string
+		clause     string
+		want       []string
+		limit      uint32
+		completion modelv1.StreamCompletion
+	}{
+		{
+			name: "limit", clause: " LIMIT 3", want: []string{"e", "d", "c"}, limit: 3,
+			completion: modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED,
+		},
+		{
+			name: "no limit", want: []string{"e", "d", "c", "b", "a"}, limit: math.MaxUint32,
+			completion: modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newBydbQLStreamHarness(t, nil, nil)
+			h.measures.result.schema, h.measures.result.batches = svcBatch("b", "e", "a", "d", "c")
+			request := bydbQLStreamRequest("SELECT svc FROM MEASURE m IN g TIME > '-15m' ORDER BY svc DESC" + tc.clause)
+			request.Options = &modelv1.StreamOptions{MaxChunkRows: 1}
+			got := streamBydbQL(t.Context(), t, h, request)
+			require.NoError(t, got.err)
+			require.EqualValues(t, tc.limit, got.header.GetHeader().GetEffectiveLimit())
+			var svcs []string
+			for _, point := range got.dataPoints {
+				svcs = append(svcs, point.GetTagFamilies()[0].GetTags()[0].GetValue().GetStr().GetValue())
+			}
+			require.Equal(t, tc.want, svcs)
+			require.Len(t, got.chunks, len(tc.want))
+			require.Equal(t, tc.completion, got.trailer.GetCompletion())
+		})
+	}
+}
+
+// svcBatch is one scanned batch of the measure m with a row for every svc.
+func svcBatch(svcs ...string) (*vectorized.BatchSchema, []*vectorized.RecordBatch) {
 	schema := vectorized.NewBatchSchema([]vectorized.ColumnDef{
 		{Name: "timestamp", Role: vectorized.RoleTimestamp, Type: vectorized.ColumnTypeInt64},
 		{Name: "sid", Role: vectorized.RoleSeriesID, Type: vectorized.ColumnTypeInt64},
 		{Name: "version", Role: vectorized.RoleVersion, Type: vectorized.ColumnTypeInt64},
 		{Name: "svc", TagFamily: "default", Role: vectorized.RoleTag, Type: vectorized.ColumnTypeString},
 	})
-	batch := vectorized.NewRecordBatch(schema, 5)
-	for row, svc := range []string{"b", "e", "a", "d", "c"} {
+	batch := vectorized.NewRecordBatch(schema, len(svcs))
+	for row, svc := range svcs {
 		batch.Columns[0].(*vectorized.TypedColumn[int64]).Append(int64(row))
 		batch.Columns[1].(*vectorized.TypedColumn[int64]).Append(int64(row))
 		batch.Columns[2].(*vectorized.TypedColumn[int64]).Append(1)
 		batch.Columns[3].(*vectorized.TypedColumn[string]).Append(svc)
 	}
-	batch.Len = 5
-	h.measures.result.schema, h.measures.result.batches = schema, []*vectorized.RecordBatch{batch}
-	request := bydbQLStreamRequest("SELECT svc FROM MEASURE m IN g TIME > '-15m' ORDER BY svc DESC LIMIT 3")
-	request.Options = &modelv1.StreamOptions{MaxChunkRows: 1}
-	got := streamBydbQL(t.Context(), t, h, request)
-	require.NoError(t, got.err)
-	require.EqualValues(t, 3, got.header.GetHeader().GetEffectiveLimit())
-	var svcs []string
-	for _, point := range got.dataPoints {
-		svcs = append(svcs, point.GetTagFamilies()[0].GetTags()[0].GetValue().GetStr().GetValue())
-	}
-	require.Equal(t, []string{"e", "d", "c"}, svcs)
-	require.Len(t, got.chunks, 3)
-	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED, got.trailer.GetCompletion())
+	batch.Len = len(svcs)
+	return schema, []*vectorized.RecordBatch{batch}
 }
 
 // Query answers a trace statement as before: one response, with the result of the unary trace query.

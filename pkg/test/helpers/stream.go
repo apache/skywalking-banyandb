@@ -21,6 +21,7 @@ import (
 	"cmp"
 	"errors"
 	"io"
+	"math"
 
 	gm "github.com/onsi/gomega"
 
@@ -57,9 +58,13 @@ type StreamContract struct {
 	Options           *modelv1.StreamOptions
 	DefaultChunkRows  uint32
 	DefaultChunkBytes uint64
-	// Limit zero takes the effective limit of the header, for a statement that applies its own.
+	// Limit is the effective limit the header must have, or AnyLimit.
 	Limit uint64
 }
+
+// AnyLimit is the Limit of a contract that takes the effective limit of the header without checking it, for a
+// statement whose limit the planner chooses. Unit tests pin those limits.
+const AnyLimit uint64 = math.MaxUint64
 
 // CollectStreamEvents receives a streamed query to its end and checks the order of the events, the bounds of every
 // chunk and the statistics of the trailer. It returns the status error of a failed query, which must not have had a
@@ -103,8 +108,10 @@ func CollectStreamEvents[R any](innerGm gm.Gomega, contract StreamContract, recv
 	innerGm.Expect(stats.GetRows()).To(gm.Equal(uint64(len(result.Rows))))
 	innerGm.Expect(stats.GetChunks()).To(gm.Equal(chunks))
 	innerGm.Expect(stats.GetBytes()).To(gm.Equal(chunkBytes))
-	limit := cmp.Or(contract.Limit, result.Header.GetEffectiveLimit())
-	innerGm.Expect(result.Header.GetEffectiveLimit()).To(gm.Equal(limit))
+	limit := result.Header.GetEffectiveLimit()
+	if contract.Limit != AnyLimit {
+		innerGm.Expect(limit).To(gm.Equal(contract.Limit), "the effective limit")
+	}
 	if !result.Header.GetShortCircuit() {
 		completion := modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED
 		if stats.GetRows() == limit {

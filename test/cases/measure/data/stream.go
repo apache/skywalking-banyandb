@@ -20,7 +20,9 @@ package data
 import (
 	"cmp"
 	"context"
+	"regexp"
 	"slices"
+	"strconv"
 	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
@@ -74,24 +76,35 @@ func collectEvents(innerGm gm.Gomega, options *modelv1.StreamOptions, limit uint
 	return &StreamedQuery{Header: result.Header, Trailer: result.Trailer, DataPoints: result.Rows}, err
 }
 
-// CollectQLStream is CollectStream for a BydbQL measure statement, which applies its own limit.
-func CollectQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientConn, request *bydbqlv1.StreamQueryRequest) (*StreamedQuery, error) {
+// CollectQLStream is CollectStream for a BydbQL measure statement with the given effective limit.
+func CollectQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientConn, request *bydbqlv1.StreamQueryRequest, limit uint64) (*StreamedQuery, error) {
 	stream, err := bydbqlv1.NewBydbQLServiceClient(conn).StreamQuery(ctx, request)
 	if err != nil {
 		return &StreamedQuery{}, err
 	}
-	result, err := helpers.CollectStreamEvents(innerGm, helpers.StreamContract{
-		Options: request.GetOptions(), DefaultChunkRows: defaultChunkRows, DefaultChunkBytes: defaultChunkBytes,
-	}, func() (*helpers.StreamEvent[*measurev1.DataPoint], error) {
+	return collectEvents(innerGm, request.GetOptions(), limit, func() (*measureEvent, error) {
 		event, recvErr := stream.Recv()
 		if header := event.GetHeader(); header != nil {
 			innerGm.Expect(header.GetResultType()).To(gm.Equal(bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_MEASURE))
 		}
-		return &helpers.StreamEvent[*measurev1.DataPoint]{
+		return &measureEvent{
 			Header: event.GetHeader().GetHeader(), Trailer: event.GetTrailer(), Rows: event.GetMeasureChunk().GetDataPoints(), Size: uint64(proto.Size(event)),
 		}, recvErr
 	})
-	return &StreamedQuery{Header: result.Header, Trailer: result.Trailer, DataPoints: result.Rows}, err
+}
+
+var qlLimitClause = regexp.MustCompile(`(?i)\bLIMIT\s+(\d+)`)
+
+// qlLimit is the effective limit of a statement: n for LIMIT n. Without LIMIT it is the default limit of the request
+// or, for a statement that runs a plan, the list-all limit; which one is up to the planner, so it is not checked here.
+func qlLimit(innerGm gm.Gomega, statement string) uint64 {
+	match := qlLimitClause.FindStringSubmatch(statement)
+	if match == nil {
+		return helpers.AnyLimit
+	}
+	limit, err := strconv.ParseUint(match[1], 10, 32)
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	return limit
 }
 
 // VerifyStreamFn verifies that the streamed query returns the wanted result and that of the unary query, for every
@@ -140,7 +153,7 @@ func verifyQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.Client
 	unary, err := bydbqlv1.NewBydbQLServiceClient(conn).Query(ctx, request)
 	innerGm.Expect(err).NotTo(gm.HaveOccurred(), request.GetQuery())
 	for _, options := range helpers.StreamOptionSets {
-		streamed, streamErr := CollectQLStream(ctx, innerGm, conn, &bydbqlv1.StreamQueryRequest{Query: request, Options: options})
+		streamed, streamErr := CollectQLStream(ctx, innerGm, conn, &bydbqlv1.StreamQueryRequest{Query: request, Options: options}, qlLimit(innerGm, statement))
 		innerGm.Expect(streamErr).NotTo(gm.HaveOccurred(), "options %v", options)
 		expectUnary(innerGm, args, unary.GetMeasureResult().GetDataPoints(), streamed,
 			"the streamed BydbQL result (+) must be the unary one (-), options %v: %s", options, request.GetQuery())
