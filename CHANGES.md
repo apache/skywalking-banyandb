@@ -6,6 +6,7 @@ Release Notes.
 
 ### Bug Fixes
 
+- Restore the measure grammar coverage audit with rejection cases for trace-only, duplicate, and malformed WITH options.
 - Isolate Go test caches from Docker-only jobs and split expensive CI suites to avoid job timeouts.
 - Keep canceled batch writes out of node-health accounting so stopping a writer cannot trigger failover or open circuit breakers for healthy nodes.
 - Restore unchanged child schemas to runtime caches when a group is recreated, so native logging recovers when its schema retry overlaps group deletion.

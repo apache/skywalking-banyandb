@@ -786835,6 +786835,18 @@
       "status": "rejection"
     },
     {
+      "id": "invalid.with_duplicate",
+      "status": "rejection"
+    },
+    {
+      "id": "invalid.with_syntax",
+      "status": "rejection"
+    },
+    {
+      "id": "invalid.with_target",
+      "status": "rejection"
+    },
+    {
       "id": "legacy.default_limit",
       "status": "supported"
     },
@@ -814101,6 +814113,94 @@
       "query": "SELECT MEAN(DISTINCT v), rid, host, zone, v::FIELD, f::FIELD FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}'",
       "features": [
         "invalid.aggregate"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_with_exclude_span",
+      "query": "SELECT rid FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' WITH EXCLUDE_SPAN",
+      "features": [
+        "invalid.with_target"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_with_trace_first",
+      "query": "SELECT rid FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' WITH QUERY_TRACE, EXCLUDE_SPAN",
+      "features": [
+        "invalid.with_target"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_with_span_first",
+      "query": "SELECT rid FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' WITH EXCLUDE_SPAN, QUERY_TRACE",
+      "features": [
+        "invalid.with_target"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_with_expression_where",
+      "query": "SELECT rid FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' WHERE v + 1 \u003e 2 WITH EXCLUDE_SPAN",
+      "features": [
+        "invalid.with_target"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_with_expression_order",
+      "query": "SELECT rid FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' ORDER BY v + 1 WITH EXCLUDE_SPAN",
+      "features": [
+        "invalid.with_target"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_with_expression_having",
+      "query": "SELECT host, COUNT(v) FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' GROUP BY host HAVING COUNT(v) + 1 \u003e 2 WITH EXCLUDE_SPAN",
+      "features": [
+        "invalid.with_target"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_with_duplicate_0",
+      "query": "SELECT rid FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' WITH QUERY_TRACE, QUERY_TRACE",
+      "features": [
+        "invalid.with_duplicate"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_with_duplicate_1",
+      "query": "SELECT rid FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' WITH exclude_span, QUERY_TRACE, Exclude_Span",
+      "features": [
+        "invalid.with_duplicate"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_with_syntax_0",
+      "query": "SELECT rid FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' WITH EXCLUDE_SPAN,",
+      "features": [
+        "invalid.with_syntax"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_with_syntax_1",
+      "query": "SELECT rid FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' WITH EXCLUDE_SPAN QUERY_TRACE",
+      "features": [
+        "invalid.with_syntax"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_with_syntax_2",
+      "query": "SELECT rid FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' WITH NO_SPAN",
+      "features": [
+        "invalid.with_syntax"
       ],
       "want_code": 3
     },
