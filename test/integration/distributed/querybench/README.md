@@ -172,6 +172,16 @@ The data is the one of the matrix: a point per second and entity of `sw_metric.s
 
 Every result but the window is checked against the generated data with a checksum that does not depend on the order of the rows. The report is `measure-stream-compare.json` and `measure-stream-compare.md`, with the columns of the trace report and the bytes every role allocated per query. [Measure StreamQuery benchmark](../../../../docs/design/0.13.0/streaming-api/measure-benchmark.md) has the published results.
 
+### The large streamed measure scan
+
+`DQB_ENGINE=measure DQB_STREAM_LARGE=1` runs `TestMeasureStreamLarge`, with the gates of the large trace scan and 10,000,000 data points:
+
+```sh
+DQB_ENGINE=measure DQB_STREAM_LARGE=1 DQB_STREAM_REPEATS=3 ./run-docker.sh --cpus 4 --memory 6g
+```
+
+The points belong to 1,000 series, as in the comparison from 100,000 points on. A data node keeps a block of every series it merges, so its memory follows the number of series and not the number of points. A repetition takes about 4 minutes. The report is `measure-stream-large.json` and `measure-stream-large.md`.
+
 ## Output layout
 
 Reports default to `.omx/bench-reports/distributed-query/`:
