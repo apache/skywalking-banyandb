@@ -6,6 +6,7 @@ Release Notes.
 
 ### Bug Fixes
 
+- Isolate Go test caches from Docker-only jobs and split expensive CI suites to avoid job timeouts.
 - Keep canceled batch writes out of node-health accounting so stopping a writer cannot trigger failover or open circuit breakers for healthy nodes.
 - Restore unchanged child schemas to runtime caches when a group is recreated, so native logging recovers when its schema retry overlaps group deletion.
 - Persist prepared snapshots outside table reader locks before publishing them in `measure`, `stream`, and `trace`/SIDX, and defer marking obsolete parts removable until persistence succeeds so failed manifest writes cannot delete parts referenced by the last durable snapshot. Fixes [apache/skywalking#14324](https://github.com/apache/skywalking/issues/14324).
