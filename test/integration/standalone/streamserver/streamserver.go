@@ -53,7 +53,7 @@ func Start() (helpers.SharedContext, string) {
 	addr, httpAddr, closeServer := setup.ClosableStandalone(setup.PropertyClusterConfig(setup.NewDiscoveryFileWriter(tmpDir)), path, ports)
 	conn, err := grpchelper.Conn(addr, 10*time.Second, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	// Before the fixtures, so a failed write still stops the server.
+	// Registered before the fixtures, so a failed write still stops the server.
 	ginkgo.DeferCleanup(func() {
 		gomega.Expect(conn.Close()).To(gomega.Succeed())
 		closeServer()
