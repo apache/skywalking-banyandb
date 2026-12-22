@@ -104,13 +104,13 @@ fi
 # matrix benchmark. The soak test hard-fails unless DQB_IN_CONTAINER=1 (already
 # set by run-docker.sh). It emits its own JSON artifact; CI gates on the exit
 # status of this run independently from the benchmark summary.json.
-# DQB_STREAM_COMPARE=1: unary against streamed queries of DQB_ENGINE, trace or measure.
+# DQB_STREAM_COMPARE=1: unary against streamed queries of DQB_ENGINE, measure by default, or trace.
 if [[ "${DQB_STREAM_COMPARE:-0}" == "1" ]]; then
   COMPARE_TEST=TestTraceStreamCompare
-  if [[ "${DQB_ENGINE:-}" == "measure" ]]; then
+  if [[ "${ENGINE}" == "measure" ]]; then
     COMPARE_TEST=TestMeasureStreamCompare
   fi
-  echo "[orchestrate] === comparing unary with streamed ${DQB_ENGINE:-trace} queries ==="
+  echo "[orchestrate] === comparing unary with streamed ${ENGINE} queries ==="
   DQB_REPORT_DIR="${REPORT_DIR}" "${BINARY}" -test.run "^${COMPARE_TEST}\$" -test.v -test.timeout "${DQB_STREAM_TEST_TIMEOUT:-6h}"
   echo "[orchestrate] stream comparison done"
   exit 0
