@@ -177,11 +177,9 @@ func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.Q
 	msg, err := feat.Get()
 	if errors.Is(err, io.EOF) {
 		// No node holds the measure: the result is empty, as in the unary query.
-		resp := &measurev1.QueryResponse{GroupStatuses: gatedStatuses}
-		if plan != nil && plan.Aggregate != nil {
-			if resp, err = emptyPlannedMeasure(ctx, gatedStatuses, plan); err != nil {
-				return err
-			}
+		resp, emptyErr := emptyPlannedMeasure(ctx, gatedStatuses, plan)
+		if emptyErr != nil {
+			return emptyErr
 		}
 		return whole(resp, true)
 	}
