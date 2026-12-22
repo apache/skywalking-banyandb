@@ -470,11 +470,14 @@ func runStreamQuery[R proto.Message](ctx context.Context, d streamQueryDeps, q s
 	if q.window != nil {
 		limit, offset = q.window()
 	}
-	ctx, release, err := admitStreamQuery(ctx, d.queryBudget, limit, offset)
-	if err != nil {
-		return err
+	// A query that asks for no row scans nothing: as in Query, it is not admitted and its offset is not checked.
+	if limit > 0 {
+		var release func()
+		if ctx, release, err = admitStreamQuery(ctx, d.queryBudget, limit, offset); err != nil {
+			return err
+		}
+		defer release()
 	}
-	defer release()
 	releaseGroups, err := d.groupRepo.acquireGroups(q.req.GetGroups())
 	if err != nil {
 		return err

@@ -405,6 +405,36 @@ func svcBatch(svcs ...string) (*vectorized.BatchSchema, []*vectorized.RecordBatc
 	return schema, []*vectorized.RecordBatch{batch}
 }
 
+// A statement that asks for no row scans nothing, so, as in Query, it is answered with the query budget spent and
+// its offset is not checked against the window.
+func TestBydbQLStreamQueryNoRowIsNotAdmitted(t *testing.T) {
+	h := newBydbQLStreamHarness(t, numberedPoints(3), numberedTraces(1, 10))
+	spendBudget(t, h.budget)
+	for _, statement := range []string{
+		traceStatement + " LIMIT 0",
+		"SELECT svc AS s FROM MEASURE m IN g TIME > '-15m' LIMIT 0 OFFSET 200000",
+	} {
+		got := streamBydbQL(t.Context(), t, h, bydbQLStreamRequest(statement))
+		require.NoError(t, got.err, statement)
+		require.True(t, got.header.GetHeader().GetShortCircuit(), statement)
+		require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED, got.trailer.GetCompletion(), statement)
+	}
+}
+
+// spendBudget reserves the whole pool of budget until the test ends, so no query is admitted.
+func spendBudget(t *testing.T, budget *protector.QueryBudget) {
+	t.Helper()
+	for {
+		release, err := budget.Reserve(t.Context(), budget.MaxQuery())
+		if err != nil {
+			break
+		}
+		t.Cleanup(release)
+	}
+	_, _, err := budget.AdmitStreamContext(t.Context())
+	require.ErrorIs(t, err, protector.ErrQueryResourceExhausted)
+}
+
 // Query answers a trace statement as before: one response, with the result of the unary trace query.
 func TestBydbQLQueryStillAnswersTraces(t *testing.T) {
 	h := newBydbQLStreamHarness(t, numberedPoints(3), numberedTraces(1, 10))
