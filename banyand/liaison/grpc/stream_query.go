@@ -343,14 +343,14 @@ func (s *resultStream[R]) next(ctx context.Context, source bus.NodeStream) (bus.
 	}
 }
 
-// queryTrace is the execution trace of a streamed query that asked for one. countTag names the tag of the rows sent.
+// queryTrace is the execution trace of a traced streamed query.
 type queryTrace struct {
 	tracer   *query.Tracer
 	span     *query.Span
 	countTag string
 }
 
-// startTrace starts the execution trace of a query that asked for one; the trailer carries it.
+// startTrace starts the execution trace that the trailer carries.
 func (s *resultStream[R]) startTrace(ctx context.Context, req proto.Message, spanName, countTag string) {
 	tracer, _ := query.NewTracer(ctx, s.start.Format(time.RFC3339Nano))
 	span, _ := tracer.StartSpan(ctx, "%s", spanName)
@@ -358,8 +358,7 @@ func (s *resultStream[R]) startTrace(ctx context.Context, req proto.Message, spa
 	s.trace = &queryTrace{tracer: tracer, span: span, countTag: countTag}
 }
 
-// sendTrailer sends the trailer with the execution trace, if the query asked for one. nodeTrace is missing when
-// nothing was scanned.
+// sendTrailer sends the trailer with the execution trace, if any. nodeTrace is nil when nothing was scanned.
 func (s *resultStream[R]) sendTrailer(ctx context.Context, stats *modelv1.StreamStats, completion modelv1.StreamCompletion,
 	nodeTrace *commonv1.Trace,
 ) error {
@@ -375,8 +374,7 @@ func (s *resultStream[R]) sendTrailer(ctx context.Context, stats *modelv1.Stream
 	return s.sender.send(ctx, s.events.trailer(&modelv1.StreamTrailer{Stats: stats, TraceQueryResult: executionTrace, Completion: completion}))
 }
 
-// shortCircuit sends the events of a query that scans nothing: a header with short_circuit and a SHORT_CIRCUITED
-// trailer. Its empty result is the one of the unary query.
+// shortCircuit sends the header and trailer of a query that scans nothing.
 func (s *resultStream[R]) shortCircuit(ctx context.Context, statuses map[string]modelv1.Status) error {
 	if err := s.sendHeader(ctx, statuses, true, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
 		return err

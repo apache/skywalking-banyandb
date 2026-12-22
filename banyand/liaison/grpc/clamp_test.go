@@ -143,8 +143,6 @@ func TestClampTimeRangeBegin_MixedZeroAndNonZeroCreatedAts_IgnoresZeros(t *testi
 	assert.False(t, empty)
 }
 
-// clampQueryTimeRange clamps only a schema-aware query, ignores groups whose creation is unknown and rewrites begin
-// only when it moves.
 func TestClampQueryTimeRange(t *testing.T) {
 	created := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	createdAt := func(group string) *timestamppb.Timestamp {

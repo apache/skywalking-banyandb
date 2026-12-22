@@ -117,8 +117,7 @@ func traceStreamSemantics(queryCriteria *tracev1.QueryRequest, nodeSelectors map
 	return modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_TRACE_EQUAL_KEY_RUNS
 }
 
-// clientScatterer lets the node streams of a streamed trace query end with the client, which may read for as long as it
-// likes, and marks a failed open as one.
+// clientScatterer ties the node streams to the client and marks a failed open.
 type clientScatterer struct {
 	bus.Scatterer
 }

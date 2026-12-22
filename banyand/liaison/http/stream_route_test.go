@@ -91,8 +91,7 @@ func (s *bydbQLEventStream) Send(event *tracev1.StreamQueryResponse) error {
 	return s.stream.Send(out)
 }
 
-// scriptedMeasureServer follows the script of the trace server with the events of a measure query: a trace becomes a
-// data point with the trace ID as a tag and the span as a binary field.
+// scriptedMeasureServer replays the trace script as measure events, one data point per trace.
 type scriptedMeasureServer struct {
 	measurev1.UnimplementedMeasureServiceServer
 	trace *scriptedTraceServer
@@ -131,8 +130,7 @@ func (s *measureEventStream) Send(event *tracev1.StreamQueryResponse) error {
 	return s.stream.Send(out)
 }
 
-// streamRoute is one of the streaming routes of the gateway. payloads returns the bytes of the span of every row of
-// a chunk, as the route encodes it.
+// streamRoute is a streaming route of the gateway. payloads returns the payload size of every row of a chunk.
 type streamRoute struct {
 	payloads func(t *testing.T, chunk json.RawMessage) []int
 	name     string

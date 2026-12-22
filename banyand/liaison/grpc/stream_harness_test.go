@@ -29,8 +29,7 @@ import (
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 )
 
-// serveBufconn serves a test server in memory and returns a client connection to it. At cleanup it stops the server and
-// requires released to turn true, proving that the finished queries left nothing behind.
+// serveBufconn serves server in memory; at cleanup it requires released to turn true.
 func serveBufconn(t *testing.T, server *grpclib.Server, released func() bool) *grpclib.ClientConn {
 	t.Helper()
 	listener := bufconn.Listen(1 << 20)
@@ -65,9 +64,7 @@ type streamEnds struct {
 	err     error
 }
 
-// walkStream receives the rest of a stream and checks each event against the event grammar: the header comes first and
-// once, a chunk has rows, no event follows the trailer and a failed stream has none. rows counts the rows of a chunk
-// event; onEvent gets every event that passed.
+// walkStream reads the rest of a stream and checks the event order. onEvent gets every event.
 func walkStream[R streamResponse](t *testing.T, ends *streamEnds, recv func() (R, error), rows func(R) int, onEvent func(R)) {
 	t.Helper()
 	for {
