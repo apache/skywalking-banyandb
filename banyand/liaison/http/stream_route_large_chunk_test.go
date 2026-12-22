@@ -15,7 +15,6 @@ package http
 
 import (
 	"bufio"
-	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -61,17 +60,7 @@ func checkStreamRouteDeliversLargeChunks(t *testing.T, route streamRoute) {
 			if line.Error != nil {
 				require.Failf(t, "the gateway refused a chunk the liaison may send", "code %d: %s", line.Error.Code, line.Error.Message)
 			}
-			var chunk struct {
-				Traces []struct {
-					Spans []struct {
-						Span []byte `json:"span"`
-					} `json:"spans"`
-				} `json:"traces"`
-			}
-			require.NoError(t, json.Unmarshal(line.Result[route.chunk], &chunk))
-			require.Len(t, chunk.Traces, 1)
-			require.Len(t, chunk.Traces[0].Spans, 1)
-			require.Equal(t, tc.spanBytes, len(chunk.Traces[0].Spans[0].Span))
+			require.Equal(t, []int{tc.spanBytes}, route.payloads(t, line.Result[route.chunk]))
 
 			require.Contains(t, string(readLine(t, body).Result["trailer"]), "STREAM_COMPLETION_EXHAUSTED")
 			requireEnded(t, backend)
