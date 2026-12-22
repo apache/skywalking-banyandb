@@ -42,6 +42,12 @@ func (query qlbT07ReadinessClient) Query(ctx context.Context, request *bydbqlv1.
 	return query(ctx, request, options...)
 }
 
+func (query qlbT07ReadinessClient) StreamQuery(context.Context, *bydbqlv1.StreamQueryRequest, ...grpc.CallOption) (
+	bydbqlv1.BydbQLService_StreamQueryClient, error,
+) {
+	return nil, status.Error(codes.Unimplemented, "the readiness checks use Query")
+}
+
 func TestQLBT07ReadinessPrunesHostsAndVisitsEveryRID(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	for _, cardinality := range []int{1, 15, 16, 17, 1024, 16384, 16385, 100000} {

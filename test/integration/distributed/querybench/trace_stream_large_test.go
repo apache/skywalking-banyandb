@@ -42,6 +42,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
@@ -64,6 +65,7 @@ const (
 	streamLargeRepeats = 3
 
 	apiNative = "native"
+	apiBydbQL = "BydbQL"
 )
 
 // streamLargeSample is one API in one repetition. It has servers of its own: the first query they get is the streamed scan,
@@ -130,7 +132,7 @@ func TestTraceStreamLarge(t *testing.T) {
 	}
 	dir := getString(envReportDir, defaultReportDir)
 	for repeat := range getInt(envStreamRepeats, streamLargeRepeats) {
-		for _, api := range []string{apiNative} {
+		for _, api := range []string{apiNative, apiBydbQL} {
 			report.Samples = append(report.Samples, runStreamLarge(t, dir, api, repeat, report))
 			if err := report.write(dir); err != nil {
 				t.Fatal(err)
@@ -169,7 +171,10 @@ func runStreamLarge(t *testing.T, dir, api string, repeat int, report *streamLar
 	// A limit of more than 100,000 traces is refused as such, so the scan asks for every trace, as a client lists them all.
 	full.query = proto.Clone(full.query).(*tracev1.QueryRequest)
 	full.query.Limit = math.MaxInt32
-	client := tracev1.NewTraceServiceClient(cluster.conn)
+	var client tracev1.TraceServiceClient = tracev1.NewTraceServiceClient(cluster.conn)
+	if api == apiBydbQL {
+		client = bydbqlTraceClient{client: bydbqlv1.NewBydbQLServiceClient(cluster.conn)}
+	}
 	if err := cluster.recordSeededRSS(); err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +263,7 @@ func (c *streamCompareCluster) writeSlices(ctx context.Context, cfg Config, shap
 var streamQueryFrames = regexp.MustCompile(`skywalking-banyandb/(pkg/query|banyand/query|banyand/dquery)[/.]|` +
 	`banyand/trace\.\(\*queryResult\)\.loadTraceCursors|banyand/queue/sub\.\(\*server\)\.Scan$|banyand/queue/sub\.\(\*scanSink\)|` +
 	`banyand/queue/pub\.\(\*nodeStream\)|banyand/queue/pub\.\(\*pub\)\.(Scatter|openScan)|` +
-	`banyand/liaison/grpc\.\(\*traceService\)\.(StreamQuery|streamTraces)|banyand/liaison/grpc\.(newStreamSender|\(\*streamSender\)|\(\*resultStream)|` +
+	`banyand/liaison/grpc\.\(\*(traceService|bydbQLService)\)\.(StreamQuery|streamTraces)|banyand/liaison/grpc\.(newStreamSender|\(\*streamSender\)|\(\*resultStream)|` +
 	`google\.golang\.org/grpc/internal/transport\.|google\.golang\.org/grpc\.\(\*parser\)`)
 
 // heapSplit is the live heap of a process at its last collection and the part of it that the streamed scan allocated, in bytes.
@@ -466,7 +471,7 @@ func (r *streamLargeReport) gates() []streamLargeGate {
 		}
 		out = append(out, gate)
 	}
-	for _, api := range []string{apiNative} {
+	for _, api := range []string{apiNative, apiBydbQL} {
 		samples := slices.DeleteFunc(slices.Clone(r.Samples), func(s streamLargeSample) bool { return s.API != api })
 		judge(api+": the unary full scan does not succeed", samples, func(s *streamLargeSample) string {
 			if s.UnarySucceeded {
@@ -640,10 +645,10 @@ func TestStreamLargeGates(t *testing.T) {
 		{name: "failed stream", repeats: 3, gate: gateComplete, verdict: "FAIL: repetition 2 timed out", change: func(s *streamLargeSample) { s.StreamError = "timed out" }},
 		{name: "unary answered", repeats: 3, gate: gateUnary, verdict: "FAIL: repetition 2 succeeded", change: func(s *streamLargeSample) { s.UnarySucceeded = true }},
 	} {
-		for apiIdx, api := range []string{apiNative} {
+		for apiIdx, api := range []string{apiNative, apiBydbQL} {
 			report := &streamLargeReport{Spans: streamLargeSpans, NodeBytes: streamCompareNodeBytes}
 			for repeat := range tc.repeats {
-				for _, each := range []string{apiNative} {
+				for _, each := range []string{apiNative, apiBydbQL} {
 					sample := good(each, repeat)
 					if each == api && repeat == 1 && tc.change != nil {
 						tc.change(&sample)
@@ -652,7 +657,7 @@ func TestStreamLargeGates(t *testing.T) {
 				}
 			}
 			gates := report.gates()
-			if len(gates) != gatesPerAPI {
+			if len(gates) != 2*gatesPerAPI {
 				t.Fatalf("got %d gates", len(gates))
 			}
 			for i, gate := range gates {
@@ -671,14 +676,14 @@ func TestStreamLargeGates(t *testing.T) {
 	}
 	noLimit := &streamLargeReport{Spans: streamLargeSpans}
 	for repeat := range streamLargeRepeats {
-		noLimit.Samples = append(noLimit.Samples, good(apiNative, repeat))
+		noLimit.Samples = append(noLimit.Samples, good(apiNative, repeat), good(apiBydbQL, repeat))
 	}
 	if gate := noLimit.gates()[gateGrowth]; !strings.HasPrefix(gate.verdict, "FAIL") {
 		t.Errorf("a report without the memory limit: %s", gate.verdict)
 	}
 	smaller := &streamLargeReport{Spans: 1000, NodeBytes: streamCompareNodeBytes}
-	for repeat := range streamLargeRepeats {
-		smaller.Samples = append(smaller.Samples, good(apiNative, repeat))
+	for repeat := range 2 * streamLargeRepeats {
+		smaller.Samples = append(smaller.Samples, good([]string{apiNative, apiBydbQL}[repeat%2], repeat/2))
 	}
 	for name, report := range map[string]*streamLargeReport{"no run": {Spans: streamLargeSpans, NodeBytes: streamCompareNodeBytes}, "a smaller scan": smaller} {
 		for _, gate := range report.gates() {

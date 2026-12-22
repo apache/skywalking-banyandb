@@ -225,6 +225,7 @@ func (s *resultStream[R]) sendHeader(ctx context.Context, statuses map[string]mo
 func (s *resultStream[R]) limitReached() bool { return s.rows+uint64(len(s.pending)) >= s.limit }
 
 // chunkEventSize is the encoded size of a chunk event whose rows take rowBytes: the chunk message in its event field.
+// Every response has its chunk in a field numbered below 16, and all of these have a tag of one size.
 func chunkEventSize(rowBytes uint64) uint64 {
 	return uint64(protowire.SizeTag(2) + protowire.SizeBytes(int(rowBytes)))
 }
