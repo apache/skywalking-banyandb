@@ -150,11 +150,11 @@ func (p *measureQueryProcessor) Rev(ctx context.Context, message bus.Message) (r
 	}
 
 	var scatterer bus.Scatterer = chunkCapScatterer{Scatterer: p.scatterer, maxBytes: uint64(p.maxChunkBytes), maxRows: p.maxChunkRowsMeasure}
-	var nodes *measureNodeScatterer
+	var nodes *executor.NodeProgress
 	if batchMode {
 		// A streamed query reports the data nodes it reads from.
-		nodes = newMeasureNodeScatterer(scatterer)
-		scatterer = nodes
+		nodes = &executor.NodeProgress{}
+		scatterer = newNodeProgressScatterer(scatterer, nodes, false)
 	}
 	executionCtx := executor.WithDistributedExecutionContext(ctx, &distributedContext{
 		Broadcaster:   p.broadcaster,
@@ -172,7 +172,7 @@ func (p *measureQueryProcessor) Rev(ctx context.Context, message bus.Message) (r
 		result, err = batchPlan.ExecuteBatches(executionCtx)
 		if err == nil {
 			if batchMode {
-				result.SetNodes(nodes.progress)
+				result.SetNodes(nodes)
 				vmeasure.RecordBatchExecution(true)
 				return bus.NewMessage(bus.MessageID(now), result)
 			}

@@ -20,12 +20,15 @@ package dquery
 
 import (
 	"context"
+	"errors"
 	"io"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
+	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 )
 
 type endedNodeStream struct{ node string }
@@ -36,10 +39,18 @@ func (endedNodeStream) Next(context.Context) (bus.Message, error) { return bus.M
 
 func (endedNodeStream) Close() {}
 
-// nodeScatterer opens one stream per node of the next call.
-type nodeScatterer struct{ calls [][]string }
+// nodeScatterer opens one stream per node of the next call, or fails with err.
+type nodeScatterer struct {
+	err   error
+	calls [][]string
+	opts  []bus.ScatterOptions
+}
 
-func (s *nodeScatterer) Scatter(context.Context, bus.Topic, bus.Message, bus.ScatterOptions) ([]bus.NodeStream, error) {
+func (s *nodeScatterer) Scatter(_ context.Context, _ bus.Topic, _ bus.Message, opts bus.ScatterOptions) ([]bus.NodeStream, error) {
+	s.opts = append(s.opts, opts)
+	if s.err != nil {
+		return nil, s.err
+	}
 	nodes := s.calls[0]
 	s.calls = s.calls[1:]
 	streams := make([]bus.NodeStream, 0, len(nodes))
@@ -50,13 +61,14 @@ func (s *nodeScatterer) Scatter(context.Context, bus.Topic, bus.Message, bus.Sca
 }
 
 // Two groups share node a, so the query reads from two nodes, and a is done when both its streams ended.
-func TestMeasureNodeScattererCountsDistinctNodes(t *testing.T) {
-	counter := newMeasureNodeScatterer(&nodeScatterer{calls: [][]string{{"a", "b"}, {"a"}}})
+func TestNodeProgressScattererCountsDistinctNodes(t *testing.T) {
+	progress := &executor.NodeProgress{}
+	counter := newNodeProgressScatterer(&nodeScatterer{calls: [][]string{{"a", "b"}, {"a"}}}, progress, false)
 	first, err := counter.Scatter(t.Context(), bus.Topic{}, bus.Message{}, bus.ScatterOptions{})
 	require.NoError(t, err)
 	second, err := counter.Scatter(t.Context(), bus.Topic{}, bus.Message{}, bus.ScatterOptions{})
 	require.NoError(t, err)
-	require.EqualValues(t, 2, counter.progress.Total())
+	require.EqualValues(t, 2, progress.Total())
 	end := func(stream bus.NodeStream) {
 		for range 2 {
 			_, nextErr := stream.Next(t.Context())
@@ -64,9 +76,21 @@ func TestMeasureNodeScattererCountsDistinctNodes(t *testing.T) {
 		}
 	}
 	end(first[0])
-	require.Zero(t, counter.progress.Done(), "a still has a stream")
+	require.Zero(t, progress.Done(), "a still has a stream")
 	end(first[1])
-	require.EqualValues(t, 1, counter.progress.Done())
+	require.EqualValues(t, 1, progress.Done())
 	end(second[0])
-	require.EqualValues(t, 2, counter.progress.Done())
+	require.EqualValues(t, 2, progress.Done())
+}
+
+// A streamed query's node streams end with the client, and a failed open says so. Unary leaves both as they are.
+func TestNodeProgressScattererStreamed(t *testing.T) {
+	openErr := errors.New("node not ready")
+	for _, streamed := range []bool{false, true} {
+		inner := &nodeScatterer{err: openErr}
+		_, err := newNodeProgressScatterer(inner, &executor.NodeProgress{}, streamed).Scatter(t.Context(), bus.Topic{}, bus.Message{}, bus.ScatterOptions{})
+		require.ErrorIs(t, err, openErr)
+		require.Equal(t, streamed, errors.Is(err, queue.ErrScatterFailed))
+		require.Equal(t, streamed, inner.opts[0].CancelOnClose)
+	}
 }
