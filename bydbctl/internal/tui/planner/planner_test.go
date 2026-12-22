@@ -26,6 +26,7 @@ import (
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/bydbctl/internal/tui/session"
 	corebydbql "github.com/apache/skywalking-banyandb/pkg/bydbql"
+	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
 
 func TestCompileBuildsTypedMeasureQuery(t *testing.T) {
@@ -326,6 +327,29 @@ func TestCompileMeasureFieldFilterAndOrder(t *testing.T) {
 	}
 	if execution.Plan == nil || execution.Plan.Filter == nil || execution.Plan.Sort == nil {
 		t.Fatalf("expected liaison filtering and ordering, got %+v", execution.Plan)
+	}
+	filter := execution.Plan.Filter
+	if filter.Op != ">" || len(filter.Args) != 2 || filter.Args[0].Op != "column" ||
+		filter.Args[0].Source.Name != "latency" || filter.Args[0].Source.Role != vectorized.RoleField {
+		t.Fatalf("expected liaison filter on latency field, got %+v", filter)
+	}
+	if len(execution.Plan.Sort.Keys) != 1 {
+		t.Fatalf("expected 1 sort key, got %d", len(execution.Plan.Sort.Keys))
+	}
+	sortKey := execution.Plan.Sort.Keys[0]
+	if !sortKey.Descending || sortKey.Expr == nil || sortKey.Expr.Op != "column" {
+		t.Fatalf("expected descending liaison sort expression, got %+v", sortKey)
+	}
+	foundSortLatency := false
+	for _, slot := range execution.Plan.Slots {
+		if slot.Output.Name == sortKey.Expr.Source.Name &&
+			slot.Source.Name == "latency" && slot.Source.Role == vectorized.RoleField {
+			foundSortLatency = true
+			break
+		}
+	}
+	if !foundSortLatency {
+		t.Fatalf("expected liaison sort key %q to bind hidden latency field, got slots %+v", sortKey.Expr.Source.Name, execution.Plan.Slots)
 	}
 }
 
