@@ -69,7 +69,7 @@ func (ms *measureService) StreamQuery(request *measurev1.StreamQueryRequest, str
 	})
 }
 
-// measureStreamCall is one streamed measure query: how its events are sent, and what BydbQL adds to the request.
+// measureStreamCall is a streamed measure call plus what BydbQL adds.
 type measureStreamCall struct {
 	streamCall[*measurev1.DataPoint]
 	// plan is the compiled plan of a BydbQL statement, run over the rows as in BydbQLService.Query. It is nil for MeasureService.
@@ -197,7 +197,7 @@ type measureStream struct {
 	call measureStreamCall
 }
 
-// withEmptyRow adds what the unary query adds to an empty result: the row of an empty count distinct of BydbQL.
+// withEmptyRow adds the zero row of an empty BydbQL count distinct, as the unary query does.
 func (s measureStream) withEmptyRow(resp *measurev1.QueryResponse) *measurev1.QueryResponse {
 	if s.call.fromQL && s.call.plan == nil {
 		return completeEmptyQLCountDistinct(s.req, resp)
@@ -205,11 +205,10 @@ func (s measureStream) withEmptyRow(resp *measurev1.QueryResponse) *measurev1.Qu
 	return resp
 }
 
-// whole sends a result the query has completed at once. scanned is false when nothing was read for it.
+// whole sends a result completed at once. scanned is false when nothing was read.
 func (s measureStream) whole(ctx context.Context, resp *measurev1.QueryResponse, scanned bool) error {
 	resp = s.withEmptyRow(resp)
 	if !scanned && len(resp.GetDataPoints()) == 0 {
-		// Nothing is scanned, and the empty result is the one of the unary query.
 		return s.out.shortCircuit(ctx, resp.GetGroupStatuses())
 	}
 	if err := s.out.sendHeader(ctx, resp.GetGroupStatuses(), false, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {

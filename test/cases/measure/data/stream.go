@@ -98,10 +98,7 @@ var (
 	qlDistinct    = regexp.MustCompile(`(?i)\bDISTINCT\b`)
 )
 
-// qlLimit is the effective limit of a statement: n for LIMIT n. The planner chooses it in the other cases, so it is not
-// checked here: without LIMIT it is the default limit of the request or, for a statement that runs a plan, the list-all
-// one, both pinned by the liaison unit tests; a count distinct reads every partial, so its limit is the list-all one;
-// and LIMIT 0 asks either for no row or, in a legacy count, for the default page.
+// qlLimit is n for LIMIT n. Otherwise the planner picks the limit, so it isn't checked here.
 func qlLimit(innerGm gm.Gomega, statement string) uint64 {
 	match := qlLimitClause.FindStringSubmatch(statement)
 	if match == nil || qlDistinct.MatchString(statement) {
@@ -148,8 +145,7 @@ var VerifyStreamFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext
 	innerGm.Expect(streamed.Trailer.GetTraceQueryResult().GetSpans()).NotTo(gm.BeEmpty())
 }
 
-// verifyQLStream verifies the BydbQL form of the query in the same way: its stream returns the result of the unary
-// BydbQL query, for every chunk size. The statement runs over the time range of query, where the data is.
+// verifyQLStream checks that the BydbQL stream returns the unary BydbQL result, for every chunk size.
 func verifyQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientConn, args helpers.Args, query *measurev1.QueryRequest) {
 	if args.SkipQL {
 		return
@@ -184,8 +180,7 @@ func expectStreamed(innerGm gm.Gomega, args helpers.Args, query *measurev1.Query
 	return true
 }
 
-// expectUnary checks that a stream is query equivalent and returns the rows of the unary query, in any order when
-// the query does not fix one.
+// expectUnary checks that a stream returns the unary rows.
 func expectUnary(innerGm gm.Gomega, args helpers.Args, unary []*measurev1.DataPoint, streamed *StreamedQuery, description ...any) {
 	innerGm.Expect(streamed.Header.GetResultSemantics()).To(gm.Equal(modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT))
 	want, got := clonePoints(unary), clonePoints(streamed.DataPoints)

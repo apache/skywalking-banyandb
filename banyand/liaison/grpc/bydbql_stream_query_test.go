@@ -49,9 +49,7 @@ import (
 
 const traceStatement = "SELECT () FROM TRACE t IN g TIME > '-15m'"
 
-// newBydbQLStreamHarness serves BydbQL over the scripted measure query, whose data nodes answer a native read with
-// the points of step (nil when no test reads them) and a planned read with the batches a test sets on h.measures,
-// and over the scripted trace query. The groups g and h have a resource of every type.
+// newBydbQLStreamHarness serves BydbQL over scripted trace and measure queries. step is nil when no test reads it.
 func newBydbQLStreamHarness(t *testing.T, step pointStep, script func(context.Context, func(any) error) error,
 	opts ...grpclib.ServerOption,
 ) *streamQueryHarness {
@@ -333,8 +331,7 @@ func TestBydbQLStreamQueryMeasurePlanLimitZero(t *testing.T) {
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED, got.trailer.GetCompletion())
 }
 
-// With no data node, a count distinct has its row of zero, from the stream as from Query: a planned statement
-// (with an alias) from its plan, a plain one from the completion of an empty result.
+// With no data node, a count distinct still has its zero row, from the stream as from Query.
 func TestBydbQLStreamQueryMeasureNoNodeAggregate(t *testing.T) {
 	for _, statement := range []string{
 		"SELECT COUNT(DISTINCT svc) AS n FROM MEASURE m IN g TIME > '-15m'",
@@ -355,8 +352,7 @@ func TestBydbQLStreamQueryMeasureNoNodeAggregate(t *testing.T) {
 	}
 }
 
-// A planned statement with rows runs its operators over the scanned rows: ORDER BY sorts them and LIMIT cuts them.
-// Without LIMIT, it returns every row, as BydbQLService.Query does, so its effective limit is the list-all one.
+// A planned statement sorts and limits the scanned rows; without LIMIT it returns them all.
 func TestBydbQLStreamQueryMeasurePlanRows(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -412,8 +408,7 @@ func svcBatch(svcs ...string) (*vectorized.BatchSchema, []*vectorized.RecordBatc
 	return schema, []*vectorized.RecordBatch{batch}
 }
 
-// A statement that asks for no row scans nothing, so it is answered with the query budget spent and its offset is
-// not checked against the window.
+// A statement that asks for no row needs no budget.
 func TestBydbQLStreamQueryNoRowIsNotAdmitted(t *testing.T) {
 	h := newBydbQLStreamHarness(t, numberedPoints(3), numberedTraces(1, 10))
 	spendBudget(t, h.budget)

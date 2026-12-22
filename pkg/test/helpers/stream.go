@@ -62,8 +62,7 @@ type StreamContract struct {
 	Limit uint64
 }
 
-// AnyLimit is the Limit of a contract that takes the effective limit of the header without checking it, for a
-// statement whose limit the planner chooses. Unit tests pin those limits.
+// AnyLimit skips the effective limit check, for statements whose limit the planner picks.
 const AnyLimit uint64 = math.MaxUint64
 
 // CollectStreamEvents receives a streamed query to its end and checks the order of the events, the bounds of every

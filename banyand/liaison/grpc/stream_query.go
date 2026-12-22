@@ -447,8 +447,7 @@ type streamCall[R proto.Message] struct {
 	options *modelv1.StreamOptions
 	send    func(proto.Message) error
 	events  streamEvents[R]
-	// window, when set, gives the limit and offset in place of the request: a BydbQL statement applies its own. A limit
-	// of zero asks for no row, which a request cannot say: its limit of zero is the default.
+	// window overrides the request limit and offset for a BydbQL statement. Limit 0 means no rows.
 	window func() (limit, offset uint32)
 }
 
@@ -457,8 +456,7 @@ func newStreamCall[R, M proto.Message](start time.Time, options *modelv1.StreamO
 	return streamCall[R]{start: start, options: options, events: events, send: func(event proto.Message) error { return send(event.(M)) }}
 }
 
-// runStreamQuery admits a streamed query that asks for rows, keeps its groups, metrics and access log, and runs body with
-// its result stream.
+// runStreamQuery admits the query, tracks groups, metrics and access log, and runs body.
 func runStreamQuery[R proto.Message](ctx context.Context, d streamQueryDeps, q streamQuery[R],
 	body func(context.Context, *resultStream[R]) error,
 ) (err error) {
@@ -469,7 +467,7 @@ func runStreamQuery[R proto.Message](ctx context.Context, d streamQueryDeps, q s
 	if q.window != nil {
 		limit, offset = q.window()
 	}
-	// A query that asks for no row scans nothing, so it is not admitted and its offset is not checked.
+	// No rows means no scan, so no admission.
 	if limit > 0 {
 		var release func()
 		if ctx, release, err = admitStreamQuery(ctx, d.queryBudget, limit, offset); err != nil {

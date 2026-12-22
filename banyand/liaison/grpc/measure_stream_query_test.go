@@ -46,8 +46,7 @@ import (
 // pointStep returns the i-th data point of a scripted result; (nil, nil) ends it.
 type pointStep func(ctx context.Context, i int) (*measurev1.DataPoint, error)
 
-// scriptedMeasureResult plays the in-process result the measure query hands the liaison. A native read takes the
-// points of step, and the read of a BydbQL plan takes the batches of schema.
+// scriptedMeasureResult fakes a measure result: native reads get step's points, planned reads get batches.
 type scriptedMeasureResult struct {
 	step    pointStep
 	nodes   *executor.NodeProgress
@@ -151,8 +150,7 @@ func newMeasureStreamHarness(t *testing.T, step pointStep) *measureStreamHarness
 	return h
 }
 
-// newScriptedMeasureService is a measure service over the schemas of repo, whose data nodes answer every query with
-// the points of step and whose queries are charged to budget. It has no client yet.
+// newScriptedMeasureService is a measure service over repo whose data nodes answer with step.
 func newScriptedMeasureService(t *testing.T, repo *entityRepo, step pointStep, budget *protector.QueryBudget) *measureStreamHarness {
 	t.Helper()
 	h := &measureStreamHarness{result: &scriptedMeasureResult{step: step}, budget: budget}
@@ -460,8 +458,7 @@ func TestMeasureStreamQueryExecutionTrace(t *testing.T) {
 	require.Regexp(t, `key:\s*"response_data_point_count"\s+value:\s*"3"`, trace)
 }
 
-// With no data node, every traced unary query gets its own empty response, with its own trace and the statuses of its
-// query gate.
+// With no data node, each traced unary query gets its own empty response with its gate statuses.
 func TestMeasureQueryNoNodeTraced(t *testing.T) {
 	h := newMeasureStreamHarness(t, numberedPoints(3))
 	h.svc.broadcaster = noNodeClient{Client: h.svc.broadcaster}
