@@ -98,10 +98,10 @@ var (
 	qlDistinct    = regexp.MustCompile(`(?i)\bDISTINCT\b`)
 )
 
-// qlLimit is the effective limit of a statement: n for LIMIT n. The planner chooses it in the other cases, which the
-// unit tests pin, so it is not checked here: without LIMIT it is the default limit of the request or, for a statement
-// that runs a plan, the list-all one; a count distinct reads every partial, so its limit is the list-all one; and
-// LIMIT 0 asks either for no row or, in a legacy count, for the default page.
+// qlLimit is the effective limit of a statement: n for LIMIT n. The planner chooses it in the other cases, so it is not
+// checked here: without LIMIT it is the default limit of the request or, for a statement that runs a plan, the list-all
+// one, both pinned by the liaison unit tests; a count distinct reads every partial, so its limit is the list-all one;
+// and LIMIT 0 asks either for no row or, in a legacy count, for the default page.
 func qlLimit(innerGm gm.Gomega, statement string) uint64 {
 	match := qlLimitClause.FindStringSubmatch(statement)
 	if match == nil || qlDistinct.MatchString(statement) {

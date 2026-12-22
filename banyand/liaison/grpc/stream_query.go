@@ -459,7 +459,8 @@ func newStreamCall[R, M proto.Message](start time.Time, options *modelv1.StreamO
 	return streamCall[R]{start: start, options: options, events: events, send: func(event proto.Message) error { return send(event.(M)) }}
 }
 
-// runStreamQuery admits a streamed query, keeps its groups, metrics and access log, and runs body with its result stream.
+// runStreamQuery admits a streamed query that asks for rows, keeps its groups, metrics and access log, and runs body with
+// its result stream.
 func runStreamQuery[R proto.Message](ctx context.Context, d streamQueryDeps, q streamQuery[R],
 	body func(context.Context, *resultStream[R]) error,
 ) (err error) {
