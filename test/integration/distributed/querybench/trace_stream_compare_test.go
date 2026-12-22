@@ -49,6 +49,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
@@ -688,7 +689,16 @@ func runStreamCompare(t *testing.T, dir string, spans, repeat int, report *strea
 			samples = append(samples, runStreamCompareCase(ctx, t, cluster, client, &cases[i], mode, spans, repeat, report.CaseSeconds))
 		}
 	}
-	return append(samples, runStreamCompareCancel(ctx, t, cluster, client, &full, spans, repeat))
+	samples = append(samples, runStreamCompareCancel(ctx, t, cluster, client, &full, spans, repeat))
+	// The BydbQL cases come last, so the native ones run as they do without them.
+	qlClient := bydbqlTraceClient{client: bydbqlv1.NewBydbQLServiceClient(cluster.conn)}
+	qlCases := bydbqlCases(cases)
+	for i := range qlCases {
+		for _, mode := range modes {
+			samples = append(samples, runStreamCompareCase(ctx, t, cluster, qlClient, &qlCases[i], mode, spans, repeat, report.CaseSeconds))
+		}
+	}
+	return samples
 }
 
 func runStreamCompareCase(ctx context.Context, t *testing.T, cluster *streamCompareCluster, client tracev1.TraceServiceClient,

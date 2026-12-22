@@ -66,6 +66,58 @@ type bydbQLService struct {
 
 const bydbQLQueryFullMethod = "/banyandb.bydbql.v1.BydbQLService/Query"
 
+// bydbQLCall is one BydbQL statement on its way through an RPC. It collects what is recorded when the RPC ends.
+type bydbQLCall struct {
+	start      time.Time
+	req        *bydbqlv1.QueryRequest
+	method     string
+	fullMethod string
+	// cacheResult tags the access-log entry with the prepared-statement cache
+	// outcome so operators can find un-cached queries: entries logged under
+	// "bydbql-miss" / "bydbql-bypass" are the ones that did not hit the cache.
+	// A "reparse" is folded into "miss" here — it is a miss to anyone searching the
+	// access log; only the top-K tracker cares about the distinction.
+	cacheResult     string
+	planCacheResult string
+}
+
+func (b *bydbQLService) startCall(req *bydbqlv1.QueryRequest, method, fullMethod string) *bydbQLCall {
+	b.metrics.totalStarted.Inc(1, "", "bydbql", method)
+	return &bydbQLCall{start: time.Now(), req: req, method: method, fullMethod: fullMethod}
+}
+
+// finishCall records the metrics, the slow query and the access log of an RPC that ended with err.
+func (b *bydbQLService) finishCall(call *bydbQLCall, err error) {
+	duration := time.Since(call.start)
+	b.metrics.totalFinished.Inc(1, "", "bydbql", call.method)
+	if err != nil {
+		b.metrics.totalErr.Inc(1, "", "bydbql", call.method)
+	}
+	b.metrics.totalLatency.Inc(duration.Seconds(), "", "bydbql", call.method)
+
+	if b.slowThreshold > 0 && duration > b.slowThreshold {
+		b.metrics.bydbqlSlowQueryTotal.Inc(1)
+		b.dumper.observeSlow(call.req.Query, duration, redactParams(b.paramMode, call.req.Params))
+	}
+
+	if b.queryAccessLog != nil {
+		service := "bydbql"
+		if call.cacheResult != "" {
+			tag := call.cacheResult
+			if tag == cacheResultReparse {
+				tag = "miss"
+			}
+			service = "bydbql-" + tag
+		}
+		if call.planCacheResult != "" {
+			service += "-plan-" + call.planCacheResult
+		}
+		if errAccessLog := b.queryAccessLog.WriteQuery(service, call.start, duration, call.req, err); errAccessLog != nil {
+			b.l.Error().Err(errAccessLog).Msg("bydbql access log error")
+		}
+	}
+}
+
 func (b *bydbQLService) setLogger(log *logger.Logger) {
 	b.l = log
 }
@@ -82,61 +134,35 @@ func (b *bydbQLService) Query(ctx context.Context, req *bydbqlv1.QueryRequest) (
 	if hook := bydbQLPlanCacheHooks().Context; hook != nil {
 		ctx = hook(ctx)
 	}
-	start := time.Now()
-	b.metrics.totalStarted.Inc(1, "", "bydbql", "query")
+	call := b.startCall(req, "query", bydbQLQueryFullMethod)
+	defer func() { b.finishCall(call, err) }()
+	result, rawPlan, planHandle, err := b.prepareCall(ctx, call)
+	defer planHandle.Release()
+	if err != nil {
+		return nil, err
+	}
+	return b.executeNative(ctx, result, rawPlan)
+}
+
+// prepareCall prepares the statement (parsed once, cached), binds its parameters, transforms it to the native request
+// and authorizes every group of that request. The caller releases the handle, also after an error.
+func (b *bydbQLService) prepareCall(ctx context.Context, call *bydbQLCall) (*bydbql.TransformResult, *ql.RawPlan, *compiledPlanHandle, error) {
+	req := call.req
 	snapshot, _ := SnapshotFromContext(ctx)
 	decisionSlot, hasDecisionSlot := postTransformDecisionFromContext(ctx)
 	decisionObserved := false
 	if !hasDecisionSlot {
 		defer func() {
 			if !decisionObserved {
-				b.observeTransformedDecision(snapshot, DecisionAllow, DecisionReasonGranted)
+				b.observeTransformedDecision(snapshot, call.fullMethod, DecisionAllow, DecisionReasonGranted)
 			}
 		}()
 	}
-	// cacheResult tags the access-log entry with the prepared-statement cache
-	// outcome so operators can find un-cached queries: entries logged under
-	// "bydbql-miss" / "bydbql-bypass" are the ones that did not hit the cache.
-	// A "reparse" is folded into "miss" here — it is a miss to anyone searching the
-	// access log; only the top-K tracker cares about the distinction.
-	var cacheResult string
-	var planCacheResult string
-	defer func() {
-		duration := time.Since(start)
-		b.metrics.totalFinished.Inc(1, "", "bydbql", "query")
-		if err != nil {
-			b.metrics.totalErr.Inc(1, "", "bydbql", "query")
-		}
-		b.metrics.totalLatency.Inc(duration.Seconds(), "", "bydbql", "query")
-
-		if b.slowThreshold > 0 && duration > b.slowThreshold {
-			b.metrics.bydbqlSlowQueryTotal.Inc(1)
-			b.dumper.observeSlow(req.Query, duration, redactParams(b.paramMode, req.Params))
-		}
-
-		if b.queryAccessLog != nil {
-			service := "bydbql"
-			if cacheResult != "" {
-				tag := cacheResult
-				if tag == cacheResultReparse {
-					tag = "miss"
-				}
-				service = "bydbql-" + tag
-			}
-			if planCacheResult != "" {
-				service += "-plan-" + planCacheResult
-			}
-			if errAccessLog := b.queryAccessLog.WriteQuery(service, start, duration, req, err); errAccessLog != nil {
-				b.l.Error().Err(errAccessLog).Msg("bydbql access log error")
-			}
-		}
-	}()
-
-	// prepare (parse once, cached), bind parameters, and transform to native request
 	parseStart := time.Now()
 	stmt, cacheResult, err := b.cache.getOrPrepare(req.Query)
+	call.cacheResult = cacheResult
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "failed to parse query: %v", err)
+		return nil, nil, nil, status.Errorf(codes.InvalidArgument, "failed to parse query: %v", err)
 	}
 	// Track only re-parses, not first-ever compiles. Every template pays one unavoidable
 	// cold-start compile; feeding those to the tracker both buries the real signal and,
@@ -147,12 +173,12 @@ func (b *bydbQLService) Query(ctx context.Context, req *bydbqlv1.QueryRequest) (
 	}
 	bound, err := stmt.Bind(req.Params)
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "failed to bind parameters: %v", err)
+		return nil, nil, nil, status.Errorf(codes.InvalidArgument, "failed to bind parameters: %v", err)
 	}
 	result, rawPlan, planHandle, planCacheResult, err := b.planQueryWithCache(ctx, stmt, bound)
-	defer planHandle.Release()
+	call.planCacheResult = planCacheResult
 	if err != nil {
-		return nil, planQueryStatus(err)
+		return nil, nil, planHandle, planQueryStatus(err)
 	}
 	principal, _ := PrincipalFromContext(ctx)
 	decision, reason := AuthorizeTransformedRequest(snapshot, principal, result.QueryRequest)
@@ -161,23 +187,22 @@ func (b *bydbQLService) Query(ctx context.Context, req *bydbqlv1.QueryRequest) (
 		decisionSlot.reason = reason
 	} else {
 		decisionObserved = true
-		b.observeTransformedDecision(snapshot, decision, reason)
+		b.observeTransformedDecision(snapshot, call.fullMethod, decision, reason)
 	}
 	if decision != DecisionAllow {
-		return nil, decisionError(decision)
+		return nil, nil, planHandle, decisionError(decision)
 	}
 	parseDuration := time.Since(parseStart)
 	if dl := b.l.Debug(); dl.Enabled() {
-		requestJSON, err := protojson.Marshal(result.QueryRequest)
-		if err != nil {
-			dl.Err(err).Msg("failed to marshal the request to json")
+		requestJSON, marshalErr := protojson.Marshal(result.QueryRequest)
+		if marshalErr != nil {
+			dl.Err(marshalErr).Msg("failed to marshal the request to json")
 		} else {
 			dl.Str("ql", req.Query).Str("plan_cache", planCacheResult).Stringer("type", result.Type).
 				Str("to_request", string(requestJSON)).Stringer("duration", parseDuration).Msg("bydbql query")
 		}
 	}
-
-	return b.executeNative(ctx, result, rawPlan)
+	return result, rawPlan, planHandle, nil
 }
 
 // executeNative runs the native request of a transformed statement.
@@ -281,13 +306,13 @@ func (b *bydbQLService) planQuery(ctx context.Context, statement *bydbql.Prepare
 	return &bydbql.TransformResult{Type: bydbql.QueryTypeMeasure, QueryRequest: execution.Request}, execution.Plan, nil
 }
 
-func (b *bydbQLService) observeTransformedDecision(snapshot auth.Snapshot, decision Decision, reason DecisionReason) {
+func (b *bydbQLService) observeTransformedDecision(snapshot auth.Snapshot, fullMethod string, decision Decision, reason DecisionReason) {
 	observer, observed := any(b.metrics).(DecisionObserver)
 	if !observed {
 		return
 	}
 	observeDecision(observer, snapshot, MethodPolicy{
-		FullMethod: bydbQLQueryFullMethod,
+		FullMethod: fullMethod,
 		Permission: auth.PermissionDataRead,
 		Access:     MethodAccessPermission,
 		Scope:      ScopePostTransform,

@@ -62,18 +62,24 @@ const (
 type scriptedScan struct {
 	*bus.UnImplementedHealthyListener
 	script func(ctx context.Context, send func(any) error) error
-	calls  atomic.Int32
-	ended  atomic.Int32
+	// request is the native request of the last query.
+	request atomic.Pointer[tracev1.QueryRequest]
+	calls   atomic.Int32
+	ended   atomic.Int32
 }
 
-func (s *scriptedScan) RevStream(ctx context.Context, _ bus.Message, sink bus.Sink) error {
+func (s *scriptedScan) RevStream(ctx context.Context, msg bus.Message, sink bus.Sink) error {
 	s.calls.Add(1)
+	if request, ok := msg.Data().(*tracev1.QueryRequest); ok {
+		s.request.Store(request)
+	}
 	defer s.ended.Add(1)
 	return s.script(ctx, func(payload any) error { return sink.Send(ctx, bus.NewMessage(1, payload)) })
 }
 
 type streamQueryHarness struct {
 	client tracev1.TraceServiceClient
+	conn   *grpclib.ClientConn
 	scan   *scriptedScan
 	svc    *traceService
 	budget *protector.QueryBudget
@@ -81,6 +87,14 @@ type streamQueryHarness struct {
 }
 
 func newStreamQueryHarness(t *testing.T, script func(ctx context.Context, send func(any) error) error, opts ...grpclib.ServerOption) *streamQueryHarness {
+	t.Helper()
+	return newStreamQueryHarnessWith(t, script, nil, opts...)
+}
+
+// newStreamQueryHarnessWith also registers the services that run on top of the trace service.
+func newStreamQueryHarnessWith(t *testing.T, script func(ctx context.Context, send func(any) error) error,
+	register func(*grpclib.Server, *traceService), opts ...grpclib.ServerOption,
+) *streamQueryHarness {
 	t.Helper()
 	h := &streamQueryHarness{scan: &scriptedScan{script: script}, budget: protector.NewQueryBudget(&protector.Nop{})}
 	pipeline := queue.Local()
@@ -98,6 +112,9 @@ func newStreamQueryHarness(t *testing.T, script func(ctx context.Context, send f
 	h.svc.entityRepo.traceMap = make(map[identity]*databasev1.Trace)
 	h.server = grpclib.NewServer(append(opts, grpclib.StatsHandler(queryAdmissionStatsHandler{}))...)
 	tracev1.RegisterTraceServiceServer(h.server, h.svc)
+	if register != nil {
+		register(h.server, h.svc)
+	}
 	listener := bufconn.Listen(1 << 20)
 	served := make(chan struct{})
 	go func() {
@@ -107,6 +124,7 @@ func newStreamQueryHarness(t *testing.T, script func(ctx context.Context, send f
 	conn, err := grpclib.NewClient("passthrough:///bufnet", grpclib.WithTransportCredentials(insecure.NewCredentials()),
 		grpclib.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
 	require.NoError(t, err)
+	h.conn = conn
 	h.client = tracev1.NewTraceServiceClient(conn)
 	t.Cleanup(func() {
 		_ = conn.Close()
@@ -735,14 +753,31 @@ func (o *countingObserver) recorded() []Decision {
 	return append([]Decision(nil), o.decisions...)
 }
 
-func TestTraceStreamQueryAuthorization(t *testing.T) {
-	newReloader := func(t *testing.T, policy string) (*auth.Reloader, string) {
-		path := filepath.Join(t.TempDir(), "auth.yaml")
-		require.NoError(t, os.WriteFile(path, []byte(policy), 0o600))
-		reloader := auth.InitAuthReloader()
-		require.NoError(t, reloader.ConfigAuthReloader(path, false, logger.GetLogger("stream-query-auth")))
-		return reloader, path
+func newStreamQueryReloader(t *testing.T, policy string) (*auth.Reloader, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "auth.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(policy), 0o600))
+	reloader := auth.InitAuthReloader()
+	require.NoError(t, reloader.ConfigAuthReloader(path, false, logger.GetLogger("stream-query-auth")))
+	return reloader, path
+}
+
+// enableRBACBeforeRequest turns RBAC on after the stream was accepted and before its request is read.
+func enableRBACBeforeRequest(reloader *auth.Reloader, path string) grpclib.StreamServerInterceptor {
+	return func(server any, stream grpclib.ServerStream, _ *grpclib.StreamServerInfo, handler grpclib.StreamHandler) error {
+		if err := os.WriteFile(path, []byte(streamQueryRBAC), 0o600); err != nil {
+			return err
+		}
+		select {
+		case <-reloader.GetUpdateChannel():
+		case <-time.After(10 * time.Second):
+			return errors.New("the policy was not reloaded")
+		}
+		return handler(server, stream)
 	}
+}
+
+func TestTraceStreamQueryAuthorization(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		policy   string
@@ -759,7 +794,7 @@ func TestTraceStreamQueryAuthorization(t *testing.T) {
 		{name: "no query", policy: streamQueryRBAC, user: "reader", recorded: []Decision{DecisionInvalidRequest}, code: codes.InvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reloader, _ := newReloader(t, tc.policy)
+			reloader, _ := newStreamQueryReloader(t, tc.policy)
 			observer := &countingObserver{}
 			h := newStreamQueryHarness(t, numberedTraces(1, 10),
 				grpclib.ChainStreamInterceptor(NewAuthorizationStreamInterceptor(reloader, GlobalMethodPolicies(), observer)))
@@ -779,23 +814,11 @@ func TestTraceStreamQueryAuthorization(t *testing.T) {
 	}
 
 	t.Run("RBAC enabled before the request arrives", func(t *testing.T) {
-		reloader, path := newReloader(t, streamQueryUsers)
+		reloader, path := newStreamQueryReloader(t, streamQueryUsers)
 		require.NoError(t, reloader.Start())
 		defer reloader.Stop()
-		enable := func(server any, stream grpclib.ServerStream, _ *grpclib.StreamServerInfo, handler grpclib.StreamHandler) error {
-			// The stream is accepted, and its request is not read yet.
-			if err := os.WriteFile(path, []byte(streamQueryRBAC), 0o600); err != nil {
-				return err
-			}
-			select {
-			case <-reloader.GetUpdateChannel():
-			case <-time.After(10 * time.Second):
-				return errors.New("the policy was not reloaded")
-			}
-			return handler(server, stream)
-		}
 		h := newStreamQueryHarness(t, numberedTraces(1, 10),
-			grpclib.ChainStreamInterceptor(NewAuthorizationStreamInterceptor(reloader, GlobalMethodPolicies(), nil), enable))
+			grpclib.ChainStreamInterceptor(NewAuthorizationStreamInterceptor(reloader, GlobalMethodPolicies(), nil), enableRBACBeforeRequest(reloader, path)))
 		ctx := metadata.AppendToOutgoingContext(t.Context(), "username", "writer", "password", "secret")
 		got := receiveEvents(t, h.open(ctx, t, streamRequest(1)))
 		require.Equal(t, codes.PermissionDenied, status.Code(got.err), "%v", got.err)

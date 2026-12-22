@@ -533,7 +533,7 @@ func TestSchemaR2_ScopeFamilyClassification(t *testing.T) {
 		liaisongrpc.ScopeRepeatedGroups:        5,
 		liaisongrpc.ScopePropertyGroup:         1,
 		liaisongrpc.ScopeFrameGroups:           3,
-		liaisongrpc.ScopePostTransform:         1,
+		liaisongrpc.ScopePostTransform:         2,
 		liaisongrpc.ScopeStreamedQuery:         2,
 		liaisongrpc.ScopeUnspecified:           4,
 	} {

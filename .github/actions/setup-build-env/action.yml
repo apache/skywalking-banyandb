@@ -22,6 +22,14 @@ inputs:
     description: 'Whether to download build artifacts'
     required: false
     default: 'true'
+  setup-go:
+    description: 'Whether to install Go and restore its cache'
+    required: false
+    default: 'true'
+  go-cache-dependency-path:
+    description: 'Files identifying the Go dependency cache and its workload'
+    required: false
+    default: 'go.sum'
   setup-docker:
     description: 'Whether to setup Docker Buildx'
     required: false
@@ -61,16 +69,19 @@ runs:
           mcp/package-lock.json
 
     - name: Install Go
+      if: inputs.setup-go == 'true'
       uses: actions/setup-go@v7
       with:
         go-version-file: 'go.mod'
         cache: true
+        cache-dependency-path: ${{ inputs.go-cache-dependency-path }}
 
     # setup-go@v6 exports GOTOOLCHAIN=local to the job env, which prevents
     # later steps (e.g. the skywalking-infra-e2e action building itself from
     # source with a higher go.mod requirement) from fetching the toolchain
     # they need. Reset to Go's default so those builds can self-provision.
     - name: Reset GOTOOLCHAIN to auto
+      if: inputs.setup-go == 'true'
       shell: bash
       run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
 
