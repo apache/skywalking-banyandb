@@ -170,7 +170,7 @@ The data is the one of the matrix: a point per second and entity of `sw_metric.s
 - `buckets_slow_node`: the same, with the second data node stopped for 30 ms of every 40 ms while a call runs, as a node that gets a quarter of the CPU it needs.
 - `full_memory`: the full streamed scan that runs before every other query, for the memory growth.
 
-Every result but the window is checked against the generated data with a checksum that does not depend on the order of the rows. The report is `measure-stream-compare.json` and `measure-stream-compare.md`, with the columns of the trace report and the bytes every role allocated per query.
+Every result but the window is checked against the generated data with a checksum that does not depend on the order of the rows. The report is `measure-stream-compare.json` and `measure-stream-compare.md`, with the columns of the trace report and the bytes every role allocated per query. [Measure StreamQuery benchmark](../../../../docs/design/0.13.0/streaming-api/measure-benchmark.md) has the published results.
 
 ## Output layout
 
