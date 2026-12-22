@@ -52,6 +52,7 @@
 - [banyandb/measure/v1/query.proto](#banyandb_measure_v1_query-proto)
     - [DataPoint](#banyandb-measure-v1-DataPoint)
     - [DataPoint.Field](#banyandb-measure-v1-DataPoint-Field)
+    - [DataPointChunk](#banyandb-measure-v1-DataPointChunk)
     - [InternalDataPoint](#banyandb-measure-v1-InternalDataPoint)
     - [InternalQueryRequest](#banyandb-measure-v1-InternalQueryRequest)
     - [InternalQueryResponse](#banyandb-measure-v1-InternalQueryResponse)
@@ -114,6 +115,7 @@
   
 - [banyandb/stream/v1/query.proto](#banyandb_stream_v1_query-proto)
     - [Element](#banyandb-stream-v1-Element)
+    - [ElementChunk](#banyandb-stream-v1-ElementChunk)
     - [QueryRequest](#banyandb-stream-v1-QueryRequest)
     - [QueryRequest.GroupModRevisionsEntry](#banyandb-stream-v1-QueryRequest-GroupModRevisionsEntry)
     - [QueryResponse](#banyandb-stream-v1-QueryResponse)
@@ -135,6 +137,11 @@
 - [banyandb/bydbql/v1/query.proto](#banyandb_bydbql_v1_query-proto)
     - [QueryRequest](#banyandb-bydbql-v1-QueryRequest)
     - [QueryResponse](#banyandb-bydbql-v1-QueryResponse)
+    - [StreamQueryHeader](#banyandb-bydbql-v1-StreamQueryHeader)
+    - [StreamQueryRequest](#banyandb-bydbql-v1-StreamQueryRequest)
+    - [StreamQueryResponse](#banyandb-bydbql-v1-StreamQueryResponse)
+  
+    - [StreamQueryResultType](#banyandb-bydbql-v1-StreamQueryResultType)
   
 - [banyandb/bydbql/v1/rpc.proto](#banyandb_bydbql_v1_rpc-proto)
     - [BydbQLService](#banyandb-bydbql-v1-BydbQLService)
@@ -1310,6 +1317,21 @@ DataPoint is stored in Measures
 
 
 
+<a name="banyandb-measure-v1-DataPointChunk"></a>
+
+### DataPointChunk
+DataPointChunk is a part of a streamed measure result. It holds at least one row.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| data_points | [DataPoint](#banyandb-measure-v1-DataPoint) | repeated |  |
+
+
+
+
+
+
 <a name="banyandb-measure-v1-InternalDataPoint"></a>
 
 ### InternalDataPoint
@@ -2231,6 +2253,21 @@ Element represents
 
 
 
+<a name="banyandb-stream-v1-ElementChunk"></a>
+
+### ElementChunk
+ElementChunk is a part of a streamed stream result. It holds at least one row.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| elements | [Element](#banyandb-stream-v1-Element) | repeated |  |
+
+
+
+
+
+
 <a name="banyandb-stream-v1-QueryRequest"></a>
 
 ### QueryRequest
@@ -2563,7 +2600,74 @@ QueryResponse contains the result of a BydbQL query
 
 
 
+
+<a name="banyandb-bydbql-v1-StreamQueryHeader"></a>
+
+### StreamQueryHeader
+StreamQueryHeader is the first event of a successful stream.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| header | [banyandb.model.v1.StreamHeader](#banyandb-model-v1-StreamHeader) |  |  |
+| result_type | [StreamQueryResultType](#banyandb-bydbql-v1-StreamQueryResultType) |  | result_type is never unspecified. Every chunk of the stream has this type. |
+
+
+
+
+
+
+<a name="banyandb-bydbql-v1-StreamQueryRequest"></a>
+
+### StreamQueryRequest
+StreamQueryRequest runs a BydbQL statement and streams its result.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| query | [QueryRequest](#banyandb-bydbql-v1-QueryRequest) |  | query is the statement and its parameters, as in Query. |
+| options | [banyandb.model.v1.StreamOptions](#banyandb-model-v1-StreamOptions) |  | options control the delivery of the result. They do not change the result. |
+
+
+
+
+
+
+<a name="banyandb-bydbql-v1-StreamQueryResponse"></a>
+
+### StreamQueryResponse
+StreamQueryResponse is one event: a header, then chunks and progress in any order, then a trailer.
+A stream that ends without a trailer has failed, and its chunks are only a part of the result.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| header | [StreamQueryHeader](#banyandb-bydbql-v1-StreamQueryHeader) |  |  |
+| measure_chunk | [banyandb.measure.v1.DataPointChunk](#banyandb-measure-v1-DataPointChunk) |  |  |
+| stream_chunk | [banyandb.stream.v1.ElementChunk](#banyandb-stream-v1-ElementChunk) |  |  |
+| trace_chunk | [banyandb.trace.v1.TraceChunk](#banyandb-trace-v1-TraceChunk) |  |  |
+| progress | [banyandb.model.v1.StreamProgress](#banyandb-model-v1-StreamProgress) |  |  |
+| trailer | [banyandb.model.v1.StreamTrailer](#banyandb-model-v1-StreamTrailer) |  |  |
+
+
+
+
+
  
+
+
+<a name="banyandb-bydbql-v1-StreamQueryResultType"></a>
+
+### StreamQueryResultType
+StreamQueryResultType identifies the row type even for an empty result.
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| STREAM_QUERY_RESULT_TYPE_UNSPECIFIED | 0 |  |
+| STREAM_QUERY_RESULT_TYPE_MEASURE | 1 |  |
+| STREAM_QUERY_RESULT_TYPE_STREAM | 2 |  |
+| STREAM_QUERY_RESULT_TYPE_TRACE | 3 |  |
+
 
  
 
@@ -2594,6 +2698,7 @@ BydbQLService provides query interface for BanyanDB Query Language (BydbQL)
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | Query | [QueryRequest](#banyandb-bydbql-v1-QueryRequest) | [QueryResponse](#banyandb-bydbql-v1-QueryResponse) | Query executes a generic BydbQL query with explicit FROM clause This endpoint requires the query to specify the resource type and name in the FROM clause (e.g., &#34;FROM STREAM sw&#34;, &#34;FROM MEASURE metrics&#34;) |
+| StreamQuery | [StreamQueryRequest](#banyandb-bydbql-v1-StreamQueryRequest) | [StreamQueryResponse](#banyandb-bydbql-v1-StreamQueryResponse) stream | StreamQuery executes a BydbQL query and returns its result as a stream of events. Trace queries are supported. Stream, measure, TopN and property queries return UNIMPLEMENTED; use Query for them. |
 
  
 

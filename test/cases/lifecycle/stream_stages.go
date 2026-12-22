@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
@@ -146,4 +147,17 @@ func verifyStreamOverStages(traceGroup, traceResource string, oldest time.Time) 
 			gomega.Expect(entries(traceTestData.RegroupTraces(result.Traces))).To(gomega.Equal(tc.unary))
 		}
 	}
+
+	ginkgo.By("streaming the BydbQL query over both stages")
+	result, err := traceTestData.CollectQLStream(ctx, gomega.Default, conn, &bydbqlv1.StreamQueryRequest{Query: &bydbqlv1.QueryRequest{
+		Query: "SELECT trace_id, span_id FROM TRACE " + traceResource + " IN " + traceGroup +
+			" ON hot, warm STAGES TIME BETWEEN ? AND ? ORDER BY cross_segment_timestamp ASC LIMIT 10",
+		Params: []*modelv1.TagValue{
+			{Value: &modelv1.TagValue_Timestamp{Timestamp: timestamppb.New(oldest)}},
+			{Value: &modelv1.TagValue_Timestamp{Timestamp: timestamppb.New(now.Add(time.Minute))}},
+		},
+	}}, 10)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	gomega.Expect(result.Header.GetResultSemantics()).To(gomega.Equal(runs))
+	gomega.Expect(entries(result.Traces)).To(gomega.Equal([]string{warmTrace1, warmTrace2, hotTrace1}))
 }
