@@ -84,6 +84,8 @@ type streamQueryHarness struct {
 	svc    *traceService
 	budget *protector.QueryBudget
 	server *grpclib.Server
+	// measures is the scripted measure service of a BydbQL harness.
+	measures *measureStreamHarness
 }
 
 func newStreamQueryHarness(t *testing.T, script func(ctx context.Context, send func(any) error) error, opts ...grpclib.ServerOption) *streamQueryHarness {

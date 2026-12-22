@@ -44,21 +44,29 @@ import (
 // pointStep returns the i-th data point of a scripted result; (nil, nil) ends it.
 type pointStep func(ctx context.Context, i int) (*measurev1.DataPoint, error)
 
-// scriptedMeasureResult plays the in-process result the measure query hands the liaison.
+// scriptedMeasureResult plays the in-process result the measure query hands the liaison. A native read takes the
+// points of step, and the read of a BydbQL plan takes the batches of schema.
 type scriptedMeasureResult struct {
-	step   pointStep
-	nodes  *executor.NodeProgress
-	closed atomic.Bool
+	step    pointStep
+	nodes   *executor.NodeProgress
+	schema  *vectorized.BatchSchema
+	batches []*vectorized.RecordBatch
+	closed  atomic.Bool
 }
 
 func (r *scriptedMeasureResult) Nodes() *executor.NodeProgress { return r.nodes }
 
 func (*scriptedMeasureResult) Init(context.Context) error { return nil }
 
-func (*scriptedMeasureResult) OutputSchema() *vectorized.BatchSchema { return nil }
+func (r *scriptedMeasureResult) OutputSchema() *vectorized.BatchSchema { return r.schema }
 
-func (*scriptedMeasureResult) NextBatch(context.Context) (*vectorized.RecordBatch, error) {
-	return nil, nil
+func (r *scriptedMeasureResult) NextBatch(context.Context) (*vectorized.RecordBatch, error) {
+	if len(r.batches) == 0 {
+		return nil, nil
+	}
+	batch := r.batches[0]
+	r.batches = r.batches[1:]
+	return batch, nil
 }
 
 func (r *scriptedMeasureResult) Close() error {
@@ -131,27 +139,30 @@ type measureStreamHarness struct {
 
 func newMeasureStreamHarness(t *testing.T, step pointStep) *measureStreamHarness {
 	t.Helper()
-	h := &measureStreamHarness{result: &scriptedMeasureResult{step: step}, budget: protector.NewQueryBudget(&protector.Nop{})}
-	pipeline := queue.Local()
-	h.listener = &measureResultListener{result: h.result}
-	require.NoError(t, pipeline.Subscribe(data.TopicMeasureQuery, h.listener))
-	svc := &measureService{
-		discoveryService: &discoveryService{
-			groupRepo:  &groupRepo{inflight: make(map[string]*groupInflight)},
-			entityRepo: newEmptyEntityRepo(),
-		},
-		metrics:     newBypassMetrics(),
-		broadcaster: pipeline,
-		queryBudget: h.budget,
-		l:           logger.GetLogger("measure-stream-query-test"),
-	}
-	svc.entityRepo.measureMap = make(map[identity]*databasev1.Measure)
-	h.svc = svc
+	h := newScriptedMeasureService(t, newEmptyEntityRepo(), step, protector.NewQueryBudget(&protector.Nop{}))
 	server := grpclib.NewServer(grpclib.StatsHandler(queryAdmissionStatsHandler{}))
-	measurev1.RegisterMeasureServiceServer(server, svc)
+	measurev1.RegisterMeasureServiceServer(server, h.svc)
 	h.client = measurev1.NewMeasureServiceClient(serveBufconn(t, server, func() bool {
 		return h.budget.Reserved() == 0 && !senderRunning()
 	}))
+	return h
+}
+
+// newScriptedMeasureService is a measure service over the schemas of repo, whose data nodes answer every query with
+// the points of step and whose queries are charged to budget. It has no client yet.
+func newScriptedMeasureService(t *testing.T, repo *entityRepo, step pointStep, budget *protector.QueryBudget) *measureStreamHarness {
+	t.Helper()
+	h := &measureStreamHarness{result: &scriptedMeasureResult{step: step}, budget: budget}
+	pipeline := queue.Local()
+	h.listener = &measureResultListener{result: h.result}
+	require.NoError(t, pipeline.Subscribe(data.TopicMeasureQuery, h.listener))
+	h.svc = &measureService{
+		discoveryService: &discoveryService{groupRepo: &groupRepo{inflight: make(map[string]*groupInflight)}, entityRepo: repo},
+		metrics:          newBypassMetrics(),
+		broadcaster:      pipeline,
+		queryBudget:      budget,
+		l:                logger.GetLogger("measure-stream-query-test"),
+	}
 	return h
 }
 
