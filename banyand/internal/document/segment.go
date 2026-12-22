@@ -117,10 +117,12 @@ func (h *SegResultHeap) Less(i, j int) bool {
 
 func (h *SegResultHeap) Swap(i, j int) { h.Results[i], h.Results[j] = h.Results[j], h.Results[i] }
 
+// Push appends a segment result to the heap.
 func (h *SegResultHeap) Push(x interface{}) {
 	h.Results = append(h.Results, x.(*SegResult))
 }
 
+// Pop removes and returns the last segment result in the heap.
 func (h *SegResultHeap) Pop() interface{} {
 	old := h.Results
 	n := len(old)
