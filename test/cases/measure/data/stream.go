@@ -93,17 +93,25 @@ func CollectQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.Clien
 	})
 }
 
-var qlLimitClause = regexp.MustCompile(`(?i)\bLIMIT\s+(\d+)`)
+var (
+	qlLimitClause = regexp.MustCompile(`(?i)\bLIMIT\s+(\d+)`)
+	qlDistinct    = regexp.MustCompile(`(?i)\bDISTINCT\b`)
+)
 
-// qlLimit is the effective limit of a statement: n for LIMIT n. Without LIMIT it is the default limit of the request
-// or, for a statement that runs a plan, the list-all limit; which one is up to the planner, so it is not checked here.
+// qlLimit is the effective limit of a statement: n for LIMIT n. The planner chooses it in the other cases, which the
+// unit tests pin, so it is not checked here: without LIMIT it is the default limit of the request or, for a statement
+// that runs a plan, the list-all one; a count distinct reads every partial, so its limit is the list-all one; and
+// LIMIT 0 asks either for no row or, in a legacy count, for the default page.
 func qlLimit(innerGm gm.Gomega, statement string) uint64 {
 	match := qlLimitClause.FindStringSubmatch(statement)
-	if match == nil {
+	if match == nil || qlDistinct.MatchString(statement) {
 		return helpers.AnyLimit
 	}
 	limit, err := strconv.ParseUint(match[1], 10, 32)
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	if limit == 0 {
+		return helpers.AnyLimit
+	}
 	return limit
 }
 
