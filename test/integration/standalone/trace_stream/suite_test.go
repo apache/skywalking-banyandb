@@ -46,10 +46,8 @@ func TestTraceStream(t *testing.T) {
 var gatewayAddr string
 
 var _ = ginkgo.BeforeSuite(func() {
-	var cleanup func()
 	// The trace cases register their unary table themselves, so it runs on this server as well.
-	casestrace.SharedContext, gatewayAddr, cleanup = streamserver.Start()
-	ginkgo.DeferCleanup(cleanup)
+	casestrace.SharedContext, gatewayAddr = streamserver.Start()
 })
 
 var _ = casestrace.RegisterStreamTable("Streaming Traces (standalone)")

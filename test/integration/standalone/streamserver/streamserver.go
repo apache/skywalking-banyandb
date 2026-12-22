@@ -21,6 +21,7 @@ package streamserver
 import (
 	"time"
 
+	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"github.com/onsi/gomega/gleak"
 	"google.golang.org/grpc"
@@ -38,9 +39,9 @@ import (
 	test_cases "github.com/apache/skywalking-banyandb/test/cases"
 )
 
-// Start starts a standalone server and writes the fixtures. It returns the context the cases read, the address of the
-// HTTP gateway and a cleanup that stops the server and checks that no goroutine or pooled object leaked.
-func Start() (helpers.SharedContext, string, func()) {
+// Start starts a standalone server and writes the fixtures. It returns the context the cases read and the address of the
+// HTTP gateway. The suite's cleanup stops the server and checks that no goroutine or pooled object leaked.
+func Start() (helpers.SharedContext, string) {
 	gomega.Expect(logger.Init(logger.Logging{Env: "dev", Level: flags.LogLevel})).To(gomega.Succeed())
 	pool.EnableStackTracking(true)
 	goods := gleak.Goroutines()
@@ -53,14 +54,16 @@ func Start() (helpers.SharedContext, string, func()) {
 	addr, httpAddr, closeServer := setup.ClosableStandalone(setup.PropertyClusterConfig(setup.NewDiscoveryFileWriter(tmpDir)), path, ports)
 	conn, err := grpchelper.Conn(addr, 10*time.Second, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	now := timestamp.NowMilli().Truncate(time.Minute)
-	test_cases.Initialize(addr, now)
-	return helpers.SharedContext{Connection: conn, BaseTime: now}, httpAddr, func() {
+	// Registered before the fixtures are written, so a failed write still stops the server.
+	ginkgo.DeferCleanup(func() {
 		gomega.Expect(conn.Close()).To(gomega.Succeed())
 		closeServer()
 		pathCleanup()
 		tmpDirCleanup()
 		gomega.Eventually(gleak.Goroutines, flags.EventuallyTimeout).ShouldNot(gleak.HaveLeaked(goods))
 		gomega.Eventually(pool.AllRefsCount, flags.EventuallyTimeout).Should(gmatcher.HaveZeroRef())
-	}
+	})
+	now := timestamp.NowMilli().Truncate(time.Minute)
+	test_cases.Initialize(addr, now)
+	return helpers.SharedContext{Connection: conn, BaseTime: now}, httpAddr
 }
