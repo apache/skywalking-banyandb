@@ -40,6 +40,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/partition"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
+	"github.com/apache/skywalking-banyandb/pkg/query/ql"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
 
@@ -53,7 +54,10 @@ type scriptedMeasureResult struct {
 	schema  *vectorized.BatchSchema
 	trace   *commonv1.Trace
 	batches []*vectorized.RecordBatch
+	batch   int
 	closed  atomic.Bool
+	// streamed is whether the rows were read as streamed ones, whose memory is given back as they go.
+	streamed atomic.Bool
 }
 
 func (r *scriptedMeasureResult) Nodes() *executor.NodeProgress { return r.nodes }
@@ -79,18 +83,26 @@ func (r *scriptedMeasureResult) Close() error {
 func (r *scriptedMeasureResult) QueryTrace() *commonv1.Trace { return r.trace }
 
 func (r *scriptedMeasureResult) NativeIteratorFrom(ctx context.Context, _ vectorized.PullOperator) (executor.MIterator, error) {
-	return &scriptedPoints{ctx: ctx, step: r.step}, nil
+	r.streamed.Store(vectorized.StreamedRows(ctx) != nil)
+	return &scriptedPoints{ctx: ctx, step: r.step, batch: max(1, r.batch)}, nil
 }
 
+// scriptedPoints is an iterator with batches of batch rows, or of one if that is 0.
 type scriptedPoints struct {
-	ctx  context.Context
-	err  error
-	cur  *measurev1.DataPoint
-	step pointStep
-	i    int
+	ctx   context.Context
+	err   error
+	cur   *measurev1.DataPoint
+	step  pointStep
+	batch int
+	i     int
 }
 
 func (p *scriptedPoints) Next() bool {
+	if p.i%p.batch == 0 {
+		if p.err = vectorized.StreamedRows(p.ctx)(p.ctx); p.err != nil {
+			return false
+		}
+	}
 	point, err := p.step(p.ctx, p.i)
 	p.i++
 	if err != nil {
@@ -233,6 +245,7 @@ func TestMeasureStreamQueryChunksAndCompletes(t *testing.T) {
 	require.Equal(t, uint64(50), got.header.GetEffectiveLimit())
 	require.Equal(t, uint64(10), got.trailer.GetStats().GetRows())
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED, got.trailer.GetCompletion())
+	require.True(t, h.result.streamed.Load(), "the rows must not stay charged until the query ends")
 	require.Eventually(t, h.result.closed.Load, 5*time.Second, 5*time.Millisecond, "the result must be closed")
 }
 
@@ -301,6 +314,59 @@ func TestMeasureStreamQueryLimitStopsTheResult(t *testing.T) {
 	require.Equal(t, versions(3), got.versions)
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED, got.trailer.GetCompletion())
 	require.Eventually(t, h.result.closed.Load, 5*time.Second, 5*time.Millisecond, "the result must be closed")
+}
+
+// The rows of a batch reach the stream together, so the chunks and the limit cut through batches.
+func TestMeasureStreamQueryBatchesOfRows(t *testing.T) {
+	for _, tc := range []struct{ points, limit, rows int }{{10, 50, 10}, {14, 50, 14}, {100, 10, 10}, {100, 14, 14}} {
+		h := newMeasureStreamHarness(t, numberedPoints(tc.points))
+		h.result.batch = 7
+		req := measureStreamRequest(uint32(tc.limit))
+		req.Options = &modelv1.StreamOptions{MaxChunkRows: 4}
+		got := receiveMeasureEvents(t, h.open(t.Context(), t, req))
+		require.NoError(t, got.err)
+		require.Equal(t, versions(tc.rows), got.versions)
+		require.Equal(t, (tc.rows+3)/4, got.chunks)
+	}
+}
+
+// A GROUP BY reads the whole scan and then emits batch after batch, here half empty after its HAVING. Each is handed over
+// before the next is made.
+func TestPlannedRowsAreHandedOverPerBatch(t *testing.T) {
+	const size, batches = 1024, 3
+	key := vectorized.ColumnDef{Name: "k", Role: vectorized.RoleField, Type: vectorized.ColumnTypeInt64}
+	value := vectorized.ColumnDef{Name: "v", Role: vectorized.RoleField, Type: vectorized.ColumnTypeInt64}
+	sum := vectorized.ColumnDef{Name: "sum", Role: vectorized.RoleField, Type: vectorized.ColumnTypeInt64}
+	result := &scriptedMeasureResult{schema: vectorized.NewBatchSchema([]vectorized.ColumnDef{key, value})}
+	for n := range batches {
+		b := vectorized.NewRecordBatch(result.schema, size)
+		for i := range size {
+			b.Columns[0].(*vectorized.TypedColumn[int64]).Append(int64(n*size + i))
+			b.Columns[1].(*vectorized.TypedColumn[int64]).Append(int64(i % 2))
+		}
+		b.Len = size
+		result.batches = append(result.batches, b)
+	}
+	plan := &ql.RawPlan{
+		Slots: []ql.Slot{{Source: key, Output: key}, {Source: value, Output: value}},
+		Aggregate: &ql.AggregatePlan{
+			GroupBy: []vectorized.ColumnDef{key},
+			Calls:   []ql.AggregateCall{{Source: value, Function: ql.AggregateSum}},
+			Outputs: []ql.AggregateOutput{{Index: 0, IsGroup: true, Column: key}, {Index: 0, Column: sum}},
+		},
+		Having: &ql.HavingPlan{
+			Predicate: &ql.Expression{Op: ">", Args: []*ql.Expression{{Op: "column", Source: sum}, {Op: "literal", Type: ql.ExpressionInt}}},
+			Outputs:   []ql.Slot{{Source: key, Output: key}},
+		},
+	}
+	rows := make(chan []*measurev1.DataPoint, size*batches)
+	require.NoError(t, readDataPoints(vectorized.WithQueryMemoryTracker(t.Context(), 64<<20), result, result, plan, rows))
+	close(rows)
+	var sizes []int
+	for points := range rows {
+		sizes = append(sizes, len(points))
+	}
+	require.Equal(t, []int{size / 2, size / 2, size / 2}, sizes)
 }
 
 func TestMeasureStreamQueryFailsWhenTheResultFails(t *testing.T) {

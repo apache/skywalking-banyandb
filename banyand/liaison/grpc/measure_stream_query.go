@@ -244,7 +244,7 @@ func (ms *measureService) relayDataPoints(ctx context.Context, statuses map[stri
 			err = closeErr
 		}
 	}()
-	for !out.limitReached() {
+	for {
 		msg, nextErr := out.next(ctx, rows)
 		if errors.Is(nextErr, io.EOF) {
 			return nil
@@ -252,17 +252,21 @@ func (ms *measureService) relayDataPoints(ctx context.Context, statuses map[stri
 		if nextErr != nil {
 			return nextErr
 		}
-		if err = out.add(ctx, msg.Data().(*measurev1.DataPoint)); err != nil {
-			return err
+		for _, point := range msg.Data().([]*measurev1.DataPoint) {
+			if err = out.add(ctx, point); err != nil {
+				return err
+			}
+			if out.limitReached() {
+				return out.flush(ctx)
+			}
 		}
 	}
-	return out.flush(ctx)
 }
 
 // dataPointRows reads the rows of a measure result in a goroutine of its own, so the stream can send what is due while
 // the query waits for its nodes. It is the bus.NodeStream the shared resultStream waits on.
 type dataPointRows struct {
-	rows   chan *measurev1.DataPoint
+	rows   chan []*measurev1.DataPoint
 	cancel context.CancelFunc
 	task   *run.Task
 	err    error
@@ -273,7 +277,7 @@ func startDataPointRows(ctx context.Context, log *logger.Logger, result vmeasure
 	plan *ql.RawPlan,
 ) *dataPointRows {
 	readCtx, cancel := context.WithCancel(ctx)
-	r := &dataPointRows{rows: make(chan *measurev1.DataPoint), cancel: cancel}
+	r := &dataPointRows{rows: make(chan []*measurev1.DataPoint), cancel: cancel}
 	r.task = run.Go(readCtx, "measure-stream-query-read", log, func(readCtx context.Context) {
 		defer close(r.rows)
 		r.err = readDataPoints(readCtx, result, scan, plan, r.rows)
@@ -282,20 +286,38 @@ func startDataPointRows(ctx context.Context, log *logger.Logger, result vmeasure
 }
 
 func readDataPoints(ctx context.Context, result vmeasure.BatchQueryResult, scan vectorized.PullOperator, plan *ql.RawPlan,
-	rows chan<- *measurev1.DataPoint,
+	rows chan<- []*measurev1.DataPoint,
 ) error {
+	var batch rowBatch
+	ctx = vectorized.WithStreamedRows(ctx, func(ctx context.Context) error { return batch.handOff(ctx, rows) })
 	iter, err := measureRowIterator(ctx, result, scan, plan)
 	if err != nil {
 		return err
 	}
-	return forEachDataPoint(ctx, iter, func(point *measurev1.DataPoint) error {
-		select {
-		case rows <- point:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	err = forEachDataPoint(ctx, iter, func(point *measurev1.DataPoint) error {
+		batch = append(batch, point)
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return batch.handOff(ctx, rows)
+}
+
+// rowBatch is the rows of one batch, handed over together before the reader waits for the next batch.
+type rowBatch []*measurev1.DataPoint
+
+func (b *rowBatch) handOff(ctx context.Context, rows chan<- []*measurev1.DataPoint) error {
+	if len(*b) == 0 {
+		return nil
+	}
+	select {
+	case rows <- *b:
+		*b = nil
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // measureRowIterator returns the rows of the result as the unary query reads them: with the operators of the plan of a
@@ -315,15 +337,15 @@ func measureRowIterator(ctx context.Context, result vmeasure.BatchQueryResult, s
 
 func (r *dataPointRows) Node() string { return "" }
 
-// Next returns the next data point, or io.EOF once the result has ended.
+// Next returns the next data points, or io.EOF once the result has ended.
 func (r *dataPointRows) Next(ctx context.Context) (bus.Message, error) {
 	if r.ended {
 		return bus.Message{}, io.EOF
 	}
 	select {
-	case point, ok := <-r.rows:
+	case points, ok := <-r.rows:
 		if ok {
-			return bus.NewMessage(0, point), nil
+			return bus.NewMessage(0, points), nil
 		}
 		// The reader closes rows when it ends, also when it panics, and sets err before that.
 		r.ended = true

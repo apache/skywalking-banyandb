@@ -277,7 +277,7 @@ func (s *resultStream[R]) flush(ctx context.Context) error {
 		return nil
 	}
 	event := s.events.chunk(s.pending)
-	size := uint64(proto.Size(event))
+	size := chunkEventSize(s.pendingBytes)
 	if err := s.sender.send(ctx, event); err != nil {
 		return err
 	}

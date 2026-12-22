@@ -193,8 +193,8 @@ func throttle(p *serverProcess) func() {
 }
 
 // measureCompareCases are a window of 100 rows, a full scan and a time-bucketed sum, also with a slow data node.
-func measureCompareCases(points int, base time.Time, slow *serverProcess) []measureCompareCase {
-	entities, pointsEach := splitCardinality(points)
+func measureCompareCases(entities, pointsEach int, base time.Time, slow *serverProcess) []measureCompareCase {
+	points := entities * pointsEach
 	timeRange := &modelv1.TimeRange{
 		Begin: timestamppb.New(base.Add(-time.Minute)), End: timestamppb.New(base.Add(time.Duration(pointsEach)*time.Second + time.Minute)),
 	}
@@ -266,7 +266,8 @@ func runMeasureStreamCompare(t *testing.T, dir string, points, repeat int, repor
 		return err
 	}, 10*time.Minute, time.Second).Should(gomega.Succeed())
 	client := measurev1.NewMeasureServiceClient(cluster.conn)
-	cases := measureCompareCases(points, base, cluster.servers[1])
+	entities, pointsEach := splitCardinality(points)
+	cases := measureCompareCases(entities, pointsEach, base, cluster.servers[1])
 	full, buckets := cases[1], cases[2]
 	if err := cluster.recordSeededRSS(); err != nil {
 		t.Fatal(err)
