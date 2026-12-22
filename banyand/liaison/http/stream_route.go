@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 )
 
@@ -28,8 +29,17 @@ const (
 	// writeTimeout bounds a whole response. On a streaming route it bounds one write instead.
 	writeTimeout = 30 * time.Second
 
-	traceStreamQueryPath = "/v1/trace/data/stream"
+	traceStreamQueryPath  = "/v1/trace/data/stream"
+	bydbqlStreamQueryPath = "/v1/bydbql/query/stream"
 )
+
+func isStreamQueryMethod(fullMethod string) bool {
+	return fullMethod == tracev1.TraceService_StreamQuery_FullMethodName || fullMethod == bydbqlv1.BydbQLService_StreamQuery_FullMethodName
+}
+
+func isStreamQueryPath(path string) bool {
+	return path == traceStreamQueryPath || path == bydbqlStreamQueryPath
+}
 
 // receiveWholeChunks lets the gateway's client receive every chunk the liaison may send. An HTTP caller cannot raise
 // the default limit of 4 MiB, a chunk may be larger, and a trace over the chunk target has a chunk of its own. The
@@ -37,7 +47,7 @@ const (
 func receiveWholeChunks(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
 	streamer grpc.Streamer, opts ...grpc.CallOption,
 ) (grpc.ClientStream, error) {
-	if method == tracev1.TraceService_StreamQuery_FullMethodName {
+	if isStreamQueryMethod(method) {
 		opts = append(opts, grpc.MaxCallRecvMsgSize(math.MaxInt32))
 	}
 	return streamer(ctx, desc, cc, method, opts...)
@@ -47,7 +57,7 @@ func receiveWholeChunks(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.Cli
 // such a response gets the timeout for itself, so a client that stopped reading still ends the request.
 func streamRoutes(next http.Handler, timeout time.Duration) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != traceStreamQueryPath {
+		if r.Method != http.MethodPost || !isStreamQueryPath(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}

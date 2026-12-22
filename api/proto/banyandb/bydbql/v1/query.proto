@@ -22,6 +22,7 @@ package banyandb.bydbql.v1;
 import "banyandb/measure/v1/query.proto";
 import "banyandb/measure/v1/topn.proto";
 import "banyandb/model/v1/common.proto";
+import "banyandb/model/v1/query.proto";
 import "banyandb/property/v1/rpc.proto";
 import "banyandb/stream/v1/query.proto";
 import "banyandb/trace/v1/query.proto";
@@ -60,5 +61,42 @@ message QueryResponse {
     trace.v1.QueryResponse trace_result = 4;
     // topn_result is returned for TopN queries
     measure.v1.TopNResponse topn_result = 5;
+  }
+}
+
+// StreamQueryRequest runs a BydbQL statement and streams its result.
+message StreamQueryRequest {
+  // query is the statement and its parameters, as in Query.
+  QueryRequest query = 1 [(validate.rules).message.required = true];
+  // options control the delivery of the result. They do not change the result.
+  model.v1.StreamOptions options = 2;
+}
+
+// StreamQueryResultType identifies the row type even for an empty result.
+enum StreamQueryResultType {
+  STREAM_QUERY_RESULT_TYPE_UNSPECIFIED = 0;
+  STREAM_QUERY_RESULT_TYPE_MEASURE = 1;
+  STREAM_QUERY_RESULT_TYPE_STREAM = 2;
+  STREAM_QUERY_RESULT_TYPE_TRACE = 3;
+}
+
+// StreamQueryHeader is the first event of a successful stream.
+message StreamQueryHeader {
+  model.v1.StreamHeader header = 1;
+  // result_type is never unspecified. Every chunk of the stream has this type.
+  StreamQueryResultType result_type = 2;
+}
+
+// StreamQueryResponse is one event: a header, then chunks and progress in any order, then a trailer.
+// A stream that ends without a trailer has failed, and its chunks are only a part of the result.
+message StreamQueryResponse {
+  oneof event {
+    option (validate.required) = true;
+    StreamQueryHeader header = 1;
+    measure.v1.DataPointChunk measure_chunk = 2;
+    stream.v1.ElementChunk stream_chunk = 3;
+    trace.v1.TraceChunk trace_chunk = 4;
+    model.v1.StreamProgress progress = 5;
+    model.v1.StreamTrailer trailer = 6;
   }
 }
