@@ -63,7 +63,7 @@ func (s *nodeScatterer) Scatter(_ context.Context, _ bus.Topic, _ bus.Message, o
 // Two groups share node a, so the query reads from two nodes, and a is done when both its streams ended.
 func TestNodeProgressScattererCountsDistinctNodes(t *testing.T) {
 	progress := &executor.NodeProgress{}
-	counter := newNodeProgressScatterer(&nodeScatterer{calls: [][]string{{"a", "b"}, {"a"}}}, progress, false)
+	counter := newNodeProgressScatterer(&nodeScatterer{calls: [][]string{{"a", "b"}, {"a"}}}, progress)
 	first, err := counter.Scatter(t.Context(), bus.Topic{}, bus.Message{}, bus.ScatterOptions{})
 	require.NoError(t, err)
 	second, err := counter.Scatter(t.Context(), bus.Topic{}, bus.Message{}, bus.ScatterOptions{})
@@ -83,14 +83,18 @@ func TestNodeProgressScattererCountsDistinctNodes(t *testing.T) {
 	require.EqualValues(t, 2, progress.Done())
 }
 
-// A streamed query's node streams end with the client, and a failed open says so. Unary leaves both as they are.
-func TestNodeProgressScattererStreamed(t *testing.T) {
+// A streamed trace query's node streams end with the client, and a failed open says so. Counting the nodes changes neither.
+func TestClientScatterer(t *testing.T) {
 	openErr := errors.New("node not ready")
-	for _, streamed := range []bool{false, true} {
+	for _, client := range []bool{false, true} {
 		inner := &nodeScatterer{err: openErr}
-		_, err := newNodeProgressScatterer(inner, &executor.NodeProgress{}, streamed).Scatter(t.Context(), bus.Topic{}, bus.Message{}, bus.ScatterOptions{})
+		var scatterer bus.Scatterer = inner
+		if client {
+			scatterer = clientScatterer{inner}
+		}
+		_, err := newNodeProgressScatterer(scatterer, &executor.NodeProgress{}).Scatter(t.Context(), bus.Topic{}, bus.Message{}, bus.ScatterOptions{})
 		require.ErrorIs(t, err, openErr)
-		require.Equal(t, streamed, errors.Is(err, queue.ErrScatterFailed))
-		require.Equal(t, streamed, inner.opts[0].CancelOnClose)
+		require.Equal(t, client, errors.Is(err, queue.ErrScatterFailed))
+		require.Equal(t, client, inner.opts[0].CancelOnClose)
 	}
 }

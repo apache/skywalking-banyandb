@@ -20,11 +20,9 @@ package dquery
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"sync"
 
-	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 )
@@ -37,24 +35,15 @@ type nodeProgressScatterer struct {
 	progress *executor.NodeProgress
 	open     map[string]int
 	mu       sync.Mutex
-	// streamed is for a consumer that may take arbitrarily long: its node streams end with the client, and a failed
-	// open is marked as one.
-	streamed bool
 }
 
-func newNodeProgressScatterer(scatterer bus.Scatterer, progress *executor.NodeProgress, streamed bool) *nodeProgressScatterer {
-	return &nodeProgressScatterer{Scatterer: scatterer, progress: progress, open: make(map[string]int), streamed: streamed}
+func newNodeProgressScatterer(scatterer bus.Scatterer, progress *executor.NodeProgress) *nodeProgressScatterer {
+	return &nodeProgressScatterer{Scatterer: scatterer, progress: progress, open: make(map[string]int)}
 }
 
 func (s *nodeProgressScatterer) Scatter(ctx context.Context, topic bus.Topic, message bus.Message, opts bus.ScatterOptions) ([]bus.NodeStream, error) {
-	if s.streamed {
-		opts.CancelOnClose = true
-	}
 	streams, err := s.Scatterer.Scatter(ctx, topic, message, opts)
 	if err != nil {
-		if s.streamed {
-			return nil, fmt.Errorf("%w: %w", queue.ErrScatterFailed, err)
-		}
 		return nil, err
 	}
 	s.mu.Lock()
