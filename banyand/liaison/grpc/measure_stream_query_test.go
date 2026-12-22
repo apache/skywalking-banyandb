@@ -48,7 +48,10 @@ type pointStep func(ctx context.Context, i int) (*measurev1.DataPoint, error)
 type scriptedMeasureResult struct {
 	step   pointStep
 	nodes  *executor.NodeProgress
+	batch  int
 	closed atomic.Bool
+	// streamed is whether the rows were read as streamed ones, whose memory is given back as they go.
+	streamed atomic.Bool
 }
 
 func (r *scriptedMeasureResult) Nodes() *executor.NodeProgress { return r.nodes }
@@ -69,18 +72,26 @@ func (r *scriptedMeasureResult) Close() error {
 func (*scriptedMeasureResult) QueryTrace() *commonv1.Trace { return nil }
 
 func (r *scriptedMeasureResult) NativeIteratorFrom(ctx context.Context, _ vectorized.PullOperator) (executor.MIterator, error) {
-	return &scriptedPoints{ctx: ctx, step: r.step}, nil
+	r.streamed.Store(vectorized.StreamedRows(ctx) != nil)
+	return &scriptedPoints{ctx: ctx, step: r.step, batch: max(1, r.batch)}, nil
 }
 
+// scriptedPoints is an iterator with batches of batch rows, or of one if that is 0.
 type scriptedPoints struct {
-	ctx  context.Context
-	err  error
-	cur  *measurev1.DataPoint
-	step pointStep
-	i    int
+	ctx   context.Context
+	err   error
+	cur   *measurev1.DataPoint
+	step  pointStep
+	batch int
+	i     int
 }
 
 func (p *scriptedPoints) Next() bool {
+	if p.i%p.batch == 0 {
+		if p.err = vectorized.StreamedRows(p.ctx)(p.ctx); p.err != nil {
+			return false
+		}
+	}
 	point, err := p.step(p.ctx, p.i)
 	p.i++
 	if err != nil {
@@ -221,6 +232,7 @@ func TestMeasureStreamQueryChunksAndCompletes(t *testing.T) {
 	require.Equal(t, uint64(50), got.header.GetEffectiveLimit())
 	require.Equal(t, uint64(10), got.trailer.GetStats().GetRows())
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED, got.trailer.GetCompletion())
+	require.True(t, h.result.streamed.Load(), "the rows must not stay charged until the query ends")
 	require.Eventually(t, h.result.closed.Load, 5*time.Second, 5*time.Millisecond, "the result must be closed")
 }
 
@@ -289,6 +301,20 @@ func TestMeasureStreamQueryLimitStopsTheResult(t *testing.T) {
 	require.Equal(t, versions(3), got.versions)
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED, got.trailer.GetCompletion())
 	require.Eventually(t, h.result.closed.Load, 5*time.Second, 5*time.Millisecond, "the result must be closed")
+}
+
+// The rows of a batch reach the stream together, so the chunks and the limit cut through batches.
+func TestMeasureStreamQueryBatchesOfRows(t *testing.T) {
+	for _, tc := range []struct{ points, limit, rows int }{{10, 50, 10}, {14, 50, 14}, {100, 10, 10}, {100, 14, 14}} {
+		h := newMeasureStreamHarness(t, numberedPoints(tc.points))
+		h.result.batch = 7
+		req := measureStreamRequest(uint32(tc.limit))
+		req.Options = &modelv1.StreamOptions{MaxChunkRows: 4}
+		got := receiveMeasureEvents(t, h.open(t.Context(), t, req))
+		require.NoError(t, got.err)
+		require.Equal(t, versions(tc.rows), got.versions)
+		require.Equal(t, (tc.rows+3)/4, got.chunks)
+	}
 }
 
 func TestMeasureStreamQueryFailsWhenTheResultFails(t *testing.T) {

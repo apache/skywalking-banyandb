@@ -79,6 +79,8 @@ type vectorizedMIterator struct {
 	pos           int
 	done          bool
 	reserved      int64
+	// lastReserved is the part of reserved that the current batch took.
+	lastReserved int64
 }
 
 // Pipeline implements RawFrameSource: returns the underlying vec pipeline
@@ -121,8 +123,15 @@ func (i *vectorizedMIterator) Next() bool {
 		return false
 	}
 	i.pos++
+	handOff := vectorized.StreamedRows(i.ctx)
 	for i.pos >= len(i.batch) {
 		i.recyclePrev()
+		if handOff != nil {
+			if i.err = handOff(i.ctx); i.err != nil {
+				i.done = true
+				return false
+			}
+		}
 		b, pullErr := i.pipeline.Next(i.ctx)
 		if pullErr != nil {
 			vectorized.FinishResponseEncoding(i.ctx, false)
@@ -137,13 +146,19 @@ func (i *vectorizedMIterator) Next() bool {
 		}
 		i.prevBatch = b
 		// Reserve final protobuf objects, pointer slabs and cloned variable payloads
-		// before materialization. The parent lease remains charged until request completion.
+		// before materialization. They stay charged until Close, unless the rows are streamed.
 		protoBytes, wireBound, covered, chargeErr := serializationPreflight(b)
 		if chargeErr == nil {
 			if tracker := i.pipeline.Tracker(); tracker != nil {
+				if handOff != nil {
+					// The consumer took the previous batch and may still be sending it, but is done with those before it.
+					tracker.Release(i.reserved - i.lastReserved)
+					i.reserved = i.lastReserved
+				}
 				chargeErr = tracker.Reserve(protoBytes)
 				if chargeErr == nil {
 					i.reserved += protoBytes
+					i.lastReserved = protoBytes
 				}
 			} else {
 				chargeErr = query.Charge(i.ctx, uint64(protoBytes))
