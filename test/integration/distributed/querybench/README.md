@@ -180,7 +180,7 @@ Every result but the window is checked against the generated data with a checksu
 DQB_ENGINE=measure DQB_STREAM_LARGE=1 DQB_STREAM_REPEATS=3 ./run-docker.sh --cpus 4 --memory 6g
 ```
 
-The points belong to 1,000 series, as in the comparison from 100,000 points on. A data node keeps a block of every series it merges, so its memory follows the number of series and not the number of points. A repetition takes about 4 minutes. The report is `measure-stream-large.json` and `measure-stream-large.md`.
+The points belong to 1,000 series, as in the comparison from 100,000 points on. A data node keeps a block of every series it merges, so its memory mostly follows the number of series, not of points. A repetition takes about 4 minutes. The report is `measure-stream-large.json` and `measure-stream-large.md`.
 
 ## Output layout
 
