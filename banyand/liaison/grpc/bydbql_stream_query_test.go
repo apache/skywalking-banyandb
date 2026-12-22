@@ -333,19 +333,26 @@ func TestBydbQLStreamQueryMeasurePlanLimitZero(t *testing.T) {
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED, got.trailer.GetCompletion())
 }
 
-// With no data node, a planned aggregate has its row over no input, from the stream as from Query.
+// With no data node, a count distinct has its row of zero, from the stream as from Query: a planned statement
+// (with an alias) from its plan, a plain one from the completion of an empty result.
 func TestBydbQLStreamQueryMeasureNoNodeAggregate(t *testing.T) {
-	h := newBydbQLStreamHarness(t, numberedPoints(3), nil)
-	h.measures.svc.broadcaster = noNodeClient{Client: h.measures.svc.broadcaster}
-	const statement = "SELECT COUNT(DISTINCT svc) AS n FROM MEASURE m IN g TIME > '-15m'"
-	unary, err := bydbqlv1.NewBydbQLServiceClient(h.conn).Query(t.Context(), &bydbqlv1.QueryRequest{Query: statement})
-	require.NoError(t, err)
-	want := unary.GetMeasureResult().GetDataPoints()
-	require.Len(t, want, 1)
-	got := streamBydbQL(t.Context(), t, h, bydbQLStreamRequest(statement))
-	require.NoError(t, got.err)
-	require.Empty(t, gocmp.Diff(want, got.dataPoints, protocmp.Transform()))
-	require.Zero(t, got.trailer.GetStats().GetNodesQueried())
+	for _, statement := range []string{
+		"SELECT COUNT(DISTINCT svc) AS n FROM MEASURE m IN g TIME > '-15m'",
+		"SELECT COUNT(DISTINCT svc) FROM MEASURE m IN g TIME > '-15m'",
+	} {
+		t.Run(statement, func(t *testing.T) {
+			h := newBydbQLStreamHarness(t, numberedPoints(3), nil)
+			h.measures.svc.broadcaster = noNodeClient{Client: h.measures.svc.broadcaster}
+			unary, err := bydbqlv1.NewBydbQLServiceClient(h.conn).Query(t.Context(), &bydbqlv1.QueryRequest{Query: statement})
+			require.NoError(t, err)
+			want := unary.GetMeasureResult().GetDataPoints()
+			require.Len(t, want, 1)
+			got := streamBydbQL(t.Context(), t, h, bydbQLStreamRequest(statement))
+			require.NoError(t, got.err)
+			require.Empty(t, gocmp.Diff(want, got.dataPoints, protocmp.Transform()))
+			require.Zero(t, got.trailer.GetStats().GetNodesQueried())
+		})
+	}
 }
 
 // A planned statement with rows runs its operators over the scanned rows: ORDER BY sorts them and LIMIT cuts them.

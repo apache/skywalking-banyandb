@@ -52,6 +52,7 @@ type scriptedMeasureResult struct {
 	step    pointStep
 	nodes   *executor.NodeProgress
 	schema  *vectorized.BatchSchema
+	trace   *commonv1.Trace
 	batches []*vectorized.RecordBatch
 	closed  atomic.Bool
 }
@@ -76,7 +77,7 @@ func (r *scriptedMeasureResult) Close() error {
 	return nil
 }
 
-func (*scriptedMeasureResult) QueryTrace() *commonv1.Trace { return nil }
+func (r *scriptedMeasureResult) QueryTrace() *commonv1.Trace { return r.trace }
 
 func (r *scriptedMeasureResult) NativeIteratorFrom(ctx context.Context, _ vectorized.PullOperator) (executor.MIterator, error) {
 	return &scriptedPoints{ctx: ctx, step: r.step}, nil
@@ -442,6 +443,21 @@ func TestMeasureStreamQueryNoNode(t *testing.T) {
 	require.Empty(t, got.versions)
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED, got.trailer.GetCompletion())
 	require.Zero(t, got.trailer.GetStats().GetNodesQueried())
+}
+
+// The trailer of a traced scan carries the execution trace of the data nodes and the number of points sent.
+func TestMeasureStreamQueryExecutionTrace(t *testing.T) {
+	h := newMeasureStreamHarness(t, numberedPoints(3))
+	h.result.trace = &commonv1.Trace{Spans: []*commonv1.Span{{Message: "node-span"}}}
+	req := measureStreamRequest(10)
+	req.Query.Trace = true
+	got := receiveMeasureEvents(t, h.open(t.Context(), t, req))
+	require.NoError(t, got.err)
+	require.Len(t, got.versions, 3)
+	trace := got.trailer.GetTraceQueryResult().String()
+	require.Contains(t, trace, "node-span")
+	require.Contains(t, trace, "measure-grpc")
+	require.Regexp(t, `key:\s*"response_data_point_count"\s+value:\s*"3"`, trace)
 }
 
 // With no data node, every traced unary query gets its own empty response with its own trace.
