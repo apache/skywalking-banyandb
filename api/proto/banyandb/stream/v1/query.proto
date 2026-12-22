@@ -102,3 +102,8 @@ message QueryRequest {
   // means "don't gate". A group not listed in the map is not gated.
   map<string, int64> group_mod_revisions = 50;
 }
+
+// ElementChunk is a part of a streamed stream result. It holds at least one row.
+message ElementChunk {
+  repeated Element elements = 1;
+}
