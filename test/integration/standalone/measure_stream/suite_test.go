@@ -35,10 +35,8 @@ func TestMeasureStream(t *testing.T) {
 }
 
 var _ = ginkgo.BeforeSuite(func() {
-	var cleanup func()
 	// The measure cases register their unary table themselves, so it runs on this server as well.
-	casesmeasure.SharedContext, _, cleanup = streamserver.Start()
-	ginkgo.DeferCleanup(cleanup)
+	casesmeasure.SharedContext, _ = streamserver.Start()
 })
 
 var _ = casesmeasure.RegisterStreamTable("Streaming Measures (standalone)")
