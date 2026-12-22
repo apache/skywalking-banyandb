@@ -98,7 +98,7 @@ var (
 	qlDistinct    = regexp.MustCompile(`(?i)\bDISTINCT\b`)
 )
 
-// qlLimit is n for LIMIT n. Otherwise the planner picks the limit, so it isn't checked here.
+// qlLimit is n for LIMIT n (n > 0, no DISTINCT). Otherwise the planner picks the limit, so it isn't checked here.
 func qlLimit(innerGm gm.Gomega, statement string) uint64 {
 	match := qlLimitClause.FindStringSubmatch(statement)
 	if match == nil || qlDistinct.MatchString(statement) {
@@ -180,7 +180,7 @@ func expectStreamed(innerGm gm.Gomega, args helpers.Args, query *measurev1.Query
 	return true
 }
 
-// expectUnary checks that a stream returns the unary rows.
+// expectUnary checks that a stream is query equivalent and returns the unary rows, in any order for DisOrder.
 func expectUnary(innerGm gm.Gomega, args helpers.Args, unary []*measurev1.DataPoint, streamed *StreamedQuery, description ...any) {
 	innerGm.Expect(streamed.Header.GetResultSemantics()).To(gm.Equal(modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT))
 	want, got := clonePoints(unary), clonePoints(streamed.DataPoints)

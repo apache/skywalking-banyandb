@@ -447,7 +447,8 @@ type streamCall[R proto.Message] struct {
 	options *modelv1.StreamOptions
 	send    func(proto.Message) error
 	events  streamEvents[R]
-	// window overrides the request limit and offset for a BydbQL statement. Limit 0 means no rows.
+	// window overrides the request limit and offset for a BydbQL statement. Its limit 0 means no rows, while a
+	// request's 0 means the default.
 	window func() (limit, offset uint32)
 }
 
@@ -467,7 +468,7 @@ func runStreamQuery[R proto.Message](ctx context.Context, d streamQueryDeps, q s
 	if q.window != nil {
 		limit, offset = q.window()
 	}
-	// No rows means no scan, so no admission.
+	// No rows means no scan: no admission and no window check.
 	if limit > 0 {
 		var release func()
 		if ctx, release, err = admitStreamQuery(ctx, d.queryBudget, limit, offset); err != nil {

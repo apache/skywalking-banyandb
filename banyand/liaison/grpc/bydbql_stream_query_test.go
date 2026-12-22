@@ -331,7 +331,8 @@ func TestBydbQLStreamQueryMeasurePlanLimitZero(t *testing.T) {
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED, got.trailer.GetCompletion())
 }
 
-// With no data node, a count distinct still has its zero row, from the stream as from Query.
+// With no data node, a count distinct still has its zero row, from the stream as from Query: with an alias via the
+// plan, without via withEmptyRow.
 func TestBydbQLStreamQueryMeasureNoNodeAggregate(t *testing.T) {
 	for _, statement := range []string{
 		"SELECT COUNT(DISTINCT svc) AS n FROM MEASURE m IN g TIME > '-15m'",
@@ -408,7 +409,7 @@ func svcBatch(svcs ...string) (*vectorized.BatchSchema, []*vectorized.RecordBatc
 	return schema, []*vectorized.RecordBatch{batch}
 }
 
-// A statement that asks for no row needs no budget.
+// A statement that asks for no row needs no budget, and its offset isn't checked.
 func TestBydbQLStreamQueryNoRowIsNotAdmitted(t *testing.T) {
 	h := newBydbQLStreamHarness(t, numberedPoints(3), numberedTraces(1, 10))
 	spendBudget(t, h.budget)
