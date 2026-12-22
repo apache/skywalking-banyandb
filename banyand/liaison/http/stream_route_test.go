@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/banyand/liaison/pkg/auth"
@@ -59,6 +60,56 @@ func (s *scriptedTraceServer) Query(ctx context.Context, _ *tracev1.QueryRequest
 	return &tracev1.QueryResponse{}, nil
 }
 
+// scriptedBydbQLServer follows the script of the trace server with the events of BydbQL.
+type scriptedBydbQLServer struct {
+	bydbqlv1.UnimplementedBydbQLServiceServer
+	trace *scriptedTraceServer
+}
+
+func (s *scriptedBydbQLServer) StreamQuery(_ *bydbqlv1.StreamQueryRequest, stream bydbqlv1.BydbQLService_StreamQueryServer) error {
+	return s.trace.StreamQuery(nil, &bydbQLEventStream{ServerStream: stream, stream: stream})
+}
+
+type bydbQLEventStream struct {
+	grpc.ServerStream
+	stream bydbqlv1.BydbQLService_StreamQueryServer
+}
+
+func (s *bydbQLEventStream) Send(event *tracev1.StreamQueryResponse) error {
+	out := &bydbqlv1.StreamQueryResponse{}
+	switch e := event.GetEvent().(type) {
+	case *tracev1.StreamQueryResponse_Header:
+		out.Event = &bydbqlv1.StreamQueryResponse_Header{Header: &bydbqlv1.StreamQueryHeader{
+			Header: e.Header, ResultType: bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_TRACE,
+		}}
+	case *tracev1.StreamQueryResponse_Chunk:
+		out.Event = &bydbqlv1.StreamQueryResponse_TraceChunk{TraceChunk: e.Chunk}
+	case *tracev1.StreamQueryResponse_Trailer:
+		out.Event = &bydbqlv1.StreamQueryResponse_Trailer{Trailer: e.Trailer}
+	}
+	return s.stream.Send(out)
+}
+
+// streamRoute is one of the streaming routes of the gateway.
+type streamRoute struct {
+	name  string
+	path  string
+	body  string
+	chunk string
+}
+
+var streamQueryRoutes = []streamRoute{
+	{name: "trace", path: "/api/v1/trace/data/stream", body: `{"query":{"groups":["g"],"name":"t"}}`, chunk: "chunk"},
+	{name: "bydbql", path: "/api/v1/bydbql/query/stream", body: `{"query":{"query":"SELECT () FROM TRACE t IN g"}}`, chunk: "traceChunk"},
+}
+
+// onStreamRoutes runs the test on every streaming route: they differ in the messages only.
+func onStreamRoutes(t *testing.T, test func(t *testing.T, route streamRoute)) {
+	for _, route := range streamQueryRoutes {
+		t.Run(route.name, func(t *testing.T) { test(t, route) })
+	}
+}
+
 func headerEvent() *tracev1.StreamQueryResponse {
 	return &tracev1.StreamQueryResponse{Event: &tracev1.StreamQueryResponse_Header{Header: &modelv1.StreamHeader{EffectiveLimit: 20}}}
 }
@@ -77,6 +128,7 @@ func startGateway(t *testing.T, script func(tracev1.TraceService_StreamQueryServ
 	backend := &scriptedTraceServer{stream: script, ended: make(chan struct{})}
 	grpcServer := grpc.NewServer()
 	tracev1.RegisterTraceServiceServer(grpcServer, backend)
+	bydbqlv1.RegisterBydbQLServiceServer(grpcServer, &scriptedBydbQLServer{trace: backend})
 	go func() { _ = grpcServer.Serve(listener) }()
 	ports, err := test.AllocateFreePorts(1)
 	require.NoError(t, err)
@@ -103,12 +155,10 @@ func startGateway(t *testing.T, script func(tracev1.TraceService_StreamQueryServ
 	return address, backend
 }
 
-const traceQueryBody = `{"query":{"groups":["g"],"name":"t"}}`
-
-func postStream(ctx context.Context, t *testing.T, address string) *http.Response {
+func postStream(ctx context.Context, t *testing.T, address string, route streamRoute) *http.Response {
 	t.Helper()
-	target := url.URL{Scheme: "http", Host: address, Path: "/api/v1/trace/data/stream"}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), strings.NewReader(traceQueryBody))
+	target := url.URL{Scheme: "http", Host: address, Path: route.path}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), strings.NewReader(route.body))
 	require.NoError(t, err)
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
@@ -142,6 +192,10 @@ func requireEnded(t *testing.T, backend *scriptedTraceServer) {
 }
 
 func TestStreamRouteOutlivesTheWriteTimeout(t *testing.T) {
+	onStreamRoutes(t, checkStreamRouteOutlivesTheWriteTimeout)
+}
+
+func checkStreamRouteOutlivesTheWriteTimeout(t *testing.T, route streamRoute) {
 	const chunks = 5
 	next := make(chan struct{})
 	address, backend := startGateway(t, func(stream tracev1.TraceService_StreamQueryServer) error {
@@ -159,7 +213,7 @@ func TestStreamRouteOutlivesTheWriteTimeout(t *testing.T) {
 			Completion: modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED,
 		}}})
 	})
-	resp := postStream(t.Context(), t, address)
+	resp := postStream(t.Context(), t, address, route)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	body := bufio.NewReader(resp.Body)
@@ -168,7 +222,7 @@ func TestStreamRouteOutlivesTheWriteTimeout(t *testing.T) {
 		// The next chunk is only made after this line arrived, so every event is flushed on its own.
 		next <- struct{}{}
 		line := readLine(t, body)
-		require.Contains(t, string(line.Result["chunk"]), fmt.Sprintf("t%d", i))
+		require.Contains(t, string(line.Result[route.chunk]), fmt.Sprintf("t%d", i))
 	}
 	require.Contains(t, string(readLine(t, body).Result["trailer"]), "STREAM_COMPLETION_EXHAUSTED")
 	_, err := body.ReadByte()
@@ -188,7 +242,9 @@ func TestUnaryRouteKeepsTheWriteTimeout(t *testing.T) {
 	require.Error(t, err, "a unary response after the write timeout must not be delivered")
 }
 
-func TestStreamRouteReportsFailures(t *testing.T) {
+func TestStreamRouteReportsFailures(t *testing.T) { onStreamRoutes(t, checkStreamRouteReportsFailures) }
+
+func checkStreamRouteReportsFailures(t *testing.T, route streamRoute) {
 	t.Run("after a chunk", func(t *testing.T) {
 		address, backend := startGateway(t, func(stream tracev1.TraceService_StreamQueryServer) error {
 			if err := stream.Send(headerEvent()); err != nil {
@@ -199,11 +255,11 @@ func TestStreamRouteReportsFailures(t *testing.T) {
 			}
 			return status.Error(codes.Unavailable, "node n1 is lost")
 		})
-		resp := postStream(t.Context(), t, address)
+		resp := postStream(t.Context(), t, address, route)
 		defer resp.Body.Close()
 		body := bufio.NewReader(resp.Body)
 		require.Contains(t, readLine(t, body).Result, "header")
-		require.Contains(t, readLine(t, body).Result, "chunk")
+		require.Contains(t, readLine(t, body).Result, route.chunk)
 		failure := readLine(t, body)
 		require.Nil(t, failure.Result)
 		require.Equal(t, int(codes.Unavailable), failure.Error.Code)
@@ -214,14 +270,16 @@ func TestStreamRouteReportsFailures(t *testing.T) {
 		address, backend := startGateway(t, func(tracev1.TraceService_StreamQueryServer) error {
 			return status.Error(codes.PermissionDenied, "permission denied")
 		})
-		resp := postStream(t.Context(), t, address)
+		resp := postStream(t.Context(), t, address, route)
 		defer resp.Body.Close()
 		require.Equal(t, http.StatusForbidden, resp.StatusCode)
 		requireEnded(t, backend)
 	})
 }
 
-func TestStreamRouteCancelsTheQuery(t *testing.T) {
+func TestStreamRouteCancelsTheQuery(t *testing.T) { onStreamRoutes(t, checkStreamRouteCancelsTheQuery) }
+
+func checkStreamRouteCancelsTheQuery(t *testing.T, route streamRoute) {
 	// The query has no end of its own: only its context stops it.
 	endless := func(spanBytes int) func(tracev1.TraceService_StreamQueryServer) error {
 		return func(stream tracev1.TraceService_StreamQueryServer) error {
@@ -242,7 +300,7 @@ func TestStreamRouteCancelsTheQuery(t *testing.T) {
 	t.Run("disconnected client", func(t *testing.T) {
 		address, backend := startGateway(t, endless(0))
 		ctx, cancel := context.WithCancel(t.Context())
-		resp := postStream(ctx, t, address)
+		resp := postStream(ctx, t, address, route)
 		readLine(t, bufio.NewReader(resp.Body))
 		cancel()
 		_ = resp.Body.Close()
@@ -250,7 +308,7 @@ func TestStreamRouteCancelsTheQuery(t *testing.T) {
 	})
 	t.Run("client that stopped reading", func(t *testing.T) {
 		address, backend := startGateway(t, endless(1<<20))
-		resp := postStream(t.Context(), t, address)
+		resp := postStream(t.Context(), t, address, route)
 		defer resp.Body.Close()
 		requireEnded(t, backend)
 	})

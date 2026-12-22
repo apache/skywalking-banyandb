@@ -231,7 +231,8 @@ func compareSpans(a, b *tracev1.Span) int {
 // qlExcludeSpanWindow is the relative window of exclude_span.ql.
 const qlExcludeSpanWindow = 15 * time.Minute
 
-func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev1.QueryRequest, conn *grpclib.ClientConn) {
+// readQL returns the BydbQL statement of args, with its stages, and the parameters of the statement.
+func readQL(innerGm gm.Gomega, args helpers.Args) (string, []*modelv1.TagValue) {
 	qlContent, err := qlFS.ReadFile("input/" + args.Input + ".ql")
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
 	qlQueryStr, qlParams, err := helpers.ExtractQL(string(qlContent))
@@ -245,6 +246,11 @@ func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev
 		re := regexp.MustCompile(`(?i)\s+IN\s+(\([^)]+\)|[a-zA-Z0-9_-]+(?:\s*,\s*[a-zA-Z0-9_-]+)*)`)
 		qlQueryStr = re.ReplaceAllString(qlQueryStr, " IN $1"+stageClause)
 	}
+	return qlQueryStr, qlParams
+}
+
+func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev1.QueryRequest, conn *grpclib.ClientConn) {
+	qlQueryStr, qlParams := readQL(innerGm, args)
 
 	ctrl := gomock.NewController(g.GinkgoT())
 	defer ctrl.Finish()
