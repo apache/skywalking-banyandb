@@ -142,7 +142,10 @@ type SchemaRegistry struct {
 	mux                sync.RWMutex
 	watchMu            sync.Mutex
 	pauseMu            sync.Mutex
-	paused             bool
+	// eventMu keeps cache mutations and their downstream notifications in the
+	// same order across watch sessions and full reconciliation.
+	eventMu sync.Mutex
+	paused  bool
 }
 
 // NewSchemaRegistryClient creates a new property-based schema registry client.
@@ -1528,12 +1531,8 @@ func (r *SchemaRegistry) handleWatchEvent(resp *schemav1.WatchSchemasResponse) {
 	if prop == nil {
 		return
 	}
-	// Pause gate: queue the entire watch event for replay on resume. Covers
-	// the DELETE branch which calls r.cache.Delete directly (without going
-	// through handleDeletion); INSERT/UPDATE flows already short-circuit at
-	// processInitialResourceFromProperty's gate, but gating here as well
-	// keeps the queue ordering exactly mirroring arrival order regardless
-	// of branch.
+	// Queue the entire watch event before conversion while paused, keeping
+	// insertion and deletion events in their arrival order on resume.
 	r.pauseMu.Lock()
 	if r.paused {
 		r.pauseQueue = append(r.pauseQueue, func() {
@@ -1564,21 +1563,17 @@ func (r *SchemaRegistry) handleWatchEvent(resp *schemav1.WatchSchemasResponse) {
 		}
 		r.processInitialResourceFromProperty(kind, prop, md.Spec.(proto.Message))
 	case schemav1.SchemaEventType_SCHEMA_EVENT_TYPE_DELETE:
-		propID := prop.GetId()
-		deleted := r.cache.Delete(propID, resp.GetDeleteTime())
-		if deleted {
-			md, convErr := ToSchema(kind, prop)
-			if convErr != nil {
-				r.l.Warn().Err(convErr).Stringer("kind", kind).Msg("watch: failed to convert deleted property")
-				return
-			}
-			r.notifyHandlers(kind, md, true)
+		md, convErr := ToSchema(kind, prop)
+		if convErr != nil {
+			r.l.Warn().Err(convErr).Stringer("kind", kind).Msg("watch: failed to convert deleted property")
+			return
 		}
-		// Advance the barrier watermark past the delete event's mod_revision regardless
-		// of whether the cache entry was actually removed. Mirrors the
-		// processInitialResourceFromProperty fix: the watermark tracks modRevision
-		// (etcd revision), not cache mutation outcome.
-		r.cache.AdvanceNotified(prop.GetMetadata().GetModRevision())
+		r.handleDeletion(kind, prop.GetId(), &cacheEntry{
+			spec:        md.Spec,
+			group:       md.Group,
+			name:        md.Name,
+			modRevision: prop.GetMetadata().GetModRevision(),
+		}, resp.GetDeleteTime())
 	case schemav1.SchemaEventType_SCHEMA_EVENT_TYPE_REPLAY_DONE, schemav1.SchemaEventType_SCHEMA_EVENT_TYPE_UNSPECIFIED:
 		// handled by processWatchSession, not expected here
 	}
@@ -1766,6 +1761,8 @@ func (r *SchemaRegistry) processInitialResourceFromProperty(kind schema.Kind, pr
 		return
 	}
 	r.pauseMu.Unlock()
+	r.eventMu.Lock()
+	defer r.eventMu.Unlock()
 	propID := prop.GetId()
 	parsed := ParseTags(prop.GetTags())
 	entry := &cacheEntry{
@@ -1776,6 +1773,7 @@ func (r *SchemaRegistry) processInitialResourceFromProperty(kind schema.Kind, pr
 		modRevision:    prop.GetMetadata().GetModRevision(),
 		kind:           kind,
 	}
+	newGroup := kind == schema.KindGroup && r.cache.Get(propID) == nil
 	updated := r.cache.Update(propID, entry)
 	r.l.Debug().Stringer("kind", kind).Str("group", parsed.Group).Str("name", parsed.Name).
 		Str("propID", propID).Bool("cacheUpdated", updated).Msg("processing initial resource from property")
@@ -1788,6 +1786,23 @@ func (r *SchemaRegistry) processInitialResourceFromProperty(kind schema.Kind, pr
 			},
 			Spec: spec,
 		}, false)
+		if newGroup {
+			// A child can be recreated while its parent is still being deleted.
+			// The group delete purges downstream children but leaves this live
+			// schema cached. Replay it after the parent is back, even though its
+			// revision has not changed, so query and write caches recover too.
+			for _, child := range r.cache.GetEntriesByGroup(parsed.Name) {
+				r.notifyHandlers(child.kind, schema.Metadata{
+					TypeMeta: schema.TypeMeta{
+						Kind:        child.kind,
+						Name:        child.name,
+						Group:       child.group,
+						ModRevision: child.modRevision,
+					},
+					Spec: child.spec,
+				}, false)
+			}
+		}
 	}
 	r.cache.AdvanceNotified(entry.modRevision)
 }
@@ -1805,14 +1820,17 @@ func (r *SchemaRegistry) handleDeletion(kind schema.Kind, propID string, entry *
 		return
 	}
 	r.pauseMu.Unlock()
+	r.eventMu.Lock()
+	defer r.eventMu.Unlock()
 	r.l.Debug().Stringer("kind", kind).Str("propID", propID).Int64("revision", revision).
 		Msg("handleDeletion: attempting to delete from cache")
 	if r.cache.Delete(propID, revision) {
 		r.notifyHandlers(kind, schema.Metadata{
 			TypeMeta: schema.TypeMeta{
-				Kind:  kind,
-				Name:  entry.name,
-				Group: entry.group,
+				Kind:        kind,
+				Name:        entry.name,
+				Group:       entry.group,
+				ModRevision: entry.modRevision,
 			},
 			Spec: entry.spec,
 		}, true)
@@ -1840,6 +1858,8 @@ func (r *SchemaRegistry) notifyHandlers(kind schema.Kind, md schema.Metadata, is
 }
 
 func (r *SchemaRegistry) notifyHandlersFromCache() {
+	r.eventMu.Lock()
+	defer r.eventMu.Unlock()
 	entries := r.cache.GetAllEntries()
 	r.l.Debug().Int("entryCount", len(entries)).Msg("notifyHandlersFromCache: replaying cached entries to handlers")
 	var maxRev int64

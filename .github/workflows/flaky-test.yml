@@ -47,23 +47,11 @@ env:
 jobs:
   prepare:
     uses: ./.github/workflows/prepare.yml
-  # Split into lanes that run concurrently, rather than one serial sweep.
-  #
-  # The suites are independent and the work is very lopsided: measured on a green
-  # run, three standalone suites were 84% of all spec time, and the sweep spent
-  # 41.5 of its 48.7 minutes executing them one after another. Labelling the
-  # distributed suites adds ~25 minutes more. Serially that is ~75 minutes, which
-  # does not fit the hourly schedule; split by measured cost, the slowest lane is
-  # ~15 minutes of specs and the sweep finishes well inside the hour.
-  #
-  # Lanes are balanced on measured spec time, not on package count:
-  #   standalone-query      15.3m   distributed-query       11.4m
-  #   standalone-bulk       14.7m   distributed-rest        13.4m
-  #   integration-rest       ~4m    unit                     ~6m
-  #
-  # The union of `pkg` across the six lanes MUST equal the single package set this
-  # replaced. A package dropped here does not fail — it silently stops being swept,
-  # which is exactly the failure the distributed suites already had for months.
+  # Keep independent suites in separate lanes. The qlgen contract tests alone
+  # took about 44 minutes under race/coverage on 2026-12-21, pushing the combined
+  # integration-rest lane past its 60-minute deadline while still progressing.
+  # The union of packages, after applying extra-options, must retain every suite
+  # exactly once. Broad parent patterns include future packages automatically.
   test:
     needs: [prepare]
     if: github.repository == 'apache/skywalking-banyandb'
@@ -80,27 +68,20 @@ jobs:
           - lane: distributed-query
             pkg: ./test/integration/distributed/query/...
           - lane: distributed-rest
-            pkg: ./test/integration/distributed ./test/integration/distributed/active_series/... ./test/integration/distributed/backup/... ./test/integration/distributed/cluster_state/... ./test/integration/distributed/deletion/... ./test/integration/distributed/inspection/... ./test/integration/distributed/lifecycle/... ./test/integration/distributed/multi_segments/... ./test/integration/distributed/querybench/... ./test/integration/distributed/schema/... ./test/integration/distributed/sync_retry/...
+            pkg: ./test/integration/distributed ./test/integration/distributed/active_series/... ./test/integration/distributed/backup/... ./test/integration/distributed/cluster_state/... ./test/integration/distributed/deletion/... ./test/integration/distributed/inspection/... ./test/integration/distributed/lifecycle/... ./test/integration/distributed/multi_segments/... ./test/integration/distributed/nativelog/... ./test/integration/distributed/nativelog_failover/... ./test/integration/distributed/nativelog_liaison/... ./test/integration/distributed/nativelog_producer/... ./test/integration/distributed/nativelog_producer_public/... ./test/integration/distributed/querybench/... ./test/integration/distributed/schema/... ./test/integration/distributed/sync_retry/...
           - lane: integration-rest
-            pkg: ./test/integration/standalone ./test/integration/standalone/active_series/... ./test/integration/standalone/backup/... ./test/integration/standalone/benchmark/... ./test/integration/standalone/deletion/... ./test/integration/standalone/inspection/... ./test/integration/standalone/observability/... ./test/integration/standalone/other/... ./test/integration/standalone/schema/... ./test/integration/dockertesthelper/... ./test/integration/handoff/... ./test/integration/load/... ./test/integration/replication/... ./test/cases/... ./test/property_repair/... ./test/soak/cmd/...
+            pkg: ./test/integration/standalone ./test/integration/standalone/active_series/... ./test/integration/standalone/backup/... ./test/integration/standalone/benchmark/... ./test/integration/standalone/deletion/... ./test/integration/standalone/inspection/... ./test/integration/standalone/nativelog/... ./test/integration/standalone/observability/... ./test/integration/standalone/other/... ./test/integration/standalone/schema/... ./test/integration/dockertesthelper/... ./test/integration/handoff/... ./test/integration/load/... ./test/integration/replication/... ./test/cases/... ./test/property_repair/... ./test/soak/cmd/...
+            extra-options: --skip-package=/test/cases/measure/qlgen
+          - lane: qlgen
+            pkg: ./test/cases/measure/qlgen/...
           - lane: unit
             pkg: ./api/... ./banyand/... ./bydbctl/... ./fodc/... ./mcp/... ./pkg/... ./scripts/...
     uses: ./.github/workflows/test.yml
     with:
       test-name: Flaky Tests ${{ matrix.lane }}
-      options:  --vv --repeat 0 --tags querymetrics --label-filter '(integration&&!slow)||banyand'
-      # ./test/integration/load/... is deliberately absent from every lane, as
-      # ./test/load/... was from the single set it replaced: those packages are
-      # gated behind build tags (e.g. //go:build loadtest) and trip Ginkgo's
-      # compile step. Run them via their own make targets (e.g.
-      # make load-test-barrier).
+      options: --vv --repeat 0 --tags querymetrics --label-filter '(integration&&!slow)||banyand' ${{ matrix.extra-options }}
       pkg: ${{ matrix.pkg }}
-      # 60, applied per lane. The old single job had 50 for the whole sweep while
-      # taking 47-49 minutes of it -- about a minute of headroom -- so roughly 60%
-      # of runs from 2026-08-04 were killed mid-suite. They were not hung: the logs
-      # show steady progress with no gap over 90 seconds, right up to the kill.
-      # The slowest lane is ~15 minutes of specs plus setup, so 60 is generous
-      # rather than marginal, which is the point.
+      # Applied per lane; qlgen no longer shares this budget with integration.
       timeout-minutes: 60
 
   # Canopy unit suites run here too. vitest has no native repeat flag, so each

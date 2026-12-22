@@ -21,10 +21,23 @@ on:
 
 jobs:
   test-banyand:
+    # The combined suite reached the 30-minute deadline while still passing.
+    # Measure takes about seven minutes on its own; keep the remainder separate
+    # so compilation and runner variation do not consume all the headroom.
+    strategy:
+      fail-fast: false
+      matrix:
+        lane:
+          - name: Measure
+            pkg: ./banyand/measure/...
+            extra-options: ''
+          - name: Remainder
+            pkg: ./banyand/...
+            extra-options: --skip-package=/banyand/measure
     uses: ./.github/workflows/test.yml
     with:
-      test-name: Banyand Tests
-      options: --vv --fail-fast --label-filter \\!slow
+      test-name: Banyand Tests - ${{ matrix.lane.name }}
+      options: --vv --fail-fast --label-filter \\!slow ${{ matrix.lane.extra-options }}
       timeout-minutes: 30
-      pkg: ./banyand/...
+      pkg: ${{ matrix.lane.pkg }}
       coverage-flag: banyand
