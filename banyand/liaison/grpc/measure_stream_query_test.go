@@ -460,10 +460,13 @@ func TestMeasureStreamQueryExecutionTrace(t *testing.T) {
 	require.Regexp(t, `key:\s*"response_data_point_count"\s+value:\s*"3"`, trace)
 }
 
-// With no data node, every traced unary query gets its own empty response with its own trace.
+// With no data node, every traced unary query gets its own empty response, with its own trace and the statuses of its
+// query gate.
 func TestMeasureQueryNoNodeTraced(t *testing.T) {
 	h := newMeasureStreamHarness(t, numberedPoints(3))
 	h.svc.broadcaster = noNodeClient{Client: h.svc.broadcaster}
+	// The gate passes a measure it knows at the revision of the request, so the query reaches the data nodes.
+	h.svc.entityRepo.OnAddOrUpdate(measureAddEvent(minimalMeasure("g", "m", 1)))
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Add(1)
@@ -471,10 +474,12 @@ func TestMeasureQueryNoNodeTraced(t *testing.T) {
 			defer wg.Done()
 			req := measureStreamRequest(10).GetQuery()
 			req.Trace = true
+			req.GroupModRevisions = map[string]int64{"g": 1}
 			resp, err := h.svc.Query(t.Context(), req)
 			assert.NoError(t, err)
 			assert.Empty(t, resp.GetDataPoints())
 			assert.NotEmpty(t, resp.GetTrace().GetSpans())
+			assert.Equal(t, map[string]modelv1.Status{"g": modelv1.Status_STATUS_SUCCEED}, resp.GetGroupStatuses())
 		}()
 	}
 	wg.Wait()

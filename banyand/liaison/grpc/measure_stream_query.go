@@ -156,7 +156,7 @@ func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.Q
 		}
 		if out.rows+uint64(len(out.pending)) == 0 {
 			// Only a row the unary query adds to an empty result can be due here.
-			for _, point := range running.complete(&measurev1.QueryResponse{GroupStatuses: gatedStatuses}).GetDataPoints() {
+			for _, point := range running.withEmptyRow(&measurev1.QueryResponse{GroupStatuses: gatedStatuses}).GetDataPoints() {
 				if err = out.add(ctx, point); err != nil {
 					return err
 				}
@@ -197,8 +197,8 @@ type measureStream struct {
 	call measureStreamCall
 }
 
-// complete adds what the unary query adds to an empty result: the row of an empty count distinct of BydbQL.
-func (s measureStream) complete(resp *measurev1.QueryResponse) *measurev1.QueryResponse {
+// withEmptyRow adds what the unary query adds to an empty result: the row of an empty count distinct of BydbQL.
+func (s measureStream) withEmptyRow(resp *measurev1.QueryResponse) *measurev1.QueryResponse {
 	if s.call.fromQL && s.call.plan == nil {
 		return completeEmptyQLCountDistinct(s.req, resp)
 	}
@@ -207,7 +207,7 @@ func (s measureStream) complete(resp *measurev1.QueryResponse) *measurev1.QueryR
 
 // whole sends a result the query has completed at once. scanned is false when nothing was read for it.
 func (s measureStream) whole(ctx context.Context, resp *measurev1.QueryResponse, scanned bool) error {
-	resp = s.complete(resp)
+	resp = s.withEmptyRow(resp)
 	if !scanned && len(resp.GetDataPoints()) == 0 {
 		// Nothing is scanned, and the empty result is the one of the unary query.
 		return s.out.shortCircuit(ctx, resp.GetGroupStatuses())

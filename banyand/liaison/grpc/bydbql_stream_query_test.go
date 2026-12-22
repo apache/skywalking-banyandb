@@ -49,9 +49,9 @@ import (
 
 const traceStatement = "SELECT () FROM TRACE t IN g TIME > '-15m'"
 
-// newBydbQLStreamHarness serves BydbQL over the scripted measure query, whose data nodes answer with the points of
-// step, nil for a test of trace statements only, and over the scripted trace query. The groups g and h have a
-// resource of every type.
+// newBydbQLStreamHarness serves BydbQL over the scripted measure query, whose data nodes answer a native read with
+// the points of step (nil when no test reads them) and a planned read with the batches a test sets on h.measures,
+// and over the scripted trace query. The groups g and h have a resource of every type.
 func newBydbQLStreamHarness(t *testing.T, step pointStep, script func(context.Context, func(any) error) error,
 	opts ...grpclib.ServerOption,
 ) *streamQueryHarness {
@@ -412,8 +412,8 @@ func svcBatch(svcs ...string) (*vectorized.BatchSchema, []*vectorized.RecordBatc
 	return schema, []*vectorized.RecordBatch{batch}
 }
 
-// A statement that asks for no row scans nothing, so, as in Query, it is answered with the query budget spent and
-// its offset is not checked against the window.
+// A statement that asks for no row scans nothing, so it is answered with the query budget spent and its offset is
+// not checked against the window.
 func TestBydbQLStreamQueryNoRowIsNotAdmitted(t *testing.T) {
 	h := newBydbQLStreamHarness(t, numberedPoints(3), numberedTraces(1, 10))
 	spendBudget(t, h.budget)

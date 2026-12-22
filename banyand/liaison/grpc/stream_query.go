@@ -470,7 +470,7 @@ func runStreamQuery[R proto.Message](ctx context.Context, d streamQueryDeps, q s
 	if q.window != nil {
 		limit, offset = q.window()
 	}
-	// A query that asks for no row scans nothing: as in Query, it is not admitted and its offset is not checked.
+	// A query that asks for no row scans nothing, so it is not admitted and its offset is not checked.
 	if limit > 0 {
 		var release func()
 		if ctx, release, err = admitStreamQuery(ctx, d.queryBudget, limit, offset); err != nil {
