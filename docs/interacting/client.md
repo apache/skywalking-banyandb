@@ -54,7 +54,7 @@ A server older than 0.13.0 answers `UNIMPLEMENTED`. Fall back to `Query` in that
 
 ### Streamed BydbQL
 
-`BydbQLService.StreamQuery` does the same for a [BydbQL](./bydbql.md) trace statement: `query` holds the statement and its parameters, as in `BydbQLService.Query`, and `options` are the options above. `BydbQLService.Query` is unchanged and still answers every statement type with one response.
+`BydbQLService.StreamQuery` does the same for a [BydbQL](./bydbql.md) trace statement: `query` holds the statement and its parameters, as in `BydbQLService.Query`, and `options` are the options above. `BydbQLService.Query` is unchanged and still answers every statement type with one response. A client chooses by the RPC it calls; [`bydbctl query --stream`](./bydbctl/query/bydbql.md#stream-the-result) calls this one.
 
 The events are those of `TraceService.StreamQuery` with two differences. The header is a `StreamQueryHeader`, which holds the header above and `result_type`, the type of the rows even if there are none. The traces come in `trace_chunk` events.
 

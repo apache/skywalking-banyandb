@@ -108,6 +108,15 @@ fingerprint. Updating the fingerprint alone does not establish semantic coverage
 This audit uses production grammar metadata in tests; generation and the expected
 result oracle remain independent of the production parser and execution engine.
 
+The WITH-options audit covers the trace-only `EXCLUDE_SPAN` extension. Existing
+`trace.enabled` cases retain supported measure `WITH QUERY_TRACE` coverage.
+`invalid.with_target` rejects `EXCLUDE_SPAN` alone, both comma-separated option
+orders, and its use after expression WHERE, HAVING, and ORDER BY clauses.
+`invalid.with_duplicate` covers repeated and mixed-case options;
+`invalid.with_syntax` covers missing commas, trailing commas, and unknown options.
+The fingerprint includes the duplicate-option syntax guard. Trace execution is
+outside this measure inventory and is tested in `pkg/bydbql/with_clause_test.go`.
+
 ## T03 typed raw-query coverage
 
 The `t03_*.go` model generates extended raw queries independently of the legacy

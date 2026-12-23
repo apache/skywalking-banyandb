@@ -152,6 +152,29 @@ func interactionDimensions() map[string][]string {
 	}
 }
 
+func generateWithOptionRejections(b *suiteBuilder) {
+	base := "SELECT rid FROM MEASURE " + FixtureName + " IN " + FixtureGroup +
+		" TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}'"
+	for _, scenario := range []struct{ name, suffix string }{
+		{"exclude_span", " WITH EXCLUDE_SPAN"},
+		{"trace_first", " WITH QUERY_TRACE, EXCLUDE_SPAN"},
+		{"span_first", " WITH EXCLUDE_SPAN, QUERY_TRACE"},
+		{"expression_where", " WHERE v + 1 > 2 WITH EXCLUDE_SPAN"},
+		{"expression_order", " ORDER BY v + 1 WITH EXCLUDE_SPAN"},
+	} {
+		b.reject("generated_with_"+scenario.name, base+scenario.suffix, "invalid.with_target", codes.InvalidArgument)
+	}
+	aggregate := "SELECT host, COUNT(v) FROM MEASURE " + FixtureName + " IN " + FixtureGroup +
+		" TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' GROUP BY host HAVING COUNT(v) + 1 > 2 WITH EXCLUDE_SPAN"
+	b.reject("generated_with_expression_having", aggregate, "invalid.with_target", codes.InvalidArgument)
+	for index, options := range []string{"QUERY_TRACE, QUERY_TRACE", "exclude_span, QUERY_TRACE, Exclude_Span"} {
+		b.reject(fmt.Sprintf("generated_with_duplicate_%d", index), base+" WITH "+options, "invalid.with_duplicate", codes.InvalidArgument)
+	}
+	for index, options := range []string{"EXCLUDE_SPAN,", "EXCLUDE_SPAN QUERY_TRACE", "NO_SPAN"} {
+		b.reject(fmt.Sprintf("generated_with_syntax_%d", index), base+" WITH "+options, "invalid.with_syntax", codes.InvalidArgument)
+	}
+}
+
 func generateRejections(b *suiteBuilder) {
 	if b.err != nil {
 		return
@@ -184,6 +207,7 @@ func generateRejections(b *suiteBuilder) {
 		queryText := strings.Replace(base, "SELECT ", "SELECT "+function+"(DISTINCT v), ", 1)
 		b.reject("generated_invalid_distinct_"+function, queryText, "invalid.aggregate", codes.InvalidArgument)
 	}
+	generateWithOptionRejections(b)
 }
 
 func (b *suiteBuilder) reject(name, query, feature string, code codes.Code) {
