@@ -3,6 +3,9 @@
 `bydbctl` is the command line tool for interacting with BanyanDB. It is a powerful tool that can be used to create, update, read, and delete
 schemas. It can also be used to query data stored in streams, measures, traces, and properties.
 
+`bydbctl query` runs a BydbQL statement, and `bydbctl query --stream` prints its result while the query runs. See
+[Query with BydbQL](query/bydbql.md) for details.
+
 `bydbctl agent` opens an interactive BYDBQL agent TUI. It helps users generate, edit, validate, approve, and execute BYDBQL queries. See
 [BYDBQL Agent TUI](agent.md) for details.
 

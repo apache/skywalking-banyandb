@@ -19,8 +19,7 @@ run-scoped deduplication decision. Refine the earlier protobuf sketch by reporti
 effective options and result semantics in the header, sharing one trailer type,
 and defining byte accounting, limits, and transport failure precisely. The older
 sketch is background; these definitions are the proposed public query contract.
-BydbQL streaming for measure, stream, and trace is included in 0.13.0. This
-supersedes the BydbQL deferral in README sections 1.1, 5.4 and decision 4: use the
+BydbQL streaming for measure, stream, and trace is included in 0.13.0. It uses the
 existing model-specific public result shapes without waiting for a table-result
 API. Writes, property streaming, TopN's separate RPC, live tailing, resumable
 cursors, and Arrow Flight are outside this proposal. A query is a finite scan under the existing query
@@ -86,7 +85,9 @@ clients do not receive shard IDs, reducer partials, or internal ordering columns
 
 Implementation status: the protobufs, the dispatcher, the gateway route and the
 trace path are implemented. Measure and stream statements return UNIMPLEMENTED
-until their model trackers add a path. Unary `BydbQLService.Query` is unchanged.
+until their model trackers add a path. A client chooses streaming by calling this
+RPC (`bydbctl query --stream` does); unary `BydbQLService.Query` is unchanged and
+is removed later, as [README section 5.4](README.md#54-bydbql) plans.
 
 Add `BydbQLService.StreamQuery` in the same milestone as the model APIs. A user
 can submit the same query text and bound parameters as unary BydbQL Query and
