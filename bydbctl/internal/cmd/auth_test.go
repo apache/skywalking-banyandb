@@ -19,8 +19,10 @@ package cmd_test
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,6 +96,19 @@ var _ = g.Describe("bydbctl test with authentication", func() {
 		rootCmd.SetArgs([]string{"health", "-a", httpAddr, "-u", "admin", "-p", testUser.Password + "wrong"})
 		err = rootCmd.Execute()
 		gm.Expect(err).To(gm.HaveOccurred())
+	})
+
+	g.It("streams a BydbQL query only with the correct password", func() {
+		run := func(password string) error {
+			_, err := runQuery(context.Background(), io.Discard, httpAddr, streamedStatement, "--stream", "-u", testUser.Username, "-p", password)
+			return err
+		}
+		gm.Expect(run(testUser.Password + "wrong")).To(gm.MatchError(gm.ContainSubstring("401 unauthorized")))
+		// This server has no schema, so the right password gets as far as the missing trace.
+		err := run(testUser.Password)
+		gm.Expect(err).To(gm.HaveOccurred())
+		gm.Expect(err.Error()).NotTo(gm.ContainSubstring("401"))
+		gm.Expect(err.Error()).To(gm.ContainSubstring("test-trace-group"))
 	})
 
 	g.It("create and get a group and health check with correct username and password in bydbctlCfgFile", func() {
