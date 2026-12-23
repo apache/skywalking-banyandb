@@ -35,9 +35,9 @@ import (
 
 type scriptedHealthServer struct {
 	grpc_health_v1.UnimplementedHealthServer
+	next  func(ctx context.Context, call int) error
 	mu    sync.Mutex
 	calls int
-	next  func(ctx context.Context, call int) error
 }
 
 func (s *scriptedHealthServer) Check(ctx context.Context, req *grpc_health_v1.HealthCheckRequest) (*grpc_health_v1.HealthCheckResponse, error) {
