@@ -1,6 +1,23 @@
 # Streaming API: progressive queries and acknowledged write streams
 
-Status: **accepted, not yet implemented**. Decisions recorded in §13 on 2026-10-14 and 2026-10-15.
+Status: **partially implemented on main for 0.13.0**. Native trace StreamQuery,
+BydbQL trace streaming and `bydbctl query --stream` are merged. Public measure and
+stream-model StreamQuery remain pending. Decisions recorded in §13 on 2026-10-14
+and 2026-10-15; implementation status checked on 2026-12-23.
+
+| Public streaming capability | Status on main |
+|---|---|
+| Shared streaming messages, handler infrastructure and native trace RPC/gateway | Implemented in [#1547](https://github.com/apache/skywalking-banyandb/pull/1547). |
+| BydbQL dispatcher and trace streaming | Implemented in [#1548](https://github.com/apache/skywalking-banyandb/pull/1548). |
+| `bydbctl query --stream`, YAML and NDJSON output | Implemented for trace in [#1549](https://github.com/apache/skywalking-banyandb/pull/1549). |
+| Native and BydbQL streaming for measure and the stream data model | Pending; their BydbQL streaming statements currently return UNIMPLEMENTED. |
+| Stream-model timestamp-window deduplication | Design only; not activated by the trace implementation. |
+
+For current usage, see the [client guide](../../../interacting/client.md#streamed-trace-queries)
+and [bydbctl guide](../../../interacting/bydbctl/query/bydbql.md). The
+[public query contract](public-query-protobuf.md) distinguishes the model semantics;
+the [trace benchmark report](trace-benchmark.md) records measured results and the
+revised memory gates. Merged on main does not imply a published release.
 
 **Milestone split (§1.1).** 0.12.0 implements the streaming *process* behind the existing APIs:
 the internal `Scan` transport, chunked emission on data nodes, an incremental merge on the liaison
@@ -24,6 +41,10 @@ on this branch.
 ---
 
 ## 1. Summary
+
+The following motivation describes the original design baseline. It is retained
+as historical context; use the implementation status above for current support.
+Later sections include both implemented contracts and remaining model/client work.
 
 BanyanDB already has a bidirectional `Write` stream, but it behaves as a batch envelope: a
 successful write is acknowledged only when the client half-closes the stream, and the data node
@@ -976,7 +997,9 @@ Observability:
 
 ## 10. Clients
 
-Next milestone (§1.1). In 0.12.0 clients change only through the `Write` rework of §5.3.
+0.13.0 client scope (§1.1). BydbQL trace streaming and its bydbctl command are
+implemented; the additional client features below remain proposals where marked.
+The historical 0.12.0 client scope was the `Write` rework of §5.3.
 
 - **bydbctl**: `bydbctl query --stream` runs a BydbQL statement through `BydbQLService.StreamQuery`. It
   consumes the gateway's newline-delimited JSON and prints each chunk as it arrives: YAML by default,
