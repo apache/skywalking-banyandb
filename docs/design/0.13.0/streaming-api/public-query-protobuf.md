@@ -1,9 +1,24 @@
 # Public streaming query protobuf API
 
-Status: proposed. Baseline: `origin/main` at `68413fc33`. This document specifies
-public measure, stream, trace, and BydbQL query contracts; it does not implement handlers
-or change the existing unary APIs. The milestone remains the public API milestone
-described in [the existing design](README.md#11-milestone-scope).
+Status: **partially implemented on main for 0.13.0**, checked on 2026-12-23.
+The shared protocol and native trace streaming are merged in
+[#1547](https://github.com/apache/skywalking-banyandb/pull/1547), BydbQL trace
+streaming in [#1548](https://github.com/apache/skywalking-banyandb/pull/1548), and
+`bydbctl query --stream` in
+[#1549](https://github.com/apache/skywalking-banyandb/pull/1549).
+
+Public native and BydbQL streaming for measure and the stream data model remain
+pending. The stream timestamp-window option below is still a proposal, not a
+feature of the implemented trace API. BydbQL streaming currently rejects measure,
+stream, property and dedicated TopN statements with UNIMPLEMENTED before output.
+Existing unary APIs remain available.
+
+This document retains the original proposal baseline, `origin/main` at `68413fc33`,
+and specifies the shared contract plus requirements for unfinished model paths.
+Statements explicitly tied to that baseline describe historical behavior. See the
+[implementation status](README.md), [client guide](../../../interacting/client.md#streamed-trace-queries)
+and [trace benchmark results](trace-benchmark.md) for delivered behavior and
+measurements. The milestone remains [0.13.0](README.md#11-milestone-scope).
 
 ## Reference and relationship to the existing design
 
@@ -550,12 +565,15 @@ after 20 s in total.
 
 ## Implementation boundaries and compatibility
 
-At the baseline, all three public Query RPCs are unary and internal Scan exists.
-Measure already has lazy frame sources and row/bucket merges. Trace and stream
-currently drain all node streams before merging; their new public handlers must
-use lazy merge iterators instead. Multi-group stream data-node execution also
-materializes results before chunking and needs incremental group merging to meet
-the intended memory behavior. Wrapping the existing unary response in chunks would
+At the original baseline, all three public Query RPCs were unary and internal
+Scan existed. Measure had lazy frame sources and row/bucket merges; trace and
+stream drained node streams before merging. The merged trace StreamQuery now uses
+a lazy ordered merge and incremental data-node scanning, shared by native and
+BydbQL entry points. Its unary Query retains the whole-result merge.
+
+The public measure and stream-model handlers remain implementation work.
+Multi-group stream data-node materialization must also be addressed to meet the
+intended memory behavior. Wrapping an existing unary response in chunks would
 implement the protobuf shape without delivering progressive execution.
 
 Reuse `cluster.v1.Service/Scan`, codecs and cancellation. No internal protobuf
@@ -581,8 +599,13 @@ This is a required implementation deliverable for each of measure, stream and
 trace. Compare public `Query` with public `StreamQuery` on the same build and
 immutable seeded dataset. The baseline unary API already uses internal Scan;
 these tests measure the public API and execution changes, not a fictional
-non-streaming internal transport. The public streaming RPCs are not implemented
-at this baseline, so the following is a test specification, not measured results.
+non-streaming internal transport. The following remains the acceptance
+specification for all three models. Trace now has implemented coverage in
+`test/integration/standalone/trace_stream` and
+`test/integration/distributed/trace_stream`, including BydbQL fixture coverage;
+its measured results and gate history are in [trace-benchmark.md](trace-benchmark.md).
+These results do not establish coverage or performance for the pending measure
+and stream-model APIs.
 
 ### Correctness oracle and comparison procedure
 
