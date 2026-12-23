@@ -60,6 +60,9 @@ const (
 	streamMergeSeenExactLimit = 256
 	// streamMergeSeenChargeStep amortizes lease updates across map growth slabs.
 	streamMergeSeenChargeStep uint64 = 4096
+	// initialChunkBatchRows caps initial column-slice allocation on chunk batch creation
+	// so wide schemas do not eagerly reserve thousands of uncharged rows on row 1.
+	initialChunkBatchRows = 64
 )
 
 var _ bus.StreamListener = (*streamQueryProcessor)(nil)
@@ -294,18 +297,20 @@ func (p *streamQueryProcessor) streamMergeChunks(ctx context.Context, merge *log
 // streamMergeAccumulator buffers one in-flight merged chunk (either columnar frame
 // rows or materialized proto elements) under explicit query-budget charges.
 type streamMergeAccumulator struct {
-	chunker       *streamChunker
-	pending       *vectorized.RecordBatch
-	pendingCharge *query.HeldCharge
-	curCharge     *query.HeldCharge
-	streamName    string
-	cursors       []*streamMergeCursor
-	cur           []*streamv1.Element
-	pendingSize   uint64
-	curSize       uint64
-	chunkCap      uint64
-	sent          int
-	asFrame       bool
+	chunker         *streamChunker
+	pending         *vectorized.RecordBatch
+	pendingCharge   *query.HeldCharge
+	curCharge       *query.HeldCharge
+	streamName      string
+	cursors         []*streamMergeCursor
+	cur             []*streamv1.Element
+	pendingSize     uint64
+	pendingCapBytes uint64
+	curSize         uint64
+	chunkCap        uint64
+	pendingCap      int
+	sent            int
+	asFrame         bool
 }
 
 func (a *streamMergeAccumulator) release() {
@@ -313,6 +318,9 @@ func (a *streamMergeAccumulator) release() {
 		a.pending.ReleaseOwners()
 		a.pending = nil
 	}
+	a.pendingCap = 0
+	a.pendingCapBytes = 0
+	a.pendingSize = 0
 	a.pendingCharge.Release()
 	a.pendingCharge = nil
 	a.curCharge.Release()
@@ -327,33 +335,91 @@ func (a *streamMergeAccumulator) addRow(ctx context.Context, top *streamMergeCur
 	return a.addProtoRow(ctx, top, rowEst)
 }
 
-func (a *streamMergeAccumulator) addFrameRow(ctx context.Context, top *streamMergeCursor, rowEst, remaining uint64) error {
-	if a.pending != nil && a.pending.Schema != top.outSchema {
-		if err := a.flushFrame(ctx); err != nil {
-			return err
-		}
+func (a *streamMergeAccumulator) initFrameBatch(ctx context.Context, schema *vectorized.BatchSchema, rowEst, remaining uint64) error {
+	a.chunkCap = effectiveChunkBytes(ctx, a.chunker.maxBytes)
+	capLimit := int(min(remaining, uint64(max(a.chunker.maxRows, 1))))
+	initCap := initialChunkBatchCap(ctx, schema, capLimit, a.chunkCap)
+	capBytes := batchColumnCapBytes(schema, initCap)
+	if err := query.Charge(ctx, capBytes); err != nil {
+		return streamFailure(fmt.Errorf("query response memory exhausted: %w", err))
 	}
-	if a.pending != nil && a.pending.Len > 0 && a.chunkCap > 0 && a.pendingSize+rowEst > a.chunkCap {
-		if err := a.flushFrame(ctx); err != nil {
-			return err
-		}
+	capCharge := query.HoldCharge(ctx, capBytes)
+	if err := query.Charge(ctx, rowEst); err != nil {
+		capCharge.Release()
+		return streamFailure(fmt.Errorf("query response memory exhausted: %w", err))
 	}
-	if a.pending == nil {
-		a.chunkCap = effectiveChunkBytes(ctx, a.chunker.maxBytes)
-	}
-	if err := chargeWithFlushRetry(ctx, rowEst, a.pending != nil && a.pending.Len > 0, func() error {
-		if flushErr := a.flushFrame(ctx); flushErr != nil {
-			return flushErr
+	a.pendingCharge = capCharge.Join(query.HoldCharge(ctx, rowEst))
+	a.pendingCap = initCap
+	a.pendingCapBytes = capBytes
+	a.pending = vectorized.NewRecordBatch(schema, initCap)
+	return nil
+}
+
+func (a *streamMergeAccumulator) reserveFrameRow(ctx context.Context, schema *vectorized.BatchSchema, rowEst, remaining uint64, hasLease bool) error {
+	for {
+		if a.pending != nil && a.pending.Schema != schema {
+			if err := a.flushFrame(ctx); err != nil {
+				return err
+			}
 		}
-		a.chunkCap = effectiveChunkBytes(ctx, a.chunker.maxBytes)
+		if a.pending != nil && a.pending.Len > 0 && a.chunkCap > 0 {
+			usedBytes := a.pendingSize + rowEst
+			if hasLease {
+				usedBytes += a.pendingCapBytes
+			}
+			if usedBytes > a.chunkCap {
+				if err := a.flushFrame(ctx); err != nil {
+					return err
+				}
+			}
+		}
+		if a.pending == nil {
+			return a.initFrameBatch(ctx, schema, rowEst, remaining)
+		}
+		var growth uint64
+		nextCap := a.pendingCap
+		if a.pending.Len+1 > a.pendingCap {
+			nextCap = max(a.pendingCap*2, a.pending.Len+1)
+			growth = batchColumnCapBytes(a.pending.Schema, nextCap) - a.pendingCapBytes
+			if hasLease && a.chunkCap > 0 && a.pendingCapBytes+growth+a.pendingSize+rowEst > a.chunkCap {
+				if err := a.flushFrame(ctx); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := query.Charge(ctx, growth); err != nil {
+				if a.pending.Len > 0 && ctx.Err() == nil {
+					if flushErr := a.flushFrame(ctx); flushErr != nil {
+						return flushErr
+					}
+					continue
+				}
+				return streamFailure(fmt.Errorf("query response memory exhausted: %w", err))
+			}
+		}
+		if err := query.Charge(ctx, rowEst); err != nil {
+			query.Refund(ctx, growth)
+			if a.pending.Len > 0 && ctx.Err() == nil {
+				if flushErr := a.flushFrame(ctx); flushErr != nil {
+					return flushErr
+				}
+				continue
+			}
+			return streamFailure(fmt.Errorf("query response memory exhausted: %w", err))
+		}
+		a.pendingCharge = a.pendingCharge.Join(query.HoldCharge(ctx, growth+rowEst))
+		if growth > 0 {
+			a.pendingCap = nextCap
+			a.pendingCapBytes += growth
+		}
 		return nil
-	}); err != nil {
-		return err
 	}
-	a.pendingCharge = a.pendingCharge.Join(query.HoldCharge(ctx, rowEst))
-	if a.pending == nil {
-		capRows := int(min(remaining, uint64(max(a.chunker.maxRows, 1))))
-		a.pending = vectorized.NewRecordBatch(top.outSchema, capRows)
+}
+
+func (a *streamMergeAccumulator) addFrameRow(ctx context.Context, top *streamMergeCursor, rowEst, remaining uint64) error {
+	_, hasLease := query.BudgetLeaseFromContext(ctx)
+	if err := a.reserveFrameRow(ctx, top.outSchema, rowEst, remaining, hasLease); err != nil {
+		return err
 	}
 	for dstIdx, srcIdx := range top.keptCols {
 		if err := vectorized.AppendColumnRange(a.pending.Columns[dstIdx], top.batch.Columns[srcIdx], top.row, 1); err != nil {
@@ -366,7 +432,8 @@ func (a *streamMergeAccumulator) addFrameRow(ctx context.Context, top *streamMer
 	}
 	a.pending.Len++
 	a.pendingSize += rowEst
-	if (a.chunker.maxRows > 0 && a.pending.Len >= a.chunker.maxRows) || (a.chunkCap > 0 && a.pendingSize >= a.chunkCap) {
+	if (a.chunker.maxRows > 0 && a.pending.Len >= a.chunker.maxRows) ||
+		(a.chunkCap > 0 && (a.pendingSize >= a.chunkCap || (hasLease && a.pendingCapBytes+a.pendingSize >= a.chunkCap))) {
 		return a.flushFrame(ctx)
 	}
 	return nil
@@ -434,11 +501,21 @@ func (a *streamMergeAccumulator) flushFrame(ctx context.Context) error {
 		return nil
 	}
 	batchLen := a.pending.Len
-	// Reserve headroom while the buffered batch and encoded frame coexist.
-	encodeCharge := query.HoldCharge(ctx, query.ChargeAvailable(ctx, a.pendingSize))
+	encodeNeed := estimateFrameEncodeBytes(a.pending, a.pendingSize)
+	// Reserve headroom strictly before encoding while the buffered batch and encoded frame coexist.
+	if err := query.Charge(ctx, encodeNeed); err != nil {
+		a.release()
+		for _, c := range a.cursors {
+			c.pinnedFor = nil
+		}
+		return streamFailure(fmt.Errorf("query response memory exhausted: %w", err))
+	}
+	encodeCharge := query.HoldCharge(ctx, encodeNeed)
 	frameBytes, encodeErr := streamframe.Encode(a.pending)
 	a.pending.ReleaseOwners()
 	a.pending = nil
+	a.pendingCap = 0
+	a.pendingCapBytes = 0
 	a.pendingSize = 0
 	a.pendingCharge.Release()
 	a.pendingCharge = nil
@@ -492,6 +569,82 @@ func effectiveChunkBytes(ctx context.Context, maxBytes uint64) uint64 {
 		return 0
 	}
 	return query.BatchBytes(ctx, maxBytes)
+}
+
+func columnSlotBytes(t vectorized.ColumnType) uint64 {
+	switch t {
+	case vectorized.ColumnTypeInt64, vectorized.ColumnTypeFloat64, vectorized.ColumnTypeTagValue, vectorized.ColumnTypeFieldValue:
+		return 8
+	case vectorized.ColumnTypeString, vectorized.ColumnTypeDecimal:
+		return 16
+	case vectorized.ColumnTypeBytes, vectorized.ColumnTypeInt64Array, vectorized.ColumnTypeStrArray:
+		return 24
+	default:
+		return 24
+	}
+}
+
+func batchColumnCapBytes(schema *vectorized.BatchSchema, capRows int) uint64 {
+	if schema == nil {
+		return 0
+	}
+	ncols := uint64(len(schema.Columns))
+	perColFixed := ncols * 64
+	rows := uint64(max(capRows, 0))
+	var perRow uint64
+	for _, def := range schema.Columns {
+		perRow += columnSlotBytes(def.Type)
+	}
+	return perColFixed + rows*perRow + ncols*((rows+7)/8)
+}
+
+func initialChunkBatchCap(ctx context.Context, schema *vectorized.BatchSchema, maxRows int, chunkCap uint64) int {
+	capLimit := min(max(maxRows, 1), initialChunkBatchRows)
+	var budget uint64
+	hasBudget := false
+	if chunkCap > 0 {
+		budget = chunkCap / 2
+		hasBudget = true
+	}
+	if lease, ok := query.BudgetLeaseFromContext(ctx); ok {
+		var free uint64
+		if limit, used := lease.Limit(), lease.Used(); limit > used {
+			free = limit - used
+		}
+		leaseCap := free / 4
+		if !hasBudget || leaseCap < budget {
+			budget = leaseCap
+			hasBudget = true
+		}
+	}
+	if !hasBudget || batchColumnCapBytes(schema, capLimit) <= budget {
+		return capLimit
+	}
+	if batchColumnCapBytes(schema, 1) > budget {
+		return 1
+	}
+	lo, hi := 1, capLimit
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if batchColumnCapBytes(schema, mid) <= budget {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo
+}
+
+func estimateFrameEncodeBytes(batch *vectorized.RecordBatch, dataBytes uint64) uint64 {
+	if batch == nil || batch.Schema == nil {
+		return dataBytes
+	}
+	header := uint64(32)
+	bitmapBytes := uint64((batch.Len + 7) / 8)
+	for _, def := range batch.Schema.Columns {
+		header += 2 + 10 + uint64(len(def.Name)) + 10 + uint64(len(def.TagFamily)) + bitmapBytes
+	}
+	return header + uint64(batch.Len)*8 + dataBytes
 }
 
 func chargeWithFlushRetry(ctx context.Context, bytes uint64, canFlush bool, flush func() error) error {
@@ -841,10 +994,19 @@ func pumpStreamBatches(ctx context.Context, batches executor.BatchIterator,
 			return count, nil
 		}
 		dense, stageErr := stage(batch)
+		if dense != batch {
+			batch.ReleaseOwners()
+		}
 		if stageErr != nil {
+			if dense != nil && dense != batch {
+				dense.ReleaseOwners()
+			}
 			return count, stageErr
 		}
 		if dense == nil || dense.Len == 0 {
+			if dense != nil {
+				dense.ReleaseOwners()
+			}
 			continue
 		}
 		lo, hi := 0, dense.Len
@@ -852,9 +1014,12 @@ func pumpStreamBatches(ctx context.Context, batches executor.BatchIterator,
 			lo, hi = window.take(dense.Len)
 		}
 		if hi <= lo {
+			dense.ReleaseOwners()
 			continue
 		}
-		if addErr := chunker.add(ctx, dense, lo, hi); addErr != nil {
+		addErr := chunker.add(ctx, dense, lo, hi)
+		dense.ReleaseOwners()
+		if addErr != nil {
 			return count, addErr
 		}
 		count += hi - lo
@@ -877,83 +1042,189 @@ type streamChunker struct {
 	// encode turns a full chunk into the payload to send.
 	encode func(batch *vectorized.RecordBatch) (any, error)
 	// held is the chunk kept back when hold is set, so the last chunk can carry the query trace.
-	held          *streamv1.QueryResponse
-	heldCharge    *query.HeldCharge
-	pending       *vectorized.RecordBatch
-	pendingCharge *query.HeldCharge
-	maxBytes      uint64
-	chunkCap      uint64
-	size          uint64
-	id            bus.MessageID
-	maxRows       int
-	hold          bool
+	held            *streamv1.QueryResponse
+	heldCharge      *query.HeldCharge
+	pending         *vectorized.RecordBatch
+	pendingCharge   *query.HeldCharge
+	maxBytes        uint64
+	chunkCap        uint64
+	size            uint64
+	pendingCapBytes uint64
+	id              bus.MessageID
+	maxRows         int
+	pendingCap      int
+	hold            bool
 }
 
-// release refunds every charge still held by the chunker and releases any pinned batch owners.
-func (c *streamChunker) release() {
+func (c *streamChunker) releasePending() {
 	if c.pending != nil {
 		c.pending.ReleaseOwners()
 		c.pending = nil
 	}
+	c.pendingCap = 0
+	c.pendingCapBytes = 0
+	c.size = 0
 	c.pendingCharge.Release()
 	c.pendingCharge = nil
+}
+
+// release refunds every charge still held by the chunker and releases any pinned batch owners.
+func (c *streamChunker) release() {
+	c.releasePending()
 	c.heldCharge.Release()
 	c.heldCharge = nil
 	c.held = nil
-	c.size = 0
+}
+
+func (c *streamChunker) ensurePendingBatch(ctx context.Context, schema *vectorized.BatchSchema, remaining int) error {
+	if c.pending != nil {
+		return nil
+	}
+	c.chunkCap = effectiveChunkBytes(ctx, c.maxBytes)
+	initCap := initialChunkBatchCap(ctx, schema, min(c.maxRows, remaining), c.chunkCap)
+	capBytes := batchColumnCapBytes(schema, initCap)
+	if err := query.Charge(ctx, capBytes); err != nil {
+		return streamFailure(fmt.Errorf("query response memory exhausted: %w", err))
+	}
+	c.pendingCharge = query.HoldCharge(ctx, capBytes)
+	c.pendingCap = initCap
+	c.pendingCapBytes = capBytes
+	c.pending = vectorized.NewRecordBatch(schema, initCap)
+	return nil
+}
+
+func (c *streamChunker) reserveSingleRow(ctx context.Context, dense *vectorized.RecordBatch, row int) (uint64, int, uint64, error) {
+	est := estimateRowBytes(dense, row)
+	growth := uint64(0)
+	nextCap := c.pendingCap
+	if c.pending.Len+1 > c.pendingCap {
+		nextCap = max(c.pendingCap*2, c.pending.Len+1)
+		growth = batchColumnCapBytes(dense.Schema, nextCap) - c.pendingCapBytes
+		if err := query.Charge(ctx, growth); err != nil {
+			c.releasePending()
+			return 0, 0, 0, streamFailure(fmt.Errorf("query response memory exhausted: %w", err))
+		}
+	}
+	if err := query.Charge(ctx, est); err != nil {
+		query.Refund(ctx, growth)
+		c.releasePending()
+		return 0, 0, 0, streamFailure(fmt.Errorf("query response memory exhausted: %w", err))
+	}
+	return est, nextCap, growth, nil
+}
+
+// reserveSlice reserves column growth and row bytes for dense[lo:end]. It returns
+// flushed=true when the existing pending chunk was flushed so the caller retries.
+func (c *streamChunker) reserveSlice(
+	ctx context.Context, dense *vectorized.RecordBatch, lo, end int, est uint64, hasLease bool,
+) (newEnd int, newEst uint64, flushed bool, err error) {
+	moved := end - lo
+	var growth uint64
+	nextCap := c.pendingCap
+	if c.pending.Len+moved > c.pendingCap {
+		nextCap = max(c.pendingCap*2, c.pending.Len+moved)
+		growth = batchColumnCapBytes(dense.Schema, nextCap) - c.pendingCapBytes
+		if c.pending.Len > 0 && hasLease && c.chunkCap > 0 && c.pendingCapBytes+growth+c.size+est > c.chunkCap {
+			return lo, 0, true, c.flush(ctx)
+		}
+		if chargeErr := query.Charge(ctx, growth); chargeErr != nil {
+			if c.pending.Len > 0 && ctx.Err() == nil {
+				return lo, 0, true, c.flush(ctx)
+			}
+			if moved > 1 {
+				// Shrink to a single row when a multi-row growth outruns a tightened lease.
+				singleEst, singleCap, singleGrowth, singleErr := c.reserveSingleRow(ctx, dense, lo)
+				if singleErr != nil {
+					return lo, 0, false, singleErr
+				}
+				c.pendingCharge = c.pendingCharge.Join(query.HoldCharge(ctx, singleGrowth+singleEst))
+				if singleGrowth > 0 {
+					c.pendingCap = singleCap
+					c.pendingCapBytes += singleGrowth
+				}
+				return lo + 1, singleEst, false, nil
+			}
+			c.releasePending()
+			return lo, 0, false, streamFailure(fmt.Errorf("query response memory exhausted: %w", chargeErr))
+		}
+	}
+	if chargeErr := query.Charge(ctx, est); chargeErr != nil {
+		query.Refund(ctx, growth)
+		if c.pending.Len > 0 && ctx.Err() == nil {
+			return lo, 0, true, c.flush(ctx)
+		}
+		if moved > 1 {
+			singleEst, singleCap, singleGrowth, singleErr := c.reserveSingleRow(ctx, dense, lo)
+			if singleErr != nil {
+				return lo, 0, false, singleErr
+			}
+			c.pendingCharge = c.pendingCharge.Join(query.HoldCharge(ctx, singleGrowth+singleEst))
+			if singleGrowth > 0 {
+				c.pendingCap = singleCap
+				c.pendingCapBytes += singleGrowth
+			}
+			return lo + 1, singleEst, false, nil
+		}
+		c.releasePending()
+		return lo, 0, false, streamFailure(fmt.Errorf("query response memory exhausted: %w", chargeErr))
+	}
+	c.pendingCharge = c.pendingCharge.Join(query.HoldCharge(ctx, growth+est))
+	if growth > 0 {
+		c.pendingCap = nextCap
+		c.pendingCapBytes += growth
+	}
+	return end, est, false, nil
 }
 
 // add appends rows [lo, hi) of the dense batch, sending a chunk whenever one fills up.
 func (c *streamChunker) add(ctx context.Context, dense *vectorized.RecordBatch, lo, hi int) error {
+	_, hasLease := query.BudgetLeaseFromContext(ctx)
 	for lo < hi {
-		if c.pending == nil {
-			c.chunkCap = effectiveChunkBytes(ctx, c.maxBytes)
-			c.pending = vectorized.NewRecordBatch(dense.Schema, min(c.maxRows, hi-lo))
+		if err := c.ensurePendingBatch(ctx, dense.Schema, hi-lo); err != nil {
+			return err
 		}
 		end, est := lo, uint64(0)
 		for end < hi && c.pending.Len+(end-lo) < c.maxRows {
 			rowEst := estimateRowBytes(dense, end)
-			if c.pending.Len+(end-lo) > 0 && c.chunkCap > 0 && c.size+est+rowEst > c.chunkCap {
+			usedBytes := c.size + est + rowEst
+			if hasLease {
+				usedBytes += c.pendingCapBytes
+			}
+			if c.pending.Len+(end-lo) > 0 && c.chunkCap > 0 && usedBytes > c.chunkCap {
 				break
 			}
 			est += rowEst
 			end++
 		}
-		moved := end - lo
-		if moved > 0 {
-			if err := query.Charge(ctx, est); err != nil {
-				if c.pending.Len > 0 {
-					if flushErr := c.flush(ctx); flushErr != nil {
-						return flushErr
-					}
-					continue
-				}
-				if moved > 1 {
-					// Shrink to a single row when a multi-row slice outruns a tightened lease.
-					end = lo + 1
-					moved = 1
-					est = estimateRowBytes(dense, lo)
-					if singleErr := query.Charge(ctx, est); singleErr != nil {
-						return streamFailure(singleErr)
-					}
-				} else {
-					return streamFailure(err)
-				}
+		if end == lo {
+			if flushErr := c.flush(ctx); flushErr != nil {
+				return flushErr
 			}
-			c.pendingCharge = c.pendingCharge.Join(query.HoldCharge(ctx, est))
-			for colIdx := range dense.Columns {
-				if appendErr := vectorized.AppendColumnRange(c.pending.Columns[colIdx], dense.Columns[colIdx], lo, moved); appendErr != nil {
-					return appendErr
-				}
-			}
-			if dense.Owners.Len() > 0 {
-				c.pending.Owners.PinAll(&dense.Owners)
-			}
-			c.pending.Len += moved
-			c.size += est
-			lo = end
+			continue
 		}
-		if c.pending.Len >= c.maxRows || (c.chunkCap > 0 && c.size >= c.chunkCap) || moved == 0 {
+		var flushed bool
+		var reserveErr error
+		end, est, flushed, reserveErr = c.reserveSlice(ctx, dense, lo, end, est, hasLease)
+		if reserveErr != nil {
+			return reserveErr
+		}
+		if flushed {
+			continue
+		}
+		moved := end - lo
+		for colIdx := range dense.Columns {
+			if appendErr := vectorized.AppendColumnRange(c.pending.Columns[colIdx], dense.Columns[colIdx], lo, moved); appendErr != nil {
+				return appendErr
+			}
+		}
+		if dense.Owners.Len() > 0 {
+			c.pending.Owners.PinAll(&dense.Owners)
+		}
+		c.pending.Len += moved
+		c.size += est
+		lo = end
+		if c.pending.Len >= c.maxRows ||
+			(c.chunkCap > 0 && (c.size >= c.chunkCap || (hasLease && c.pendingCapBytes+c.size >= c.chunkCap))) {
 			if flushErr := c.flush(ctx); flushErr != nil {
 				return flushErr
 			}
@@ -966,13 +1237,15 @@ func (c *streamChunker) flush(ctx context.Context) error {
 	if c.pending == nil || c.pending.Len == 0 {
 		return nil
 	}
-	// Reserve headroom while the buffered batch and encoded payload coexist.
-	encodeCharge := query.HoldCharge(ctx, query.ChargeAvailable(ctx, c.size))
+	encodeNeed := estimateFrameEncodeBytes(c.pending, c.size)
+	// Reserve headroom strictly before encoding while the buffered batch and encoded payload coexist.
+	if err := query.Charge(ctx, encodeNeed); err != nil {
+		c.releasePending()
+		return streamFailure(fmt.Errorf("query response memory exhausted: %w", err))
+	}
+	encodeCharge := query.HoldCharge(ctx, encodeNeed)
 	payload, err := c.encode(c.pending)
-	c.pending.ReleaseOwners()
-	c.pending, c.size = nil, 0
-	c.pendingCharge.Release()
-	c.pendingCharge = nil
+	c.releasePending()
 	if err != nil {
 		encodeCharge.Release()
 		return err

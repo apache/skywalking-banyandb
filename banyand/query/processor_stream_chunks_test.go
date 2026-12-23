@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1418,5 +1419,300 @@ func TestStreamMergeChunksMemoryBudget(t *testing.T) {
 				require.Zero(t, lease.Used(), "every charge including held chunk and seen set must be refunded on %s", kind)
 			})
 		}
+	})
+}
+
+func wideTagNames(n int) []string {
+	names := make([]string, n)
+	for i := range n {
+		names[i] = fmt.Sprintf("tag_%03d", i)
+	}
+	return names
+}
+
+func wideMergeRow(id uint64, ts int64, groupIdx, rowIdx int, tagNames []string) mergeRow {
+	tags := make(map[string]string, len(tagNames))
+	for colIdx, name := range tagNames {
+		tags[name] = fmt.Sprintf("g%d-r%d-c%d", groupIdx, rowIdx, colIdx)
+	}
+	return mergeRow{id: id, ts: ts, tags: tags}
+}
+
+func TestStreamMergeChunksWideSchemaSmallBudgetRealAllocs(t *testing.T) {
+	const (
+		numTags = 100
+		numRows = 8
+	)
+	tagNames := wideTagNames(numTags)
+
+	t.Run("streamMergeChunks native frame", func(t *testing.T) {
+		prev := data.StreamWireModeRaw()
+		data.SetStreamWireModeRaw(true)
+		t.Cleanup(func() { data.SetStreamWireModeRaw(prev) })
+
+		g0Rows := make([]mergeRow, 0, numRows/2)
+		g1Rows := make([]mergeRow, 0, numRows/2)
+		for i := range numRows {
+			ts := int64(i + 1)
+			id := uint64(i + 1)
+			if i%2 == 0 {
+				g0Rows = append(g0Rows, wideMergeRow(id, ts, 0, i/2, tagNames))
+			} else {
+				g1Rows = append(g1Rows, wideMergeRow(id, ts, 1, i/2, tagNames))
+			}
+		}
+		g0 := newMergeStreamScan(tagNames, "", "", g0Rows)
+		g1 := newMergeStreamScan(tagNames, "", "", g1Rows)
+
+		lease := &trackingBudgetLease{limit: 256 << 10}
+		ctx := query.WithBudgetLease(context.Background(), lease)
+		p := &streamQueryProcessor{
+			distributed:  true,
+			queryService: &queryService{log: logger.GetLogger("test")},
+		}
+		frames := make([][]byte, 0, numRows)
+		sink := sinkFunc(func(_ context.Context, m bus.Message) error {
+			raw, ok := m.Data().([]byte)
+			require.True(t, ok, "expected native frame bytes, got %T", m.Data())
+			frames = append(frames, raw)
+			return nil
+		})
+		merge := &logical_stream.VecMerge{
+			Groups:     []logical_stream.VecMergeGroup{{Scan: g0}, {Scan: g1}},
+			Limit:      defaultStreamChunkRows,
+			SortByTime: true,
+		}
+		chunker := &streamChunker{sink: sink, maxRows: defaultStreamChunkRows, maxBytes: defaultStreamChunkBytes}
+		defer chunker.release()
+
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		count, err := p.streamMergeChunks(ctx, merge, &streamv1.QueryRequest{Name: "wide-merge"}, chunker)
+		if err == nil {
+			err = chunker.finish(ctx, nil)
+		}
+		runtime.ReadMemStats(&after)
+
+		require.NoError(t, err)
+		require.Equal(t, numRows, count)
+		allocDelta := after.TotalAlloc - before.TotalAlloc
+		require.Less(t, allocDelta, uint64(512<<10),
+			"wide-schema merge must not eagerly allocate %d x %d column slots (TotalAlloc delta=%d)", defaultStreamChunkRows, numTags, allocDelta)
+		require.LessOrEqual(t, lease.peak.Load(), lease.Limit())
+		require.Zero(t, lease.Used())
+
+		var got []*streamv1.Element
+		for _, frameBytes := range frames {
+			batch, decErr := streamframe.Decode(frameBytes)
+			require.NoError(t, decErr)
+			elems, buildErr := vstream.BuildElementsFromBatch(batch, vstream.ProjectionFromBatchSchema(batch))
+			require.NoError(t, buildErr)
+			got = append(got, elems...)
+		}
+		require.Len(t, got, numRows)
+		for i, elem := range got {
+			gIdx := i % 2
+			rIdx := i / 2
+			require.Len(t, elem.GetTagFamilies(), 1)
+			require.Len(t, elem.GetTagFamilies()[0].GetTags(), numTags)
+			for colIdx, tag := range elem.GetTagFamilies()[0].GetTags() {
+				require.Equal(t, tagNames[colIdx], tag.GetKey())
+				require.Equal(t, fmt.Sprintf("g%d-r%d-c%d", gIdx, rIdx, colIdx), tag.GetValue().GetStr().GetValue())
+			}
+		}
+	})
+
+	t.Run("streamChunker native frame", func(t *testing.T) {
+		schema := vstream.BuildStreamBatchSchema([]model.TagProjection{{Family: mergeFamily, Names: tagNames}}, "", "")
+		rows := make([]mergeRow, numRows)
+		for i := range numRows {
+			rows[i] = wideMergeRow(uint64(i+1), int64(i+1), 0, i, tagNames)
+		}
+		src := newMergeBatch(schema, rows)
+		lease := &trackingBudgetLease{limit: 256 << 10}
+		ctx := query.WithBudgetLease(context.Background(), lease)
+		frames := make([][]byte, 0, numRows)
+		sink := sinkFunc(func(_ context.Context, m bus.Message) error {
+			raw, ok := m.Data().([]byte)
+			require.True(t, ok, "expected native frame bytes, got %T", m.Data())
+			frames = append(frames, raw)
+			return nil
+		})
+		chunker := newFrameChunker(sink, defaultStreamChunkRows, defaultStreamChunkBytes)
+		defer chunker.release()
+
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		err := chunker.add(ctx, src, 0, src.Len)
+		if err == nil {
+			err = chunker.finish(ctx, nil)
+		}
+		runtime.ReadMemStats(&after)
+
+		require.NoError(t, err)
+		allocDelta := after.TotalAlloc - before.TotalAlloc
+		require.Less(t, allocDelta, uint64(512<<10),
+			"wide-schema chunker must not eagerly allocate %d x %d column slots (TotalAlloc delta=%d)", defaultStreamChunkRows, numTags, allocDelta)
+		require.LessOrEqual(t, lease.peak.Load(), lease.Limit())
+		require.Zero(t, lease.Used())
+
+		var got []*streamv1.Element
+		for _, frameBytes := range frames {
+			batch, decErr := streamframe.Decode(frameBytes)
+			require.NoError(t, decErr)
+			elems, buildErr := vstream.BuildElementsFromBatch(batch, vstream.ProjectionFromBatchSchema(batch))
+			require.NoError(t, buildErr)
+			got = append(got, elems...)
+		}
+		require.Len(t, got, numRows)
+		for i, elem := range got {
+			require.Len(t, elem.GetTagFamilies(), 1)
+			require.Len(t, elem.GetTagFamilies()[0].GetTags(), numTags)
+			for colIdx, tag := range elem.GetTagFamilies()[0].GetTags() {
+				require.Equal(t, tagNames[colIdx], tag.GetKey())
+				require.Equal(t, fmt.Sprintf("g0-r%d-c%d", i, colIdx), tag.GetValue().GetStr().GetValue())
+			}
+		}
+	})
+}
+
+type hookBatchIterator struct {
+	batch  *vectorized.RecordBatch
+	onNext func()
+	calls  int
+	closed bool
+}
+
+func (it *hookBatchIterator) NextBatch(context.Context) (*vectorized.RecordBatch, error) {
+	it.calls++
+	if it.calls == 1 {
+		return it.batch, nil
+	}
+	if it.onNext != nil {
+		it.onNext()
+	}
+	return nil, nil
+}
+
+func (it *hookBatchIterator) Close() error {
+	it.closed = true
+	return nil
+}
+
+type hookBatchScan struct {
+	schema *vectorized.BatchSchema
+	iter   *hookBatchIterator
+	proj   []model.TagProjection
+}
+
+func (s *hookBatchScan) ExecuteVectorized(context.Context) ([]*vectorized.RecordBatch, *vectorized.BatchSchema, error) {
+	return nil, nil, errors.New("hookBatchScan only supports OpenVectorized")
+}
+
+func (s *hookBatchScan) OpenVectorized(context.Context) (executor.BatchIterator, *vectorized.BatchSchema, error) {
+	return s.iter, s.schema, nil
+}
+
+func (s *hookBatchScan) ProjectionTags() []model.TagProjection { return s.proj }
+
+func (s *hookBatchScan) HiddenOrderTag() string { return "" }
+
+func TestStreamFrameFlushRejectsBeforeEncodeWhenOverlapExhaustsBudget(t *testing.T) {
+	t.Run("streamChunker rejects before encode", func(t *testing.T) {
+		lease := &trackingBudgetLease{limit: 64 << 10}
+		ctx := query.WithBudgetLease(context.Background(), lease)
+		batch := chunkTestBatch(0, 2, 1024)
+		var encodeCalls int
+		var sent int
+		sink := sinkFunc(func(context.Context, bus.Message) error {
+			sent++
+			return nil
+		})
+		chunker := &streamChunker{
+			sink:     sink,
+			maxRows:  10,
+			maxBytes: 1 << 20,
+			encode: func(b *vectorized.RecordBatch) (any, error) {
+				encodeCalls++
+				return streamframe.Encode(b)
+			},
+		}
+		defer chunker.release()
+
+		require.NoError(t, chunker.add(ctx, batch, 0, batch.Len))
+		require.Positive(t, lease.Used(), "pending batch must be charged before flush")
+
+		// Leave too little headroom for the pre-encode overlap reservation.
+		headroom := lease.Limit() - lease.Used()
+		require.Greater(t, headroom, uint64(64))
+		extra := headroom - 64
+		require.NoError(t, lease.Charge(extra))
+
+		err := chunker.finish(ctx, nil)
+		var failure *common.Error
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, modelv1.Status_STATUS_RESOURCE_EXHAUSTED, failure.Status())
+		require.Zero(t, encodeCalls, "flush must reject before calling encode")
+		require.Zero(t, sent, "sink must receive no messages when pre-encode reservation fails")
+		require.Equal(t, extra, lease.Used(), "all chunker charges must be refunded on rejection")
+		lease.Refund(extra)
+		require.Zero(t, lease.Used())
+	})
+
+	t.Run("streamMergeChunks rejects before encode", func(t *testing.T) {
+		prev := data.StreamWireModeRaw()
+		data.SetStreamWireModeRaw(true)
+		t.Cleanup(func() { data.SetStreamWireModeRaw(prev) })
+
+		payload := string(make([]byte, 4<<10))
+		schema := vstream.BuildStreamBatchSchema([]model.TagProjection{{Family: mergeFamily, Names: []string{mergeNameTag}}}, "", "")
+		batch := newMergeBatch(schema, []mergeRow{mergeNamed(payload, 1, 0, 1)})
+		lease := &trackingBudgetLease{limit: 64 << 10}
+		ctx := query.WithBudgetLease(context.Background(), lease)
+
+		var extra uint64
+		iter := &hookBatchIterator{
+			batch: batch,
+			onNext: func() {
+				// Row 0 is now buffered in acc.pending; consume headroom before flushFrame runs.
+				headroom := lease.Limit() - lease.Used()
+				require.Greater(t, headroom, uint64(64))
+				extra = headroom - 64
+				require.NoError(t, lease.Charge(extra))
+			},
+		}
+		scan := &hookBatchScan{
+			schema: schema,
+			iter:   iter,
+			proj:   []model.TagProjection{{Family: mergeFamily, Names: []string{mergeNameTag}}},
+		}
+		var sent int
+		sink := sinkFunc(func(context.Context, bus.Message) error {
+			sent++
+			return nil
+		})
+		p := &streamQueryProcessor{
+			distributed:  true,
+			queryService: &queryService{log: logger.GetLogger("test")},
+		}
+		merge := &logical_stream.VecMerge{
+			Groups:     []logical_stream.VecMergeGroup{{Scan: scan}},
+			Limit:      10,
+			SortByTime: true,
+		}
+		chunker := &streamChunker{sink: sink, maxRows: 10, maxBytes: 1 << 20}
+		defer chunker.release()
+
+		_, err := p.streamMergeChunks(ctx, merge, &streamv1.QueryRequest{Name: "merge-overlap"}, chunker)
+		var failure *common.Error
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, modelv1.Status_STATUS_RESOURCE_EXHAUSTED, failure.Status())
+		require.Zero(t, sent, "sink must receive no messages when pre-encode reservation fails")
+		require.Positive(t, extra)
+		require.Equal(t, extra, lease.Used(), "all accumulator and dedup charges must be refunded on rejection")
+		lease.Refund(extra)
+		require.Zero(t, lease.Used())
 	})
 }
