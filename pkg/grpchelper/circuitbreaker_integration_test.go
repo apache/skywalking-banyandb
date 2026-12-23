@@ -19,7 +19,6 @@ package grpchelper
 
 import (
 	"context"
-	"net"
 	"sync"
 	"testing"
 	"time"
@@ -28,11 +27,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
-	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
@@ -64,43 +61,6 @@ func (s *scriptedHealthServer) callCount() int {
 	return s.calls
 }
 
-type grpcHealthClient struct {
-	client grpc_health_v1.HealthClient
-}
-
-func (c *grpcHealthClient) Close() error {
-	return nil
-}
-
-type grpcHealthHandler struct{}
-
-func (h *grpcHealthHandler) AddressOf(node *databasev1.Node) string {
-	return node.GetGrpcAddress()
-}
-
-func (h *grpcHealthHandler) GetDialOptions() ([]grpc.DialOption, error) {
-	return []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, nil
-}
-
-func (h *grpcHealthHandler) NewClient(conn *grpc.ClientConn, _ *databasev1.Node) (*grpcHealthClient, error) {
-	return &grpcHealthClient{client: grpc_health_v1.NewHealthClient(conn)}, nil
-}
-
-func (h *grpcHealthHandler) OnActive(string, *grpcHealthClient)   {}
-func (h *grpcHealthHandler) OnInactive(string, *grpcHealthClient) {}
-
-func startScriptedGRPCServer(t *testing.T, next func(ctx context.Context, call int) error) (string, *scriptedHealthServer) {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	healthSrv := &scriptedHealthServer{next: next}
-	srv := grpc.NewServer()
-	grpc_health_v1.RegisterHealthServer(srv, healthSrv)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
-	return lis.Addr().String(), healthSrv
-}
-
 func TestCircuitBreakerHalfOpenProbeRelease_Integration(t *testing.T) {
 	cases := []struct {
 		name         string
@@ -119,7 +79,7 @@ func TestCircuitBreakerHalfOpenProbeRelease_Integration(t *testing.T) {
 			retryStarted := make(chan struct{})
 			releaseRetry := make(chan struct{})
 
-			addr, srv := startScriptedGRPCServer(t, func(ctx context.Context, call int) error {
+			srv := &scriptedHealthServer{next: func(ctx context.Context, call int) error {
 				switch call {
 				case defaultCBThreshold + 1:
 					close(probeStarted)
@@ -143,10 +103,11 @@ func TestCircuitBreakerHalfOpenProbeRelease_Integration(t *testing.T) {
 					}
 					return nil
 				}
-			})
+			}}
+			addr := serveBlockedHealth(t, srv)
 
-			mgr := NewConnManager(ConnManagerConfig[*grpcHealthClient]{
-				Handler:             &grpcHealthHandler{},
+			mgr := NewConnManager(ConnManagerConfig[*grpc.ClientConn]{
+				Handler:             &healthConnectionHandler{},
 				Logger:              logger.GetLogger("test-cb-integration"),
 				HealthCheckInterval: 0,
 				HealthCheckTimeout:  time.Second,
@@ -158,8 +119,8 @@ func TestCircuitBreakerHalfOpenProbeRelease_Integration(t *testing.T) {
 			require.Equal(t, 1, mgr.ActiveCount())
 
 			callRPC := func(ctx context.Context) error {
-				return mgr.Execute(node, func(c *grpcHealthClient) error {
-					_, err := c.client.Check(ctx, &grpc_health_v1.HealthCheckRequest{Service: "rpc"})
+				return mgr.Execute(node, func(conn *grpc.ClientConn) error {
+					_, err := grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{Service: "rpc"})
 					return err
 				})
 			}
