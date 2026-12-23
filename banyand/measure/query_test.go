@@ -31,6 +31,7 @@ import (
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/banyand/internal/document"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	itest "github.com/apache/skywalking-banyandb/banyand/internal/test"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
@@ -1545,7 +1546,7 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(30)},
 						},
 					},
-					i: 0,
+					I: 0,
 				},
 				{
 					SeriesData: storage.SeriesData{
@@ -1553,7 +1554,7 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(10)},
 						},
 					},
-					i: 0,
+					I: 0,
 				},
 				{
 					SeriesData: storage.SeriesData{
@@ -1561,7 +1562,7 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(20)},
 						},
 					},
-					i: 0,
+					I: 0,
 				},
 			},
 			expectOrder: []int{1, 0, 2}, // SeriesID order: 10, 30, 20
@@ -1576,7 +1577,7 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(10)},
 						},
 					},
-					i: 0,
+					I: 0,
 				},
 				{
 					SeriesData: storage.SeriesData{
@@ -1584,7 +1585,7 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(30)},
 						},
 					},
-					i: 0,
+					I: 0,
 				},
 				{
 					SeriesData: storage.SeriesData{
@@ -1592,7 +1593,7 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(20)},
 						},
 					},
-					i: 0,
+					I: 0,
 				},
 			},
 			expectOrder: []int{1, 0, 2}, // SeriesID order: 30, 10, 20
@@ -1607,8 +1608,8 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(1)},
 						},
 					},
-					sortedValues: [][]byte{[]byte("charlie")},
-					i:            0,
+					SortedValues: [][]byte{[]byte("charlie")},
+					I:            0,
 				},
 				{
 					SeriesData: storage.SeriesData{
@@ -1616,8 +1617,8 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(2)},
 						},
 					},
-					sortedValues: [][]byte{[]byte("alpha")},
-					i:            0,
+					SortedValues: [][]byte{[]byte("alpha")},
+					I:            0,
 				},
 				{
 					SeriesData: storage.SeriesData{
@@ -1625,8 +1626,8 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(3)},
 						},
 					},
-					sortedValues: [][]byte{[]byte("beta")},
-					i:            0,
+					SortedValues: [][]byte{[]byte("beta")},
+					I:            0,
 				},
 			},
 			expectOrder: []int{1, 0, 2}, // alpha, charlie, beta
@@ -1641,8 +1642,8 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(1)},
 						},
 					},
-					sortedValues: [][]byte{[]byte("alpha")},
-					i:            0,
+					SortedValues: [][]byte{[]byte("alpha")},
+					I:            0,
 				},
 				{
 					SeriesData: storage.SeriesData{
@@ -1650,8 +1651,8 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(2)},
 						},
 					},
-					sortedValues: [][]byte{[]byte("charlie")},
-					i:            0,
+					SortedValues: [][]byte{[]byte("charlie")},
+					I:            0,
 				},
 				{
 					SeriesData: storage.SeriesData{
@@ -1659,8 +1660,8 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(3)},
 						},
 					},
-					sortedValues: [][]byte{[]byte("beta")},
-					i:            0,
+					SortedValues: [][]byte{[]byte("beta")},
+					I:            0,
 				},
 			},
 			expectOrder: []int{1, 0, 2}, // charlie, alpha, beta
@@ -1675,8 +1676,8 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(30)},
 						},
 					},
-					sortedValues: nil, // Will use SeriesID for sorting
-					i:            0,
+					SortedValues: nil, // Will use SeriesID for sorting
+					I:            0,
 				},
 				{
 					SeriesData: storage.SeriesData{
@@ -1684,8 +1685,8 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(10)},
 						},
 					},
-					sortedValues: [][]byte{[]byte("zzz")}, // Should come after nil sortedValues when sorted by SeriesID
-					i:            0,
+					SortedValues: [][]byte{[]byte("zzz")}, // Should come after nil sortedValues when sorted by SeriesID
+					I:            0,
 				},
 				{
 					SeriesData: storage.SeriesData{
@@ -1693,8 +1694,8 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 							&pbv1.Series{ID: common.SeriesID(20)},
 						},
 					},
-					sortedValues: nil, // Will use SeriesID for sorting
-					i:            0,
+					SortedValues: nil, // Will use SeriesID for sorting
+					I:            0,
 				},
 			},
 			expectOrder: []int{1, 0, 2}, // SeriesID 10, 30, 20 (nil sortedValues use SeriesID)
@@ -1705,12 +1706,12 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create and initialize heap
 			heap := segResultHeap{
-				results:  make([]*segResult, 0),
-				sortDesc: tt.sortDesc,
+				Results:  make([]*segResult, 0),
+				SortDesc: tt.sortDesc,
 			}
 
 			// Add all results to heap
-			heap.results = append(heap.results, tt.segResults...)
+			heap.Results = append(heap.Results, tt.segResults...)
 
 			// Initialize heap
 			require.Equal(t, len(tt.segResults), heap.Len())
@@ -1718,7 +1719,7 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 			// Sort using Go's heap
 			heapImpl := &heap
 			heap2 := make([]*segResult, len(tt.segResults))
-			copy(heap2, heap.results)
+			copy(heap2, heap.Results)
 
 			// Sort manually to get expected order
 			sort.Slice(heap2, func(i, j int) bool {
@@ -1729,8 +1730,8 @@ func TestSegResultHeap_Sorting(t *testing.T) {
 			for i, expectedIdx := range tt.expectOrder {
 				actual := heap2[i]
 				expected := tt.segResults[expectedIdx]
-				require.Equal(t, expected.SeriesList[expected.i].ID, actual.SeriesList[actual.i].ID,
-					"Position %d: expected SeriesID %d, got %d", i, expected.SeriesList[expected.i].ID, actual.SeriesList[actual.i].ID)
+				require.Equal(t, expected.SeriesList[expected.I].ID, actual.SeriesList[actual.I].ID,
+					"Position %d: expected SeriesID %d, got %d", i, expected.SeriesList[expected.I].ID, actual.SeriesList[actual.I].ID)
 			}
 		})
 	}
@@ -1746,14 +1747,14 @@ func TestSegResultHeap_NPE_Prevention(t *testing.T) {
 	}{
 		{
 			name:       "Out of bounds indices",
-			segResults: []*segResult{{SeriesData: storage.SeriesData{SeriesList: pbv1.SeriesList{{ID: 1}}}, i: 0}},
+			segResults: []*segResult{{SeriesData: storage.SeriesData{SeriesList: pbv1.SeriesList{{ID: 1}}}, I: 0}},
 			i:          0,
 			j:          5, // Out of bounds
 			expectLess: false,
 		},
 		{
 			name:       "Nil segResult",
-			segResults: []*segResult{nil, {SeriesData: storage.SeriesData{SeriesList: pbv1.SeriesList{{ID: 1}}}, i: 0}},
+			segResults: []*segResult{nil, {SeriesData: storage.SeriesData{SeriesList: pbv1.SeriesList{{ID: 1}}}, I: 0}},
 			i:          0,
 			j:          1,
 			expectLess: false,
@@ -1761,8 +1762,8 @@ func TestSegResultHeap_NPE_Prevention(t *testing.T) {
 		{
 			name: "Index out of bounds for SeriesList",
 			segResults: []*segResult{
-				{SeriesData: storage.SeriesData{SeriesList: pbv1.SeriesList{{ID: 1}}}, i: 5}, // i is out of bounds
-				{SeriesData: storage.SeriesData{SeriesList: pbv1.SeriesList{{ID: 2}}}, i: 0},
+				{SeriesData: storage.SeriesData{SeriesList: pbv1.SeriesList{{ID: 1}}}, I: 5}, // i is out of bounds
+				{SeriesData: storage.SeriesData{SeriesList: pbv1.SeriesList{{ID: 2}}}, I: 0},
 			},
 			i:          0,
 			j:          1,
@@ -1773,13 +1774,13 @@ func TestSegResultHeap_NPE_Prevention(t *testing.T) {
 			segResults: []*segResult{
 				{
 					SeriesData:   storage.SeriesData{SeriesList: pbv1.SeriesList{{ID: 1}}},
-					sortedValues: [][]byte{[]byte("test")},
-					i:            5, // i is out of bounds for sortedValues
+					SortedValues: [][]byte{[]byte("test")},
+					I:            5, // i is out of bounds for sortedValues
 				},
 				{
 					SeriesData:   storage.SeriesData{SeriesList: pbv1.SeriesList{{ID: 2}}},
-					sortedValues: [][]byte{[]byte("test2")},
-					i:            0,
+					SortedValues: [][]byte{[]byte("test2")},
+					I:            0,
 				},
 			},
 			i:          0,
@@ -1791,8 +1792,8 @@ func TestSegResultHeap_NPE_Prevention(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			heap := segResultHeap{
-				results:  tt.segResults,
-				sortDesc: false,
+				Results:  tt.segResults,
+				SortDesc: false,
 			}
 
 			// This should not panic due to NPE prevention
@@ -1845,26 +1846,26 @@ func TestIndexSortResult_OrderBySortDesc(t *testing.T) {
 					Timestamps: []int64{1000, 2000},
 					Versions:   []int64{1, 2},
 				},
-				sortedValues: [][]byte{[]byte("test1"), []byte("test2")},
-				i:            0,
+				SortedValues: [][]byte{[]byte("test1"), []byte("test2")},
+				I:            0,
 			}
 
 			// Create index sort result
 			r := &indexSortResult{
-				tfl: []tagFamilyLocation{},
+				tfl: []document.TagFamilyLocation{},
 				segResults: segResultHeap{
-					results:  []*segResult{sr},
-					sortDesc: false, // This should be set by buildIndexQueryResult
+					Results:  []*segResult{sr},
+					SortDesc: false, // This should be set by buildIndexQueryResult
 				},
 			}
 
 			// Simulate the logic from buildIndexQueryResult
 			if mqo.Order != nil && mqo.Order.Sort == modelv1.Sort_SORT_DESC {
-				r.segResults.sortDesc = true
+				r.segResults.SortDesc = true
 			}
 
 			// Verify the sort order was set correctly
-			require.Equal(t, tt.expectDesc, r.segResults.sortDesc)
+			require.Equal(t, tt.expectDesc, r.segResults.SortDesc)
 		})
 	}
 }
