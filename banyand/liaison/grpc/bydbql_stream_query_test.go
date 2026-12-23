@@ -319,6 +319,15 @@ func TestBydbQLStreamQueryMeasureRows(t *testing.T) {
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED, got.trailer.GetCompletion())
 }
 
+// A plain statement reads LIMIT 0 as the default limit, as BydbQLService.Query does.
+func TestBydbQLStreamQueryMeasureRowsLimitZero(t *testing.T) {
+	h := newBydbQLStreamHarness(t, numberedPoints(3), nil)
+	got := streamBydbQL(t.Context(), t, h, bydbQLStreamRequest("SELECT svc FROM MEASURE m IN g TIME > '-15m' LIMIT 0"))
+	require.NoError(t, got.err)
+	require.EqualValues(t, documentedMeasureLimit, got.header.GetHeader().GetEffectiveLimit())
+	require.Equal(t, versions(3), got.versions)
+}
+
 // A statement with a plan and LIMIT 0 is answered with its type and no row, without a scan, as BydbQLService.Query does.
 func TestBydbQLStreamQueryMeasurePlanLimitZero(t *testing.T) {
 	h := newBydbQLStreamHarness(t, numberedPoints(3), numberedTraces(1, 10))
