@@ -515,10 +515,12 @@ func TestDatasource_UpdateBatch_ConcurrentReadsDuringUpdate(t *testing.T) {
 			// Wait for batch update to start
 			<-batchStart
 
-			// Try to read during batch update. GetCurrentSnapshot reads every
-			// value plus the timestamp under a single lock, so it always returns a
+			// Try to read during batch update. GetLatestSamples reads every
+			// value and its time under a single lock, so it always returns a
 			// coherent view of one batch even while UpdateBatch is in flight.
-			values, ts := ds.GetCurrentSnapshot()
+			samples := ds.GetLatestSamples()
+			assert.Equal(t, samples["metric3"].Time, samples["metric1"].Time)
+			assert.Equal(t, samples["metric3"].Time, samples["metric2"].Time)
 
 			readResults[idx] = struct {
 				metric1Value float64
@@ -526,10 +528,10 @@ func TestDatasource_UpdateBatch_ConcurrentReadsDuringUpdate(t *testing.T) {
 				metric3Value float64
 				timestamp    int64
 			}{
-				metric1Value: values["metric1"],
-				metric2Value: values["metric2"],
-				metric3Value: values["metric3"],
-				timestamp:    ts,
+				metric1Value: samples["metric1"].Value,
+				metric2Value: samples["metric2"].Value,
+				metric3Value: samples["metric3"].Value,
+				timestamp:    samples["metric3"].Time.Unix(),
 			}
 
 			readComplete <- struct{}{}

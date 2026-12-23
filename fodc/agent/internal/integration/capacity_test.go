@@ -44,8 +44,9 @@ var _ = DescribeTable("Flight recorder capacity",
 		initialCapacity := timestamps.Cap()
 		Expect(initialCapacity).To(BeNumerically(">", 1))
 
-		// Check allocated slots independently of the capacity estimator. Each
-		// metric value occupies eight bytes and its time four, each timestamp eight.
+		// Check allocated slots independently of the capacity estimator. Each timestamp
+		// occupies eight bytes, each metric value eight and its time, in a buffer of the
+		// same capacity, four.
 		verify := func(lastCycle, expectedCapacity int, budget int64) {
 			GinkgoHelper()
 			Expect(recorder.GetCapacitySize()).To(Equal(budget))

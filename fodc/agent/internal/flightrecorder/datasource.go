@@ -371,30 +371,9 @@ func (ds *Datasource) GetTimestamps() *TimestampRingBuffer {
 	return ds.timestamps
 }
 
-// GetCurrentSnapshot returns the latest value of every metric together with the
-// latest timestamp, all captured under a single lock. UpdateBatch mutates under
-// the same lock, so the returned values and timestamp always belong to the same
-// batch: callers never observe a mix of an old metric value and a new timestamp
-// (or vice versa) while an UpdateBatch is in flight. The map is keyed by the same
-// metric key as GetMetrics.
-func (ds *Datasource) GetCurrentSnapshot() (map[string]float64, int64) {
-	ds.mu.RLock()
-	defer ds.mu.RUnlock()
-
-	values := make(map[string]float64, len(ds.metrics))
-	for k, buffer := range ds.metrics {
-		values[k] = buffer.GetCurrentValue()
-	}
-	var timestamp int64
-	if ds.timestamps != nil {
-		timestamp = ds.timestamps.GetCurrentValue()
-	}
-	return values, timestamp
-}
-
 // latestValues fills out[name] with the current value of each metric whose key matches one
 // of names (with the optional label filter). It scans the metric keys directly under the read
-// lock and reads only the matched buffers, avoiding the full-map copy of GetCurrentSnapshot on
+// lock and reads only the matched buffers, avoiding the full-map copy of GetLatestSamples on
 // the watchdog poll path. Names already present in out are skipped.
 func (ds *Datasource) latestValues(out map[string]float64, names []string, labelFilter map[string]string) {
 	ds.mu.RLock()
