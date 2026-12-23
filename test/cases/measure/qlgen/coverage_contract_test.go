@@ -30,8 +30,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 
 	"github.com/apache/skywalking-banyandb/pkg/bydbql"
 	"github.com/apache/skywalking-banyandb/test/cases/measure/qlgen"
@@ -66,7 +68,7 @@ func TestCoverageContractRequiresIndependentInventory(t *testing.T) {
 // production parser. A grammar change must update both the capability inventory
 // and this fingerprint after checking which generated witnesses/gaps it affects.
 func TestMeasureGrammarCoverageAudit(t *testing.T) {
-	const audited = "f3c6ca6e68af8cc8b3963096e7f6fdf22959c406e8c1718337308b754c769aa3"
+	const audited = "9dbe1b5735258d41c312d4a4ac85088c9b2162f51ca9d147ea80a3fdc536c15f"
 	var contract bytes.Buffer
 	writeGrammarShape(&contract, reflect.TypeFor[bydbql.Grammar](), make(map[reflect.Type]bool))
 	writeLexerAndSyntaxGuards(t, &contract)
@@ -135,7 +137,10 @@ func writeLexerAndSyntaxGuards(t *testing.T, output *bytes.Buffer) {
 		include := false
 		switch node := declaration.(type) {
 		case *ast.FuncDecl:
-			include = node.Name.Name == "init" || node.Name.Name == "checkAggregateAndGroupByShape" || node.Name.Name == "checkParenDepth"
+			switch node.Name.Name {
+			case "init", "checkAggregateAndGroupByShape", "checkParenDepth", "checkWithOptions":
+				include = true
+			}
 		case *ast.GenDecl:
 			for _, spec := range node.Specs {
 				value, valid := spec.(*ast.ValueSpec)
@@ -158,4 +163,34 @@ func writeLexerAndSyntaxGuards(t *testing.T, output *bytes.Buffer) {
 			}
 		}
 	}
+}
+
+func TestMeasureWithOptionCoverage(t *testing.T) {
+	suite, err := qlgen.Generate()
+	require.NoError(t, err)
+	found := 0
+	for _, generated := range suite.Cases {
+		if !strings.HasPrefix(generated.Name, "generated_with_") {
+			continue
+		}
+		found++
+		t.Run(generated.Name, func(t *testing.T) {
+			query, renderErr := qlgen.Render(generated.Query, time.Unix(1700000000, 0))
+			require.NoError(t, renderErr)
+			statement, prepareErr := bydbql.Prepare(query)
+			if generated.Features[0] == "invalid.with_target" {
+				require.NoError(t, prepareErr)
+				_, compileErr := bydbql.NewTransformer(nil).CompileMeasure(t.Context(), statement)
+				require.ErrorIs(t, compileErr, bydbql.ErrInvalidMeasureQuery)
+				require.ErrorContains(t, compileErr, "EXCLUDE_SPAN is only supported for trace queries")
+			} else {
+				require.Error(t, prepareErr)
+				if generated.Features[0] == "invalid.with_duplicate" {
+					require.ErrorContains(t, prepareErr, "duplicate WITH option")
+				}
+			}
+			require.Equal(t, codes.InvalidArgument, generated.WantCode)
+		})
+	}
+	require.Equal(t, 11, found)
 }

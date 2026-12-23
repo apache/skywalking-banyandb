@@ -19,6 +19,7 @@ milestone it targets. When a milestone ships, its directory moves into
 - [Proto-free BydbQL measure planning with a reusable plan cache](0.12.0/bydbql-plan-cache/README.md)
 - [Measure QL: remaining gaps and order of work](0.12.0/measure-ql-gaps/README.md)
 - [Aggregating measures and materialized views](0.12.0/measure-aggregation-mv/README.md)
+- [Corrupt parts: startup fail-stop, wedge-proof background work and online eviction](0.12.0/part-quarantine/README.md)
 
 The native inverted-index replacement design shipped and its legacy engine
 dependency has since been fully removed; see
