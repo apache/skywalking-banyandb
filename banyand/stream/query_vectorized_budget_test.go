@@ -251,6 +251,9 @@ func runBudgetPipeline(ctx context.Context, t *testing.T, s *stream, sqo model.S
 		batches = append(batches, batch)
 	}
 	elems, err := BuildElementsFromBatches(batches, sqo.TagProjection)
+	for _, b := range batches {
+		b.ReleaseOwners()
+	}
 	require.NoError(t, err)
 	require.NoError(t, pipeline.Close())
 	ids := make([]string, 0, len(elems))

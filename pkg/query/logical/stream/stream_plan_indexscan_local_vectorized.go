@@ -331,6 +331,9 @@ func (i *localIndexScan) ExecuteVectorized(ctx context.Context) ([]*vectorized.R
 	for {
 		batch, nextErr := it.NextBatch(ctx)
 		if nextErr != nil {
+			for _, b := range batches {
+				b.ReleaseOwners()
+			}
 			return nil, nil, nextErr
 		}
 		if batch == nil {
@@ -503,6 +506,7 @@ func (it *pipelineBatchIterator) NextBatch(ctx context.Context) (*vectorized.Rec
 		if batch.ActiveLen() > 0 {
 			return batch, nil
 		}
+		batch.ReleaseOwners()
 	}
 }
 
