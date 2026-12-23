@@ -277,8 +277,8 @@ func runMeasureStreamCompare(t *testing.T, dir string, points, repeat int, repor
 	memory := full
 	memory.name, memory.cold = caseFullMemory, true
 	samples := []streamCompareSample{runStreamCompareCase(ctx, t, cluster, memory.run(client, modeStreaming), modeStreaming, points, repeat, report.CaseSeconds)}
-	// The sums of the buckets cover every point. A full scan is no check: the unary one goes over the memory
-	// limit of a query, --allowed-bytes / queryPoolFraction / queryMaxFraction in banyand/protector.
+	// The sums of the buckets cover every point. A full scan is no check: from 100,000 points the unary one goes
+	// over the memory limit of a query, --allowed-bytes / queryPoolFraction / queryMaxFraction in banyand/protector.
 	gomega.Eventually(func() error {
 		got, _, err := callMeasure(ctx, client, buckets.query, modeUnary)
 		if err == nil && got != buckets.want {

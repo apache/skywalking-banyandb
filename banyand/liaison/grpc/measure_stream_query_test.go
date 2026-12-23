@@ -629,7 +629,12 @@ func TestMeasureStreamQueryBlockedSend(t *testing.T) {
 		{name: "canceled client", timeout: time.Minute, cancel: true, code: codes.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newMeasureStreamHarness(t, endlessPoints(64<<10))
+			var produced atomic.Int32
+			points := endlessPoints(64 << 10)
+			h := newMeasureStreamHarness(t, func(ctx context.Context, i int) (*measurev1.DataPoint, error) {
+				produced.Add(1)
+				return points(ctx, i)
+			})
 			h.svc.sendTimeout = tc.timeout
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -637,7 +642,11 @@ func TestMeasureStreamQueryBlockedSend(t *testing.T) {
 			_, err := stream.Recv()
 			require.NoError(t, err)
 			if tc.cancel {
-				time.Sleep(100 * time.Millisecond)
+				require.Eventually(t, func() bool {
+					before := produced.Load()
+					time.Sleep(50 * time.Millisecond)
+					return before > 0 && produced.Load() == before
+				}, 10*time.Second, time.Millisecond, "a blocked Send must hold the result back")
 				cancel()
 			}
 			require.Eventually(t, h.released, 10*time.Second, 5*time.Millisecond, "the stream must release its sender and memory")
