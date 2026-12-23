@@ -80,7 +80,7 @@ func BenchmarkIndexModeSearchOrder(b *testing.B) {
 				b.Run(tc.name, func(b *testing.B) {
 					b.ReportAllocs()
 					for i := 0; i < b.N; i++ {
-						opts := IndexSearchOpts{IndexModeSubject: "idx_measure", Order: tc.order, Projection: []index.FieldKey{nameKey}}
+						opts := IndexSearchOpts{Subject: "idx_measure", Order: tc.order, Projection: []index.FieldKey{nameKey}}
 						want := rows
 						if tc.limit > 0 {
 							opts.Limit, opts.TimeRange = tc.limit, limitTestAllTime()
@@ -147,7 +147,7 @@ func BenchmarkIndexModeSmallLimit(b *testing.B) {
 						b.ReportAllocs()
 						for i := 0; i < b.N; i++ {
 							sd, _, searchErr := si.SearchWithoutSeries(ctx, IndexSearchOpts{
-								IndexModeSubject: "idx_measure", Projection: []index.FieldKey{nameKey}, Limit: limit, TimeRange: tc.timeRange,
+								Subject: "idx_measure", Projection: []index.FieldKey{nameKey}, Limit: limit, TimeRange: tc.timeRange,
 								Order:      &index.OrderBy{Type: index.OrderByTypeTime, Sort: modelv1.Sort_SORT_DESC},
 								IsShadowed: func(context.Context, [][]byte) (map[string]struct{}, error) { return nil, nil },
 							})

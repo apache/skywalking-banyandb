@@ -276,7 +276,7 @@ func TestSeriesIndex_IndexModeIndexOrderLimitBuildsCandidatesOnce(t *testing.T) 
 	si := newIndexModeOrderSegment(t, rows, true)
 	run := func(limit int, shadow bool) (int64, SeriesData) {
 		opts := IndexSearchOpts{
-			IndexModeSubject: "idx_measure", Order: &index.OrderBy{
+			Subject: "idx_measure", Order: &index.OrderBy{
 				Type: index.OrderByTypeIndex, Sort: modelv1.Sort_SORT_ASC,
 				Index: &databasev1.IndexRule{Metadata: &commonv1.Metadata{Id: orderRuleID}},
 			},
