@@ -27,6 +27,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
@@ -48,10 +49,13 @@ type pointStep func(ctx context.Context, i int) (*measurev1.DataPoint, error)
 type scriptedMeasureResult struct {
 	step   pointStep
 	nodes  *executor.NodeProgress
+	trace  *commonv1.Trace
 	batch  int
 	closed atomic.Bool
 	// streamed is whether the rows were read as streamed ones, whose memory is given back as they go.
 	streamed atomic.Bool
+	// charged is whether converting the rows counts against the memory of the query.
+	charged atomic.Bool
 }
 
 func (r *scriptedMeasureResult) Nodes() *executor.NodeProgress { return r.nodes }
@@ -69,10 +73,11 @@ func (r *scriptedMeasureResult) Close() error {
 	return nil
 }
 
-func (*scriptedMeasureResult) QueryTrace() *commonv1.Trace { return nil }
+func (r *scriptedMeasureResult) QueryTrace() *commonv1.Trace { return r.trace }
 
 func (r *scriptedMeasureResult) NativeIteratorFrom(ctx context.Context, _ vectorized.PullOperator) (executor.MIterator, error) {
 	r.streamed.Store(vectorized.StreamedRows(ctx) != nil)
+	r.charged.Store(vectorized.QueryMemoryTracker(ctx, 1).Limit() == scriptedMemoryLimit)
 	return &scriptedPoints{ctx: ctx, step: r.step, batch: max(1, r.batch)}, nil
 }
 
@@ -110,14 +115,23 @@ func (p *scriptedPoints) Err() error { return p.err }
 
 func (*scriptedPoints) Close() error { return nil }
 
+// scriptedMemoryLimit is the memory limit the processor gives the query.
+const scriptedMemoryLimit = 1 << 20
+
 type measureResultListener struct {
 	*bus.UnImplementedHealthyListener
 	result *scriptedMeasureResult
-	scans  atomic.Int32
+	// failure is the answer instead of result, if set.
+	failure any
+	scans   atomic.Int32
 }
 
-func (l *measureResultListener) Rev(context.Context, bus.Message) bus.Message {
+func (l *measureResultListener) Rev(ctx context.Context, _ bus.Message) bus.Message {
 	l.scans.Add(1)
+	if l.failure != nil {
+		return bus.NewMessage(1, l.failure)
+	}
+	vectorized.WithQueryMemoryTracker(ctx, scriptedMemoryLimit)
 	return bus.NewMessage(1, l.result)
 }
 
@@ -160,10 +174,12 @@ func newMeasureStreamHarness(t *testing.T, step pointStep) *measureStreamHarness
 	h.svc = svc
 	server := grpclib.NewServer(grpclib.StatsHandler(queryAdmissionStatsHandler{}))
 	measurev1.RegisterMeasureServiceServer(server, svc)
-	h.client = measurev1.NewMeasureServiceClient(serveBufconn(t, server, func() bool {
-		return h.budget.Reserved() == 0 && !senderRunning()
-	}))
+	h.client = measurev1.NewMeasureServiceClient(serveBufconn(t, server, h.released))
 	return h
+}
+
+func (h *measureStreamHarness) released() bool {
+	return h.budget.Reserved() == 0 && !senderRunning()
 }
 
 func measureStreamRequest(limit uint32) *measurev1.StreamQueryRequest {
@@ -233,6 +249,7 @@ func TestMeasureStreamQueryChunksAndCompletes(t *testing.T) {
 	require.Equal(t, uint64(10), got.trailer.GetStats().GetRows())
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED, got.trailer.GetCompletion())
 	require.True(t, h.result.streamed.Load(), "the rows must not stay charged until the query ends")
+	require.True(t, h.result.charged.Load(), "the rows must count against the memory of the query")
 	require.Eventually(t, h.result.closed.Load, 5*time.Second, 5*time.Millisecond, "the result must be closed")
 }
 
@@ -268,7 +285,9 @@ func TestMeasureStreamQueryDeliversBeforeTheResultEnds(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	stream := h.open(ctx, t, measureStreamRequest(10))
+	req := measureStreamRequest(10)
+	req.Options = &modelv1.StreamOptions{ProgressIntervalMs: 1}
+	stream := h.open(ctx, t, req)
 	event, err := stream.Recv()
 	require.NoError(t, err)
 	header := event.GetHeader()
@@ -277,6 +296,9 @@ func TestMeasureStreamQueryDeliversBeforeTheResultEnds(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []*measurev1.DataPoint{{Version: 0}}, event.GetChunk().GetDataPoints(),
 		"the first row is sent while the result still waits")
+	event, err = stream.Recv()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, event.GetProgress().GetRowsSent(), "nothing else is due, so the stream shows that it is alive")
 	close(gate)
 	got := continueMeasureEvents(t, stream, &receivedMeasureStream{streamEnds: streamEnds{header: header}})
 	require.NoError(t, got.err)
@@ -329,6 +351,28 @@ func TestMeasureStreamQueryFailsWhenTheResultFails(t *testing.T) {
 	require.Error(t, got.err, "a failed result must not end as if it were complete")
 	require.Contains(t, got.err.Error(), "a data node failed")
 	require.Nil(t, got.trailer)
+}
+
+// The query fails before it has a result, so the client gets the status alone.
+func TestMeasureStreamQueryFailsWithoutAResult(t *testing.T) {
+	for _, tc := range []struct {
+		failure any
+		name    string
+		code    codes.Code
+	}{
+		{name: "data node out of memory", failure: common.NewErrorWithStatus(modelv1.Status_STATUS_RESOURCE_EXHAUSTED, "no memory"), code: codes.ResourceExhausted},
+		{name: "data node error", failure: common.NewError("a broken part"), code: codes.Internal},
+		{name: "error", failure: executor.ErrInvalidQuery, code: codes.InvalidArgument},
+		{name: "unknown result", failure: "text", code: codes.Internal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMeasureStreamHarness(t, numberedPoints(1))
+			h.listener.failure = tc.failure
+			got := receiveMeasureEvents(t, h.open(t.Context(), t, measureStreamRequest(10)))
+			require.Equal(t, tc.code, status.Code(got.err), "%v", got.err)
+			require.Nil(t, got.header)
+		})
+	}
 }
 
 func TestMeasureStreamQueryRejectsBadRequests(t *testing.T) {
@@ -404,6 +448,20 @@ func TestMeasureStreamQueryReportsTheNodes(t *testing.T) {
 	require.EqualValues(t, 2, got.trailer.GetStats().GetNodesQueried())
 }
 
+func TestMeasureStreamQueryExecutionTrace(t *testing.T) {
+	h := newMeasureStreamHarness(t, numberedPoints(3))
+	h.result.trace = &commonv1.Trace{Spans: []*commonv1.Span{{Message: "node-span"}}}
+	req := measureStreamRequest(10)
+	req.Query.Trace = true
+	got := receiveMeasureEvents(t, h.open(t.Context(), t, req))
+	require.NoError(t, got.err)
+	require.Len(t, got.versions, 3)
+	trace := got.trailer.GetTraceQueryResult().String()
+	require.Contains(t, trace, "node-span")
+	require.Contains(t, trace, "measure-grpc")
+	require.Regexp(t, `key:\s*"response_data_point_count"\s+value:\s*"3"`, trace)
+}
+
 func (h *measureStreamHarness) open(ctx context.Context, t *testing.T, req *measurev1.StreamQueryRequest) measurev1.MeasureService_StreamQueryClient {
 	t.Helper()
 	stream, err := h.client.StreamQuery(ctx, req)
@@ -414,15 +472,18 @@ func (h *measureStreamHarness) open(ctx context.Context, t *testing.T, req *meas
 func TestMeasureStreamQueryShortCircuit(t *testing.T) {
 	begin := time.Now().Add(-2 * time.Hour).Truncate(time.Millisecond)
 	for _, tc := range []struct {
-		name   string
-		known  int64
-		status modelv1.Status
+		name    string
+		expired [][]string
+		known   int64
+		status  modelv1.Status
 	}{
-		{name: "gate", known: 3, status: modelv1.Status_STATUS_EXPIRED_SCHEMA},
+		{name: "gate", known: 3, status: modelv1.Status_STATUS_EXPIRED_SCHEMA, expired: [][]string{{"measure_stream_query", "g"}}},
 		{name: "clamp", known: 7, status: modelv1.Status_STATUS_SUCCEED},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newMeasureStreamHarness(t, numberedPoints(10))
+			var factory *recordingFactory
+			factory, h.svc.metrics = newRecordingMetrics(t)
 			key := identity{name: "m", group: "g"}
 			h.svc.entityRepo.measureMap[key] = &databasev1.Measure{
 				Metadata: &commonv1.Metadata{Name: "m", Group: "g", ModRevision: 7}, CreatedAt: timestamppb.Now(),
@@ -441,6 +502,14 @@ func TestMeasureStreamQueryShortCircuit(t *testing.T) {
 			require.Zero(t, got.chunks)
 			require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED, got.trailer.GetCompletion())
 			require.NotNil(t, got.trailer.GetTraceQueryResult())
+			started := factory.counter("total_started").snapshot()
+			require.Len(t, started, 1)
+			require.Equal(t, []string{"g", "measure", streamQueryMethod}, started[0].labels)
+			var expired [][]string
+			for _, call := range factory.counter("schema_status_expired_schema_total").snapshot() {
+				expired = append(expired, call.labels)
+			}
+			require.Equal(t, tc.expired, expired)
 		})
 	}
 }
@@ -466,20 +535,37 @@ func endlessPoints(size int) pointStep {
 	}
 }
 
-// The client reads the header and then nothing, so the server's Send blocks until the send timeout ends the stream.
+// The client reads the header and then nothing, so flow control blocks the server's Send until the stream is ended.
 func TestMeasureStreamQueryBlockedSend(t *testing.T) {
-	h := newMeasureStreamHarness(t, endlessPoints(64<<10))
-	h.svc.sendTimeout = 300 * time.Millisecond
-	stream := h.open(t.Context(), t, measureStreamRequest(100000))
-	_, err := stream.Recv()
-	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		return h.budget.Reserved() == 0 && !senderRunning()
-	}, 10*time.Second, 5*time.Millisecond, "the stalled stream must release its sender and memory")
-	for err == nil {
-		_, err = stream.Recv()
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		cancel  bool
+		code    codes.Code
+	}{
+		{name: "stalled client", timeout: 300 * time.Millisecond, code: codes.DeadlineExceeded},
+		{name: "canceled client", timeout: time.Minute, cancel: true, code: codes.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMeasureStreamHarness(t, endlessPoints(64<<10))
+			h.svc.sendTimeout = tc.timeout
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			stream := h.open(ctx, t, measureStreamRequest(100000))
+			_, err := stream.Recv()
+			require.NoError(t, err)
+			if tc.cancel {
+				time.Sleep(100 * time.Millisecond)
+				cancel()
+			}
+			require.Eventually(t, h.released, 10*time.Second, 5*time.Millisecond, "the stream must release its sender and memory")
+			require.Eventually(t, h.result.closed.Load, 5*time.Second, 5*time.Millisecond, "the result must be closed")
+			for err == nil {
+				_, err = stream.Recv()
+			}
+			require.Equal(t, tc.code, status.Code(err))
+		})
 	}
-	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 }
 
 func TestStreamedQueryScopesOfMeasure(t *testing.T) {

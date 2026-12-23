@@ -26,7 +26,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -247,14 +246,16 @@ func measureCompareCases(entities, pointsEach int, base time.Time, slow *serverP
 // maxStreamCompareWindow is the largest limit a query may ask for.
 const maxStreamCompareWindow = 100000
 
+var measureCompareModel = compareModel{
+	preload: testmeasure.PreloadSchema, kind: schema.KindMeasure, scan: "measureInternalQueryProcessor).Rev",
+}
+
 func runMeasureStreamCompare(t *testing.T, dir string, points, repeat int, report *streamCompareReport) []streamCompareSample {
 	logDir := filepath.Join(dir, "logs", fmt.Sprintf("measure-%d-%d", points, repeat))
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cluster := startStreamCompareCluster(t, logDir, compareModel{
-		preload: testmeasure.PreloadSchema, kind: schema.KindMeasure, scan: "measureInternalQueryProcessor).Rev",
-	})
+	cluster := startStreamCompareCluster(t, logDir, measureCompareModel)
 	defer cluster.stop()
 	base := time.Unix(0, report.BaseNanos)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
@@ -276,8 +277,8 @@ func runMeasureStreamCompare(t *testing.T, dir string, points, repeat int, repor
 	memory := full
 	memory.name, memory.cold = caseFullMemory, true
 	samples := []streamCompareSample{runStreamCompareCase(ctx, t, cluster, memory.run(client, modeStreaming), modeStreaming, points, repeat, report.CaseSeconds)}
-	// The sums of the buckets cover every point. A full scan is no check: from 50,000 points a node on it is over the
-	// memory budget of a query in both modes, --allowed-bytes / queryPoolFraction / queryMaxFraction in banyand/protector.
+	// The sums of the buckets cover every point. A full scan is no check: the unary one goes over the memory
+	// limit of a query, --allowed-bytes / queryPoolFraction / queryMaxFraction in banyand/protector.
 	gomega.Eventually(func() error {
 		got, _, err := callMeasure(ctx, client, buckets.query, modeUnary)
 		if err == nil && got != buckets.want {
@@ -285,10 +286,7 @@ func runMeasureStreamCompare(t *testing.T, dir string, points, repeat int, repor
 		}
 		return err
 	}, 2*time.Minute, time.Second).Should(gomega.Succeed())
-	modes := strings.Split(getString(envStreamModes, modeUnary+","+modeStreaming), ",")
-	if repeat%2 == 1 {
-		slices.Reverse(modes)
-	}
+	modes := compareModes(repeat)
 	for i := range cases {
 		for _, mode := range modes {
 			samples = append(samples, runStreamCompareCase(ctx, t, cluster, cases[i].run(client, mode), mode, points, repeat, report.CaseSeconds))

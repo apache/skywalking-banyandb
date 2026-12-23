@@ -25,12 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/onsi/gomega"
-	"golang.org/x/sync/errgroup"
-
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
-	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
-	testmeasure "github.com/apache/skywalking-banyandb/pkg/test/measure"
 )
 
 // measureLargeEntities is how many series the scan merges, as many as the comparison has from 100,000 data points. A data node
@@ -47,21 +42,21 @@ func runMeasureStreamLarge(t *testing.T, dir, api string, repeat int, report *st
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cluster := startStreamCompareCluster(t, logDir, compareModel{
-		preload: testmeasure.PreloadSchema, kind: schema.KindMeasure, scan: "measureInternalQueryProcessor).Rev",
-	})
+	cluster := startStreamCompareCluster(t, logDir, measureCompareModel)
 	defer cluster.stop()
 	base := time.Unix(0, report.BaseNanos)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer cancel()
 	written := time.Now()
 	pointsEach := report.Spans / measureLargeEntities
-	if err := cluster.writeMeasureSlices(ctx, pointsEach, base); err != nil {
+	client := measurev1.NewMeasureServiceClient(cluster.conn)
+	if err := cluster.writeSlices(ctx, measureLargeEntities, pointsEach, func(ctx context.Context, first, end int) error {
+		return writeEntityRange(ctx, client, first, end, pointsEach, base)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("%s/%d: wrote %d data points in %s", api, repeat, report.Spans, time.Since(written).Round(time.Second))
 	full := measureCompareCases(measureLargeEntities, pointsEach, base, nil)[1]
-	client := measurev1.NewMeasureServiceClient(cluster.conn)
 	scan := func(mode string) func() (streamCompareCall, error) {
 		return func() (streamCompareCall, error) {
 			got, call, err := callMeasure(ctx, client, full.query, mode)
@@ -70,33 +65,4 @@ func runMeasureStreamLarge(t *testing.T, dir, api string, repeat int, report *st
 		}
 	}
 	return cluster.largeSample(ctx, t, api, repeat, scan(modeStreaming), scan(modeUnary))
-}
-
-// writeMeasureSlices writes the data points in slices and waits after every slice until the servers have stored it.
-func (c *streamCompareCluster) writeMeasureSlices(ctx context.Context, pointsEach int, base time.Time) error {
-	client := measurev1.NewMeasureServiceClient(c.conn)
-	step := max(1, streamLargeSlice/pointsEach)
-	for start := 0; start < measureLargeEntities; start += step {
-		end := min(start+step, measureLargeEntities)
-		perWriter := (end - start + defaultWriters - 1) / defaultWriters
-		write := func() error {
-			group, groupCtx := errgroup.WithContext(ctx)
-			for first := start; first < end; first += perWriter {
-				group.Go(func() error {
-					return writeEntityRange(groupCtx, client, first, min(first+perWriter, end), pointsEach, base)
-				})
-			}
-			return group.Wait()
-		}
-		if start == 0 {
-			// The schema reaches the liaison a moment after it is healthy.
-			gomega.Eventually(write, time.Minute, time.Second).Should(gomega.Succeed())
-		} else if err := write(); err != nil {
-			return fmt.Errorf("cannot write the entities %d to %d: %w", start, end, err)
-		}
-		if err := c.waitQuiet(3); err != nil {
-			return err
-		}
-	}
-	return nil
 }
