@@ -75,7 +75,7 @@ func (s *blockedHealthServer) unblock() {
 	s.releaseOnce.Do(func() { close(s.release) })
 }
 
-func serveBlockedHealth(t *testing.T, server *blockedHealthServer, options ...grpc.ServerOption) string {
+func serveBlockedHealth(t *testing.T, server grpc_health_v1.HealthServer, options ...grpc.ServerOption) string {
 	t.Helper()
 	listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, listenErr)
