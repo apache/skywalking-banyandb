@@ -101,7 +101,8 @@ type Predicate struct {
 	Children []Predicate `json:"children,omitempty"`
 }
 
-// Order specifies an index rule and direction. An empty index rule orders by time.
+// Order specifies a sort direction and an optional index rule or scalar measure column.
+// An empty IndexRule orders by time.
 type Order struct {
 	IndexRule string         `json:"index_rule,omitempty"`
 	Direction OrderDirection `json:"direction"`

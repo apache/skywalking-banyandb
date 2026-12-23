@@ -316,6 +316,36 @@ func yamlPrinter(w io.Writer, index int, _ reqBody, body []byte) error {
 	return nil
 }
 
+// newRequest returns a request with the credentials and the TLS settings. Its client has no timeout.
+func newRequest(enableTLS bool, insecure bool, cert string) (*resty.Request, error) {
+	client := resty.New()
+	if enableTLS {
+		config := tls.Config{
+			// #nosec G402
+			InsecureSkipVerify: insecure,
+		}
+		if cert != "" {
+			cert, err := os.ReadFile(cert)
+			if err != nil {
+				return nil, err
+			}
+			certPool := x509.NewCertPool()
+			if !certPool.AppendCertsFromPEM(cert) {
+				return nil, errors.New("failed to add server's certificate")
+			}
+			config.RootCAs = certPool
+		}
+		client.SetTLSClientConfig(&config)
+	}
+	req := client.R()
+	// Add req headers.
+	authHeader := getAuthHeader()
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+	return req, nil
+}
+
 func rest(w io.Writer, pfn paramsFn, fn reqFn, printer printer, enableTLS bool, insecure bool, cert string) (err error) {
 	var requests []reqBody
 	if pfn == nil {
@@ -328,30 +358,9 @@ func rest(w io.Writer, pfn paramsFn, fn reqFn, printer printer, enableTLS bool, 
 	}
 
 	for i, r := range requests {
-		client := resty.New()
-		if enableTLS {
-			config := tls.Config{
-				// #nosec G402
-				InsecureSkipVerify: insecure,
-			}
-			if cert != "" {
-				cert, err := os.ReadFile(cert)
-				if err != nil {
-					return err
-				}
-				certPool := x509.NewCertPool()
-				if !certPool.AppendCertsFromPEM(cert) {
-					return errors.New("failed to add server's certificate")
-				}
-				config.RootCAs = certPool
-			}
-			client.SetTLSClientConfig(&config)
-		}
-		req := client.R()
-		// Add req headers.
-		authHeader := getAuthHeader()
-		if authHeader != "" {
-			req.Header.Set("Authorization", authHeader)
+		req, err := newRequest(enableTLS, insecure, cert)
+		if err != nil {
+			return err
 		}
 		resp, err := fn(request{
 			reqBody: r,

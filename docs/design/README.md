@@ -19,6 +19,7 @@ milestone it targets. When a milestone ships, its directory moves into
 - [Proto-free BydbQL measure planning with a reusable plan cache](0.12.0/bydbql-plan-cache/README.md)
 - [Measure QL: remaining gaps and order of work](0.12.0/measure-ql-gaps/README.md)
 - [Aggregating measures and materialized views](0.12.0/measure-aggregation-mv/README.md)
+- [Corrupt parts: startup fail-stop, wedge-proof background work and online eviction](0.12.0/part-quarantine/README.md)
 
 The native inverted-index replacement design shipped and its legacy engine
 dependency has since been fully removed; see
@@ -30,6 +31,7 @@ dependency has since been fully removed; see
 - [Streaming API: progressive queries and acknowledged write streams](0.13.0/streaming-api/README.md)
 
 - [Document Index: a first-class document model](0.13.0/document-index/README.md)
+- [RCA evidence collection: bounded native-log export](0.13.0/rca/README.md)
 
 - [RCA: collect FODC metric windows](0.13.0/rca/fodc-metrics.md)
 
