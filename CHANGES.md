@@ -6,6 +6,8 @@ Release Notes.
 
 ### Bug Fixes
 
+- Restore the measure grammar coverage audit with rejection cases for trace-only, duplicate, and malformed WITH options.
+- Isolate Go test caches from Docker-only jobs and split expensive CI suites to avoid job timeouts.
 - Keep canceled batch writes out of node-health accounting so stopping a writer cannot trigger failover or open circuit breakers for healthy nodes.
 - Restore unchanged child schemas to runtime caches when a group is recreated, so native logging recovers when its schema retry overlaps group deletion.
 - Persist prepared snapshots outside table reader locks before publishing them in `measure`, `stream`, and `trace`/SIDX, and defer marking obsolete parts removable until persistence succeeds so failed manifest writes cannot delete parts referenced by the last durable snapshot. Fixes [apache/skywalking#14324](https://github.com/apache/skywalking/issues/14324).
@@ -25,6 +27,7 @@ Release Notes.
 - Fix a trace query over several groups returning a truncated result as a success in a cluster when the scan of one group failed.
 - Fix a trace query by trace IDs with a filter on another tag returning a truncated result as a success in a cluster when a data node failed to read the rest, for example after its time limit.
 - Stop a server from keeping a compression buffer of 8 MiB per CPU once it has merged parts: a zstd input of up to 256 KiB, such as the primary block of a trace part, now uses a small window. The compressed bytes are the same.
+- Size the buffer of a sequential file reader by the file and pool only full-size readers, so a merge no longer holds, and leaves pooled, a full IO-size buffer for every small file it reads. Part of [apache/skywalking#14328](https://github.com/apache/skywalking/issues/14328).
 
 ### Features
 

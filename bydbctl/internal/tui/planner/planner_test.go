@@ -18,10 +18,15 @@
 package planner
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
+	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/bydbctl/internal/tui/session"
+	corebydbql "github.com/apache/skywalking-banyandb/pkg/bydbql"
+	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
 
 func TestCompileBuildsTypedMeasureQuery(t *testing.T) {
@@ -159,25 +164,238 @@ func TestCompileDisplayDraftRendersResourceSkeleton(t *testing.T) {
 	}
 }
 
-func TestCompileRejectsFieldFiltersAndTagAggregations(t *testing.T) {
-	schema := session.SchemaSnapshot{
-		Type:   session.ResourceTypeMeasure,
-		Name:   "service_latency",
-		Groups: []string{"production"},
-		Columns: []session.SchemaColumn{
-			{Name: "service", Kind: session.SchemaColumnTag, Type: session.SchemaValueTypeString},
-			{Name: "latency", Kind: session.SchemaColumnField, Type: session.SchemaValueTypeFloat},
+func TestCompileMeasureFieldFilters(t *testing.T) {
+	schema := goldenMeasureSchema()
+	schema.Columns = append(schema.Columns, session.SchemaColumn{Name: "state", Kind: session.SchemaColumnField, Type: session.SchemaValueTypeString})
+	resource := Resource{Type: schema.Type, Name: schema.Name, Groups: schema.Groups}
+	for _, tc := range []struct {
+		filter *Predicate
+		want   string
+	}{
+		{equal("cpm", 100), "cpm = 100"},
+		{notEqual("cpm", 100), "cpm != 100"},
+		{comparison("latency", OperatorGreaterThan, 100), "latency > 100"},
+		{comparison("latency", OperatorGreaterEqual, json.Number("100.25")), "latency >= 100.25"},
+		{comparison("latency", OperatorLessThan, -0.5), "latency < -0.5"},
+		{comparison("cpm", OperatorLessEqual, json.Number("500")), "cpm <= 500"},
+		{in("cpm", OperatorIn, 100, 200), "cpm IN (100, 200)"},
+		{in("cpm", OperatorNotIn, 100, 200), "cpm NOT IN (100, 200)"},
+		{in("latency", OperatorIn, 0.5, json.Number("1.25e-3")), "latency IN (0.5, 1.25e-3)"},
+		{equal("state", "healthy"), "state = 'healthy'"},
+		{in("state", OperatorNotIn, "ok", "error"), "state NOT IN ('ok', 'error')"},
+		{
+			and(equal("service", "checkout"), or(equal("status", 500), comparison("latency", OperatorGreaterThan, 100))),
+			"(service = 'checkout') AND ((status = 500) OR (latency > 100))",
+		},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			plan := QueryPlan{Resource: resource, Filter: tc.filter}
+			assertCompiledMeasure(t, plan, schema, "WHERE "+tc.want)
+		})
+	}
+}
+
+func TestCompileMeasureRejectsInvalidFieldFilters(t *testing.T) {
+	schema := goldenMeasureSchema()
+	schema.Columns = append(schema.Columns,
+		session.SchemaColumn{Name: "payload", Kind: session.SchemaColumnField, Type: session.SchemaValueTypeBinary},
+		session.SchemaColumn{Name: "state", Kind: session.SchemaColumnField, Type: session.SchemaValueTypeString},
+	)
+	resource := Resource{Type: schema.Type, Name: schema.Name, Groups: schema.Groups}
+	for _, operator := range []Operator{"MATCH", "HAVING", "NOT HAVING", "CONTAINS", "NOT CONTAINS", "LIKE", "ILIKE"} {
+		t.Run(string(operator), func(t *testing.T) {
+			_, err := Compile(QueryPlan{Resource: resource, Filter: comparison("latency", operator, "value")}, schema)
+			if err == nil || !strings.Contains(err.Error(), "unsupported filter operator") {
+				t.Fatalf("expected unsupported operator, got %v", err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		filter *Predicate
+		want   string
+	}{
+		{equal("unknown", 1), "typed schema metadata"},
+		{equal("Latency", 1), "typed schema metadata"},
+		{equal("cpm", 1.25), "must be an integer"},
+		{equal("latency", "1.25"), "must be numeric"},
+		{equal("state", 1), "must be a string"},
+		{equal("payload", "data"), "not supported for deterministic filters"},
+		{comparison("cpm", OperatorIn, 1), "non-empty value array"},
+		{in("cpm", OperatorNotIn), "non-empty value array"},
+		{in("latency", OperatorIn, 1, "bad"), "must be numeric"},
+	} {
+		_, err := Compile(QueryPlan{Resource: resource, Filter: tc.filter}, schema)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("filter %+v: want %q, got %v", tc.filter, tc.want, err)
+		}
+	}
+}
+
+func assertCompiledMeasure(t *testing.T, plan QueryPlan, schema session.SchemaSnapshot, clauses string) {
+	t.Helper()
+	compiled, err := Compile(plan, schema)
+	if err != nil {
+		t.Fatalf("%s with sortable indexes %v: %v", clauses, schema.SortableIndexes, err)
+	}
+	want := "SELECT * FROM MEASURE service_latency IN production TIME > '-30m' " + clauses + " LIMIT 10"
+	if compiled.Query != want {
+		t.Fatalf("want %q, got %q", want, compiled.Query)
+	}
+	if _, parseErr := corebydbql.ParseQuery(compiled.Query); parseErr != nil {
+		t.Fatalf("cannot parse %q: %v", compiled.Query, parseErr)
+	}
+}
+
+func TestCompileMeasureOrderByColumns(t *testing.T) {
+	schema := goldenMeasureSchema()
+	schema.Columns = append(schema.Columns,
+		session.SchemaColumn{Name: "default.service_id", Kind: session.SchemaColumnEntityTag, Type: session.SchemaValueTypeString},
+		session.SchemaColumn{Name: "labels", Kind: session.SchemaColumnTag, Type: session.SchemaValueTypeStringArray},
+	)
+	resource := Resource{Type: schema.Type, Name: schema.Name, Groups: schema.Groups}
+	rules := []session.SortableIndex{{RuleName: "service_index"}}
+	for _, indexes := range [][]session.SortableIndex{rules, nil} {
+		schema.SortableIndexes = indexes
+		for _, tc := range []struct {
+			order Order
+			want  string
+		}{
+			{Order{IndexRule: "latency", Direction: OrderDescending}, "latency DESC"},
+			{Order{IndexRule: "service", Direction: OrderAscending}, "service ASC"},
+			{Order{IndexRule: "service_id", Direction: OrderAscending}, "default.service_id ASC"},
+			{Order{IndexRule: "endpoint", Direction: OrderAscending}, "endpoint ASC"},
+			{Order{IndexRule: "TIME", Direction: OrderDescending}, "TIME DESC"},
+			{Order{Direction: OrderAscending}, "ASC"},
+		} {
+			assertCompiledMeasure(t, QueryPlan{Resource: resource, OrderBy: &tc.order}, schema, "ORDER BY "+tc.want)
+		}
+		for _, key := range []string{"missing", "Latency", "labels", "latency DESC"} {
+			plan := QueryPlan{Resource: resource, OrderBy: &Order{IndexRule: key, Direction: OrderDescending}}
+			_, err := Compile(plan, schema)
+			if err == nil || DescribeError(err).Code != "ORDER_INDEX_NOT_SORTABLE" || DescribeError(err).Path != "/order_by/index_rule" {
+				t.Errorf("expected order diagnostic for %q with rules %v, got %v", key, indexes, err)
+			}
+		}
+	}
+	schema.SortableIndexes = rules
+	plan := QueryPlan{Resource: resource, OrderBy: &Order{IndexRule: "service_index", Direction: OrderDescending}}
+	assertCompiledMeasure(t, plan, schema, "ORDER BY service_index DESC")
+	plan.OrderBy = &Order{IndexRule: "latency", Direction: "invalid"}
+	if _, err := Compile(plan, schema); err == nil || !strings.Contains(err.Error(), "unsupported order direction") {
+		t.Fatalf("expected invalid direction rejection, got %v", err)
+	}
+}
+
+func TestCompileMeasureFieldFilterAndOrder(t *testing.T) {
+	schema := goldenMeasureSchema()
+	schema.SortableIndexes = []session.SortableIndex{{RuleName: "service_index"}}
+	plan := QueryPlan{
+		Resource:   Resource{Type: schema.Type, Name: schema.Name, Groups: schema.Groups},
+		Projection: []Projection{{Column: "service"}},
+		Filter:     comparison("latency", OperatorGreaterThan, 100),
+		OrderBy:    &Order{IndexRule: "latency", Direction: OrderDescending},
+	}
+	compiled, err := Compile(plan, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "SELECT service FROM MEASURE service_latency IN production TIME > '-30m' WHERE latency > 100 ORDER BY latency DESC LIMIT 10"
+	if compiled.Query != want {
+		t.Fatalf("want %q, got %q", want, compiled.Query)
+	}
+
+	// Bind against a local schema to verify that the hidden field reaches both liaison operators.
+	statement, err := corebydbql.Prepare(compiled.Query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemas := map[corebydbql.MeasureSource]*databasev1.Measure{
+		{Group: "production", Name: "service_latency"}: {
+			TagFamilies: []*databasev1.TagFamilySpec{
+				{Name: "default", Tags: []*databasev1.TagSpec{{Name: "service", Type: databasev1.TagType_TAG_TYPE_STRING}}},
+			},
+			Fields: []*databasev1.FieldSpec{{Name: "latency", FieldType: databasev1.FieldType_FIELD_TYPE_FLOAT}},
 		},
 	}
-	resource := Resource{Type: session.ResourceTypeMeasure, Name: "service_latency", Groups: []string{"production"}}
-	_, filterErr := Compile(QueryPlan{
-		Resource:  resource,
-		Filter:    &Predicate{Column: "latency", Operator: OperatorGreaterThan, Value: 100},
-		TimeRange: TimeRange{Start: "-30m"},
-	}, schema)
-	if filterErr == nil || DescribeError(filterErr).Code != "FILTER_COLUMN_NOT_TAG" {
-		t.Fatalf("expected field-filter diagnostic, got %v", filterErr)
+	template, err := corebydbql.NewTransformer(nil).CompileMeasureWithSchemas(t.Context(), statement, schemas)
+	if err != nil {
+		t.Fatal(err)
 	}
+	execution, err := template.BindParams(nil, time.Unix(3600, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if execution.Plan == nil || execution.Plan.Filter == nil || execution.Plan.Sort == nil {
+		t.Fatalf("expected liaison filtering and ordering, got %+v", execution.Plan)
+	}
+	filter := execution.Plan.Filter
+	if filter.Op != ">" || len(filter.Args) != 2 || filter.Args[0].Op != "column" ||
+		filter.Args[0].Source.Name != "latency" || filter.Args[0].Source.Role != vectorized.RoleField {
+		t.Fatalf("expected liaison filter on latency field, got %+v", filter)
+	}
+	if len(execution.Plan.Sort.Keys) != 1 {
+		t.Fatalf("expected 1 sort key, got %d", len(execution.Plan.Sort.Keys))
+	}
+	sortKey := execution.Plan.Sort.Keys[0]
+	if !sortKey.Descending || sortKey.Expr == nil || sortKey.Expr.Op != "column" {
+		t.Fatalf("expected descending liaison sort expression, got %+v", sortKey)
+	}
+	foundSortLatency := false
+	for _, slot := range execution.Plan.Slots {
+		if slot.Output.Name == sortKey.Expr.Source.Name &&
+			slot.Source.Name == "latency" && slot.Source.Role == vectorized.RoleField {
+			foundSortLatency = true
+			break
+		}
+	}
+	if !foundSortLatency {
+		t.Fatalf("expected liaison sort key %q to bind hidden latency field, got slots %+v", sortKey.Expr.Source.Name, execution.Plan.Slots)
+	}
+}
+
+func TestCompileNonMeasureColumnRestrictions(t *testing.T) {
+	timeOrder := &Order{IndexRule: "TIME", Direction: OrderAscending}
+	tagOrder := &Order{IndexRule: "service", Direction: OrderAscending}
+	fieldFilter := equal("latency", 1)
+	for _, tc := range []struct {
+		filter   *Predicate
+		order    *Order
+		resource session.ResourceType
+		want     string
+	}{
+		{fieldFilter, nil, session.ResourceTypeStream, "FILTER_COLUMN_NOT_TAG"},
+		{fieldFilter, timeOrder, session.ResourceTypeTrace, "FILTER_COLUMN_NOT_TAG"},
+		{fieldFilter, nil, session.ResourceTypeProperty, "FILTER_COLUMN_NOT_TAG"},
+		{fieldFilter, nil, session.ResourceTypeTopN, "FILTER_COLUMN_NOT_TAG"},
+		{nil, tagOrder, session.ResourceTypeStream, "ORDER_INDEX_NOT_SORTABLE"},
+		{nil, tagOrder, session.ResourceTypeTrace, "ORDER_INDEX_NOT_SORTABLE"},
+		{nil, tagOrder, session.ResourceTypeProperty, "ORDER_INDEX_NOT_SORTABLE"},
+		{nil, nil, session.ResourceTypeTrace, "TRACE_SCAN_UNBOUNDED"},
+		{equal("service", "checkout"), nil, session.ResourceTypeTopN, "TOPN_FILTER_NOT_ENTITY_TAG"},
+	} {
+		t.Run(tc.resource.String()+"/"+tc.want, func(t *testing.T) {
+			schema := session.SchemaSnapshot{
+				Type: tc.resource,
+				Columns: []session.SchemaColumn{
+					{Name: "latency", Kind: session.SchemaColumnField, Type: session.SchemaValueTypeFloat},
+					{Name: "service", Kind: session.SchemaColumnTag, Type: session.SchemaValueTypeString},
+				},
+			}
+			resource := Resource{Type: tc.resource, Name: "example", Groups: []string{"production"}}
+			plan := QueryPlan{Resource: resource, Filter: tc.filter, OrderBy: tc.order}
+			if tc.resource == session.ResourceTypeTopN {
+				plan.TopN = 5
+			}
+			if _, err := Compile(plan, schema); err == nil || DescribeError(err).Code != tc.want {
+				t.Fatalf("expected %s, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestCompileRejectsTagAggregation(t *testing.T) {
+	schema := goldenMeasureSchema()
+	resource := Resource{Type: schema.Type, Name: schema.Name, Groups: schema.Groups}
 	_, aggregateErr := Compile(QueryPlan{
 		Resource:   resource,
 		Projection: []Projection{{Aggregate: &Aggregate{Function: AggregateCount, Column: "service"}}},
@@ -489,6 +707,14 @@ func TestCompileTopNUsesRealAggregationCapabilities(t *testing.T) {
 	wantFragment := "FROM MEASURE service_latency_topn IN production TIME > '-30m' WHERE service_id = 'checkout' AGGREGATE BY MEAN ORDER BY DESC"
 	if !strings.Contains(compiled.Query, wantFragment) {
 		t.Fatalf("unexpected TopN query: %s", compiled.Query)
+	}
+	_, namedOrderErr := Compile(QueryPlan{
+		Resource: resource,
+		OrderBy:  &Order{IndexRule: "service_id", Direction: OrderDescending},
+		TopN:     10,
+	}, schema)
+	if namedOrderErr == nil || !strings.Contains(namedOrderErr.Error(), "TOPN order cannot select an index rule") {
+		t.Fatalf("expected TOPN named order rejection, got %v", namedOrderErr)
 	}
 	_, directionErr := Compile(QueryPlan{
 		Resource:  resource,

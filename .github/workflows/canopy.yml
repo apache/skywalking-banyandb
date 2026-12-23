@@ -302,6 +302,9 @@ jobs:
         uses: ./.github/actions/setup-build-env
         with:
           download-artifacts: 'false'
+          # This job builds inside Docker; an unused host Go cache can otherwise
+          # be saved first and prevent Go jobs from caching their dependencies.
+          setup-go: 'false'
           setup-docker: 'true'
 
       # PR-only: the single-arch local build exists solely to feed the
