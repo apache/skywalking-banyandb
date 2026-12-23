@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 
+	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
@@ -140,15 +141,7 @@ func (v *streamVecScan) NextBatch(ctx context.Context) (*vectorized.RecordBatch,
 // releaseHeld releases a cursor and returns its soft reservation and its lease
 // charge. It needs no context, so Release can call it on any path.
 func (v *streamVecScan) releaseHeld(held heldCursor) {
-	if held.bc != nil {
-		releaseBlockCursor(held.bc)
-	}
-	if held.memBytes > 0 && v.mem != nil {
-		v.mem.Release(held.memBytes)
-	}
-	if held.leaseBytes > 0 && v.lease != nil {
-		v.lease.Refund(held.leaseBytes)
-	}
+	releaseHeldBlock(held, v.lease, v.mem)
 }
 
 // nextCursor returns the next loaded cursor, pulling ONE scanner result batch (at
@@ -306,52 +299,7 @@ func (v *streamVecScan) dropBatch() {
 // loadHeld charges, soft-reserves and decodes one scanned block. A failure returns
 // an error with nothing held; a block with no matching row returns a zero cursor.
 func (v *streamVecScan) loadHeld(ctx context.Context, bs *blockScanResult, is indexSchema) (heldCursor, error) {
-	held := heldCursor{leaseBytes: bs.bm.uncompressedSizeBytes}
-	if v.lease != nil && held.leaseBytes > 0 {
-		if err := ctx.Err(); err != nil {
-			return heldCursor{}, err
-		}
-		if err := v.lease.Charge(held.leaseBytes); err != nil {
-			return heldCursor{}, err
-		}
-	} else {
-		held.leaseBytes = 0
-	}
-	// Metadata preflight for the QueryMemoryMiB soft budget: predict whether
-	// decoding this block would push the bytes this scan holds over the budget and,
-	// if so, FAIL LOUD before the expensive decode. The first block always decodes
-	// (first-block exception) so a too-small budget never rejects the whole query.
-	// When no budget is set (v.mem == nil) every block is decoded; the block
-	// scanner's protector.Memory quota still bounds it.
-	if v.mem != nil {
-		blockBytes := int64(bs.bm.uncompressedSizeBytes)
-		if v.budgetEngaged {
-			if reserveErr := v.mem.Reserve(blockBytes); reserveErr != nil {
-				v.releaseHeld(held)
-				return heldCursor{}, fmt.Errorf("%w: %w", ErrQueryMemoryBudgetExceeded, reserveErr)
-			}
-			held.memBytes = blockBytes
-		} else {
-			if v.mem.Reserve(blockBytes) == nil {
-				held.memBytes = blockBytes
-			}
-			v.budgetEngaged = true
-		}
-	}
-	bc := generateBlockCursor()
-	bc.init(bs.p, &bs.bm, bs.qo)
-	if !loadBlockCursor(bc, v.tmpBlock, bs.qo, is) {
-		// loadBlockCursor has already released the cursor; only the budget is left.
-		v.releaseHeld(held)
-		return heldCursor{}, nil
-	}
-	if !v.asc {
-		bc.idx = len(bc.timestamps) - 1
-	} else {
-		bc.idx = 0
-	}
-	held.bc = bc
-	return held, nil
+	return loadHeldBlock(ctx, bs, is, v.tmpBlock, v.lease, v.mem, &v.budgetEngaged, v.asc)
 }
 
 // cursorToBatch converts a window [off, off+n) of a loaded blockCursor into a
@@ -576,6 +524,37 @@ func (s *stream) queryVectorized(ctx context.Context, sqo model.StreamQueryOptio
 		asc = false
 	}
 
+	var lease query.BudgetLease
+	if admittedLease, admitted := query.BudgetLeaseFromContext(ctx); admitted {
+		lease = admittedLease
+	}
+	if !indexOrder {
+		scan := &orderedTSVecScan{
+			sm:        s,
+			segments:  segments,
+			series:    series,
+			qo:        qo,
+			tr:        &tr,
+			schema:    schema,
+			mem:       mem,
+			lease:     lease,
+			active:    orderedTSCursorHeap{asc: asc},
+			batchSize: batchSize,
+			asc:       asc,
+			tmpBlock:  generateBlock(),
+		}
+		segmentsNeedRelease = false
+		return scan, nil
+	}
+	if sqo.Order.Index.GetType() == databasev1.IndexRule_TYPE_INVERTED && !sqo.Order.Index.GetNoSort() && len(sqo.Order.Index.GetTags()) == 1 {
+		scan, initErr := newOrderedIndexVecScan(ctx, s, segments, series, qo, &tr, schema, mem, lease, batchSize, asc, orderTagFamily, orderTagName)
+		if initErr != nil {
+			return nil, initErr
+		}
+		segmentsNeedRelease = false
+		return scan, nil
+	}
+
 	scan := &streamVecScan{
 		sm:             s,
 		segments:       segments,
@@ -584,16 +563,13 @@ func (s *stream) queryVectorized(ctx context.Context, sqo model.StreamQueryOptio
 		tr:             &tr,
 		schema:         schema,
 		mem:            mem,
+		lease:          lease,
 		batchSize:      batchSize,
 		asc:            asc,
 		indexOrder:     indexOrder,
 		orderTagFamily: orderTagFamily,
 		orderTagName:   orderTagName,
 		tmpBlock:       generateBlock(),
-	}
-	// The lease is captured once so Release can refund without a context.
-	if lease, admitted := query.BudgetLeaseFromContext(ctx); admitted {
-		scan.lease = lease
 	}
 	segmentsNeedRelease = false
 	return scan, nil

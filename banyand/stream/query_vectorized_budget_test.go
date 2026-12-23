@@ -340,9 +340,19 @@ func scanLeakCheck(t *testing.T, lease *peakLease) func(scan *streamVecScan) {
 	}
 }
 
+func budgetUnorderedIndexRule() *databasev1.IndexRule {
+	return &databasev1.IndexRule{
+		Metadata: &commonv1.Metadata{Name: "filter-idx", Id: indexOrderRuleID},
+		Tags:     []string{"filter-tag"},
+	}
+}
+
 func openBudgetScan(ctx context.Context, t *testing.T, s *stream, tr timestamp.TimeRange, entities [][]*modelv1.TagValue) *streamVecScan {
 	t.Helper()
-	src, err := s.queryVectorized(ctx, budgetQuery(tr, entities, &index.OrderBy{Sort: modelv1.Sort_SORT_ASC}))
+	src, err := s.queryVectorized(ctx, budgetQuery(tr, entities, &index.OrderBy{
+		Index: budgetUnorderedIndexRule(),
+		Sort:  modelv1.Sort_SORT_ASC,
+	}))
 	require.NoError(t, err)
 	scan, ok := src.(*streamVecScan)
 	require.True(t, ok)
@@ -414,7 +424,10 @@ func TestQueryVectorized_ScanOfBlocksWithoutProjectedFamilyRefundsEverything(t *
 	ctx, lease, release := admitBudgetLease(t)
 	defer release()
 	check := scanLeakCheck(t, lease)
-	sqo := budgetQuery(tr, entities, &index.OrderBy{Sort: modelv1.Sort_SORT_ASC})
+	sqo := budgetQuery(tr, entities, &index.OrderBy{
+		Index: budgetUnorderedIndexRule(),
+		Sort:  modelv1.Sort_SORT_ASC,
+	})
 	sqo.TagProjection = []model.TagProjection{{Family: "no-such-family", Names: []string{"missing"}}}
 	src, err := s.queryVectorized(ctx, sqo)
 	require.NoError(t, err)

@@ -360,6 +360,21 @@ func (i *localIndexScan) ExecuteVectorized(ctx context.Context) ([]*vectorized.R
 // FILTERED set. The egress re-applies the same filter (it is also the hidden-tag
 // strip) before the outer offset:offset+limit slice.
 func (i *localIndexScan) OpenVectorized(ctx context.Context) (executor.BatchIterator, *vectorized.BatchSchema, error) {
+	return i.openVectorized(ctx, true)
+}
+
+// OpenForMerge opens the group scan for a streaming multi-group merge that
+// performs global deduplication and limit enforcement itself. When the
+// storage source already emits globally ordered batches, skipping per-group
+// Distinct avoids duplicating the exact seen set per group.
+func (g VecMergeGroup) OpenForMerge(ctx context.Context) (executor.BatchIterator, *vectorized.BatchSchema, error) {
+	if scan, ok := g.Scan.(*localIndexScan); ok {
+		return scan.openVectorized(ctx, false)
+	}
+	return g.Scan.OpenVectorized(ctx)
+}
+
+func (i *localIndexScan) openVectorized(ctx context.Context, dedup bool) (executor.BatchIterator, *vectorized.BatchSchema, error) {
 	select {
 	case <-ctx.Done():
 		return nil, nil, ctx.Err()
@@ -430,9 +445,23 @@ func (i *localIndexScan) OpenVectorized(ctx context.Context) (executor.BatchIter
 		limitRows = uint32(i.maxElementSize)
 	}
 
-	pipeline, buildErr := vstream.BuildStreamMergePipeline(
-		&vecSourceOperator{source: source, schema: schema},
-		schema, desc, 0, limitRows, batchSize, i.maxElementSize, preMerge...)
+	var (
+		pipeline *vectorized.Pipeline
+		buildErr error
+	)
+	if ordered, ok := source.(executor.OrderedStreamVecScanSource); ok && ordered.Ordered() {
+		var orderedLimit uint32
+		if dedup {
+			orderedLimit = limitRows
+		}
+		pipeline, buildErr = vstream.BuildOrderedStreamPipeline(
+			&vecSourceOperator{source: source, schema: schema},
+			schema, 0, orderedLimit, dedup, preMerge...)
+	} else {
+		pipeline, buildErr = vstream.BuildStreamMergePipeline(
+			&vecSourceOperator{source: source, schema: schema},
+			schema, desc, 0, limitRows, batchSize, i.maxElementSize, preMerge...)
+	}
 	if buildErr != nil {
 		source.Release()
 		return nil, nil, buildErr

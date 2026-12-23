@@ -220,9 +220,14 @@ func TestQueryVectorized_MemoryBudget(t *testing.T) {
 	// (first-block exception) but the next over-budget block fails the query loud.
 	budgetSrc, err := s.queryVectorized(ctx, sqo)
 	require.NoError(t, err)
-	vs, ok := budgetSrc.(*streamVecScan)
-	require.True(t, ok, "expected *streamVecScan")
-	vs.mem = vectorized.NewMemoryTracker(1)
+	switch vs := budgetSrc.(type) {
+	case *streamVecScan:
+		vs.mem = vectorized.NewMemoryTracker(1)
+	case *orderedTSVecScan:
+		vs.mem = vectorized.NewMemoryTracker(1)
+	default:
+		require.Failf(t, "unexpected scan source type", "%T", budgetSrc)
+	}
 	_, err = BuildElementsFromVecBatches(ctx, budgetSrc, sqo.TagProjection)
 	require.Error(t, err, "an over-budget block must fail loud, not silently truncate")
 	require.ErrorIs(t, err, ErrQueryMemoryBudgetExceeded)
