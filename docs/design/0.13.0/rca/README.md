@@ -257,14 +257,35 @@ in time order gives the longest complete start of the window.
   when no relevant unit is left.
 - Only one unit stream is open at a time. The client subtracts a unit from the budget after its
   `UnitFinished` passed the checks below, and only then opens the next stream with what is left.
-- **Bytes** are measured by the client: it subtracts the size of the files it received, whose size
-  and CRC-32 it already checks. **Rows** are counted by the node. The client does not read the CSV
-  to count them; it checks that the numbers agree: `rows` is the sum of `tuple_rows` and the sum of
+- **Bytes** are guarded by the client before every chunk write. It counts all CSV bytes already
+  written across nodes and units, including the current temporary file and each header. If the
+  entire next chunk would exceed the remaining allowance, it rejects the chunk without writing
+  any of it, ends with exit `3` and publishes no manifest; it does not wait for `UnitFinished`.
+  Renaming a temporary file does not count its bytes again. After a unit finishes, the client
+  reconciles this counter with the received file sizes, whose size and CRC-32 it already checks.
+  **Rows** are counted by the node. The client does not read the CSV to count them; it checks that the numbers agree: `rows` is the sum of `tuple_rows` and the sum of
   the row counts the node reports for each file (`FileFinished.row_counts`, which exists today). A
   unit with more rows or bytes than it was allowed, or with numbers that do not agree, ends the run
   with exit `3` and no manifest.
-- `--max-bytes` counts the CSV files. The schema files and `manifest.json` are small, do not grow
-  with the logs and are not counted.
+- `--max-bytes` counts only CSV bytes, not the entire collection directory or process memory.
+  Plan inventory, progress, schemas, warnings and manifest metadata can grow with the number of
+  parts, shards and units, even when few rows match. They need separate guards for RCA collection:
+  - the client accepts at most 32 MiB of cumulative serialized plan inventory per run, across all
+    nodes and frames, checked before retaining each frame; splitting inventory across frames does
+    not reset the counter;
+  - all non-CSV files in the output directory together have a separate 32 MiB allowance, including
+    progress, schemas, manifest and temporary files. Every write checks the remaining allowance;
+    replacement files count alongside the old file until it is removed. The manifest is serialized
+    through a bounded writer, not first assembled as an unbounded encoded buffer;
+  - accumulated warnings and other variable-sized metadata are accounted for before retention
+    against a separate 32 MiB serialized-metadata allowance. Essential provenance is never silently
+    dropped to make it fit.
+
+  These are internal RCA safety limits, not new CLI flags or limits on ordinary `data export`.
+  Exceeding one fails with exit `3`, no published manifest, and the session cleanup instructions
+  from §10. The error names the allowance exceeded and suggests a narrower time window. These
+  guards bound retained metadata by encoded size, not exact Go heap usage; transport frame limits
+  still apply before decoding. They do not bound server snapshot disk usage or scanning work.
 
 ## 8. Coverage
 
@@ -432,8 +453,9 @@ rules:
 - `resultCoverage` is `complete` or `partial`. What the data cannot prove about one producer is
   `unknown`, and an empty result is never reported as healthy. Whether a source may report `unknown`
   for the whole result is decided with that source.
-- Exit `0` is complete evidence and `8` is evidence with gaps. A run without a finished manifest
-  ends with neither.
+- Exit `0` satisfies the source's documented completeness conditions; `8` is evidence with gaps
+  or uncertainty. For native logs, completeness is snapshot-scoped as in §8.1, not proof that every
+  produced log was captured. A run without a finished manifest ends with neither.
 - The output is private: directory `0700`, files `0600`, no credentials in the manifest or in
   errors, nothing uploaded.
 - A file path in the manifest, with its size and CRC-32, identifies an artifact.
@@ -558,6 +580,17 @@ uses `1` for one that is not empty.
   byte that fits and one a byte below.
 - The budget ends on the first node: the units after it are `not_collected`, and the totals on disk
   are never above the limits.
+- A node confirms the byte limit but sends an oversized chunk without `UnitFinished`: the chunk
+  is rejected before writing, exit `3`, no manifest. Repeat with individually small chunks whose
+  cumulative size crosses the limit over several files and units. Count temporary files as well
+  as finalized files; a rename must not double-count bytes.
+- A large inventory with few matching rows reaches each metadata allowance independently: plan
+  frames, retained warnings, and output metadata including progress and temporary manifest files.
+  Test just below, at and above each allowance, using smaller injected limits in unit tests.
+  Splitting a plan into more frames must not evade its limit; no write or retention crosses its
+  allowance. Failure is exit `3`, no published manifest, with a diagnostic and session cleanup
+  instructions, not truncated provenance or a false `complete` result.
+- Ordinary `data export` does not acquire the RCA-specific metadata allowances.
 
 **Coverage**
 
