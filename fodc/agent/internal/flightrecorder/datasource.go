@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/apache/skywalking-banyandb/fodc/agent/internal/metrics"
 )
@@ -42,6 +43,15 @@ type MetricRingBuffer = RingBuffer[float64]
 // TimestampRingBuffer is a type alias for RingBuffer[int64].
 type TimestampRingBuffer = RingBuffer[int64]
 
+// sampleTimeRingBuffer holds the Unix seconds of the values in a MetricRingBuffer; 32 bits keep a sample at 12 bytes.
+type sampleTimeRingBuffer = RingBuffer[uint32]
+
+// Sample is a metric value and the time of the polling cycle that read it.
+type Sample struct {
+	Time  time.Time
+	Value float64
+}
+
 // NewMetricRingBuffer creates a new MetricRingBuffer.
 func NewMetricRingBuffer() *MetricRingBuffer {
 	return NewRingBuffer[float64]()
@@ -50,11 +60,6 @@ func NewMetricRingBuffer() *MetricRingBuffer {
 // NewTimestampRingBuffer creates a new TimestampRingBuffer.
 func NewTimestampRingBuffer() *TimestampRingBuffer {
 	return NewRingBuffer[int64]()
-}
-
-// UpdateMetricRingBuffer adds a metric value to the metric ring buffer.
-func UpdateMetricRingBuffer(mrb *MetricRingBuffer, v float64) {
-	mrb.Add(v)
 }
 
 // UpdateTimestampRingBuffer adds a timestamp value to the timestamp ring buffer.
@@ -66,11 +71,12 @@ func UpdateTimestampRingBuffer(trb *TimestampRingBuffer, v int64) {
 
 // Datasource stores metrics data with ring buffers.
 type Datasource struct {
-	metrics      map[string]*MetricRingBuffer // Map from metric name+labels to RingBuffer storing metric values
-	descriptions map[string]string            // Map from metric name to HELP content descriptions
-	types        map[string]string            // Map from metric name to Prometheus type string
-	sources      map[string]string            // Map from metric name+labels to the source that wrote it through ReplaceBatch
-	timestamps   *TimestampRingBuffer         // RingBuffer storing timestamps for each polling cycle
+	metrics      map[string]*MetricRingBuffer     // Map from metric name+labels to RingBuffer storing metric values
+	sampleTimes  map[string]*sampleTimeRingBuffer // Map from metric name+labels to the times of its values, always updated with metrics
+	descriptions map[string]string                // Map from metric name to HELP content descriptions
+	types        map[string]string                // Map from metric name to Prometheus type string
+	sources      map[string]string                // Map from metric name+labels to the source that wrote it through ReplaceBatch
+	timestamps   *TimestampRingBuffer             // RingBuffer storing timestamps for each polling cycle
 	mu           sync.RWMutex
 	CapacitySize int64 // Memory limit in bytes
 }
@@ -79,6 +85,7 @@ type Datasource struct {
 func NewDatasource() *Datasource {
 	return &Datasource{
 		metrics:      make(map[string]*MetricRingBuffer),
+		sampleTimes:  make(map[string]*sampleTimeRingBuffer),
 		timestamps:   NewTimestampRingBuffer(),
 		descriptions: make(map[string]string),
 		types:        make(map[string]string),
@@ -102,18 +109,27 @@ func (ds *Datasource) Update(m *metrics.RawMetric) error {
 	}
 	metricKey := mk.String()
 
-	if _, exists := ds.metrics[metricKey]; !exists {
-		ds.metrics[metricKey] = NewMetricRingBuffer()
-	}
 	if m.Desc != "" {
 		ds.descriptions[m.Name] = m.Desc
 	}
 	if m.Type != "" {
 		ds.types[m.Name] = m.Type
 	}
-	UpdateMetricRingBuffer(ds.metrics[metricKey], m.Value)
+	ds.addSampleLocked(metricKey, m.Value, time.Now().Unix())
 
 	return nil
+}
+
+// addSampleLocked adds a value and its time to the buffers of a metric. The caller must hold ds.mu.
+func (ds *Datasource) addSampleLocked(metricKey string, value float64, timestamp int64) {
+	values, exists := ds.metrics[metricKey]
+	if !exists {
+		values = NewMetricRingBuffer()
+		ds.metrics[metricKey] = values
+		ds.sampleTimes[metricKey] = NewRingBuffer[uint32]()
+	}
+	values.Add(value)
+	ds.sampleTimes[metricKey].Add(uint32(timestamp)) // #nosec G115 -- Unix seconds fit until 2106
 }
 
 // AddTimestamp adds a timestamp for the current polling cycle.
@@ -154,6 +170,7 @@ func (ds *Datasource) ReplaceBatch(source string, rawMetrics []metrics.RawMetric
 			continue
 		}
 		delete(ds.metrics, metricKey)
+		delete(ds.sampleTimes, metricKey)
 		delete(ds.sources, metricKey)
 		removedNames[metricKeyName(metricKey)] = struct{}{}
 	}
@@ -175,8 +192,7 @@ func (ds *Datasource) ReplaceBatch(source string, rawMetrics []metrics.RawMetric
 func (ds *Datasource) writeBatchLocked(source string, rawMetrics []metrics.RawMetric, timestamp int64) map[string]struct{} {
 	UpdateTimestampRingBuffer(ds.timestamps, timestamp)
 
-	// Track which RingBuffers were updated in this batch
-	updatedBuffers := make([]*MetricRingBuffer, 0, len(rawMetrics))
+	updatedKeys := make([]string, 0, len(rawMetrics))
 	written := make(map[string]struct{}, len(rawMetrics))
 
 	for idx := range rawMetrics {
@@ -188,9 +204,6 @@ func (ds *Datasource) writeBatchLocked(source string, rawMetrics []metrics.RawMe
 		}
 		metricKey := mk.String()
 
-		if _, exists := ds.metrics[metricKey]; !exists {
-			ds.metrics[metricKey] = NewMetricRingBuffer()
-		}
 		if source != "" {
 			ds.sources[metricKey] = source
 		}
@@ -200,14 +213,14 @@ func (ds *Datasource) writeBatchLocked(source string, rawMetrics []metrics.RawMe
 		if m.Type != "" {
 			ds.types[m.Name] = m.Type
 		}
-		buffer := ds.metrics[metricKey]
-		UpdateMetricRingBuffer(buffer, m.Value)
-		updatedBuffers = append(updatedBuffers, buffer)
+		ds.addSampleLocked(metricKey, m.Value, timestamp)
+		updatedKeys = append(updatedKeys, metricKey)
 		written[metricKey] = struct{}{}
 	}
 
-	for _, buffer := range updatedBuffers {
-		buffer.FinalizeLastVisible()
+	for _, metricKey := range updatedKeys {
+		ds.metrics[metricKey].FinalizeLastVisible()
+		ds.sampleTimes[metricKey].FinalizeLastVisible()
 	}
 
 	if ds.timestamps != nil {
@@ -233,8 +246,9 @@ func (ds *Datasource) SetCapacity(capacity int64) {
 
 	computedCapacity := ds.ComputeCapacity(capacity)
 
-	for _, metricBuffer := range ds.metrics {
+	for metricKey, metricBuffer := range ds.metrics {
 		metricBuffer.SetCapacity(computedCapacity)
+		ds.sampleTimes[metricKey].SetCapacity(computedCapacity)
 	}
 
 	if ds.timestamps != nil {
@@ -253,8 +267,8 @@ func (ds *Datasource) ComputeCapacity(capacitySize int64) int {
 	}
 
 	// Fixed Overheads
-	// Metrics Map Overhead
-	metricsMapOverhead := mapBaseOverhead + (numMetrics * mapEntryOverhead)
+	// Metrics and Sample Times Map Overhead
+	metricsMapOverhead := 2 * (mapBaseOverhead + (numMetrics * mapEntryOverhead))
 
 	// Descriptions Map Overhead
 	descriptionsMapOverhead := mapBaseOverhead + (numMetrics * descMapEntryOverhead)
@@ -268,9 +282,9 @@ func (ds *Datasource) ComputeCapacity(capacitySize int64) int {
 		stringOverhead += stringHeaderSize + len(desc)
 	}
 
-	// For each metric RingBuffer: mutex (24 bytes) + lastVisibleMu (24 bytes) + slice header (24 bytes) +
+	// For each of the value and time RingBuffers of a metric: mutex (24 bytes) + lastVisibleMu (24 bytes) + slice header (24 bytes) +
 	// next field (8 bytes) + size field (8 bytes) + visibleSize field (8 bytes) + lastVisibleVal (8 bytes)
-	metricBufferOverhead := numMetrics * (24 + 24 + sliceHeaderSize + intSize + intSize + intSize + intSize)
+	metricBufferOverhead := 2 * numMetrics * (24 + 24 + sliceHeaderSize + intSize + intSize + intSize + intSize)
 	// For timestamp RingBuffer: pointer (8 bytes) + mutex (24 bytes) + lastVisibleMu (24 bytes) +
 	// slice header (24 bytes) + next (8 bytes) + size (8 bytes) + visibleSize (8 bytes) + lastVisibleVal (8 bytes)
 	timestampBufferOverhead := 8 + 24 + 24 + sliceHeaderSize + intSize + intSize + intSize + intSize
@@ -283,9 +297,9 @@ func (ds *Datasource) ComputeCapacity(capacitySize int64) int {
 	}
 
 	// Variable Costs per entry
-	// Float64 values: numMetrics * 8 bytes
+	// Float64 value and uint32 time: numMetrics * 12 bytes
 	// Timestamp: 8 bytes
-	bytesPerEntry := int64((numMetrics * 8) + 8)
+	bytesPerEntry := int64((numMetrics * 12) + 8)
 
 	availableMemory := capacitySize - totalFixedOverhead
 
@@ -306,6 +320,46 @@ func (ds *Datasource) GetMetrics() map[string]*MetricRingBuffer {
 	result := make(map[string]*MetricRingBuffer)
 	for k, v := range ds.metrics {
 		result[k] = v
+	}
+	return result
+}
+
+// GetSamples returns the samples of every metric from start to end, both included; a nil bound is open. Metrics without
+// a sample there are left out. It locks one metric at a time, so a long read doesn't hold up the next polling cycle.
+func (ds *Datasource) GetSamples(start, end *time.Time) map[string][]Sample {
+	result := make(map[string][]Sample)
+	for metricKey := range ds.GetMetrics() {
+		values, times := ds.samplesOf(metricKey)
+		for i, seconds := range times {
+			t := time.Unix(int64(seconds), 0)
+			if (start != nil && t.Before(*start)) || (end != nil && t.After(*end)) {
+				continue
+			}
+			result[metricKey] = append(result[metricKey], Sample{Time: t, Value: values[i]})
+		}
+	}
+	return result
+}
+
+func (ds *Datasource) samplesOf(metricKey string) ([]float64, []uint32) {
+	ds.mu.RLock()
+	defer ds.mu.RUnlock()
+
+	values, exists := ds.metrics[metricKey]
+	if !exists {
+		return nil, nil
+	}
+	return values.GetAllValues(), ds.sampleTimes[metricKey].GetAllValues()
+}
+
+// GetLatestSamples returns the newest sample of every metric.
+func (ds *Datasource) GetLatestSamples() map[string]Sample {
+	ds.mu.RLock()
+	defer ds.mu.RUnlock()
+
+	result := make(map[string]Sample, len(ds.metrics))
+	for metricKey, values := range ds.metrics {
+		result[metricKey] = Sample{Time: time.Unix(int64(ds.sampleTimes[metricKey].GetCurrentValue()), 0), Value: values.GetCurrentValue()}
 	}
 	return result
 }

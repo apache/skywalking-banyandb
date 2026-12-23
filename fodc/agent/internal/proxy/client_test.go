@@ -1025,47 +1025,35 @@ func TestProxyClient_RetrieveAndSendMetrics_FilteredMetrics(t *testing.T) {
 	fr := flightrecorder.NewFlightRecorder(1000000)
 	pc := NewProxyClient("localhost:8080", "datanode-hot", "192.168.1.1", []string{"data"}, nil, 5*time.Second, 10*time.Second, fr, nil, nil, nil, nil, testLogger)
 
-	// Add metrics with timestamps
-	rawMetrics := []metrics.RawMetric{
-		{
-			Name:   "cpu_usage",
-			Value:  75.5,
-			Labels: []metrics.Label{},
-		},
+	require.NoError(t, fr.Update([]metrics.RawMetric{{Name: "now"}}))
+	ds := fr.GetDatasources()[0]
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	// Every value is the number of its cycle.
+	for cycle, names := range [][]string{{"always", "gappy"}, {"always"}, {"always", "gappy", "late"}, {"always", "gappy", "late"}} {
+		batch := make([]metrics.RawMetric, 0, len(names))
+		for _, name := range names {
+			batch = append(batch, metrics.RawMetric{Name: name, Value: float64(cycle)})
+		}
+		require.NoError(t, ds.UpdateBatch(batch, base.Add(time.Duration(cycle)*time.Minute).Unix()))
 	}
-	updateErr := fr.Update(rawMetrics)
-	require.NoError(t, updateErr)
 
-	// Get datasource and add timestamps
-	datasources := fr.GetDatasources()
-	require.Len(t, datasources, 1)
-	ds := datasources[0]
-	now := time.Now()
-	ds.AddTimestamp(now.Add(-2 * time.Hour).Unix())
-	ds.AddTimestamp(now.Add(-1 * time.Hour).Unix())
-	ds.AddTimestamp(now.Unix())
-
-	ctx := context.Background()
-	mockStream := newMockStreamMetricsClient(ctx)
-
+	mockStream := newMockStreamMetricsClient(context.Background())
 	pc.streamsMu.Lock()
 	pc.metricsStream = mockStream
 	pc.streamsMu.Unlock()
 
-	startTime := now.Add(-90 * time.Minute)
-	endTime := now.Add(-30 * time.Minute)
-	filter := &MetricsRequestFilter{
-		StartTime: &startTime,
-		EndTime:   &endTime,
-	}
+	endTime := base.Add(2 * time.Minute)
+	require.NoError(t, pc.RetrieveAndSendMetrics(context.Background(), &MetricsRequestFilter{StartTime: &base, EndTime: &endTime}))
 
-	err := pc.RetrieveAndSendMetrics(ctx, filter)
-
-	require.NoError(t, err)
 	mockStream.mu.Lock()
-	sentRequests := len(mockStream.sentRequests)
-	mockStream.mu.Unlock()
-	assert.Equal(t, 1, sentRequests)
+	defer mockStream.mu.Unlock()
+	require.Len(t, mockStream.sentRequests, 1)
+	got := map[string][]float64{}
+	for _, metric := range mockStream.sentRequests[0].GetMetrics() {
+		got[metric.GetName()] = append(got[metric.GetName()], metric.GetValue())
+		assert.Equal(t, metric.GetValue(), metric.GetTimestamp().AsTime().Sub(base).Minutes(), "%s has the time of another cycle", metric.GetName())
+	}
+	assert.Equal(t, map[string][]float64{"always": {0, 1, 2}, "gappy": {0, 2}, "late": {2}}, got)
 }
 
 func TestProxyClient_RetrieveAndSendMetrics_FilteredNoTimestamps(t *testing.T) {
@@ -1372,9 +1360,6 @@ func TestProxyClient_sendFilteredMetrics_TimeWindow(t *testing.T) {
 		},
 	}
 	now := time.Now()
-	ds.AddTimestamp(now.Add(-2 * time.Hour).Unix())
-	ds.AddTimestamp(now.Add(-1 * time.Hour).Unix())
-	ds.AddTimestamp(now.Unix())
 	updateErr := ds.UpdateBatch(rawMetrics, now.Add(-2*time.Hour).Unix())
 	require.NoError(t, updateErr)
 	updateErr2 := ds.UpdateBatch(rawMetrics, now.Add(-1*time.Hour).Unix())
@@ -1382,29 +1367,25 @@ func TestProxyClient_sendFilteredMetrics_TimeWindow(t *testing.T) {
 	updateErr3 := ds.UpdateBatch(rawMetrics, now.Unix())
 	require.NoError(t, updateErr3)
 
-	allMetrics := ds.GetMetrics()
-	timestamps := ds.GetTimestamps()
-	timestampValues := timestamps.GetAllValues()
 	descriptions := ds.GetDescriptions()
 	types := ds.GetTypes()
 
 	startTime := now.Add(-90 * time.Minute)
 	endTime := now.Add(-30 * time.Minute)
-	filter := &MetricsRequestFilter{
-		StartTime: &startTime,
-		EndTime:   &endTime,
-	}
 
 	ctx := context.Background()
 	mockStream := newMockStreamMetricsClient(ctx)
 
-	err := pc.sendFilteredMetrics(mockStream, allMetrics, timestampValues, descriptions, types, filter)
+	err := pc.sendFilteredMetrics(mockStream, ds.GetSamples(&startTime, &endTime), descriptions, types)
 
 	require.NoError(t, err)
 	mockStream.mu.Lock()
 	sentRequests := len(mockStream.sentRequests)
 	mockStream.mu.Unlock()
 	assert.Equal(t, 1, sentRequests)
+	sent := mockStream.sentRequests[0].GetMetrics()
+	require.Len(t, sent, 1)
+	assert.Equal(t, now.Add(-1*time.Hour).Unix(), sent[0].GetTimestamp().GetSeconds())
 }
 
 func TestProxyClient_sendFilteredMetrics_NoMatchingTimeWindow(t *testing.T) {
@@ -1422,28 +1403,20 @@ func TestProxyClient_sendFilteredMetrics_NoMatchingTimeWindow(t *testing.T) {
 		},
 	}
 	now := time.Now()
-	ds.AddTimestamp(now.Add(-2 * time.Hour).Unix())
 	updateErr := ds.UpdateBatch(rawMetrics, now.Add(-2*time.Hour).Unix())
 	require.NoError(t, updateErr)
 
-	allMetrics := ds.GetMetrics()
-	timestamps := ds.GetTimestamps()
-	timestampValues := timestamps.GetAllValues()
 	descriptions := ds.GetDescriptions()
 	types := ds.GetTypes()
 
 	// Filter for future time window (no matches)
 	startTime := now.Add(1 * time.Hour)
 	endTime := now.Add(2 * time.Hour)
-	filter := &MetricsRequestFilter{
-		StartTime: &startTime,
-		EndTime:   &endTime,
-	}
 
 	ctx := context.Background()
 	mockStream := newMockStreamMetricsClient(ctx)
 
-	err := pc.sendFilteredMetrics(mockStream, allMetrics, timestampValues, descriptions, types, filter)
+	err := pc.sendFilteredMetrics(mockStream, ds.GetSamples(&startTime, &endTime), descriptions, types)
 
 	require.NoError(t, err)
 	mockStream.mu.Lock()

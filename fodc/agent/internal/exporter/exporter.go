@@ -24,7 +24,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -107,16 +106,10 @@ func chooseValueType(t string) prometheus.ValueType {
 func (dc *DatasourceCollector) Collect(ch chan<- prometheus.Metric) {
 	datasources := dc.flightRecorder.GetDatasources()
 	for _, ds := range datasources {
-		metricsMap := ds.GetMetrics()
 		descriptions := ds.GetDescriptions()
 		types := ds.GetTypes()
-		timestamps := ds.GetTimestamps()
 
-		for metricKeyStr, metricBuffer := range metricsMap {
-			if metricBuffer.Len() == 0 {
-				continue
-			}
-
+		for metricKeyStr, sample := range ds.GetLatestSamples() {
 			parsedKey, parseErr := parseMetricKey(metricKeyStr)
 			if parseErr != nil {
 				continue
@@ -128,7 +121,6 @@ func (dc *DatasourceCollector) Collect(ch chan<- prometheus.Metric) {
 				continue
 			}
 
-			currentValue := metricBuffer.GetCurrentValue()
 			// Extract label names and values in sorted order to match descriptor
 			labelNames := make([]string, len(parsedKey.labels))
 			labelValueMap := make(map[string]string)
@@ -148,23 +140,14 @@ func (dc *DatasourceCollector) Collect(ch chan<- prometheus.Metric) {
 			metric, createErr := prometheus.NewConstMetric(
 				desc,
 				chooseValueType(metricType),
-				currentValue,
+				sample.Value,
 				labelValues...,
 			)
 			if createErr != nil {
 				continue
 			}
 
-			// Include timestamp from TimestampRingBuffer when available
-			if timestamps.Len() > 0 {
-				timestampValue := timestamps.GetCurrentValue()
-				if timestampValue > 0 {
-					timestamp := time.Unix(timestampValue, 0)
-					metric = prometheus.NewMetricWithTimestamp(timestamp, metric)
-				}
-			}
-
-			ch <- metric
+			ch <- prometheus.NewMetricWithTimestamp(sample.Time, metric)
 		}
 	}
 }
