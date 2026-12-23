@@ -25,15 +25,10 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
-	"github.com/onsi/gomega/gleak"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
-	"github.com/apache/skywalking-banyandb/pkg/logger"
-	"github.com/apache/skywalking-banyandb/pkg/pool"
-	"github.com/apache/skywalking-banyandb/pkg/test/flags"
-	"github.com/apache/skywalking-banyandb/pkg/test/gmatcher"
 	casesmeasure "github.com/apache/skywalking-banyandb/test/cases/measure"
 	measuredata "github.com/apache/skywalking-banyandb/test/cases/measure/data"
 	integration_distributed "github.com/apache/skywalking-banyandb/test/integration/distributed"
@@ -45,20 +40,9 @@ func TestMeasureStream(t *testing.T) {
 	ginkgo.RunSpecs(t, "Distributed Measure Stream Suite", ginkgo.Label(integration_distributed.Labels...))
 }
 
-var goods []gleak.Goroutine
-
 var _ = ginkgo.BeforeSuite(func() {
-	gomega.Expect(logger.Init(logger.Logging{Env: "dev", Level: flags.LogLevel})).To(gomega.Succeed())
-	pool.EnableStackTracking(true)
-	goods = gleak.Goroutines()
-	shared, closeCluster := streamcluster.Start(false)
-	ginkgo.DeferCleanup(func() {
-		closeCluster()
-		gomega.Eventually(gleak.Goroutines, flags.EventuallyTimeout).ShouldNot(gleak.HaveLeaked(goods))
-		gomega.Eventually(pool.AllRefsCount, flags.EventuallyTimeout).Should(gmatcher.HaveZeroRef())
-	})
 	// The measure cases register their unary table themselves, so it runs on this cluster as well.
-	casesmeasure.SharedContext = shared
+	casesmeasure.SharedContext = streamcluster.StartSuite()
 })
 
 var _ = casesmeasure.RegisterStreamTable("Streaming Measures (distributed)")

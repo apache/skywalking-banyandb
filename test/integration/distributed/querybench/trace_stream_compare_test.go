@@ -760,12 +760,7 @@ func runStreamCompare(t *testing.T, dir string, spans, repeat int, report *strea
 		return err
 	}, 2*time.Minute, time.Second).Should(gomega.Succeed())
 
-	// A unary query over its limit can leave the liaison above its memory limit, where it rejects every query. One mode alone
-	// measures a size that only that mode can answer.
-	modes := strings.Split(getString(envStreamModes, modeUnary+","+modeStreaming), ",")
-	if repeat%2 == 1 {
-		slices.Reverse(modes)
-	}
+	modes := compareModes(repeat)
 	for i := range cases {
 		for _, mode := range modes {
 			if cases[i].streamingOnly && mode == modeUnary {
@@ -784,6 +779,16 @@ func runStreamCompare(t *testing.T, dir string, spans, repeat int, report *strea
 		}
 	}
 	return samples
+}
+
+// compareModes returns the modes to measure, in turns with another one first. A unary query over its limit can leave the
+// liaison above its memory limit, where it rejects every query. One mode alone measures a size that only that mode can answer.
+func compareModes(repeat int) []string {
+	modes := strings.Split(getString(envStreamModes, modeUnary+","+modeStreaming), ",")
+	if repeat%2 == 1 {
+		slices.Reverse(modes)
+	}
+	return modes
 }
 
 func runStreamCompareCase(ctx context.Context, t *testing.T, cluster *streamCompareCluster, tc compareRun, mode string,

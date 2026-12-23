@@ -168,7 +168,10 @@ func runStreamLarge(t *testing.T, dir, api string, repeat int, report *streamLar
 	defer cancel()
 	written := time.Now()
 	shape := deriveTraceShape(report.Spans, cfg.SpansPerTrace, cfg.SpanDist)
-	if err := cluster.writeSlices(ctx, cfg, shape, base); err != nil {
+	writer := tracev1.NewTraceServiceClient(cluster.conn)
+	if err := cluster.writeSlices(ctx, shape.TraceCount, cfg.SpansPerTrace, func(ctx context.Context, first, end int) error {
+		return writeTraceRange(ctx, writer, cfg, shape, first, end, base)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("%s/%d: wrote %d spans in %s", api, repeat, report.Spans, time.Since(written).Round(time.Second))
@@ -238,22 +241,21 @@ func (c *streamCompareCluster) largeSample(ctx context.Context, t *testing.T, ap
 	return sample
 }
 
-// streamLargeSlice is how many spans are written before the servers get time to catch up.
+// streamLargeSlice is how many rows are written before the servers get time to catch up.
 const streamLargeSlice = 1000000
 
-// writeSlices writes the same data as writeTraceData, but it waits after every slice until the servers have stored it. They
-// reject writes under memory pressure when they get all of it at once, and a repeated write would duplicate spans.
-func (c *streamCompareCluster) writeSlices(ctx context.Context, cfg Config, shape traceShape, base time.Time) error {
-	client := tracev1.NewTraceServiceClient(c.conn)
-	step := max(1, streamLargeSlice/cfg.SpansPerTrace)
-	for start := 0; start < shape.TraceCount; start += step {
-		end := min(start+step, shape.TraceCount)
-		perWriter := (end - start + cfg.Writers - 1) / cfg.Writers
+// writeSlices writes count traces or entities of rowsEach rows and waits after every slice until the servers have stored it.
+// They reject writes under memory pressure when they get all of it at once, and a repeated write would duplicate rows.
+func (c *streamCompareCluster) writeSlices(ctx context.Context, count, rowsEach int, writeRange func(ctx context.Context, first, end int) error) error {
+	step := max(1, streamLargeSlice/rowsEach)
+	for start := 0; start < count; start += step {
+		end := min(start+step, count)
+		perWriter := (end - start + defaultWriters - 1) / defaultWriters
 		write := func() error {
 			group, groupCtx := errgroup.WithContext(ctx)
 			for first := start; first < end; first += perWriter {
 				group.Go(func() error {
-					return writeTraceRange(groupCtx, client, cfg, shape, first, min(first+perWriter, end), base)
+					return writeRange(groupCtx, first, min(first+perWriter, end))
 				})
 			}
 			return group.Wait()
@@ -262,7 +264,7 @@ func (c *streamCompareCluster) writeSlices(ctx context.Context, cfg Config, shap
 			// The schema reaches the liaison a moment after it is healthy.
 			gomega.Eventually(write, time.Minute, time.Second).Should(gomega.Succeed())
 		} else if err := write(); err != nil {
-			return fmt.Errorf("cannot write the traces %d to %d: %w", start, end, err)
+			return fmt.Errorf("cannot write %d to %d: %w", start, end, err)
 		}
 		if err := c.waitQuiet(3); err != nil {
 			return err

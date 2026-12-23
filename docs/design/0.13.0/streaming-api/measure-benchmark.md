@@ -81,4 +81,4 @@ DQB_ENGINE=measure DQB_STREAM_LARGE=1 DQB_STREAM_REPEATS=3 test/integration/dist
 
 - **The gate uses 1,000 entities.** With 10,000 entities overlapping in time, a data node still refuses the scan on the 48 MiB limit, in both modes: its time-ordered merge keeps a block of every entity open. That was one run, with `measureLargeEntities` changed.
 - **Memory still grows a little with the scan.** From 100,000 to 1,000,000 points the data nodes' RSS growth goes from about 31 to 40 MiB, 1.26 and 1.34 times. It isn't a gate.
-- **Not measured:** cancellation, and 4 or 16 clients.
+- **Not measured:** how fast a cancellation frees the servers, and 4 or 16 clients.
