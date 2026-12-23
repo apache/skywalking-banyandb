@@ -125,6 +125,34 @@ func TestExecute_ClientNotFound(t *testing.T) {
 	assert.Contains(t, execErr.Error(), node)
 }
 
+func TestExecute_ClientNotFoundReleasesHalfOpenProbe(t *testing.T) {
+	m := newTestConnManager()
+	defer m.GracefulStop()
+	node := "exec-no-client-half-open"
+
+	for i := 0; i < defaultCBThreshold; i++ {
+		m.RecordFailure(node, errTransient)
+	}
+
+	m.cbMu.Lock()
+	cb := m.cbStates[node]
+	cb.openTime = time.Now().Add(-defaultCBResetTimeout - time.Second)
+	m.cbMu.Unlock()
+
+	execErr := m.Execute(node, func(_ *mockClient) error {
+		t.Fatal("callback should not be called when client is not found")
+		return nil
+	})
+	require.ErrorIs(t, execErr, ErrClientNotFound)
+
+	m.cbMu.RLock()
+	assert.Equal(t, StateHalfOpen, cb.state)
+	assert.False(t, cb.halfOpenProbeInFlight)
+	m.cbMu.RUnlock()
+
+	assert.True(t, m.IsRequestAllowed(node))
+}
+
 func startHealthServerOnAddr(t *testing.T, addr string) (string, func()) {
 	t.Helper()
 	lis, lisErr := net.Listen("tcp", addr)
