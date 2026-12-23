@@ -15,23 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package trace
+package index
 
 import (
-	"bytes"
-	"math"
-	"sort"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/assert"
 )
 
-func TestEncodeInt64SortKeyPreservesNumericOrder(t *testing.T) {
-	values := []int64{0, -1, 1, math.MinInt64, math.MaxInt64, -100, 100}
-	sort.Slice(values, func(i, j int) bool {
-		left := encodeInt64SortKey(values[i])
-		right := encodeInt64SortKey(values[j])
-		return bytes.Compare(left[:], right[:]) < 0
-	})
-	require.Equal(t, []int64{math.MinInt64, -100, -1, 0, 1, 100, math.MaxInt64}, values)
+func TestSubjectFieldKeepsLegacyLiteral(t *testing.T) {
+	assert.Equal(t, "_im_name", SubjectField)
+	assert.Equal(t, IndexModeName, SubjectField)
 }

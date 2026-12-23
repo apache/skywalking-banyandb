@@ -28,7 +28,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/apache/skywalking-banyandb/api/common"
-	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
@@ -135,7 +134,7 @@ func TestTraceGroupLoaderChargesExcludedTraceBlockByBlock(t *testing.T) {
 		traceIDs:       []string{traceID},
 	}
 	buildCtx := context.Background()
-	phase1Batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(buildCtx, qo, nil, sidx.QueryRequest{}, false, 0)
+	phase1Batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(buildCtx, qo)
 	require.NoError(t, phase1Err)
 	batch, batchErr := tr.buildVectorizedScanBatch(buildCtx, []*tsTable{tst}, qo, phase1Batch)
 	require.NoError(t, batchErr)

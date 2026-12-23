@@ -44,7 +44,7 @@ func TestNewPhase1Schema(t *testing.T) {
 
 func TestPhase1ColumnHelpers(t *testing.T) {
 	batch := vectorized.NewRecordBatch(NewPhase1Schema(), 1)
-	item := NewMergeItem(1, 2, 3, []byte("payload"))
+	item := &MergeItem{Key: 1, SeriesID: 2, PartID: 3, Payload: []byte("payload")}
 	item.TraceID = "trace-a"
 	appendMergeItem(batch, item)
 

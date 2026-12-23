@@ -19,7 +19,12 @@
 - [Proto-free BydbQL measure planning with a reusable plan cache](bydbql-plan-cache/README.md)
 - [Measure QL: remaining gaps and order of work](measure-ql-gaps/README.md)
 - [Aggregating measures and materialized views](measure-aggregation-mv/README.md)
-- [Streaming API: progressive queries and acknowledged write streams](streaming-api/README.md)
+- [Corrupt parts: startup fail-stop, wedge-proof background work and online eviction](part-quarantine/README.md)
+  - [Failure handling: classification and the failure-charged retry policy](part-quarantine/failure-handling.md)
+  - [Startup structural check, snapshot authority and offline repair](part-quarantine/startup-and-repair.md)
+  - [Online eviction](part-quarantine/eviction.md)
+  - [Control API, RBAC and signals](part-quarantine/api-and-signals.md)
+  - [Test plan](part-quarantine/test-plan.md)
 
 The [native inverted-index replacement](../archive/0.12.0/native-inverted-index/README.md)
 design shipped and has moved to the archive ahead of the rest of this milestone.

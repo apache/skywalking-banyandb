@@ -71,6 +71,8 @@ catalog:
                 path: "/interacting/bydbctl/query/stream"
               - name: "Trace"
                 path: "/interacting/bydbctl/query/trace"
+              - name: "BydbQL"
+                path: "/interacting/bydbctl/query/bydbql"
               - name: "Filter Operation"
                 path: "/interacting/bydbctl/query/filter-operation"
               - name: "Top N Aggregation"

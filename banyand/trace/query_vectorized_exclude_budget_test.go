@@ -24,7 +24,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 )
@@ -69,7 +68,7 @@ func TestMaterializeExcludeSpanEnforcesBudgetAfterDecode(t *testing.T) {
 		QueryMemoryMiB: 1,
 	}
 
-	phase1Batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(ctx, qo, nil, sidx.QueryRequest{}, false, 0)
+	phase1Batch, phase1Err := tr.buildVectorizedPhase1TraceBatch(ctx, qo)
 	require.NoError(t, phase1Err)
 	sb, sbErr := tr.buildVectorizedScanBatch(ctx, []*tsTable{tst}, qo, phase1Batch)
 	require.NoError(t, sbErr)

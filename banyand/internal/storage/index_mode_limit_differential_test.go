@@ -97,7 +97,7 @@ func TestSeriesIndex_LimitedSearchMatchesFullSearchOnRandomCriteria(t *testing.T
 			for round := 0; round < 60; round++ {
 				criteria := randomBucketCriteria(rng, 3)
 				limit := []int{1, 5, 50, 400, 2000}[rng.Intn(5)]
-				base := IndexSearchOpts{IndexModeSubject: "idx_measure", TimeRange: limitTestAllTime(), Fields: tagResolver{}, Order: order, Criteria: criteria}
+				base := IndexSearchOpts{Subject: "idx_measure", TimeRange: limitTestAllTime(), Fields: tagResolver{}, Order: order, Criteria: criteria}
 				full, _ := searchReserved(t, si, base)
 				limited := base
 				limited.Limit, limited.IsShadowed = limit, notShadowed
@@ -167,7 +167,7 @@ func TestSeriesIndex_LimitBoundariesOnCanonicalCriteria(t *testing.T) {
 			"index descending": {Type: index.OrderByTypeIndex, Sort: modelv1.Sort_SORT_DESC, Index: rule},
 		} {
 			t.Run(criteria.name+"/"+orderName, func(t *testing.T) {
-				base := IndexSearchOpts{IndexModeSubject: "idx_measure", TimeRange: limitTestAllTime(), Fields: tagResolver{}, Order: order, Criteria: criteria.c}
+				base := IndexSearchOpts{Subject: "idx_measure", TimeRange: limitTestAllTime(), Fields: tagResolver{}, Order: order, Criteria: criteria.c}
 				full, _ := searchReserved(t, si, base)
 				require.Len(t, full, criteria.rows, "the criteria must select the documents the case says it does")
 				// A newer segment that holds every even document shadows them: the rows the search may return are the odd ones,

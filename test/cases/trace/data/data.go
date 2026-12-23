@@ -142,6 +142,18 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 		})
 		return
 	}
+	if !expectWanted(innerGm, args, resp) {
+		return
+	}
+	query.Trace = true
+	resp, err = c.Query(ctx, query)
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	innerGm.Expect(resp.TraceQueryResult).NotTo(gm.BeNil())
+	innerGm.Expect(resp.TraceQueryResult.GetSpans()).NotTo(gm.BeEmpty())
+}
+
+// expectWanted compares resp with the wanted result of args. It normalizes the order of the spans of resp in place.
+func expectWanted(innerGm gm.Gomega, args helpers.Args, resp *tracev1.QueryResponse) bool {
 	if args.Want == "" {
 		args.Want = args.Input
 	}
@@ -191,7 +203,7 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 	var extra []cmp.Option
 	extra = append(extra, protocmp.IgnoreUnknown(),
 		protocmp.Transform())
-	success := innerGm.Expect(cmp.Equal(resp, want,
+	return innerGm.Expect(cmp.Equal(resp, want,
 		extra...)).
 		To(gm.BeTrue(), func() string {
 			var j []byte
@@ -206,14 +218,6 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 			}
 			return string(y)
 		})
-	if !success {
-		return
-	}
-	query.Trace = true
-	resp, err = c.Query(ctx, query)
-	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-	innerGm.Expect(resp.TraceQueryResult).NotTo(gm.BeNil())
-	innerGm.Expect(resp.TraceQueryResult.GetSpans()).NotTo(gm.BeEmpty())
 }
 
 // compareSpans orders spans by their bytes, then by span ID, which tells apart spans whose bytes were excluded.
@@ -227,7 +231,8 @@ func compareSpans(a, b *tracev1.Span) int {
 // qlExcludeSpanWindow is the relative window of exclude_span.ql.
 const qlExcludeSpanWindow = 15 * time.Minute
 
-func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev1.QueryRequest, conn *grpclib.ClientConn) {
+// readQL returns the BydbQL statement of args, with its stages, and the parameters of the statement.
+func readQL(innerGm gm.Gomega, args helpers.Args) (string, []*modelv1.TagValue) {
 	qlContent, err := qlFS.ReadFile("input/" + args.Input + ".ql")
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
 	qlQueryStr, qlParams, err := helpers.ExtractQL(string(qlContent))
@@ -241,6 +246,11 @@ func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev
 		re := regexp.MustCompile(`(?i)\s+IN\s+(\([^)]+\)|[a-zA-Z0-9_-]+(?:\s*,\s*[a-zA-Z0-9_-]+)*)`)
 		qlQueryStr = re.ReplaceAllString(qlQueryStr, " IN $1"+stageClause)
 	}
+	return qlQueryStr, qlParams
+}
+
+func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *tracev1.QueryRequest, conn *grpclib.ClientConn) {
+	qlQueryStr, qlParams := readQL(innerGm, args)
 
 	ctrl := gomock.NewController(g.GinkgoT())
 	defer ctrl.Finish()

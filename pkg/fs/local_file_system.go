@@ -740,8 +740,8 @@ func (file *LocalFile) SequentialRead() SeqReader {
 	// If seek fails, we'll still try to create the reader and the error will be handled when reading
 	_, _ = file.file.Seek(0, 0)
 
-	reader := generateReader(file.file, file.ioSize)
-	return &seqReader{reader: reader, file: file.file, fileName: file.file.Name(), skipFadvise: file.cached}
+	reader, pooled := generateReader(file.file, file.ioSize)
+	return &seqReader{reader: reader, file: file.file, fileName: file.file.Name(), skipFadvise: file.cached, pooled: pooled}
 }
 
 // Read is used to read a specified location of file.
@@ -821,6 +821,7 @@ type seqReader struct {
 	fileName    string
 	length      int64
 	skipFadvise bool
+	pooled      bool
 }
 
 func (i *seqReader) Read(p []byte) (int, error) {
@@ -848,7 +849,9 @@ func (i *seqReader) Close() error {
 			applyFadviseBestEffort(i.file, 0, 0)
 		}
 	}
-	releaseReader(i.reader)
+	if i.pooled {
+		releaseReader(i.reader)
+	}
 	return nil
 }
 
@@ -909,14 +912,28 @@ func (w *seqWriter) Close() error {
 	return nil
 }
 
-func generateReader(f *os.File, ioSize int) *bufio.Reader {
-	v := bufReaderPool.Get()
-	if v == nil {
-		return bufio.NewReaderSize(f, ioSize)
+// generateReader returns a reader with a buffer that fits the file. A merge opens one reader per file of every part,
+// so a full ioSize buffer for a small file would be held, and pooled afterwards, for nothing. pooled tells whether the
+// reader goes back to the pool: only full-size ones do.
+func generateReader(f *os.File, ioSize int) (br *bufio.Reader, pooled bool) {
+	if size := readerSize(f, ioSize); size < ioSize {
+		return bufio.NewReaderSize(f, size), false
 	}
-	br := v
+	if br = bufReaderPool.Get(); br == nil {
+		return bufio.NewReaderSize(f, ioSize), true
+	}
 	br.Reset(f)
-	return br
+	return br, true
+}
+
+// readerSize is the file size rounded up to a page, at most ioSize. It is ioSize when the size is unknown.
+func readerSize(f *os.File, ioSize int) int {
+	const page = 4096
+	info, err := f.Stat()
+	if err != nil || info.Size() >= int64(ioSize) {
+		return ioSize
+	}
+	return min(ioSize, max(page, int(info.Size()+page-1)/page*page))
 }
 
 func releaseReader(br *bufio.Reader) {

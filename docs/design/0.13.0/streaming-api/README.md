@@ -78,7 +78,8 @@ What the unary `Query` gains:
 
 **Next milestone: the public streaming API.** `StreamQuery` per model (§5.1, §5.2, §5.5), its
 gateway route, `AdmitStreamContext` and the footprint invariant for streams (§7.1), the streaming
-bydbctl options (§10), BydbQL streaming (§5.4) and their tests and benchmarks. Decisions 1, 2 and
+bydbctl options (§10), BydbQL streaming (§5.4) and their tests and benchmarks. BydbQL streams a
+model as soon as that model has its `StreamQuery`: trace is done, stream and measure follow. Decisions 1, 2 and
 4 of §13 apply there. It reuses the 0.12.0 transport unchanged: the public stream is the liaison
 merge of 0.12.0 with chunks forwarded to the client instead of collected.
 
@@ -235,7 +236,8 @@ Non-goals:
 - Subscriptions or tailing (push of new data as it arrives). The stream ends when the query ends.
 - Rolling-upgrade compatibility on the internal hop. 0.12 upgrades the whole cluster at once
   (`docs/operation/upgrade.md`), so the new internal RPC has no negotiation and no fallback.
-- TopN and Property streaming. Their results are small; BydbQL streams them as a single chunk.
+- TopN and Property streaming. Their results are small, and they have no streaming design yet. The
+  removal plan of §5.4 needs one.
 
 ## 5. Public API
 
@@ -469,57 +471,36 @@ dominates, an additive repeated-row field on `WriteRequest` is the follow-up, no
 
 ### 5.4 BydbQL
 
-**Scope update:** [the public query contract](public-query-protobuf.md#bydbql-streaming)
-includes BydbQL streaming for measure, stream and trace in 0.13.0 using the existing
-model result shapes. It supersedes the deferral and table-result prerequisite
-below and in decision 4. Property and dedicated TopN streaming remain excluded.
-The following sketch is retained as historical context.
+`BydbQLService.StreamQuery` takes the statement and the bound parameters of `BydbQLService.Query` and
+returns the rows of the statement's model as they are completed. The messages are in
+[the public query contract](public-query-protobuf.md#bydbql-streaming); they reuse the row types of the
+models, so nothing waits for a table result.
 
-Deferred (§13, decision 4): the BydbQL stream will carry the table result the measure QL-gaps
-work introduces, with the columns in the header and rows in the chunks. The per-model variant
-below is the fallback shape and is kept for reference; it is not implemented in the three model
-PRs.
+| Statement | `StreamQuery` |
+|---|---|
+| Trace | Implemented, on the executor of `TraceService.StreamQuery` |
+| Stream, measure | `UNIMPLEMENTED` until the model has its `StreamQuery` |
+| Property, `SHOW TOP` | `UNIMPLEMENTED`; not designed |
 
-```proto
-// banyandb/bydbql/v1/rpc.proto
-service BydbQLService {
-  rpc StreamQuery(StreamQueryRequest) returns (stream StreamQueryResponse) {
-    option (google.api.http) = {
-      post: "/v1/bydbql/query/stream"
-      body: "*"
-    };
-  }
-}
+**The client chooses.** A client that wants a stream calls `StreamQuery`; with bydbctl, that is
+`bydbctl query --stream`. There is no syntax in BydbQL and no request field for it, and neither RPC
+falls back to the other. The choice is visible to the client because the results may differ: a
+key-ordered trace query over several stages can return one trace in several entries (§5.5).
 
-// banyandb/bydbql/v1/query.proto
-message StreamQueryRequest {
-  QueryRequest query = 1 [(validate.rules).message.required = true];
-  model.v1.StreamOptions options = 2;
-}
+**Removing the blocking query.** `BydbQLService.Query` is unchanged today. It is removed once every
+client has moved:
 
-message StreamTrailer {
-  model.v1.StreamStats stats = 1;
-  common.v1.Trace trace_query_result = 2;
-}
+1. `StreamQuery` and `bydbctl query --stream` are added. This is the current state.
+2. Stream and measure statements get their streaming path. Property and `SHOW TOP` have no design for
+   it, so one is written first. `Query` cannot go while a statement type needs it.
+3. The clients move: SkyWalking OAP, the MCP server, Canopy with the bydbctl agent, and then the
+   default of `bydbctl query`. Its `--stream` flag stays as an accepted flag without effect.
+4. `Query` is marked deprecated for at least one release. The metric
+   `banyandb_liaison_grpc_total_started{service="bydbql",method="query"}` must reach zero; it counts
+   all statement types together.
+5. `Query` and its HTTP route are removed.
 
-message StreamQueryResponse {
-  oneof event {
-    model.v1.StreamHeader header = 1;
-    stream.v1.ElementChunk stream_chunk = 2;
-    measure.v1.DataPointChunk measure_chunk = 3;
-    trace.v1.TraceChunk trace_chunk = 4;
-    measure.v1.TopNResponse topn_result = 5;
-    property.v1.QueryResponse property_result = 6;
-    model.v1.StreamProgress progress = 7;
-    StreamTrailer trailer = 8;
-  }
-}
-```
-
-The BydbQL service parses, binds and transforms exactly as today, authorises the transformed
-`QueryRequest` with `AuthorizeTransformedRequest`, then dispatches to the model's streaming handler.
-TopN and property queries run their unary RPC and are emitted as header, one result event, trailer,
-so a client can use one RPC for every query type.
+The proto is not marked deprecated before step 4.
 
 ### 5.5 Semantics of a streaming query
 
@@ -677,6 +658,17 @@ and every 2 s when the request states none), so the two sides cannot disagree an
 flag. A dead or wedged node is still detected within the idle
 timeout, while a slow but live scan is bounded only by the client's own deadline and by
 cancellation.
+
+**The time limit of a trace scan (as built).** A data node used to end every trace scan after 20 s
+of work, so a stream that delivered traces all the time still failed halfway through a large
+range. A streamed trace scan now has a limit on the time without progress instead, 20 s
+(`query.ScanTimeout`, `pkg/query/scan_clock.go`). Progress is a read: an index block that was read
+or skipped, a block of index metadata, a part that was searched, a block that was decoded. A
+filter that matches nothing for minutes goes on, and a scan whose read hangs ends with the same
+error as before. The time a chunk waits for its receiver does not count, and is no progress either;
+a heartbeat is none. A data node cannot tell the scan of a unary query from that of a stream, so
+the liaison cancels the scans of a unary query of a cluster after 20 s in total, with no
+change on the wire. A standalone server bounds its unary query as before.
 
 ### 6.3 Data flow
 
@@ -841,6 +833,26 @@ interceptor does today, because admitting them would only add footprints to a no
 has too little room. The test in §11.3 runs several streams under pressure at once and asserts
 they all progress.
 
+**Batch sizes follow the protector (trace, as built).** Everything a streamed trace query holds is a batch sized in bytes, anew
+for every batch, by one policy, `pkg/query/stream_batch.go`. A batch is the smallest of its own bound, a quarter of what is left
+of the query's lease, and a quarter of the query's part of the memory the node has left. The lease and the node's memory come
+from the protector, and the admitted queries of a node share what it has left equally. So batches shrink as pressure rises, down
+to one whole trace, and grow again afterwards. The bound is not a target to fill: a batch does not get faster by being larger.
+
+| Batch | Where | Bound |
+|---|---|---|
+| block metadata of the traces looked up together | data node | 2 MiB, or 8 MiB when random trace IDs are scattered over the parts; the first one has at most 256 traces |
+| traces decoded together | data node | 512 KiB |
+| decoded traces that wait for their chunk | data node | 4 MiB, and the rows and bytes the liaison asked for |
+| scan chunk asked from each node | liaison | 4 MiB; with less memory, so much that the chunks of all nodes fit a batch |
+| chunks received ahead | liaison | 2 for each node, while the query holds at most half of its lease |
+| public chunk | liaison | the `max_chunk_rows` and `max_chunk_bytes` of the request; it is sent earlier with less memory |
+
+A batch is charged to the lease until it is given up, with the objects around the decoded content. A trace that does not fit
+fails the query with `RESOURCE_EXHAUSTED`. The size of a scan chunk is asked for once, when the scan starts, so under pressure
+that comes later the liaison stops receiving ahead instead. The identity state of the query and the index blocks at the current
+key are charged too, but they are not batches.
+
 **What streaming does not bound, stated plainly.**
 
 - Aggregation state. A non-bucketed group-by, a TOP, or a liaison reduce holds one entry per
@@ -966,13 +978,14 @@ Observability:
 
 Next milestone (§1.1). In 0.12.0 clients change only through the `Write` rework of §5.3.
 
-- **bydbctl**: `bydbctl trace|stream|measure query --stream` (and `bydbctl query --stream` for
-  BydbQL once decision 4 of §13 is met)
-  consume the gateway's newline-delimited JSON and print each chunk as it arrives (YAML by default,
-  `--output ndjson` for pipelines). `--stop-after N` stops after N rows; `--stop-when <expr>` stops
-  when a client-side expression over the received rows holds, which is the report's agentic contract
-  implemented where it belongs. The command reads the HTTP body incrementally; buffering it would
-  defeat the stream and trip the gateway's write deadline. bydbctl has no data write command today
+- **bydbctl**: `bydbctl query --stream` runs a BydbQL statement through `BydbQLService.StreamQuery`. It
+  consumes the gateway's newline-delimited JSON and prints each chunk as it arrives: YAML by default,
+  which is the document of `bydbctl query`, or `--output ndjson` with one row per line for pipelines.
+  The trailer's summary goes to the standard error. The command reads the HTTP body incrementally;
+  buffering it would defeat the stream and trip the gateway's write deadline. Not implemented:
+  `bydbctl trace|stream|measure query --stream`, `--stop-after N`, which stops after N rows, and
+  `--stop-when <expr>`, which stops when a client-side expression over the received rows holds (the
+  report's agentic contract implemented where it belongs). bydbctl has no data write command today
   and this design does not add one.
 - **bydbctl agent**: the controlled MCP bridge keeps its five tools; a later change can let its
   query tool read the stream and stop early.
@@ -1017,7 +1030,7 @@ request YAML with a `want` YAML and, for most, a `.ql` twin. Today each case run
    (`WantEmpty`, `SkipQL`, `Stages`, the time-range offsets and the result normalisation) is
    honoured exactly as `VerifyFn` honours it;
 4. round-trips the `.ql` through `BydbQLService.StreamQuery` and compares with the unary BydbQL
-   result (added with the deferred BydbQL PR, §13 decision 4; the model PRs run items 1 to 3).
+   result (each model PR adds it for its model).
 
 The verifier is registered as additional Ginkgo tables, following the existing
 `RegisterTable("Vec (distributed): Scanning Traces")` pattern, in both the standalone and the
@@ -1058,12 +1071,12 @@ results and goroutines back to their idle baseline.
 
 ### 11.4 Client, end to end
 
-`bydbctl/internal/cmd` tests already run commands against a live standalone over the HTTP gateway.
-New cases: `trace query --stream` prints chunks as they arrive and ends with the trailer summary;
-`--output ndjson` emits one row per line; `--stop-after 10` ends the stream after ten rows and the
-server-side counter shows the scan stopped; `--stop-when 'count >= 3'` on a filter that matches
-more; a stream throttled past 30 s still completes, proving the command consumes the body
-incrementally.
+`bydbctl/internal/cmd` tests run commands against a live standalone over the HTTP gateway.
+`query --stream` is compared with `query` on every trace `.ql` fixture; it prints chunks as they
+arrive and ends with the trailer summary; `--output ndjson` emits one row per line; an error after a
+chunk, a missing trailer and a canceled request fail the command. Later, with their options:
+`--stop-after 10` ends the stream after ten rows and the server-side counter shows the scan stopped;
+`--stop-when 'count >= 3'` on a filter that matches more.
 
 ### 11.5 Benchmarks
 
@@ -1103,7 +1116,7 @@ and the merged `distributed-querybench.md` goes into the PR.
 |---|---|---|
 | trace tag filter, stream index scan, measure scan, 100k and 1M rows, limit 100 | time to first chunk | below the unary total latency at every cardinality |
 | the same, total latency | streaming against unary | within 10% |
-| list-all, 1M and 2M rows, every engine | completion and the query's incremental memory (peak RSS during the timed phase minus the idle RSS after seeding) | completes; incremental memory flat across cardinalities, within 20% of the 100k run |
+| list-all, 10M rows, every engine | completion; the memory the first, cold streamed scan holds on every server, from heap profiles (live heap allocated by the scan, or growth of the live heap over the idle one, whichever is larger); the peak RSS of every server during that scan minus its idle RSS after seeding | unary is refused or fails; streaming completes with correct results; in every repetition the scan holds at most 64 MiB on every server and no server's RSS grows by more than 25% of `--allowed-bytes` ([why](trace-benchmark.md#the-memory-gate)) |
 | list-all, 1M rows | rows per second end to end | within 10% of the unary rows per second at the largest cardinality unary completes |
 | cancel after first chunk, 1M rows, incremental plans only (trace, stream rows, measure rows and bucketed aggregation) | data-node CPU seconds per query | under 10% of the uncancelled run |
 | write, 1 / 100 / 1,000 rows per flush | rows per second | long-lived stream at or above flush-per-stream at every batch size |
@@ -1219,16 +1232,15 @@ replica-dedup and bucket-watermark cases in the behaviour suite, the `scan_all`,
 and measure `list_all` benchmark scenarios in streaming mode with their report.
 
 **Step 4, BydbQL and clients.**
-`BydbQLService.StreamQuery` with single-chunk TopN and property, and the `.ql` round trip added
-to every `VerifyStreamFn` table; bydbctl `--stop-after`, `--stop-when` and `query --stream` for
-BydbQL; the two soaks of §11.6 with their smoke presets in CI; the merged benchmark report across
-all three engines; Java client issue filed.
+`BydbQLService.StreamQuery` and `bydbctl query --stream` come with step 1, and the `.ql` round trip is
+added to the `VerifyStreamFn` table of each model with its step. What remains is the removal of the
+blocking `BydbQLService.Query` (§5.4), which starts with the Java client and OAP; bydbctl
+`--stop-after` and `--stop-when`; the two soaks of §11.6 with their smoke presets in CI; and the merged
+benchmark report across all three engines.
 
 Rough size: step 0 about 1,500 lines, step 1 about 2,500, step 2 about 2,000, step 3 about 2,500,
 step 4 about 1,000, tests included. PR grouping per §13: steps 0 and 1 as the trace PR, step 2 as
-the stream PR, step 3 as the measure PR. Step 4 is deferred until the measure QL-gaps table result
-exists and then becomes its own PR; the per-model bydbctl commands and the per-model benchmark
-reports ship with their model's PR and do not wait.
+the stream PR, step 3 as the measure PR.
 
 ## 13. Decisions
 
@@ -1250,14 +1262,13 @@ the next milestone.
    merge rule, no stage detection and no second mode; the trace query logic itself does not change.
 3. **Per-model delivery: `StreamQuery` and the `Write` rework ship together per model**, trace
    first.
-4. **BydbQL streaming waits for the measure QL-gaps table result.** The QL-gaps work is owned
-   separately and is not part of this design. When its table result (columns and rows) exists,
-   BydbQL `StreamQuery` streams that shape: the header carries the columns, the chunks carry rows.
-   The per-model variant sketched in §5.4 is the fallback shape, kept for reference only. Until
-   then the per-model `StreamQuery` RPCs serve every client, including bydbctl.
+4. **BydbQL streams the row types of the models** (revised on 2026-12-17). It does not wait for the
+   table result of the measure QL-gaps work, as this decision said at first. `BydbQLService.StreamQuery`
+   is a separate RPC that the client chooses, and the blocking `Query` is removed only after every
+   client has moved (§5.4).
 5. **One PR per model.** PR 1 is the shared transport plus trace (steps 0 and 1), PR 2 is
-   stream, PR 3 is measure. BydbQL streaming, the BydbQL bydbctl command and the merged
-   three-engine benchmark report form a later PR after decision 4 is met.
+   stream, PR 3 is measure. Each one adds its model to BydbQL streaming. `bydbctl query --stream`
+   comes with trace.
 6. **Defaults as listed** in §7 and §9. They are shipped as flag defaults and tuned from the
    benchmark report of each PR, not before.
 7. **Milestone split.** 0.12.0 implements only the streaming process behind the existing `Query`

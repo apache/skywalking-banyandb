@@ -252,15 +252,15 @@ ISC licenses
     @eslint/config-array/node_modules/minimatch 3.1.5 ISC
     @eslint/eslintrc/node_modules/minimatch 3.1.5 ISC
     eslint-plugin-react/node_modules/minimatch 3.1.5 ISC
-    eslint-plugin-react/node_modules/semver 6.3.1 ISC
+    eslint-plugin-react/node_modules/semver 6.3.2 ISC
     eslint/node_modules/minimatch 3.1.5 ISC
     fastq 1.20.3 ISC
     flatted 3.4.4 ISC
     glob-parent 6.0.2 ISC
     inherits 2.0.4 ISC
     isexe 2.0.0 ISC
-    node-exports-info/node_modules/semver 6.3.1 ISC
-    semver 7.8.5 ISC
+    node-exports-info/node_modules/semver 6.3.2 ISC
+    semver 7.8.6 ISC
     setprototypeof 1.2.0 ISC
     split2 4.2.0 ISC
     which 2.0.2 ISC
@@ -295,7 +295,7 @@ MIT licenses
     @lukeed/ms 2.0.2 MIT
     @pinojs/redact 0.4.0 MIT
     @remix-run/route-pattern 0.22.1 MIT
-    @rolldown/binding-linux-x64-gnu 1.2.16 MIT
+    @rolldown/binding-linux-x64-gnu 1.2.19 MIT
     @tanstack/query-core 5.102.8 MIT
     @tanstack/react-query 5.102.8 MIT
     @types/estree 1.0.9 MIT
