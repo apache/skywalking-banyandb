@@ -101,7 +101,7 @@ What the unary `Query` gains:
 **Next milestone: the public streaming API.** `StreamQuery` per model (§5.1, §5.2, §5.5), its
 gateway route, `AdmitStreamContext` and the footprint invariant for streams (§7.1), the streaming
 bydbctl options (§10), BydbQL streaming (§5.4) and their tests and benchmarks. BydbQL streams a
-model as soon as that model has its `StreamQuery`: trace is done, stream and measure follow. Decisions 1, 2 and
+model as soon as that model has its `StreamQuery`: trace and measure are done, stream follows. Decisions 1, 2 and
 4 of §13 apply there. It reuses the 0.12.0 transport unchanged: the public stream is the liaison
 merge of 0.12.0 with chunks forwarded to the client instead of collected.
 
