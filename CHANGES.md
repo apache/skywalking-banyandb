@@ -6,6 +6,7 @@ Release Notes.
 
 ### Bug Fixes
 
+- Restore the measure grammar coverage audit with rejection cases for trace-only, duplicate, and malformed WITH options.
 - Isolate Go test caches from Docker-only jobs and split expensive CI suites to avoid job timeouts.
 - Keep canceled batch writes out of node-health accounting so stopping a writer cannot trigger failover or open circuit breakers for healthy nodes.
 - Restore unchanged child schemas to runtime caches when a group is recreated, so native logging recovers when its schema retry overlaps group deletion.
@@ -25,6 +26,7 @@ Release Notes.
 - Fix a trace query by trace IDs ignoring a descending sort on a data node.
 - Fix a trace query over several groups returning a truncated result as a success in a cluster when the scan of one group failed.
 - Fix a trace query by trace IDs with a filter on another tag returning a truncated result as a success in a cluster when a data node failed to read the rest, for example after its time limit.
+- Fail a trace query on a standalone server or data node when its scan fails part way through, instead of returning the traces collected so far as a complete result: the trace result loops now check the iterator error before the end-of-results flag. Fixes [apache/skywalking#14329](https://github.com/apache/skywalking/issues/14329).
 - Stop a server from keeping a compression buffer of 8 MiB per CPU once it has merged parts: a zstd input of up to 256 KiB, such as the primary block of a trace part, now uses a small window. The compressed bytes are the same.
 - Size the buffer of a sequential file reader by the file and pool only full-size readers, so a merge no longer holds, and leaves pooled, a full IO-size buffer for every small file it reads. Part of [apache/skywalking#14328](https://github.com/apache/skywalking/issues/14328).
 
@@ -39,6 +41,7 @@ Release Notes.
 - Add `bydbql.v1.BydbQLService/StreamQuery` (`POST /api/v1/bydbql/query/stream` as NDJSON on the gateway), which streams the result of a BydbQL trace statement with the executor of `TraceService/StreamQuery`. It takes the statement and bound parameters of `BydbQLService/Query` and authorizes every group of the transformed request before any output. The header names the row type. `LIMIT 0` returns a header and a trailer without a scan. Stream, measure, Top-N and property statements return `UNIMPLEMENTED`. `BydbQLService/Query` is unchanged. See [Streamed BydbQL](docs/interacting/client.md#streamed-bydbql). Part of [apache/skywalking#14296](https://github.com/apache/skywalking/issues/14296).
 - Add `measure.v1.MeasureService/StreamQuery` (`POST /api/v1/measure/data/stream` as NDJSON on the gateway), which runs the same request as `Query` and sends the data points as the query produces them, so a time-bucketed aggregation streams bucket by bucket. The events are the ones of the trace stream. See [Streamed measure queries](docs/interacting/client.md#streamed-measure-queries). Part of [apache/skywalking#14298](https://github.com/apache/skywalking/issues/14298).
 - Stream BydbQL measure statements with `BydbQLService/StreamQuery`. They run with the compiled plan of `BydbQLService/Query`, and their data points come in `measure_chunk` events. Part of [apache/skywalking#14298](https://github.com/apache/skywalking/issues/14298).
+- Add `bydbctl query`, which runs a BydbQL statement, and `bydbctl query --stream`, which runs it through `BydbQLService/StreamQuery` and prints each part of the result as it arrives, as YAML or with `--output ndjson` as one JSON row per line. A stream that fails or ends without its trailer makes the command fail and say that the printed rows are incomplete. It prints only trace statements so far, and the command never falls back to the blocking query. See [Query with BydbQL](docs/interacting/bydbctl/query/bydbql.md). Part of [apache/skywalking#14296](https://github.com/apache/skywalking/issues/14296).
 
 ### Chores
 

@@ -284,7 +284,7 @@ func (iqr *indexSortResult) PullBatch(ctx context.Context) (*model.MeasureBatch,
 		return nil, fmt.Errorf("indexSortResult.PullBatch: batchSchema not initialized; " +
 			"the underlying query did not record a vectorized BatchSchema (likely a schema-build error at Query time)")
 	}
-	if len(iqr.segResults.results) == 0 {
+	if len(iqr.segResults.Results) == 0 {
 		return nil, nil
 	}
 	remaining := iqr.remainingRows()
@@ -302,8 +302,8 @@ func (iqr *indexSortResult) PullBatch(ctx context.Context) (*model.MeasureBatch,
 // remainingRows is the number of rows the segment results can still produce.
 func (iqr *indexSortResult) remainingRows() int {
 	remaining := 0
-	for _, sr := range iqr.segResults.results {
-		remaining += max(len(sr.SeriesList)-sr.i, 0)
+	for _, sr := range iqr.segResults.Results {
+		remaining += max(len(sr.SeriesList)-sr.I, 0)
 	}
 	return remaining
 }
@@ -325,18 +325,18 @@ func indexBatchWorkspaceBytes(columns uint64, remaining int) (uint64, bool) {
 // mirrors the heap-merge loop in Pull() but writes into typed columns instead
 // of building *MeasureResult values.
 func (iqr *indexSortResult) mergeSegResultsBatch(schema *vectorized.BatchSchema, batchSize int) (*model.MeasureBatch, error) {
-	if len(iqr.segResults.results) == 0 {
+	if len(iqr.segResults.Results) == 0 {
 		return nil, nil
 	}
 	b := newMeasureBatchForSchema(schema, batchSize)
-	if len(iqr.segResults.results) == 1 {
-		sr := iqr.segResults.results[0]
-		for b.RowCount() < batchSize && sr.i < len(sr.SeriesList) {
+	if len(iqr.segResults.Results) == 1 {
+		sr := iqr.segResults.Results[0]
+		for b.RowCount() < batchSize && sr.I < len(sr.SeriesList) {
 			iqr.copyToBatch(b, schema, sr)
-			sr.i++
+			sr.I++
 		}
-		if sr.i >= len(sr.SeriesList) {
-			iqr.segResults.results = iqr.segResults.results[:0]
+		if sr.I >= len(sr.SeriesList) {
+			iqr.segResults.Results = iqr.segResults.Results[:0]
 		}
 		if b.RowCount() == 0 {
 			return nil, nil
@@ -347,8 +347,8 @@ func (iqr *indexSortResult) mergeSegResultsBatch(schema *vectorized.BatchSchema,
 		top := heap.Pop(&iqr.segResults)
 		sr := top.(*segResult)
 		iqr.copyToBatch(b, schema, sr)
-		sr.i++
-		if sr.i < len(sr.SeriesList) {
+		sr.I++
+		if sr.I < len(sr.SeriesList) {
 			heap.Push(&iqr.segResults, sr)
 		}
 	}
@@ -358,22 +358,22 @@ func (iqr *indexSortResult) mergeSegResultsBatch(schema *vectorized.BatchSchema,
 	return b, nil
 }
 
-// copyToBatch appends the single row at src.i into b's parallel slices and
+// copyToBatch appends the single row at src.I into b's parallel slices and
 // typed columns. It is the batch-path mirror of indexSortResult.copyTo
 // (query.go) and is used by mergeSegResultsBatch when emitting rows.
 //
 // Tag resolution order matches copyTo:
-//  1. If the tag name has an entry in tfl[i].projectedEntityOffsets, the value
+//  1. If the tag name has an entry in tfl[i].ProjectedEntityOffsets, the value
 //     is a pre-decoded *modelv1.TagValue from EntityValues — project via
 //     appendTagValueAt (passthrough) or appendTagValueAsTyped (native).
-//  2. Otherwise, look up the tag name in tfl[i].fieldToValueType to get the
+//  2. Otherwise, look up the tag name in tfl[i].FieldToValueType to get the
 //     raw bytes from the field result and decode via fillTagCell.
 //
 // Schema iteration follows the same tagIdx/fieldIdx convention as
 // blockCursor.copyToBatch: Tags[tagIdx] aligns with the tagIdx-th RoleTag
 // entry in schema.Columns, Fields[fieldIdx] with the fieldIdx-th RoleField.
 func (iqr *indexSortResult) copyToBatch(b *model.MeasureBatch, schema *vectorized.BatchSchema, src *segResult) {
-	rowIdx := src.i
+	rowIdx := src.I
 	b.Timestamps = append(b.Timestamps, src.Timestamps[rowIdx])
 	b.Versions = append(b.Versions, src.Versions[rowIdx])
 	b.SeriesIDs = append(b.SeriesIDs, src.SeriesList[rowIdx].ID)
@@ -416,11 +416,11 @@ func (iqr *indexSortResult) fillSegTagCell(col vectorized.Column, def vectorized
 	src *segResult, rowIdx int, fr storage.FieldResult,
 ) {
 	for tfIdx := range iqr.tfl {
-		if iqr.tfl[tfIdx].name != def.TagFamily {
+		if iqr.tfl[tfIdx].Name != def.TagFamily {
 			continue
 		}
 		tfl := &iqr.tfl[tfIdx]
-		if offset, ok := tfl.projectedEntityOffsets[def.Name]; ok {
+		if offset, ok := tfl.ProjectedEntityOffsets[def.Name]; ok {
 			appendTagValueAt(col, def, src.SeriesList[rowIdx].EntityValues[offset])
 			return
 		}
@@ -428,11 +428,11 @@ func (iqr *indexSortResult) fillSegTagCell(col vectorized.Column, def vectorized
 			appendNullTagN(col, def, 1)
 			return
 		}
-		if tnt, ok := tfl.fieldToValueType[def.Name]; ok {
-			if tnt.typ == pbv1.ValueTypeStrArr || tnt.typ == pbv1.ValueTypeInt64Arr {
-				appendTagValueAt(col, def, mustDecodeIndexedTagValue(tnt.typ, fr[tnt.fieldName], src.multiValues(rowIdx, tnt.fieldName)))
+		if tnt, ok := tfl.FieldToValueType[def.Name]; ok {
+			if tnt.Type == pbv1.ValueTypeStrArr || tnt.Type == pbv1.ValueTypeInt64Arr {
+				appendTagValueAt(col, def, mustDecodeIndexedTagValue(tnt.Type, fr[tnt.FieldName], src.MultiValues(rowIdx, tnt.FieldName)))
 			} else {
-				fillTagCell(col, def, tnt.typ, fr[tnt.fieldName])
+				fillTagCell(col, def, tnt.Type, fr[tnt.FieldName])
 			}
 			return
 		}
@@ -450,11 +450,11 @@ func (iqr *indexSortResult) fillSegFieldCell(col vectorized.Column, def vectoriz
 		appendNullFieldN(col, def, 1)
 		return
 	}
-	// Fields in the FieldResult are keyed by the marshaled index key (tnt.fieldName).
+	// Fields in the FieldResult are keyed by the marshaled index key (tnt.FieldName).
 	// Walk all tfl entries to find the field's valueType.
 	for tfIdx := range iqr.tfl {
-		if tnt, ok := iqr.tfl[tfIdx].fieldToValueType[def.Name]; ok {
-			fillFieldCell(col, def, tnt.typ, fr[tnt.fieldName])
+		if tnt, ok := iqr.tfl[tfIdx].FieldToValueType[def.Name]; ok {
+			fillFieldCell(col, def, tnt.Type, fr[tnt.FieldName])
 			return
 		}
 	}
