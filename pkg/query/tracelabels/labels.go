@@ -224,7 +224,7 @@ const (
 	// TagBudgetLastReject records the error text of the last rejection, with its limit, used and requested
 	// figures; the reasons are the keys of TagBudgetRejects.
 	TagBudgetLastReject = "budget_last_reject"
-	// TagSliceNeed records the most bytes a time-ordered merge may hold.
+	// TagSliceNeed records the allowance, in bytes, that decides whether a time-ordered merge is sliced.
 	TagSliceNeed = "slice_need_bytes"
 	// TagSliceTarget records bytes one slice may hold once the merge is sliced.
 	TagSliceTarget = "slice_target_bytes"

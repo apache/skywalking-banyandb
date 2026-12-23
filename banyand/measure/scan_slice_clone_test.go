@@ -92,7 +92,9 @@ func TestSliceClonesAreMadeOneSliceAtATime(t *testing.T) {
 	perSlice := series * sliceCloneBytes(cursors[0])
 	usedBefore, leaseBefore := budget.shared.Used(), lease.used.Load()
 	var stats scanStats
+	heapBefore := settledHeap()
 	units := sliceUnits([]scanUnit{unit}, budget, false, &stats)
+	require.Less(t, settledHeap()-heapBefore, perSlice/4, "planning makes no clones, charged or not")
 	require.Greater(t, int64(len(units))*perSlice, limit, "precondition: the clones of every slice exceed the allowance")
 	require.Equal(t, usedBefore, budget.shared.Used(), "a slice that was not reached has no clones")
 	for i := range units {

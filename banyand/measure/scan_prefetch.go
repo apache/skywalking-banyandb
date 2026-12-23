@@ -83,8 +83,8 @@ type prefetcher struct {
 	budget *scanBudget
 	qm     *queryMetrics
 	stats  *scanStats
-	// workers is the pool of the scan; pool is nil while there is nothing to decode ahead.
-	workers *decodePool
+	// scanPool is the pool of the scan; pool is nil while there is nothing to decode ahead.
+	scanPool *decodePool
 	// load is the scan's decode function, read when a decode is requested.
 	load *cursorLoader
 	// wake is signaled by the scan's decodes as they end.
@@ -113,7 +113,7 @@ func newPrefetcher(ctx context.Context, pool *decodePool, budget *scanBudget, qm
 		budget = newScanBudget(-1, nil)
 	}
 	pf := &prefetcher{
-		ctx: ctx, workers: pool, budget: budget, qm: qm, stats: stats, load: load, desc: desc,
+		ctx: ctx, scanPool: pool, budget: budget, qm: qm, stats: stats, load: load, desc: desc,
 		depth: prefetchMinDepth,
 	}
 	if pool != nil {
@@ -127,7 +127,7 @@ func newPrefetcher(ctx context.Context, pool *decodePool, budget *scanBudget, qm
 // cursors taken before still use the reservations of theirs.
 func (pf *prefetcher) reset(cursors []*blockCursor) {
 	pf.items, pf.head, pf.next, pf.stalled = make([]prefetchItem, len(cursors)), 0, 0, false
-	pf.pool = pf.workers
+	pf.pool = pf.scanPool
 	if len(cursors) < 2 {
 		pf.pool = nil
 	}

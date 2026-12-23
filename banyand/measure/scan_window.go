@@ -200,7 +200,7 @@ func newWindowScan(qr *queryResult) *windowScan {
 	return s
 }
 
-// sliceUnits cuts the merge units that do not fit the slice budget into time slices.
+// sliceUnits cuts the merge units into time slices where sliceMergeUnit does.
 func sliceUnits(units []scanUnit, budget *scanBudget, desc bool, stats *scanStats) []scanUnit {
 	var out []scanUnit
 	changed := false
@@ -435,14 +435,19 @@ func (s *windowScan) nextUnmarked(ctx context.Context) (*model.MeasureBatch, err
 			s.err = err
 			return nil, err
 		}
-		if piece == nil && s.ready != nil {
-			continue
-		}
 		if piece == nil {
 			if s.builder != nil {
+				// It pins the cursors of the slice before, and the next slice needs their memory.
 				return s.takeBuilder(), nil
 			}
-			return nil, nil
+			if s.unitIdx >= len(s.units) {
+				return nil, nil
+			}
+			if s.err = s.planDecodes(); s.err != nil {
+				return nil, s.err
+			}
+			s.pf.pump()
+			continue
 		}
 		if piece.ActiveRows() < model.SmallBatchRows {
 			s.appendToBuilder(piece)
@@ -460,7 +465,7 @@ func (s *windowScan) nextUnmarked(ctx context.Context) (*model.MeasureBatch, err
 }
 
 // nextPiece returns the next batch of one unit: a lent block, or one page of a
-// merge. nil means the scan is exhausted, or that ready has to go out before it continues.
+// merge. nil means the planned units are exhausted.
 func (s *windowScan) nextPiece(ctx context.Context) (*model.MeasureBatch, error) {
 	for {
 		if s.merge != nil {
@@ -475,20 +480,9 @@ func (s *windowScan) nextPiece(ctx context.Context) (*model.MeasureBatch, error)
 			continue
 		}
 		if s.cur == nil || s.segIdx >= len(s.cur.segments) {
-			if s.unitIdx >= len(s.units) {
+			if s.unitIdx == s.planned {
 				s.cur = nil
 				return nil, nil
-			}
-			if s.unitIdx == s.planned {
-				if s.builder != nil {
-					// The batch being coalesced pins the cursors of the slice before, and the next slice needs their memory.
-					s.ready = s.takeBuilder()
-					return nil, nil
-				}
-				if err := s.planDecodes(); err != nil {
-					return nil, err
-				}
-				s.pf.pump()
 			}
 			unit := &s.units[s.unitIdx]
 			s.unitIdx++

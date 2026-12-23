@@ -20,18 +20,20 @@ package measure
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"os"
-	"runtime"
 	"runtime/debug"
+	"strconv"
+	"strings"
 	"sync"
-	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/apache/skywalking-banyandb/api/common"
+	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
+	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
@@ -84,12 +86,65 @@ func TestTimeSlicedMergeMatchesUnslicedMerge(t *testing.T) {
 	}
 }
 
+func sliceCost(cursors []*blockCursor, perRow uint64, width int64) uint64 {
+	return newMergeCosts(cursors, perRow).slice(width)
+}
+
+func widthOf(cursors []*blockCursor, perRow uint64, need, budget, lo, hi int64) int64 {
+	costs := newMergeCosts(cursors, perRow)
+	return sliceWidth(costs, costs.slice(hi-lo+1), need, budget, lo, hi)
+}
+
 // sliceTestCursor is a cursor planned from metadata only: one row per nanosecond of [lo, hi] in a
 // 1 MiB block.
 func sliceTestCursor(lo, hi int64) *blockCursor {
 	bc := &blockCursor{bm: blockMetadata{count: uint64(hi - lo + 1), uncompressedSizeBytes: 1 << 20}}
 	bc.bm.timestamps.min, bc.bm.timestamps.max = lo, hi
 	return bc
+}
+
+// The cost of a slice is that of the blocks it overlaps where they are most, not of every block of the merge.
+func TestSliceCostCountsOverlappingBlocks(t *testing.T) {
+	const perRow = 100
+	rng := rand.New(rand.NewPCG(1, 2)) // #nosec G404 -- repeatable test layouts
+	for range 200 {
+		var cursors []*blockCursor
+		for range 1 + rng.IntN(12) {
+			lo := rng.Int64N(60)
+			cursors = append(cursors, sliceTestCursor(lo, lo+rng.Int64N(20)))
+		}
+		m := newMergeCosts(cursors, perRow)
+		for _, width := range []int64{1, 7, 30, 100} {
+			var want uint64
+			for from := -width; from < 100; from++ {
+				var live uint64
+				for _, bc := range cursors {
+					if bc.bm.timestamps.max >= from && bc.bm.timestamps.min < from+width {
+						live += m.retained(bc, width)
+					}
+				}
+				want = max(want, live)
+			}
+			require.Equal(t, want+m.transient, m.slice(width))
+		}
+	}
+}
+
+// A long scan reads many short blocks per series one after the other, so its slices are cheap although the blocks are many.
+func TestMergeOfManyShortBlocksIsSliced(t *testing.T) {
+	const series, rows, blocks = 200, 100, 16
+	var parts []fxPart
+	for k := range int64(blocks) {
+		var part fxPart
+		for sid := common.SeriesID(1); sid <= series; sid++ {
+			part = append(part, fxRange{sid: sid, from: k*rows + 1, to: (k + 1) * rows, version: 1})
+		}
+		parts = append(parts, part)
+	}
+	result, closeResult := liveResult(t, newFixture(t, parts...), prefetchQuery(1, blocks*rows, true, true), 48<<20/5)
+	defer closeResult()
+	require.NoError(t, consumeRows(t, result, series, series*rows*blocks, func(int) {}))
+	require.EqualValues(t, 1, result.scan.stats.slicedUnits)
 }
 
 // A unit whose maxMergeSlices slices miss the slice target but fit the whole allowance is cut
@@ -100,9 +155,9 @@ func TestSliceWidthFallsBackToMaxSlices(t *testing.T) {
 	minWidth := int64((hi - lo + 1) / maxMergeSlices)
 	fits := int64(sliceCost(cursors, perRow, minWidth))
 	require.Greater(t, sliceCost(cursors, perRow, hi-lo+1), uint64(fits), "the whole unit exceeds the allowance")
-	require.Equal(t, minWidth, sliceWidth(cursors, perRow, fits, fits-1, lo, hi),
+	require.Equal(t, minWidth, widthOf(cursors, perRow, fits, fits-1, lo, hi),
 		"maxMergeSlices slices fit the allowance, not the slice target")
-	require.Zero(t, sliceWidth(cursors, perRow, fits-1, fits-1, lo, hi), "maxMergeSlices slices fit neither")
+	require.Zero(t, widthOf(cursors, perRow, fits-1, fits-1, lo, hi), "maxMergeSlices slices fit neither")
 }
 
 // A merge reserves each cursor's pre-decode envelope, which holds the decode's transient
@@ -187,16 +242,16 @@ func TestSliceWidth(t *testing.T) {
 	cursors := []*blockCursor{sliceTestCursor(lo, hi), sliceTestCursor(lo, hi)}
 	cost := func(width int64) int64 { return int64(sliceCost(cursors, perRow, width)) }
 	whole := cost(span)
-	require.Zero(t, sliceWidth(cursors[:1], perRow, 1, 1, lo, hi), "one cursor")
-	require.Zero(t, sliceWidth(cursors, perRow, 1, 0, lo, hi), "no slice budget")
-	require.Zero(t, sliceWidth(cursors, perRow, 1, 1, lo, lo), "a one-nanosecond span")
-	require.Zero(t, sliceWidth(cursors, perRow, whole*8/7+1, whole/2, lo, hi), "the unit fits with an eighth to spare")
-	require.Positive(t, sliceWidth(cursors, perRow, whole*9/8, cost(span/2), lo, hi), "the unit leaves less than an eighth")
+	require.Zero(t, widthOf(cursors[:1], perRow, 1, 1, lo, hi), "one cursor")
+	require.Zero(t, widthOf(cursors, perRow, 1, 0, lo, hi), "no slice budget")
+	require.Zero(t, widthOf(cursors, perRow, 1, 1, lo, lo), "a one-nanosecond span")
+	require.Zero(t, widthOf(cursors, perRow, whole*sliceSpareShare/(sliceSpareShare-1)+1, whole/2, lo, hi), "the unit fits with an eighth to spare")
+	require.Positive(t, widthOf(cursors, perRow, whole*9/8, cost(span/2), lo, hi), "the unit leaves less than an eighth")
 	minWidth := int64(span / maxMergeSlices)
-	require.Zero(t, sliceWidth(cursors, perRow, cost(minWidth)-1, cost(minWidth)-1, lo, hi), "no width fits")
+	require.Zero(t, widthOf(cursors, perRow, cost(minWidth)-1, cost(minWidth)-1, lo, hi), "no width fits")
 
 	for _, budget := range []int64{cost(minWidth), cost(span / 8), cost(span/2) - 1} {
-		w := sliceWidth(cursors, perRow, whole-1, budget, lo, hi)
+		w := widthOf(cursors, perRow, whole-1, budget, lo, hi)
 		require.GreaterOrEqual(t, w, minWidth)
 		require.Less(t, w, int64(span))
 		require.LessOrEqual(t, cost(w), budget, "the width fits the slice budget")
@@ -238,7 +293,7 @@ func TestSliceMergeUnit(t *testing.T) {
 		perRow := budget.perRowBytes()
 		budget.sliceNeed = int64(sliceCost(cursors, perRow, 1000))
 		budget.sliceBudget = budget.sliceNeed
-		width := sliceWidth(cursors, perRow, budget.sliceNeed, budget.sliceBudget, lo, hi)
+		width := widthOf(cursors, perRow, budget.sliceNeed, budget.sliceBudget, lo, hi)
 		require.Positive(t, width)
 		stats = scanStats{}
 		units = sliceMergeUnit(&unit, budget, desc, &stats)
@@ -332,6 +387,7 @@ func TestMergeLeavesRoomForTheRestOfTheQuery(t *testing.T) {
 	got, err := drainRowsErr(result)
 	require.NoError(t, err)
 	require.Len(t, got, series*rows)
+	require.EqualValues(t, 1, result.scan.stats.slicedUnits)
 }
 
 // A merge that only just fits still runs whole when slices would not surely save memory.
@@ -355,19 +411,15 @@ func TestTightMergeStaysWholeWhenSlicingDoesNotPay(t *testing.T) {
 		{name: "the clones take too much", blocks: 400, rows: 100, encoded: 4 << 10, columns: 1000},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			var unit scanUnit
+			span := int64(tt.rows) * minute
+			unit := cloneTestUnit(tt.blocks, span, tt.rows, tt.encoded)
 			var cursors []*blockCursor
-			for i := range tt.blocks {
-				bc := generateBlockCursor()
-				bc.bm.seriesID, bc.bm.count, bc.bm.uncompressedSizeBytes = common.SeriesID(i+1), tt.rows, tt.encoded
-				bc.bm.field.columnMetadata = make([]columnMetadata, tt.columns)
-				bc.bm.timestamps.min, bc.bm.timestamps.max = 0, int64(tt.rows)*minute
-				bc.minTimestamp, bc.maxTimestamp = 0, int64(tt.rows)*minute
-				cursors = append(cursors, bc)
-				unit.windows = append(unit.windows, seriesWindow{cursors: []*blockCursor{bc}, sid: bc.bm.seriesID, maxTS: bc.maxTimestamp})
+			for _, w := range unit.windows {
+				w.cursors[0].bm.field.columnMetadata = make([]columnMetadata, tt.columns)
+				cursors = append(cursors, w.cursors...)
 			}
 			b := &scanBudget{rowBytes: 48, tel: new(scanTelemetry), shared: tt.tracker}
-			b.sliceNeed = int64(sliceCost(cursors, b.perRowBytes(), int64(tt.rows)*minute+1)) * 100 / 95
+			b.sliceNeed = int64(sliceCost(cursors, b.perRowBytes(), span)) * 100 / 95
 			b.sliceBudget = b.sliceNeed / sliceBudgetShare
 			if b.shared == nil {
 				b.shared = vectorized.NewMemoryTracker(b.sliceNeed)
@@ -375,14 +427,10 @@ func TestTightMergeStaysWholeWhenSlicingDoesNotPay(t *testing.T) {
 			var stats scanStats
 			units := sliceMergeUnit(&unit, b, false, &stats)
 			require.Equal(t, tt.sliced, units != nil, "slices: %d", stats.slices)
-			for _, u := range append(units, unit) {
-				if u.slice != nil {
-					require.NoError(t, u.openSlice())
-				}
-				for _, w := range u.windows {
-					releaseCursors(w.cursors)
-				}
+			for i := range units {
+				require.NoError(t, units[i].openSlice())
 			}
+			releaseUnits(append(units, unit))
 			require.Zero(t, b.shared.Used())
 		})
 	}
@@ -399,37 +447,39 @@ func TestTightMergeOfShortBlocksSucceeds(t *testing.T) {
 	defer closeResult()
 	cost, need := int64(sliceCost(result.data, result.budget.perRowBytes(), rows)), result.budget.sliceNeed
 	require.LessOrEqual(t, cost, need)
-	require.Greater(t, cost, need-need/8, "the merge only just fits")
+	require.False(t, fitsWithSpare(uint64(cost), need), "the merge only just fits")
 	got, err := drainRowsErr(result)
 	require.NoError(t, err)
 	require.Len(t, got, series*rows)
+	require.Zero(t, result.scan.stats.slicedUnits)
 }
 
 // The slices of one merge must not take the memory the scan's other merges need.
 func TestTightMergesOfOneScanSucceed(t *testing.T) {
 	const rows, units = 60, 8
-	var parts []fxPart
+	var part fxPart
+	total := 0
 	for u := range int64(units) {
-		from := 1 + u*(rows+5)
-		sid := common.SeriesID(2*u + 1)
-		parts = append(parts, fxPart{{sid: sid, from: from, to: from + rows - 1, version: 1}, {sid: sid + 1, from: from, to: from + rows - 1, version: 1}})
+		// Every other merge is half as large.
+		from, n := 1+u*(rows+5), rows/(1+u%2)
+		part = append(part, fxRange{sid: common.SeriesID(2*u + 1), from: from, to: from + n - 1, version: 1},
+			fxRange{sid: common.SeriesID(2*u + 2), from: from, to: from + n - 1, version: 1})
+		total += int(2 * n)
 	}
-	// The limit puts some of the merges above seven eighths of the allowance and some below.
-	result, closeResult := liveResult(t, newFixture(t, parts...), prefetchQuery(1, units*(rows+5), true, true), 2303525)
+	fx, q := newFixture(t, part), prefetchQuery(1, units*(rows+5), true, true)
+	probe, closeProbe := liveResult(t, fx, q, 128<<20)
+	large := int64(sliceCost(probe.data[:2], probe.budget.perRowBytes(), rows))
+	small := sliceCost(probe.data[2:4], probe.budget.perRowBytes(), rows)
+	limit := probe.budget.workspace + large*100/95
+	closeProbe()
+
+	result, closeResult := liveResult(t, fx, q, uint64(limit))
 	defer closeResult()
-	need, tight := result.budget.sliceNeed, 0
-	for u := range units {
-		cost := int64(sliceCost(result.data[2*u:2*u+2], result.budget.perRowBytes(), rows))
-		require.LessOrEqual(t, cost, need)
-		if cost > need-need/8 {
-			tight++
-		}
-	}
-	require.Positive(t, tight)
-	require.Less(t, tight, units)
+	require.False(t, fitsWithSpare(uint64(large), result.budget.sliceNeed))
+	require.True(t, fitsWithSpare(small, result.budget.sliceNeed))
 	got, err := drainRowsErr(result)
 	require.NoError(t, err)
-	require.Len(t, got, 2*units*rows)
+	require.Len(t, got, total)
 }
 
 // Every tight merge of a scan is sliced when that saves enough, not only the one of a scan that has no other.
@@ -450,76 +500,135 @@ func TestTightMergesOfOneScanAreSliced(t *testing.T) {
 	require.EqualValues(t, units, result.scan.stats.slicedUnits)
 }
 
-// TestMeasureTimeSlicedMerge prints, for a time-ordered scan of many series whose blocks share one
-// time range, the peak live heap, the CPU time and the number of block decodes with and without
-// slicing, at the production 96 MiB query limit. It needs BYDB_SLICE_MEASURE=1.
-func TestMeasureTimeSlicedMerge(t *testing.T) {
+// TestMeasureTimeSlicedScan prints the latency and memory of a time-ordered scan of 1,000 overlapping series at a 48 MiB query
+// limit, as the rows per series grow. It checks the count, order and checksum of the rows and keeps none. The live heap comes
+// from a second scan that collects garbage every few batches. A scan that does not fit is printed as refused. It needs BYDB_SLICE_MEASURE=1.
+func TestMeasureTimeSlicedScan(t *testing.T) {
 	if os.Getenv("BYDB_SLICE_MEASURE") != "1" {
 		t.Skip("set BYDB_SLICE_MEASURE=1")
 	}
-	const rows = 240
-	prev := debug.SetGCPercent(20)
-	defer debug.SetGCPercent(prev)
-	fmt.Printf("\n%7s %-9s %7s %7s %9s %9s %10s %9s\n", "series", "mode", "slices", "decodes", "peakHeap", "cpu", "wall", "outcome")
-	for _, series := range []int{100, 500, 1000, 2000, 4000} {
-		var part fxPart
-		for sid := common.SeriesID(1); sid <= common.SeriesID(series); sid++ {
-			part = append(part, fxRange{sid: sid, from: 1, to: rows, version: 1})
+	const (
+		series     = 1000
+		partSeries = 25
+		limit      = 48 << 20
+		mib        = float64(1 << 20)
+	)
+	fmt.Printf("\n%9s %6s %7s %8s %9s %9s %9s %9s %9s %9s %9s\n", "rows", "limit", "slices", "decodes", "first", "all",
+		"tracker", "lease", "metadata", "active", "rss")
+	fileSystem := fs.NewLocalFileSystem()
+	for _, rows := range []int64{100, 400, 1600, 6400} {
+		// Every series is one block. The parts are on disk, so the heap is the scan's.
+		root, fx := t.TempDir(), &fxFixture{}
+		for sid := common.SeriesID(1); sid <= series; {
+			var part fxPart
+			for range partSeries {
+				part = append(part, fxRange{sid: sid, from: 1, to: rows, version: 1})
+				fx.sids = append(fx.sids, sid)
+				sid++
+			}
+			id := uint64(len(fx.parts) + 1)
+			mp := generateMemPart()
+			mp.mustInitFromDataPoints(fxPoints(part))
+			mp.mustFlush(fileSystem, partPath(root, id))
+			releaseMemPart(mp)
+			p := mustOpenFilePart(id, root, fileSystem)
+			t.Cleanup(p.close)
+			fx.parts = append(fx.parts, partRef{p: p, cache: storage.NewShardCache("slice-measure", 0, 0)})
 		}
-		fx := newFixture(t, part)
-		q := prefetchQuery(1, rows, true, true)
-		for _, mode := range []string{"unsliced", "sliced", "unsl-4GiB"} {
-			limit := uint64(96 << 20)
-			if mode == "unsl-4GiB" {
-				limit = 4 << 30
-			}
+		for _, want := range []int64{100, series * rows} {
+			q := prefetchQuery(1, rows, true, true)
+			debug.FreeOSMemory()
+			require.NoError(t, os.WriteFile("/proc/self/clear_refs", []byte("5"), 0))
+			rssBefore := peakRSS(t)
 			result, closeResult := liveResult(t, fx, q, limit)
-			if mode != "sliced" {
-				result.budget.sliceNeed, result.budget.sliceBudget = 0, 0
-			}
-			base := settledHeap()
-			var peak atomic.Int64
-			stop := make(chan struct{})
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				var m runtime.MemStats
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					runtime.ReadMemStats(&m)
-					if h := int64(m.HeapAlloc); h > peak.Load() {
-						peak.Store(h)
-					}
-					time.Sleep(2 * time.Millisecond)
-				}
-			}()
-			var before, after syscall.Rusage
-			_ = syscall.Getrusage(syscall.RUSAGE_SELF, &before)
+			var first time.Duration
 			start := time.Now()
-			n, err := drainRowsErr(result)
-			wall := time.Since(start)
-			_ = syscall.Getrusage(syscall.RUSAGE_SELF, &after)
-			close(stop)
-			<-done
-			cpu := time.Duration(after.Utime.Nano()-before.Utime.Nano()) + time.Duration(after.Stime.Nano()-before.Stime.Nano())
-			outcome := fmt.Sprintf("ok %d rows", len(n))
-			if err != nil {
-				outcome = "FAIL: " + err.Error()
-				if len(outcome) > 110 {
-					outcome = outcome[:110]
+			if err := consumeRows(t, result, series, want, func(batch int) {
+				if batch == 0 {
+					first = time.Since(start)
 				}
+			}); err != nil {
+				require.ErrorIs(t, err, vectorized.ErrMemoryBudgetExceeded)
+				fmt.Printf("%9d %6d refused: %v\n", series*rows, want, err)
+				closeResult()
+				continue
 			}
-			var slices, decodes int64
-			if result.scan != nil {
-				slices, decodes = result.scan.stats.slices, result.scan.stats.mergeCursors
-			}
-			fmt.Printf("%7d %-9s %7d %7d %7.1fMiB %9v %10v %s\n", series, mode, slices, decodes, float64(peak.Load()-base)/1048576,
-				cpu.Round(time.Millisecond), wall.Round(time.Millisecond), outcome)
+			all := time.Since(start)
+			rss := peakRSS(t) - rssBefore
+			lease, _ := query.BudgetLeaseFromContext(result.ctx)
+			tracker, leasePeak := result.budget.shared.Peak(), lease.(leasePeaker).Peak()
+			slices, decodes := result.scan.stats.slices, result.scan.stats.mergeCursors
 			closeResult()
+
+			base := settledHeap()
+			result, closeResult = liveResult(t, fx, q, limit)
+			metadata, peak := settledHeap()-base, int64(0)
+			every := max(1, int(want/vectorized.DefaultBatchSize/50))
+			require.NoError(t, consumeRows(t, result, series, want, func(batch int) {
+				if batch%every == 0 {
+					peak = max(peak, settledHeap()-base)
+				}
+			}))
+			closeResult()
+			fmt.Printf("%9d %6d %7d %8d %9v %9v %9.1f %9.1f %9.1f %9.1f %9.1f\n", series*rows, want, slices, decodes,
+				first.Round(100*time.Microsecond), all.Round(100*time.Microsecond), float64(tracker)/mib, float64(leasePeak)/mib,
+				float64(metadata)/mib, float64(peak-metadata)/mib, float64(rss)/mib)
 		}
 	}
+}
+
+// consumeRows reads want rows of a time-ordered scan of series series, checks them and releases every batch after onBatch.
+func consumeRows(t *testing.T, result *queryResult, series, want int64, onBatch func(batch int)) error {
+	t.Helper()
+	var rows, last, got, sum int64
+	for batch := 0; rows < want; batch++ {
+		b, err := result.PullBatch(t.Context())
+		if err != nil {
+			return err
+		}
+		require.NotNil(t, b, "the scan ended after %d of %d rows", rows, want)
+		onBatch(batch)
+		values := b.Fields[0].(*vectorized.TypedColumn[int64]).Data()
+		visit := func(r int) {
+			if b.Timestamps[r] < last {
+				t.Fatalf("row %d is out of order", rows)
+			}
+			last = b.Timestamps[r]
+			got += values[r]
+			sum += int64(b.SeriesIDs[r])*1000 + last*3 + b.Versions[r]
+			rows++
+		}
+		if b.Selection != nil {
+			for _, r := range b.Selection {
+				visit(int(r))
+			}
+		} else {
+			for r := range b.RowCount() {
+				visit(r)
+			}
+		}
+		b.Release()
+	}
+	require.Equal(t, sum, got, "checksum")
+	if want%series == 0 && want > series {
+		require.Equal(t, want, rows)
+		perSeries := want / series
+		require.Equal(t, perSeries*1000*series*(series+1)/2+series*(3*perSeries*(perSeries+1)/2+perSeries), sum, "every row once")
+		b, err := result.PullBatch(t.Context())
+		require.NoError(t, err)
+		require.Nil(t, b)
+	}
+	return nil
+}
+
+// peakRSS is the most memory the process had resident since the last reset.
+func peakRSS(t *testing.T) int64 {
+	t.Helper()
+	status, err := os.ReadFile("/proc/self/status")
+	require.NoError(t, err)
+	_, after, found := strings.Cut(string(status), "VmHWM:")
+	require.True(t, found)
+	kib, err := strconv.ParseInt(strings.Fields(after)[0], 10, 64)
+	require.NoError(t, err)
+	return kib << 10
 }

@@ -18,6 +18,7 @@
 package measure
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -50,9 +51,18 @@ const (
 	// sliceBudgetShare is the part of the query's allowance one slice may keep live, the rest
 	// being left to the output pages, the prefetch and the operators above the scan.
 	sliceBudgetShare = 2
+	// sliceSpareShare is the part of the allowance a whole merge leaves free, as the rest of the query shares it.
+	sliceSpareShare = 8
+	// sliceCloneShare is the most of the allowance the cursors of one slice may take when the merge also fits whole.
+	sliceCloneShare = 4
 )
 
-// scanSliceBudget derives, from the query's allowances, the most a merge unit may keep live (need)
+// fitsWithSpare tells whether a merge of that cost is small enough to never be sliced.
+func fitsWithSpare(cost uint64, need int64) bool {
+	return cost <= uint64(need-need/sliceSpareShare)
+}
+
+// scanSliceBudget derives, from the query's allowances, what a merge unit is measured against (need)
 // and what one slice may keep live once it is cut (target). Both are 0 when
 // there is no allowance to derive them from. Slicing costs repeated decodes, so a merge that
 // fits with room to spare is not sliced.
@@ -67,46 +77,74 @@ func scanSliceBudget(ctx context.Context, tracker *vectorized.MemoryTracker, wor
 	return limit - workspace, (limit - workspace) / sliceBudgetShare
 }
 
-// sliceCost is the memory a slice of width ns needs while it merges, in the worst case where
-// every cursor overlaps it: what each cursor keeps once decoded, plus the transient expansion of
-// the largest block, which a cursor's reservation holds (sharedBlockBytes) until its decode is
-// trued up while the cursors decoded before it keep what they hold.
-func sliceCost(cursors []*blockCursor, perRow uint64, width int64) uint64 {
-	var total, largest uint64
-	for _, bc := range cursors {
-		largest = max(largest, bc.bm.uncompressedSizeBytes)
-		span := bc.bm.timestamps.max - bc.bm.timestamps.min + 1
-		rows := bc.bm.count
-		if width < span && span > 0 {
-			rows = min(rows, uint64(math.Ceil(float64(bc.bm.count)*float64(width)/float64(span))))
-		}
-		cost := sharedRetainedBytes(perRow, rows, bc.bm.count, bc.bm.uncompressedSizeBytes)
-		if cost < 0 || total > math.MaxUint64-uint64(cost) {
-			return math.MaxUint64
-		}
-		total += uint64(cost)
-	}
-	if largest > (math.MaxUint64-total)/decodeTransientFactor {
-		return math.MaxUint64
-	}
-	return total + largest*decodeTransientFactor
+// mergeCosts estimates what time slices of a merge need.
+type mergeCosts struct {
+	byStart, byEnd []*blockCursor
+	perRow         uint64
+	// transient is the decode expansion of the largest block, which a cursor's reservation holds (sharedBlockBytes) until
+	// its decode is trued up while the cursors decoded before it keep what they hold.
+	transient uint64
 }
 
-// sliceWidth returns the width in nanoseconds of the slices a unit over [lo, hi] is cut into,
+func newMergeCosts(cursors []*blockCursor, perRow uint64) *mergeCosts {
+	m := &mergeCosts{byStart: slices.Clone(cursors), byEnd: slices.Clone(cursors), perRow: perRow}
+	slices.SortFunc(m.byStart, func(a, b *blockCursor) int { return cmp.Compare(a.bm.timestamps.min, b.bm.timestamps.min) })
+	slices.SortFunc(m.byEnd, func(a, b *blockCursor) int { return cmp.Compare(a.bm.timestamps.max, b.bm.timestamps.max) })
+	var largest uint64
+	for _, bc := range cursors {
+		largest = max(largest, bc.bm.uncompressedSizeBytes)
+	}
+	m.transient = math.MaxUint64
+	if largest <= math.MaxUint64/decodeTransientFactor {
+		m.transient = largest * decodeTransientFactor
+	}
+	return m
+}
+
+// retained is what a decoded cursor keeps when a slice of width ns reads it.
+func (m *mergeCosts) retained(bc *blockCursor, width int64) uint64 {
+	span := bc.bm.timestamps.max - bc.bm.timestamps.min + 1
+	rows := bc.bm.count
+	if width < span && span > 0 {
+		rows = min(rows, uint64(math.Ceil(float64(bc.bm.count)*float64(width)/float64(span))))
+	}
+	return uint64(max(0, sharedRetainedBytes(m.perRow, rows, bc.bm.count, bc.bm.uncompressedSizeBytes)))
+}
+
+// slice is the most a slice of width ns needs while it merges, wherever it lies: what the cursors it overlaps keep, plus
+// the transient. Its cursors change only where its end reaches the start of a block, so those places are tried.
+func (m *mergeCosts) slice(width int64) uint64 {
+	var live, most uint64
+	left := 0
+	for _, bc := range m.byStart {
+		for m.byEnd[left].bm.timestamps.max <= bc.bm.timestamps.min-width {
+			live -= m.retained(m.byEnd[left], width)
+			left++
+		}
+		cost := m.retained(bc, width)
+		if live > math.MaxUint64-cost {
+			return math.MaxUint64
+		}
+		live += cost
+		most = max(most, live)
+	}
+	if most > math.MaxUint64-m.transient {
+		return math.MaxUint64
+	}
+	return most + m.transient
+}
+
+// sliceWidth returns the width in nanoseconds of the slices a unit over [lo, hi] that costs whole is cut into,
 // or 0 when it should not be sliced: it fits with room to spare, or slicing cannot make it fit. The width
 // is the widest whose cost fits the slice budget; when even maxMergeSlices slices miss that
 // but fit need, the whole allowance, it is the width of maxMergeSlices slices.
-func sliceWidth(cursors []*blockCursor, perRow uint64, need, budget, lo, hi int64) int64 {
+func sliceWidth(costs *mergeCosts, whole uint64, need, budget, lo, hi int64) int64 {
 	span := hi - lo + 1
-	if budget <= 0 || span <= 1 || len(cursors) < 2 {
-		return 0
-	}
-	// The rest of the query shares the allowance, so a whole merge leaves an eighth of it free.
-	if sliceCost(cursors, perRow, span) <= uint64(need-need/8) {
+	if budget <= 0 || span <= 1 || len(costs.byStart) < 2 || fitsWithSpare(whole, need) {
 		return 0
 	}
 	minWidth := (span + maxMergeSlices - 1) / maxMergeSlices
-	if cost := sliceCost(cursors, perRow, minWidth); cost > uint64(budget) {
+	if cost := costs.slice(minWidth); cost > uint64(budget) {
 		if cost <= uint64(need) {
 			return minWidth
 		}
@@ -115,7 +153,7 @@ func sliceWidth(cursors []*blockCursor, perRow uint64, need, budget, lo, hi int6
 	good, bad := minWidth, span
 	for bad-good > 1 {
 		mid := good + (bad-good)/2
-		if sliceCost(cursors, perRow, mid) <= uint64(budget) {
+		if costs.slice(mid) <= uint64(budget) {
 			good = mid
 		} else {
 			bad = mid
@@ -229,6 +267,9 @@ type slicedMerge struct {
 type mergeSlice struct {
 	of     *slicedMerge
 	lo, hi int64
+	// charge is the sliceCloneBytes of its cursors.
+	charge int64
+	clones int
 }
 
 func (sl *mergeSlice) overlaps(bc *blockCursor) bool {
@@ -240,18 +281,9 @@ func (sl *mergeSlice) overlaps(bc *blockCursor) bool {
 // do not fit, the query fails with the tracker's exhaustion error, recorded as a rejection.
 func (u *scanUnit) openSlice() error {
 	sl := u.slice
-	var charge, clones int64
-	for i := range sl.of.windows {
-		for _, bc := range sl.of.windows[i].cursors {
-			if sl.overlaps(bc) {
-				charge += sliceCloneBytes(bc)
-				clones++
-			}
-		}
-	}
 	budget := sl.of.budget
-	if err := budget.shared.Reserve(charge); err != nil {
-		return budget.rejected(fmt.Errorf("the %d cursors of a time slice need %d bytes: %w", clones, charge, err), rejectOther)
+	if err := budget.shared.Reserve(sl.charge); err != nil {
+		return budget.rejected(fmt.Errorf("the %d cursors of a time slice need %d bytes: %w", sl.clones, sl.charge, err), rejectOther)
 	}
 	for i := range sl.of.windows {
 		w := &sl.of.windows[i]
@@ -284,7 +316,48 @@ func (m *slicedMerge) release() {
 	m.windows = nil
 }
 
-// sliceMergeUnit cuts a merge unit into time slices when it does not fit the slice budget.
+// planSlices cuts [lo, hi] into the slices of width ns that have cursors, in time order.
+func planSlices(cursors []*blockCursor, lo, hi, width int64) []*mergeSlice {
+	var planned []*mergeSlice
+	for from := lo; ; from += width {
+		sl := &mergeSlice{lo: from, hi: hi}
+		if hi-from >= width {
+			sl.hi = from + width - 1
+		}
+		for _, bc := range cursors {
+			if sl.overlaps(bc) {
+				sl.charge += sliceCloneBytes(bc)
+				sl.clones++
+			}
+		}
+		if sl.clones > 0 {
+			planned = append(planned, sl)
+		}
+		if sl.hi == hi {
+			return planned
+		}
+	}
+}
+
+// slicingPays tells whether a merge of that cost runs in slices, each costing sliced. One that does not fit has to. One that
+// fits does only when the slices should need clearly less, as they decode blocks again.
+func (b *scanBudget) slicingPays(whole, sliced uint64, planned []*mergeSlice) bool {
+	if whole > uint64(b.sliceNeed) {
+		return true
+	}
+	if !b.shared.Refunds() || sliced > uint64(b.sliceBudget) {
+		return false
+	}
+	for _, sl := range planned {
+		if sl.charge > b.sliceNeed/sliceCloneShare {
+			return false
+		}
+	}
+	return true
+}
+
+// sliceMergeUnit cuts a merge unit into time slices when it leaves too little of the allowance free (sliceWidth) and
+// slicing pays (slicingPays).
 // It returns the units that replace it, in visiting order, or nil to keep the unit as is.
 // The slices take over the cursors of the replaced unit.
 func sliceMergeUnit(unit *scanUnit, budget *scanBudget, desc bool, stats *scanStats) []scanUnit {
@@ -304,44 +377,25 @@ func sliceMergeUnit(unit *scanUnit, budget *scanBudget, desc bool, stats *scanSt
 		first, last = min(first, bc.bm.timestamps.min), max(last, bc.bm.timestamps.max)
 	}
 	lo, hi = max(lo, first), min(hi, last)
-	width := sliceWidth(cursors, budget.perRowBytes(), budget.sliceNeed, budget.sliceBudget, lo, hi)
+	costs := newMergeCosts(cursors, budget.perRowBytes())
+	whole := costs.slice(hi - lo + 1)
+	width := sliceWidth(costs, whole, budget.sliceNeed, budget.sliceBudget, lo, hi)
 	if width == 0 {
 		return nil
 	}
-	of := &slicedMerge{budget: budget}
-	var units []scanUnit
-	var mostClones int64
-	for from := lo; from <= hi; {
-		to := hi
-		if hi-from >= width {
-			to = from + width - 1
-		}
-		sl := &mergeSlice{of: of, lo: from, hi: to}
-		var clones int64
-		for _, bc := range cursors {
-			if sl.overlaps(bc) {
-				clones += sliceCloneBytes(bc)
-			}
-		}
-		if clones > 0 {
-			units = append(units, scanUnit{slice: sl})
-		}
-		mostClones = max(mostClones, clones)
-		if to == hi {
-			break
-		}
-		from = to + 1
-	}
-	if desc {
-		slices.Reverse(units)
-	}
-	// A merge that fits on its own is cut only when the slices should need clearly less, as they decode blocks again.
-	perRow, need := budget.perRowBytes(), budget.sliceNeed
-	if sliceCost(cursors, perRow, hi-lo+1) <= uint64(need) &&
-		(!budget.shared.Refunds() || sliceCost(cursors, perRow, width) > uint64(budget.sliceBudget) || mostClones > need/4) {
+	planned := planSlices(cursors, lo, hi, width)
+	if !budget.slicingPays(whole, costs.slice(width), planned) {
 		return nil
 	}
-	of.windows, of.left = unit.windows, len(units)
+	if desc {
+		slices.Reverse(planned)
+	}
+	of := &slicedMerge{budget: budget, windows: unit.windows, left: len(planned)}
+	units := make([]scanUnit, len(planned))
+	for i, sl := range planned {
+		sl.of = of
+		units[i].slice = sl
+	}
 	unit.windows = nil
 	stats.slicedUnits++
 	stats.slices += int64(len(units))
