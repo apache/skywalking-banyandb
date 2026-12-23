@@ -63,25 +63,21 @@ func StartSuite() helpers.SharedContext {
 func start(tinyChunks bool) helpers.SharedContext {
 	tmpDir, tmpDirCleanup, err := test.NewSpace()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	// Each is registered as it starts, so a failure later on still stops it.
+	ginkgo.DeferCleanup(tmpDirCleanup)
 	config := setup.PropertyClusterConfig(setup.NewDiscoveryFileWriter(tmpDir))
-	closeDataNode0 := setup.DataNode(config)
-	closeDataNode1 := setup.DataNode(config)
+	ginkgo.DeferCleanup(setup.DataNode(config))
+	ginkgo.DeferCleanup(setup.DataNode(config))
 	setup.PreloadSchemaViaProperty(config, test_stream.PreloadSchema, test_measure.PreloadSchema, test_trace.PreloadSchema, test_property.PreloadSchema)
 	config.AddLoadedKinds(schema.KindStream, schema.KindMeasure, schema.KindTrace)
 	if tinyChunks {
 		dquery.SetNextChunkLimits(1, 1, 1, 1<<10)
 	}
 	liaisonAddr, closeLiaison := setup.LiaisonNode(config)
+	ginkgo.DeferCleanup(closeLiaison)
 	conn, err := grpchelper.Conn(liaisonAddr, 10*time.Second, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	// Registered before the fixtures, so a failed write still stops the cluster.
-	ginkgo.DeferCleanup(func() {
-		gomega.Expect(conn.Close()).To(gomega.Succeed())
-		closeLiaison()
-		closeDataNode0()
-		closeDataNode1()
-		tmpDirCleanup()
-	})
+	ginkgo.DeferCleanup(conn.Close)
 	now := timestamp.NowMilli().Truncate(time.Minute)
 	test_cases.Initialize(liaisonAddr, now)
 	return helpers.SharedContext{Connection: conn, BaseTime: now}
