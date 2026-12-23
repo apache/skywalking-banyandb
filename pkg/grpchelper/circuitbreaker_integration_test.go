@@ -187,7 +187,13 @@ func TestCircuitBreakerHalfOpenProbeRelease_Integration(t *testing.T) {
 			go func() {
 				probeErrCh <- callRPC(probeCtx)
 			}()
-			<-probeStarted
+			select {
+			case <-probeStarted:
+			case probeErr := <-probeErrCh:
+				t.Fatalf("half-open probe returned before reaching server: %v", probeErr)
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for half-open probe to reach server")
+			}
 
 			require.ErrorIs(t, callRPC(context.Background()), ErrCircuitBreakerOpen)
 			require.Equal(t, defaultCBThreshold+1, srv.callCount())
