@@ -18,22 +18,27 @@
 package query
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/apache/skywalking-banyandb/api/common"
+	"github.com/apache/skywalking-banyandb/api/data"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
+	"github.com/apache/skywalking-banyandb/pkg/query/logical"
 	logical_stream "github.com/apache/skywalking-banyandb/pkg/query/logical/stream"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
@@ -812,16 +817,606 @@ func TestStreamMergeChunksCrossGroupDuplicates(t *testing.T) {
 		want := oracleProtoServices(t, unaryMsg.Data().(*streamv1.QueryResponse).GetElements())
 
 		streamPlan, _ := newOracleGroupsPlan(t, req, []string{oracleClientTag, oracleCriteriaTag}, "", rowsA, rowsB)
-		var gotElements []*streamv1.Element
+		var gotServices []string
 		sink := sinkFunc(func(_ context.Context, m bus.Message) error {
-			gotElements = append(gotElements, m.Data().(*streamv1.QueryResponse).Elements...)
+			raw, ok := m.Data().([]byte)
+			require.True(t, ok, "distributed multi-group raw-wire path must emit native frame bytes, got %T", m.Data())
+			require.True(t, bytes.HasPrefix(raw, streamframe.Magic[:]), "frame must start with native stream magic")
+			batch, decErr := streamframe.Decode(raw)
+			require.NoError(t, decErr)
+			gotServices = append(gotServices, oracleFrameServices(t, batch)...)
 			return nil
 		})
 		chunker := &streamChunker{sink: sink, maxRows: 1, maxBytes: 1 << 20}
+		defer chunker.release()
 		count, err := p.streamPlanChunks(context.Background(), streamPlan, req, chunker)
 		require.NoError(t, err)
 		require.NoError(t, chunker.finish(context.Background(), nil))
 		require.Equal(t, len(want), count)
-		require.Equal(t, want, oracleProtoServices(t, gotElements))
+		require.Equal(t, want, gotServices)
+	})
+}
+
+func TestStreamMergeChunksNativeFrames(t *testing.T) {
+	t.Run("distributed index order emits native frames with order key and strips hidden tag", func(t *testing.T) {
+		p := newOracleProcessor(t)
+		g0 := newMergeStreamScan([]string{mergeNameTag, mergeKeyTag}, mergeKeyTag, mergeKeyTag,
+			[]mergeRow{mergeNamed("A", 1, 10, 1), mergeNamed("C", 3, 30, 3)},
+		)
+		g1 := newMergeStreamScan([]string{mergeNameTag, mergeKeyTag}, mergeKeyTag, mergeKeyTag,
+			[]mergeRow{mergeNamed("B", 2, 20, 2), mergeNamed("D", 4, 40, 4)},
+		)
+		var frames [][]byte
+		sink := sinkFunc(func(_ context.Context, m bus.Message) error {
+			raw, ok := m.Data().([]byte)
+			require.True(t, ok, "expected native frame []byte, got %T", m.Data())
+			require.True(t, bytes.HasPrefix(raw, streamframe.Magic[:]))
+			frames = append(frames, raw)
+			return nil
+		})
+		merge := &logical_stream.VecMerge{
+			Groups: []logical_stream.VecMergeGroup{{Scan: g0}, {Scan: g1}},
+			Limit:  10,
+		}
+		chunker := &streamChunker{sink: sink, maxRows: 4, maxBytes: 1 << 20}
+		defer chunker.release()
+		count, err := p.streamMergeChunks(context.Background(), merge, &streamv1.QueryRequest{Name: "merge-stream"}, chunker)
+		require.NoError(t, err)
+		require.NoError(t, chunker.finish(context.Background(), nil))
+		require.Equal(t, 4, count)
+		// Identical group schemas share one canonical schema pointer, so all 4 rows pack into one frame.
+		require.Len(t, frames, 1)
+
+		batch, decErr := streamframe.Decode(frames[0])
+		require.NoError(t, decErr)
+		require.GreaterOrEqual(t, batch.Schema.OrderKeyIndex(), 0, "index-ordered native frame must preserve RoleOrderKey")
+		_, hasHiddenOrder := batch.Schema.TagIndex(mergeFamily, mergeKeyTag)
+		require.False(t, hasHiddenOrder, "hidden order tag must be stripped from frame schema")
+		elems, buildErr := vstream.BuildElementsFromBatch(batch, vstream.ProjectionFromBatchSchema(batch))
+		require.NoError(t, buildErr)
+		require.Equal(t, []string{"A", "B", "C", "D"}, mergeNames(elems))
+	})
+
+	t.Run("schema evolution flushes frame chunks at schema boundary without null tag leakage", func(t *testing.T) {
+		p := newOracleProcessor(t)
+		g0 := newMergeStreamScan([]string{mergeNameTag, mergeExtra}, "", "",
+			[]mergeRow{
+				{id: 1, ts: 1, tags: map[string]string{mergeNameTag: "A", mergeExtra: "ea"}},
+				{id: 3, ts: 3, tags: map[string]string{mergeNameTag: "C", mergeExtra: "ec"}},
+			},
+		)
+		g1 := newMergeStreamScan([]string{mergeNameTag}, "", "",
+			[]mergeRow{mergeNamed("B", 2, 0, 2)},
+		)
+		var decoded []*vectorized.RecordBatch
+		sink := sinkFunc(func(_ context.Context, m bus.Message) error {
+			raw, ok := m.Data().([]byte)
+			require.True(t, ok, "expected native frame []byte, got %T", m.Data())
+			require.True(t, bytes.HasPrefix(raw, streamframe.Magic[:]))
+			batch, decErr := streamframe.Decode(raw)
+			require.NoError(t, decErr)
+			decoded = append(decoded, batch)
+			return nil
+		})
+		merge := &logical_stream.VecMerge{
+			Groups:     []logical_stream.VecMergeGroup{{Scan: g0}, {Scan: g1}},
+			Limit:      10,
+			SortByTime: true,
+		}
+		chunker := &streamChunker{sink: sink, maxRows: 10, maxBytes: 1 << 20}
+		defer chunker.release()
+		count, err := p.streamMergeChunks(context.Background(), merge, &streamv1.QueryRequest{Name: "merge-stream"}, chunker)
+		require.NoError(t, err)
+		require.NoError(t, chunker.finish(context.Background(), nil))
+		require.Equal(t, 3, count)
+		require.Len(t, decoded, 3, "schema transitions A(g0) -> B(g1) -> C(g0) must flush separate frame chunks")
+
+		_, hasExtra0 := decoded[0].Schema.TagIndex(mergeFamily, mergeExtra)
+		_, hasExtra1 := decoded[1].Schema.TagIndex(mergeFamily, mergeExtra)
+		_, hasExtra2 := decoded[2].Schema.TagIndex(mergeFamily, mergeExtra)
+		require.True(t, hasExtra0)
+		require.False(t, hasExtra1, "group 1 frame must not leak null extra tag from group 0")
+		require.True(t, hasExtra2)
+
+		var all []*streamv1.Element
+		for _, batch := range decoded {
+			elems, buildErr := vstream.BuildElementsFromBatch(batch, vstream.ProjectionFromBatchSchema(batch))
+			require.NoError(t, buildErr)
+			all = append(all, elems...)
+		}
+		require.Equal(t, []string{
+			"A[f:name=A,f:extra=ea]",
+			"B[f:name=B]",
+			"C[f:name=C,f:extra=ec]",
+		}, describeMergeElements(all))
+	})
+
+	t.Run("traced, standalone, and wire-mode-off fall back to proto responses", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			distributed bool
+			wireRaw     bool
+			traced      bool
+		}{
+			{name: "traced", distributed: true, wireRaw: true, traced: true},
+			{name: "standalone", distributed: false, wireRaw: true, traced: false},
+			{name: "wire-mode-off", distributed: true, wireRaw: false, traced: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prev := data.StreamWireModeRaw()
+				data.SetStreamWireModeRaw(tc.wireRaw)
+				t.Cleanup(func() { data.SetStreamWireModeRaw(prev) })
+
+				p := &streamQueryProcessor{
+					distributed:  tc.distributed,
+					queryService: &queryService{log: logger.GetLogger("test")},
+				}
+				g0 := newMergeStreamScan([]string{mergeNameTag}, "", "", []mergeRow{mergeNamed("A", 1, 0, 1)})
+				g1 := newMergeStreamScan([]string{mergeNameTag}, "", "", []mergeRow{mergeNamed("B", 2, 0, 2)})
+				var got []*streamv1.QueryResponse
+				sink := sinkFunc(func(_ context.Context, m bus.Message) error {
+					resp, ok := m.Data().(*streamv1.QueryResponse)
+					require.True(t, ok, "%s must emit proto response, got %T", tc.name, m.Data())
+					got = append(got, resp)
+					return nil
+				})
+				merge := &logical_stream.VecMerge{
+					Groups:     []logical_stream.VecMergeGroup{{Scan: g0}, {Scan: g1}},
+					Limit:      10,
+					SortByTime: true,
+				}
+				chunker := &streamChunker{sink: sink, maxRows: 2, maxBytes: 1 << 20, hold: tc.traced}
+				defer chunker.release()
+				count, err := p.streamMergeChunks(context.Background(), merge, &streamv1.QueryRequest{Name: "merge-stream"}, chunker)
+				require.NoError(t, err)
+				require.NoError(t, chunker.finish(context.Background(), func(last *streamv1.QueryResponse) {
+					last.Trace = &commonv1.Trace{TraceId: "t"}
+				}))
+				require.Equal(t, 2, count)
+				require.Len(t, got, 1)
+				require.Equal(t, []string{"A", "B"}, mergeNames(got[0].Elements))
+				if tc.traced {
+					require.NotNil(t, got[0].Trace)
+				}
+			})
+		}
+	})
+}
+
+type vecSourceExecContext struct {
+	src executor.StreamVecScanSource
+}
+
+func (e *vecSourceExecContext) QueryVectorized(context.Context, model.StreamQueryOptions) (executor.StreamVecScanSource, error) {
+	return e.src, nil
+}
+
+func (*vecSourceExecContext) VectorizedConfig() vstream.VectorizedConfig {
+	return vstream.DefaultConfig()
+}
+
+type orderedBarrierVecSource struct {
+	schema     *vectorized.BatchSchema
+	gate       <-chan struct{}
+	batches    []*vectorized.RecordBatch
+	blockAfter int
+	pulled     atomic.Int32
+}
+
+func (s *orderedBarrierVecSource) Schema() *vectorized.BatchSchema { return s.schema }
+
+func (s *orderedBarrierVecSource) Ordered() bool { return true }
+
+func (s *orderedBarrierVecSource) NextBatch(ctx context.Context) (*vectorized.RecordBatch, error) {
+	idx := int(s.pulled.Load())
+	if s.blockAfter > 0 && idx >= s.blockAfter && s.gate != nil {
+		select {
+		case <-s.gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if idx >= len(s.batches) {
+		return nil, nil
+	}
+	s.pulled.Add(1)
+	return s.batches[idx], nil
+}
+
+func (s *orderedBarrierVecSource) Release() {}
+
+type orderedBarrierRow struct {
+	service string
+	seq     string
+	elemID  uint64
+	ts      int64
+}
+
+func orderedBarrierBatch(schema *vectorized.BatchSchema, rows []orderedBarrierRow, orderTag string) *vectorized.RecordBatch {
+	batch := vectorized.NewRecordBatch(schema, len(rows))
+	tsCol := batch.Columns[schema.TimestampIndex()].(*vectorized.TypedColumn[int64])
+	elemCol := batch.Columns[schema.ElementIDIndex()].(*vectorized.TypedColumn[int64])
+	seriesCol := batch.Columns[schema.SeriesIDIndex()].(*vectorized.TypedColumn[int64])
+	svcIdx, _ := schema.TagIndex(oracleFamily, oracleClientTag)
+	svcCol := batch.Columns[svcIdx].(*vectorized.TypedColumn[*modelv1.TagValue])
+	var orderCol *vectorized.TypedColumn[*modelv1.TagValue]
+	var keyCol *vectorized.TypedColumn[[]byte]
+	if orderTag != "" {
+		oIdx, _ := schema.TagIndex(oracleFamily, orderTag)
+		orderCol = batch.Columns[oIdx].(*vectorized.TypedColumn[*modelv1.TagValue])
+		keyCol = batch.Columns[schema.OrderKeyIndex()].(*vectorized.TypedColumn[[]byte])
+	}
+	for _, r := range rows {
+		tsCol.Append(r.ts)
+		elemCol.Append(vstream.ElementIDToColumn(r.elemID))
+		seriesCol.Append(1)
+		svcCol.Append(oracleStr(r.service))
+		if orderCol != nil {
+			orderCol.Append(oracleStr(r.seq))
+			keyCol.Append([]byte(r.seq))
+		}
+		batch.Len++
+	}
+	return batch
+}
+
+func TestStreamMergeChunksProductionPathBarrier(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		orderRule string
+		desc      bool
+	}{
+		{name: "ts-asc", orderRule: "", desc: false},
+		{name: "ts-desc", orderRule: "", desc: true},
+		{name: "index-asc", orderRule: oracleIndexRule, desc: false},
+		{name: "index-desc", orderRule: oracleIndexRule, desc: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newOracleProcessor(t)
+			executedTags := []string{oracleClientTag}
+			orderTag := ""
+			if tc.orderRule != "" {
+				executedTags = []string{oracleClientTag, oracleOrderTag}
+				orderTag = oracleOrderTag
+			}
+			req := oracleRequest(executedTags, false, tc.orderRule)
+			req.Groups = []string{"test", "test-b"}
+			req.Limit = 20
+			if tc.desc {
+				req.OrderBy = &modelv1.QueryOrder{IndexRuleName: tc.orderRule, Sort: modelv1.Sort_SORT_DESC}
+			} else {
+				req.OrderBy = &modelv1.QueryOrder{IndexRuleName: tc.orderRule, Sort: modelv1.Sort_SORT_ASC}
+			}
+
+			// Build two ordered batches per group (in the requested direction).
+			g0b0 := []orderedBarrierRow{
+				{ts: 100, elemID: 1, service: "g0-1", seq: "010"},
+				{ts: 200, elemID: 2, service: "g0-2", seq: "020"},
+			}
+			g0b1 := []orderedBarrierRow{
+				{ts: 500, elemID: 5, service: "g0-5", seq: "050"},
+				{ts: 600, elemID: 6, service: "g0-6", seq: "060"},
+			}
+			g1b0 := []orderedBarrierRow{
+				{ts: 150, elemID: 3, service: "g1-3", seq: "015"},
+				{ts: 250, elemID: 4, service: "g1-4", seq: "025"},
+			}
+			g1b1 := []orderedBarrierRow{
+				{ts: 550, elemID: 7, service: "g1-7", seq: "055"},
+				{ts: 650, elemID: 8, service: "g1-8", seq: "065"},
+			}
+			want := []string{"g0-1", "g1-3", "g0-2", "g1-4", "g0-5", "g1-7", "g0-6", "g1-8"}
+			if tc.desc {
+				g0b0, g0b1 = []orderedBarrierRow{g0b1[1], g0b1[0]}, []orderedBarrierRow{g0b0[1], g0b0[0]}
+				g1b0, g1b1 = []orderedBarrierRow{g1b1[1], g1b1[0]}, []orderedBarrierRow{g1b0[1], g1b0[0]}
+				want = []string{"g1-8", "g0-6", "g1-7", "g0-5", "g1-4", "g0-2", "g1-3", "g0-1"}
+			}
+
+			gate := make(chan struct{})
+			sources := make([]*orderedBarrierVecSource, 2)
+			groupBatches := [][][]orderedBarrierRow{{g0b0, g0b1}, {g1b0, g1b1}}
+			metadata := make([]*commonv1.Metadata, 0, 2)
+			schemas := make([]logical.Schema, 0, 2)
+			ecc := make([]executor.StreamExecutionContext, 0, 2)
+			for i := range 2 {
+				sch, err := logical_stream.BuildSchema(oracleStreamSchema(), oracleIndexRules())
+				require.NoError(t, err)
+				batchSchema := oracleBatchSchema(executedTags, orderTag)
+				src := &orderedBarrierVecSource{
+					schema: batchSchema,
+					gate:   gate,
+					batches: []*vectorized.RecordBatch{
+						orderedBarrierBatch(batchSchema, groupBatches[i][0], orderTag),
+						orderedBarrierBatch(batchSchema, groupBatches[i][1], orderTag),
+					},
+					blockAfter: 1,
+				}
+				sources[i] = src
+				md := oracleStreamSchema().GetMetadata()
+				md.Group = req.Groups[i]
+				metadata = append(metadata, md)
+				schemas = append(schemas, sch)
+				ecc = append(ecc, &vecSourceExecContext{src: src})
+			}
+
+			plan, err := logical_stream.Analyze(req, metadata, schemas, ecc)
+			require.NoError(t, err)
+
+			var got []string
+			gateClosed := false
+			sink := sinkFunc(func(_ context.Context, m bus.Message) error {
+				raw, ok := m.Data().([]byte)
+				require.True(t, ok, "expected native frame bytes")
+				batch, decErr := streamframe.Decode(raw)
+				require.NoError(t, decErr)
+				if tc.orderRule != "" {
+					require.GreaterOrEqual(t, batch.Schema.OrderKeyIndex(), 0, "native frame must preserve RoleOrderKey")
+				}
+				got = append(got, oracleFrameServices(t, batch)...)
+				if !gateClosed {
+					// First chunk MUST arrive through localIndexScan.OpenVectorized while both
+					// groups' trailing storage batches are still blocked behind the barrier.
+					require.Equal(t, int32(1), sources[0].pulled.Load())
+					require.Equal(t, int32(1), sources[1].pulled.Load())
+					close(gate)
+					gateClosed = true
+				}
+				return nil
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			chunker := &streamChunker{sink: sink, maxRows: 2, maxBytes: 1 << 20}
+			defer chunker.release()
+			count, runErr := p.streamPlanChunks(ctx, plan, req, chunker)
+			require.NoError(t, runErr)
+			require.NoError(t, chunker.finish(ctx, nil))
+			require.True(t, gateClosed)
+			require.Equal(t, len(want), count)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+type trackingBudgetLease struct {
+	used  atomic.Uint64
+	peak  atomic.Uint64
+	limit uint64
+}
+
+func (l *trackingBudgetLease) Charge(bytes uint64) error {
+	for {
+		cur := l.used.Load()
+		if cur+bytes > l.limit {
+			return fmt.Errorf("%w: limit %d used %d requested %d", protector.ErrQueryResourceExhausted, l.limit, cur, bytes)
+		}
+		if l.used.CompareAndSwap(cur, cur+bytes) {
+			next := cur + bytes
+			for {
+				p := l.peak.Load()
+				if next <= p || l.peak.CompareAndSwap(p, next) {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+func (l *trackingBudgetLease) Refund(bytes uint64) {
+	for {
+		cur := l.used.Load()
+		var next uint64
+		if bytes < cur {
+			next = cur - bytes
+		}
+		if l.used.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+func (l *trackingBudgetLease) Limit() uint64 { return l.limit }
+func (l *trackingBudgetLease) Used() uint64  { return l.used.Load() }
+func (l *trackingBudgetLease) Owner() any    { return l }
+
+func TestStreamMergeChunksMemoryBudget(t *testing.T) {
+	t.Run("multi-chunk stream stays bounded and refunds per chunk", func(t *testing.T) {
+		for _, distributed := range []bool{true, false} {
+			mode := "proto"
+			if distributed {
+				mode = "frame"
+			}
+			t.Run(mode, func(t *testing.T) {
+				prev := data.StreamWireModeRaw()
+				data.SetStreamWireModeRaw(true)
+				t.Cleanup(func() { data.SetStreamWireModeRaw(prev) })
+
+				// 40 chunks * ~40 KiB = ~1.6 MiB total delivered, running inside a 256 KiB lease.
+				payload := string(make([]byte, 8<<10))
+				const rowsPerGroup = 100
+				g0Rows := make([]mergeRow, rowsPerGroup)
+				g1Rows := make([]mergeRow, rowsPerGroup)
+				for i := range rowsPerGroup {
+					g0Rows[i] = mergeNamed(payload, uint64(2*i+1), 0, int64(2*i+1))
+					g1Rows[i] = mergeNamed(payload, uint64(2*i+2), 0, int64(2*i+2))
+				}
+				g0 := newMergeStreamScan([]string{mergeNameTag}, "", "", g0Rows)
+				g1 := newMergeStreamScan([]string{mergeNameTag}, "", "", g1Rows)
+
+				lease := &trackingBudgetLease{limit: 256 << 10}
+				ctx := query.WithBudgetLease(context.Background(), lease)
+				p := &streamQueryProcessor{
+					distributed:  distributed,
+					queryService: &queryService{log: logger.GetLogger("test")},
+				}
+				var chunks int
+				sink := sinkFunc(func(_ context.Context, m bus.Message) error {
+					chunks++
+					// Every delivered chunk must arrive with a live charge attached.
+					require.NotNil(t, m.Charge())
+					require.Positive(t, m.Charge().Size())
+					return nil
+				})
+				merge := &logical_stream.VecMerge{
+					Groups:     []logical_stream.VecMergeGroup{{Scan: g0}, {Scan: g1}},
+					Limit:      2 * rowsPerGroup,
+					SortByTime: true,
+				}
+				chunker := &streamChunker{sink: sink, maxRows: 5, maxBytes: 48 << 10}
+				defer chunker.release()
+				count, err := p.streamMergeChunks(ctx, merge, &streamv1.QueryRequest{Name: "merge-stream"}, chunker)
+				require.NoError(t, err)
+				require.NoError(t, chunker.finish(ctx, nil))
+				require.Equal(t, 2*rowsPerGroup, count)
+				require.Greater(t, chunks, 20)
+				require.Less(t, lease.peak.Load(), uint64(256<<10), "live buffer peak must stay far below total delivered ~1.6 MiB")
+				require.Zero(t, lease.Used(), "every chunk and dedup charge must be refunded on completion")
+			})
+		}
+	})
+
+	t.Run("seen-set growth including offset rows is charged and refunded", func(t *testing.T) {
+		const rowsPerGroup = 2500
+		g0Rows := make([]mergeRow, rowsPerGroup)
+		g1Rows := make([]mergeRow, rowsPerGroup)
+		for i := range rowsPerGroup {
+			g0Rows[i] = mergeNamed("x", uint64(2*i+1), 0, int64(2*i+1))
+			g1Rows[i] = mergeNamed("x", uint64(2*i+2), 0, int64(2*i+2))
+		}
+		g0 := newMergeStreamScan([]string{mergeNameTag}, "", "", g0Rows)
+		g1 := newMergeStreamScan([]string{mergeNameTag}, "", "", g1Rows)
+
+		// 5000 unique offset rows * 24B = 120 KiB exceeds a 64 KiB budget.
+		lease := &trackingBudgetLease{limit: 64 << 10}
+		ctx := query.WithBudgetLease(context.Background(), lease)
+		p := newOracleStandaloneProcessor(t)
+		merge := &logical_stream.VecMerge{
+			Groups:     []logical_stream.VecMergeGroup{{Scan: g0}, {Scan: g1}},
+			Offset:     4990,
+			Limit:      10,
+			SortByTime: true,
+		}
+		chunker := &streamChunker{sink: &recordingSink{}, maxRows: 10, maxBytes: 1 << 20}
+		defer chunker.release()
+		_, err := p.streamMergeChunks(ctx, merge, &streamv1.QueryRequest{Name: "merge-stream"}, chunker)
+		var failure *common.Error
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, modelv1.Status_STATUS_RESOURCE_EXHAUSTED, failure.Status())
+		require.Zero(t, lease.Used(), "seen-set charge must be refunded on exhaustion")
+	})
+
+	t.Run("traced held response stays charged until finish or release", func(t *testing.T) {
+		payload := string(make([]byte, 4<<10))
+		g0 := newMergeStreamScan([]string{mergeNameTag}, "", "",
+			[]mergeRow{mergeNamed(payload, 1, 0, 1), mergeNamed(payload, 3, 0, 3)},
+		)
+		g1 := newMergeStreamScan([]string{mergeNameTag}, "", "",
+			[]mergeRow{mergeNamed(payload, 2, 0, 2)},
+		)
+		lease := &trackingBudgetLease{limit: 1 << 20}
+		ctx := query.WithBudgetLease(context.Background(), lease)
+		p := newOracleStandaloneProcessor(t)
+		var sent []*streamv1.QueryResponse
+		sink := sinkFunc(func(_ context.Context, m bus.Message) error {
+			sent = append(sent, m.Data().(*streamv1.QueryResponse))
+			return nil
+		})
+		merge := &logical_stream.VecMerge{
+			Groups:     []logical_stream.VecMergeGroup{{Scan: g0}, {Scan: g1}},
+			Limit:      10,
+			SortByTime: true,
+		}
+		chunker := &streamChunker{sink: sink, maxRows: 2, maxBytes: 1 << 20, hold: true}
+		defer chunker.release()
+		_, err := p.streamMergeChunks(ctx, merge, &streamv1.QueryRequest{Name: "merge-stream"}, chunker)
+		require.NoError(t, err)
+		require.Len(t, sent, 1)
+		require.GreaterOrEqual(t, lease.Used(), uint64(4<<10), "traced held chunk must stay charged until finish")
+		require.NoError(t, chunker.finish(ctx, func(last *streamv1.QueryResponse) {
+			last.Trace = &commonv1.Trace{TraceId: "t"}
+		}))
+		require.Len(t, sent, 2)
+		require.Zero(t, lease.Used(), "held chunk charge must be refunded after finish")
+	})
+
+	t.Run("oversized element returns RESOURCE_EXHAUSTED and refunds cleanly", func(t *testing.T) {
+		for _, distributed := range []bool{true, false} {
+			mode := "proto"
+			if distributed {
+				mode = "frame"
+			}
+			t.Run(mode, func(t *testing.T) {
+				prev := data.StreamWireModeRaw()
+				data.SetStreamWireModeRaw(true)
+				t.Cleanup(func() { data.SetStreamWireModeRaw(prev) })
+
+				big := string(make([]byte, 128<<10))
+				g0 := newMergeStreamScan([]string{mergeNameTag}, "", "", []mergeRow{mergeNamed("small", 1, 0, 1)})
+				g1 := newMergeStreamScan([]string{mergeNameTag}, "", "", []mergeRow{mergeNamed(big, 2, 0, 2)})
+				lease := &trackingBudgetLease{limit: 32 << 10}
+				ctx := query.WithBudgetLease(context.Background(), lease)
+				p := &streamQueryProcessor{
+					distributed:  distributed,
+					queryService: &queryService{log: logger.GetLogger("test")},
+				}
+				sink := sinkFunc(func(context.Context, bus.Message) error { return nil })
+				merge := &logical_stream.VecMerge{
+					Groups:     []logical_stream.VecMergeGroup{{Scan: g0}, {Scan: g1}},
+					Limit:      10,
+					SortByTime: true,
+				}
+				chunker := &streamChunker{sink: sink, maxRows: 10, maxBytes: 1 << 20}
+				defer chunker.release()
+				_, err := p.streamMergeChunks(ctx, merge, &streamv1.QueryRequest{Name: "merge-stream"}, chunker)
+				var failure *common.Error
+				require.ErrorAs(t, err, &failure)
+				require.Equal(t, modelv1.Status_STATUS_RESOURCE_EXHAUSTED, failure.Status())
+				require.Zero(t, lease.Used(), "all charges must be refunded after oversized element rejection")
+			})
+		}
+	})
+
+	t.Run("cleanup refunds all charges on cancellation and sink failure", func(t *testing.T) {
+		for _, kind := range []string{"cancel", "sink-error"} {
+			t.Run(kind, func(t *testing.T) {
+				payload := string(make([]byte, 4<<10))
+				g0 := newMergeStreamScan([]string{mergeNameTag}, "", "",
+					[]mergeRow{mergeNamed(payload, 1, 0, 1), mergeNamed(payload, 3, 0, 3)},
+				)
+				g1 := newMergeStreamScan([]string{mergeNameTag}, "", "",
+					[]mergeRow{mergeNamed(payload, 2, 0, 2), mergeNamed(payload, 4, 0, 4)},
+				)
+				lease := &trackingBudgetLease{limit: 1 << 20}
+				ctx, cancel := context.WithCancel(query.WithBudgetLease(context.Background(), lease))
+				defer cancel()
+				boom := errors.New("sink failed")
+				calls := 0
+				sink := sinkFunc(func(_ context.Context, _ bus.Message) error {
+					calls++
+					if kind == "cancel" && calls == 1 {
+						cancel()
+						return nil
+					}
+					if kind == "sink-error" && calls == 1 {
+						return boom
+					}
+					return nil
+				})
+				p := newOracleStandaloneProcessor(t)
+				merge := &logical_stream.VecMerge{
+					Groups:     []logical_stream.VecMergeGroup{{Scan: g0}, {Scan: g1}},
+					Limit:      10,
+					SortByTime: true,
+				}
+				chunker := &streamChunker{sink: sink, maxRows: 1, maxBytes: 1 << 20, hold: true}
+				_, err := p.streamMergeChunks(ctx, merge, &streamv1.QueryRequest{Name: "merge-stream"}, chunker)
+				chunker.release()
+				if kind == "cancel" {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					require.ErrorIs(t, err, boom)
+				}
+				require.Zero(t, lease.Used(), "every charge including held chunk and seen set must be refunded on %s", kind)
+			})
+		}
 	})
 }
