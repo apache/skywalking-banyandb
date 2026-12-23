@@ -108,14 +108,14 @@ func searchOrderSegments(t *testing.T, segments []*seriesIndex, order modelv1.So
 	seen := make(map[uint64]struct{})
 	var all []orderedRow
 	for i, si := range segments {
-		opts := IndexSearchOpts{IndexModeSubject: "idx_measure", TimeRange: timeRange, Order: orderBy}
+		opts := IndexSearchOpts{Subject: "idx_measure", TimeRange: timeRange, Order: orderBy}
 		if limit > 0 {
 			newer := segments[:i]
 			opts.Limit = limit
 			opts.IsShadowed = func(ctx context.Context, identifiers [][]byte) (map[string]struct{}, error) {
 				shadowed := make(map[string]struct{})
 				for _, n := range newer {
-					found, err := n.ExistingIdentifiers(ctx, identifiers, IndexSearchOpts{IndexModeSubject: "idx_measure", TimeRange: timeRange})
+					found, err := n.ExistingIdentifiers(ctx, identifiers, IndexSearchOpts{Subject: "idx_measure", TimeRange: timeRange})
 					if err != nil {
 						return nil, err
 					}
