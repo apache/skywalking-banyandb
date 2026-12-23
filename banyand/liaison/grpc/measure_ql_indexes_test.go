@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	grpclib "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -181,6 +182,15 @@ func TestQLIndexesRevalidateChangedBindings(t *testing.T) {
 			require.ErrorContains(t, err, test.message)
 			require.Equal(t, 2, repo.bindingLoads)
 			require.EqualValues(t, 1, service.planCache.snapshot().Hits)
+
+			server := grpclib.NewServer()
+			bydbqlv1.RegisterBydbQLServiceServer(server, service)
+			conn := serveBufconn(t, server, func() bool { return !senderRunning() })
+			stream, err := bydbqlv1.NewBydbQLServiceClient(conn).StreamQuery(t.Context(), &bydbqlv1.StreamQueryRequest{Query: request})
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			require.Equal(t, test.code, status.Code(err))
+			require.ErrorContains(t, err, test.message)
 		})
 	}
 }

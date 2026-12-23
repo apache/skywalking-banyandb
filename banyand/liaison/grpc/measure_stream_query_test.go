@@ -43,6 +43,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/query/ql"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
+	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
 )
 
 // pointStep returns the i-th data point of a scripted result; (nil, nil) ends it.
@@ -133,11 +134,16 @@ type measureResultListener struct {
 	result *scriptedMeasureResult
 	// failure is the answer instead of result, if set.
 	failure any
+	// request is the last query the data nodes got.
+	request atomic.Pointer[vmeasure.BatchQueryRequest]
 	scans   atomic.Int32
 }
 
-func (l *measureResultListener) Rev(ctx context.Context, _ bus.Message) bus.Message {
+func (l *measureResultListener) Rev(ctx context.Context, msg bus.Message) bus.Message {
 	l.scans.Add(1)
+	if request, ok := msg.Data().(*vmeasure.BatchQueryRequest); ok {
+		l.request.Store(request)
+	}
 	if l.failure != nil {
 		return bus.NewMessage(1, l.failure)
 	}

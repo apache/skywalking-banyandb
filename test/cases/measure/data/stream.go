@@ -20,6 +20,7 @@ package data
 import (
 	"cmp"
 	"context"
+	"io/fs"
 	"regexp"
 	"slices"
 	"strconv"
@@ -125,6 +126,15 @@ var VerifyStreamFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext
 	defer cancel()
 	if args.WantErr {
 		_, streamErr := CollectStream(ctx, innerGm, sharedContext.Connection, &measurev1.StreamQueryRequest{Query: query})
+		innerGm.Expect(streamErr).To(gm.HaveOccurred())
+		if _, missing := fs.Stat(qlFS, "input/"+args.Input+".ql"); missing != nil {
+			return
+		}
+		statement, params := readQL(innerGm, args)
+		statement, params, err = helpers.QLOverTimeRange(statement, params, query.GetTimeRange())
+		innerGm.Expect(err).NotTo(gm.HaveOccurred())
+		_, streamErr = CollectQLStream(ctx, innerGm, sharedContext.Connection,
+			&bydbqlv1.StreamQueryRequest{Query: &bydbqlv1.QueryRequest{Query: statement, Params: params}}, qlLimit(innerGm, statement))
 		innerGm.Expect(streamErr).To(gm.HaveOccurred())
 		return
 	}

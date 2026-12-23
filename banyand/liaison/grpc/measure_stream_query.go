@@ -199,7 +199,7 @@ type measureStream struct {
 
 // withEmptyRow adds the zero row of an empty BydbQL count distinct, as the unary query does.
 func (s measureStream) withEmptyRow(resp *measurev1.QueryResponse) *measurev1.QueryResponse {
-	if s.call.fromQL && s.call.plan == nil {
+	if isUnplannedQL(s.call.fromQL, s.call.plan) {
 		return completeEmptyQLCountDistinct(s.req, resp)
 	}
 	return resp
@@ -215,9 +215,6 @@ func (s measureStream) whole(ctx context.Context, resp *measurev1.QueryResponse,
 		return err
 	}
 	for _, point := range resp.GetDataPoints() {
-		if s.out.limitReached() {
-			break
-		}
 		if err := s.out.add(ctx, point); err != nil {
 			return err
 		}

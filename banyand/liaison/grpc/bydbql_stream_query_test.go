@@ -15,8 +15,6 @@ package grpc
 
 import (
 	"context"
-	"errors"
-	"io"
 	"math"
 	"strings"
 	"testing"
@@ -56,7 +54,9 @@ func newBydbQLStreamHarness(t *testing.T, step pointStep, script func(context.Co
 	t.Helper()
 	repo := newEmptyEntityRepo()
 	for _, group := range []string{"g", "h"} {
-		repo.OnAddOrUpdate(measureAddEvent(minimalMeasure(group, "m", 1)))
+		measure := minimalMeasure(group, "m", 1)
+		measure.Fields = []*databasev1.FieldSpec{{Name: "value", FieldType: databasev1.FieldType_FIELD_TYPE_INT}}
+		repo.OnAddOrUpdate(measureAddEvent(measure))
 		repo.traceMap[identity{group: group, name: "t"}] = &databasev1.Trace{
 			Metadata: &commonv1.Metadata{Group: group, Name: "t"}, TraceIdTagName: "trace_id",
 			Tags: []*databasev1.TraceTagSpec{{Name: "trace_id", Type: databasev1.TagType_TAG_TYPE_STRING}},
@@ -88,9 +88,9 @@ func newBydbQLStreamHarness(t *testing.T, step pointStep, script func(context.Co
 
 // bydbQLStreamed is everything a client got, checked against the event grammar.
 type bydbQLStreamed struct {
+	streamEnds
+	// header is the BydbQL header around the one of streamEnds.
 	header     *bydbqlv1.StreamQueryHeader
-	trailer    *modelv1.StreamTrailer
-	err        error
 	traces     []*tracev1.Trace
 	dataPoints []*measurev1.DataPoint
 	versions   []int64
@@ -106,47 +106,43 @@ func (r *bydbQLStreamed) traceIDs() []string {
 	return ids
 }
 
+// bydbQLEvent is a BydbQL event with the header walkStream reads.
+type bydbQLEvent struct{ *bydbqlv1.StreamQueryResponse }
+
+func (e bydbQLEvent) GetHeader() *modelv1.StreamHeader {
+	return e.StreamQueryResponse.GetHeader().GetHeader()
+}
+
 func streamBydbQL(ctx context.Context, t *testing.T, h *streamQueryHarness, req *bydbqlv1.StreamQueryRequest) *bydbQLStreamed {
 	t.Helper()
 	stream, err := bydbqlv1.NewBydbQLServiceClient(h.conn).StreamQuery(ctx, req)
 	require.NoError(t, err)
 	out := &bydbQLStreamed{}
-	for {
+	recv := func() (bydbQLEvent, error) {
 		event, recvErr := stream.Recv()
-		if recvErr != nil {
-			if !errors.Is(recvErr, io.EOF) {
-				out.err = recvErr
-				require.Nil(t, out.trailer, "a failed stream must have no trailer")
-			}
-			return out
-		}
-		require.Nil(t, out.trailer, "no event may follow the trailer")
-		if header := event.GetHeader(); header != nil {
-			require.Nil(t, out.header, "the header must come once")
-			out.header = header
-			continue
-		}
-		require.NotNil(t, out.header, "the header must come first")
-		switch e := event.GetEvent().(type) {
-		case *bydbqlv1.StreamQueryResponse_TraceChunk:
-			require.NotEmpty(t, e.TraceChunk.GetTraces())
-			out.chunks = append(out.chunks, event)
-			out.traces = append(out.traces, e.TraceChunk.GetTraces()...)
-		case *bydbqlv1.StreamQueryResponse_MeasureChunk:
-			require.NotEmpty(t, e.MeasureChunk.GetDataPoints())
-			out.chunks = append(out.chunks, event)
-			for _, point := range e.MeasureChunk.GetDataPoints() {
-				out.versions = append(out.versions, point.GetVersion())
-			}
-			out.dataPoints = append(out.dataPoints, e.MeasureChunk.GetDataPoints()...)
-		case *bydbqlv1.StreamQueryResponse_Progress:
-			out.progress++
-		case *bydbqlv1.StreamQueryResponse_Trailer:
-			out.trailer = e.Trailer
-		default:
-			t.Fatalf("a query sent %T", e)
-		}
+		return bydbQLEvent{event}, recvErr
 	}
+	rows := func(e bydbQLEvent) int {
+		return len(e.GetTraceChunk().GetTraces()) + len(e.GetMeasureChunk().GetDataPoints())
+	}
+	walkStream(t, &out.streamEnds, recv, rows, func(e bydbQLEvent) {
+		if header := e.StreamQueryResponse.GetHeader(); header != nil {
+			out.header = header
+		}
+		if e.GetProgress() != nil {
+			out.progress++
+		}
+		if rows(e) == 0 {
+			return
+		}
+		out.chunks = append(out.chunks, e.StreamQueryResponse)
+		out.traces = append(out.traces, e.GetTraceChunk().GetTraces()...)
+		out.dataPoints = append(out.dataPoints, e.GetMeasureChunk().GetDataPoints()...)
+		for _, point := range e.GetMeasureChunk().GetDataPoints() {
+			out.versions = append(out.versions, point.GetVersion())
+		}
+	})
+	return out
 }
 
 func bydbQLStreamRequest(statement string, params ...*modelv1.TagValue) *bydbqlv1.StreamQueryRequest {
@@ -286,6 +282,10 @@ func TestBydbQLStreamQueryRejectsBeforeTheHeader(t *testing.T) {
 		{name: "missing parameter", request: bydbQLStreamRequest(traceStatement + " LIMIT ?"), code: codes.InvalidArgument, message: "failed to bind parameters"},
 		{name: "deduplication window", request: window, code: codes.InvalidArgument, message: "stream_deduplication_window"},
 		{name: "limit window", request: bydbQLStreamRequest(traceStatement + " LIMIT 100000 OFFSET 1"), code: codes.InvalidArgument, message: "maximum window"},
+		{
+			name: "limit window of a plan", request: bydbQLStreamRequest("SELECT svc AS s FROM MEASURE m IN g TIME > '-15m' LIMIT 100000 OFFSET 1"),
+			code: codes.InvalidArgument, message: "maximum window",
+		},
 		{name: "stream", request: bydbQLStreamRequest("SELECT * FROM STREAM s IN g TIME > '-15m'"), code: codes.Unimplemented, message: "stream"},
 		{name: "stream LIMIT 0", request: bydbQLStreamRequest("SELECT * FROM STREAM s IN g TIME > '-15m' LIMIT 0"), code: codes.Unimplemented, message: "stream"},
 		{name: "property", request: bydbQLStreamRequest("SELECT * FROM PROPERTY p IN g"), code: codes.Unimplemented, message: "property"},
@@ -351,6 +351,51 @@ func TestBydbQLStreamQueryMeasureNoNodeAggregate(t *testing.T) {
 			require.Zero(t, got.trailer.GetStats().GetNodesQueried())
 		})
 	}
+}
+
+// A count distinct has its zero row also when the scan finds nothing, or when no scan can.
+func TestBydbQLStreamQueryMeasureZeroRow(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		statement string
+		scans     int32
+	}{
+		{name: "empty scan", statement: "SELECT COUNT(DISTINCT svc) FROM MEASURE m IN g TIME > '-15m'", scans: 1},
+		{name: "no scan", statement: "SELECT COUNT(DISTINCT svc) AS n FROM MEASURE m IN g TIME > '-15m' WHERE svc = 'a' AND svc = 'b'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newBydbQLStreamHarness(t, numberedPoints(0), nil)
+			got := streamBydbQL(t.Context(), t, h, bydbQLStreamRequest(tc.statement))
+			require.NoError(t, got.err)
+			require.Len(t, got.dataPoints, 1)
+			require.Zero(t, got.dataPoints[0].GetFields()[0].GetValue().GetInt().GetValue())
+			require.False(t, got.header.GetHeader().GetShortCircuit())
+			require.Equal(t, tc.scans, h.measures.listener.scans.Load())
+		})
+	}
+}
+
+// An aggregate the data nodes can run is pushed down to them.
+func TestBydbQLStreamQueryMeasureNativeAggregate(t *testing.T) {
+	h := newBydbQLStreamHarness(t, nil, nil)
+	h.measures.svc.groupRepo.resourceOpts = map[string]*commonv1.ResourceOpts{"g": {}}
+	h.measures.svc.broadcaster = noNodeClient{Client: h.measures.svc.broadcaster}
+	got := streamBydbQL(t.Context(), t, h, bydbQLStreamRequest(
+		"SELECT COUNT(value) AS n FROM MEASURE m IN g TIME > '-15m' WHERE svc = 'a' WITH QUERY_TRACE"))
+	require.NoError(t, got.err)
+	require.Len(t, got.dataPoints, 1)
+	require.Contains(t, got.trailer.GetTraceQueryResult().String(), "native-aggregate-merge")
+}
+
+// The data nodes get what the plan asks of the scan.
+func TestBydbQLStreamQueryMeasurePlanReachesTheScan(t *testing.T) {
+	h := newBydbQLStreamHarness(t, nil, nil)
+	h.measures.result.schema, h.measures.result.batches = svcBatch("a", "b", "a")
+	got := streamBydbQL(t.Context(), t, h, bydbQLStreamRequest("SELECT COUNT(DISTINCT svc) AS n FROM MEASURE m IN g TIME > '-15m'"))
+	require.NoError(t, got.err)
+	require.Len(t, got.dataPoints, 1)
+	require.EqualValues(t, 2, got.dataPoints[0].GetFields()[0].GetValue().GetInt().GetValue())
+	require.True(t, h.measures.listener.request.Load().SeriesOrder)
 }
 
 // A planned statement sorts and limits the scanned rows; without LIMIT it returns them all.
