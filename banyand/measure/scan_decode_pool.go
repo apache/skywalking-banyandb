@@ -669,13 +669,16 @@ func inRangeRows(bc *blockCursor) uint64 {
 	if to < from {
 		return 0
 	}
-	span := uint64(hi-lo) + 1
-	overlap := uint64(to-from) + 1
-	if overlap >= span {
+	return spreadRows(count, uint64(to-from)+1, uint64(hi-lo)+1)
+}
+
+// spreadRows is how many of count rows spread evenly over span lie in a range of width.
+func spreadRows(count, width, span uint64) uint64 {
+	if width >= span {
 		return count
 	}
-	// Scale in float64: count*overlap can overflow uint64 for nanosecond spans.
-	return min(count, uint64(math.Ceil(float64(count)*float64(overlap)/float64(span))))
+	// Scale in float64: count*width can overflow uint64 for nanosecond spans.
+	return min(count, uint64(math.Ceil(float64(count)*float64(width)/float64(span))))
 }
 
 // sharedBlockBytes bounds decode expansion and native batch copies before decoding.

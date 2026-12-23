@@ -143,6 +143,8 @@ func TestMergeOfManyShortBlocksIsSliced(t *testing.T) {
 	}
 	result, closeResult := liveResult(t, newFixture(t, parts...), prefetchQuery(1, blocks*rows, true, true), 48<<20/5)
 	defer closeResult()
+	whole := sliceCost(result.data, result.budget.perRowBytes(), blocks*rows)
+	require.Greater(t, whole, uint64(result.budget.sliceNeed), "the merge does not fit whole")
 	require.NoError(t, consumeRows(t, result, series, series*rows*blocks, func(int) {}))
 	require.EqualValues(t, 1, result.scan.stats.slicedUnits)
 }
@@ -246,7 +248,7 @@ func TestSliceWidth(t *testing.T) {
 	require.Zero(t, widthOf(cursors, perRow, 1, 0, lo, hi), "no slice budget")
 	require.Zero(t, widthOf(cursors, perRow, 1, 1, lo, lo), "a one-nanosecond span")
 	require.Zero(t, widthOf(cursors, perRow, whole*sliceSpareShare/(sliceSpareShare-1)+1, whole/2, lo, hi), "the unit fits with an eighth to spare")
-	require.Positive(t, widthOf(cursors, perRow, whole*9/8, cost(span/2), lo, hi), "the unit leaves less than an eighth")
+	require.Positive(t, widthOf(cursors, perRow, (whole-1)*sliceSpareShare/(sliceSpareShare-1), cost(span/2), lo, hi), "the unit leaves less than an eighth")
 	minWidth := int64(span / maxMergeSlices)
 	require.Zero(t, widthOf(cursors, perRow, cost(minWidth)-1, cost(minWidth)-1, lo, hi), "no width fits")
 
@@ -352,12 +354,17 @@ func (l *liveScanLease) Refund(bytes uint64) {
 
 func (l *liveScanLease) Owner() any { return l }
 
+// liveLeaseContext is the context of a scan with a memory limit whose lease takes refunds.
+func liveLeaseContext(t *testing.T, limit uint64) (context.Context, *liveScanLease) {
+	lease := &liveScanLease{scanReuseLease{limit: limit}}
+	ctx := vectorized.WithLiveLeaseAccounting(query.WithBudgetLease(t.Context(), lease))
+	return vectorized.WithQueryMemoryTracker(ctx, int64(limit)), lease
+}
+
 // liveResult is reuseTestResult with live lease accounting.
 func liveResult(t *testing.T, fx *fxFixture, q *fxQuery, limit uint64) (*queryResult, func()) {
 	t.Helper()
-	lease := &liveScanLease{scanReuseLease{limit: limit}}
-	ctx := vectorized.WithLiveLeaseAccounting(query.WithBudgetLease(t.Context(), lease))
-	ctx = vectorized.WithQueryMemoryTracker(ctx, int64(limit))
+	ctx, _ := liveLeaseContext(t, limit)
 	result := fx.newResult(t, q, q.schema(t))
 	result.ctx = ctx
 	// The raw per-cursor quota of a data node is the protector's available bytes, not the query limit.
@@ -379,7 +386,7 @@ func TestMergeLeavesRoomForTheRestOfTheQuery(t *testing.T) {
 	need := result.budget.sliceNeed
 	cost := int64(sliceCost(result.data, result.budget.perRowBytes(), rows))
 	require.LessOrEqual(t, cost, need, "the merge alone fits")
-	held := need / 8
+	held := need / sliceSpareShare
 	require.Greater(t, cost+held, need, "but not next to the rest of the query")
 	require.NoError(t, result.budget.shared.Reserve(held))
 	defer result.budget.shared.Release(held)
@@ -454,7 +461,7 @@ func TestTightMergeOfShortBlocksSucceeds(t *testing.T) {
 	require.Zero(t, result.scan.stats.slicedUnits)
 }
 
-// The slices of one merge must not take the memory the scan's other merges need.
+// A scan with tight and roomy merges slices the tight ones, and all of them succeed.
 func TestTightMergesOfOneScanSucceed(t *testing.T) {
 	const rows, units = 60, 8
 	var part fxPart
@@ -480,6 +487,7 @@ func TestTightMergesOfOneScanSucceed(t *testing.T) {
 	got, err := drainRowsErr(result)
 	require.NoError(t, err)
 	require.Len(t, got, total)
+	require.EqualValues(t, units/2, result.scan.stats.slicedUnits)
 }
 
 // Every tight merge of a scan is sliced when that saves enough, not only the one of a scan that has no other.
@@ -562,6 +570,7 @@ func TestMeasureTimeSlicedScan(t *testing.T) {
 
 			base := settledHeap()
 			result, closeResult = liveResult(t, fx, q, limit)
+			// The scan is planned at its first batch, so its plan counts as active.
 			metadata, peak := settledHeap()-base, int64(0)
 			every := max(1, int(want/vectorized.DefaultBatchSize/50))
 			require.NoError(t, consumeRows(t, result, series, want, func(batch int) {

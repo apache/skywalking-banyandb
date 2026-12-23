@@ -28,7 +28,6 @@ import (
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
-	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
 
@@ -63,9 +62,7 @@ func releaseUnits(units []scanUnit) {
 
 // cloneTestBudget is a budget of limit bytes for a scan of so many series, and the lease it charges.
 func cloneTestBudget(t *testing.T, limit int64, series int) (*scanBudget, *liveScanLease) {
-	lease := &liveScanLease{scanReuseLease{limit: uint64(limit)}}
-	ctx := vectorized.WithLiveLeaseAccounting(query.WithBudgetLease(t.Context(), lease))
-	ctx = vectorized.WithQueryMemoryTracker(ctx, limit)
+	ctx, lease := liveLeaseContext(t, uint64(limit))
 	budget := newScanBudget(-1, nil)
 	require.NoError(t, budget.attachShared(ctx, 3, vectorized.DefaultBatchSize, series))
 	t.Cleanup(budget.releaseWorkspace)
@@ -151,6 +148,7 @@ func TestSliceIsReleasedBeforeTheNextIsOpened(t *testing.T) {
 	require.Equal(t, 4*240, rows)
 	require.Greater(t, result.scan.stats.slices, int64(4))
 	require.EqualValues(t, result.scan.stats.slices, batches, "a batch does not span slices")
+	require.Positive(t, result.scan.pf.peak, "the blocks of a slice are decoded ahead")
 }
 
 // A time-ordered scan fails when the clones of a slice, the first or a later one, do not fit what is left of the allowance.

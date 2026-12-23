@@ -226,7 +226,7 @@ const (
 	TagBudgetLastReject = "budget_last_reject"
 	// TagSliceNeed records the allowance, in bytes, that decides whether a time-ordered merge is sliced.
 	TagSliceNeed = "slice_need_bytes"
-	// TagSliceTarget records bytes one slice may hold once the merge is sliced.
+	// TagSliceTarget records the bytes a slice is sized for. A slice can need more, when even the most slices allowed miss it.
 	TagSliceTarget = "slice_target_bytes"
 	// TagSlices records time slices the sliced merges were cut into.
 	TagSlices = "slices"

@@ -42,13 +42,14 @@ import (
 //
 // The slice width is derived from block metadata and the budget, not configured: it is the
 // widest slice for which the cursors it opens fit the slice budget. When even maxMergeSlices
-// slices miss that budget but fit the whole allowance, the unit is cut into maxMergeSlices
-// slices. A unit that fits with room to spare, which is every narrow query, is not sliced.
+// slices miss that budget but fit the whole allowance, a unit that does not fit whole is cut into
+// maxMergeSlices slices. A unit that fits is sliced only when that pays (slicingPays), and one that
+// fits with room to spare, which is every narrow query, is not sliced.
 
 const (
 	// maxMergeSlices bounds the repeated decoding of one block.
 	maxMergeSlices = 64
-	// sliceBudgetShare is the part of the query's allowance one slice may keep live, the rest
+	// sliceBudgetShare is the part of the query's allowance a slice is sized for, the rest
 	// being left to the output pages, the prefetch and the operators above the scan.
 	sliceBudgetShare = 2
 	// sliceSpareShare is the part of the allowance a whole merge leaves free, as the rest of the query shares it.
@@ -63,7 +64,7 @@ func fitsWithSpare(cost uint64, need int64) bool {
 }
 
 // scanSliceBudget derives, from the query's allowances, what a merge unit is measured against (need)
-// and what one slice may keep live once it is cut (target). Both are 0 when
+// and what its slices are sized for once it is cut (target). Both are 0 when
 // there is no allowance to derive them from. Slicing costs repeated decodes, so a merge that
 // fits with room to spare is not sliced.
 func scanSliceBudget(ctx context.Context, tracker *vectorized.MemoryTracker, workspace int64) (need, target int64) {
@@ -105,8 +106,8 @@ func newMergeCosts(cursors []*blockCursor, perRow uint64) *mergeCosts {
 func (m *mergeCosts) retained(bc *blockCursor, width int64) uint64 {
 	span := bc.bm.timestamps.max - bc.bm.timestamps.min + 1
 	rows := bc.bm.count
-	if width < span && span > 0 {
-		rows = min(rows, uint64(math.Ceil(float64(bc.bm.count)*float64(width)/float64(span))))
+	if width < span {
+		rows = spreadRows(rows, uint64(width), uint64(span))
 	}
 	return uint64(max(0, sharedRetainedBytes(m.perRow, rows, bc.bm.count, bc.bm.uncompressedSizeBytes)))
 }
