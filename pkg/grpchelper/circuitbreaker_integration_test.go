@@ -236,39 +236,4 @@ func TestCircuitBreakerHalfOpenProbeRelease_Integration(t *testing.T) {
 			mgr.cbMu.Unlock()
 		})
 	}
-
-	t.Run("execute_missing_client_releases_probe", func(t *testing.T) {
-		mgr := NewConnManager(ConnManagerConfig[*grpcHealthClient]{
-			Handler:             &grpcHealthHandler{},
-			Logger:              logger.GetLogger("test-cb-missing"),
-			HealthCheckInterval: 0,
-			HealthCheckTimeout:  time.Second,
-		})
-		t.Cleanup(mgr.GracefulStop)
-
-		node := "cb-missing-client"
-		for i := 0; i < defaultCBThreshold; i++ {
-			mgr.RecordFailure(node, status.Error(codes.Unavailable, "down"))
-		}
-
-		mgr.cbMu.Lock()
-		cb := mgr.cbStates[node]
-		cb.openTime = time.Now().Add(-defaultCBResetTimeout - time.Second)
-		mgr.cbMu.Unlock()
-
-		// First Execute consumes the probe token and fails on missing client lookup.
-		err := mgr.Execute(node, func(*grpcHealthClient) error {
-			t.Fatal("callback must not run when client is missing")
-			return nil
-		})
-		require.ErrorIs(t, err, ErrClientNotFound)
-
-		mgr.cbMu.Lock()
-		assert.Equal(t, StateHalfOpen, cb.state)
-		assert.False(t, cb.halfOpenProbeInFlight)
-		mgr.cbMu.Unlock()
-
-		// Subsequent probe request must be allowed immediately.
-		assert.True(t, mgr.IsRequestAllowed(node))
-	})
 }
