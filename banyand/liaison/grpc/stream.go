@@ -72,6 +72,7 @@ type streamService struct {
 	protector       protector.Memory
 	writeConfig     *writeSessionConfig
 	writeTimeout    time.Duration
+	sendTimeout     time.Duration
 	maxWaitDuration time.Duration
 }
 
@@ -501,20 +502,11 @@ func (s *streamService) query(ctx context.Context, req *streamv1.QueryRequest) (
 			}
 		}()
 	}
-	streamReg := schemaRevisionRegistry(s.metadataRepo)
-	gatedStatuses, shortCircuit := checkQueryGate(req.Groups, req.Name, req.GroupModRevisions,
-		func(name, group string) (int64, bool) {
-			loc, ok := s.entityRepo.getLocator(identity{name: name, group: group})
-			return resolveQueryGateRevision(streamReg, schema.KindStream, group, name, loc.ModRevision, ok)
-		}, s.maxWaitDuration)
-	recordQueryGateStatuses(s.metrics, rpcLabelStreamQuery, gatedStatuses)
+	gatedStatuses, shortCircuit := s.gateQuery(req, rpcLabelStreamQuery)
 	if shortCircuit {
 		return &streamv1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	if clampQueryTimeRange(req.TimeRange, req.GroupModRevisions, req.Groups, func(group string) *timestamppb.Timestamp {
-		stream, _ := s.entityRepo.getStream(identity{name: req.Name, group: group})
-		return stream.GetCreatedAt()
-	}) {
+	if s.applyClamp(req) {
 		if len(gatedStatuses) > 0 {
 			return &streamv1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 		}
@@ -544,6 +536,32 @@ func (s *streamService) query(ctx context.Context, req *streamv1.QueryRequest) (
 		return nil, dataNodeQueryError(d)
 	}
 	return nil, nil
+}
+
+func (s *streamService) gateQuery(req *streamv1.QueryRequest, rpcLabel string) (map[string]modelv1.Status, bool) {
+	streamReg := schemaRevisionRegistry(s.metadataRepo)
+	gatedStatuses, shortCircuit := checkQueryGate(req.Groups, req.Name, req.GroupModRevisions,
+		func(name, group string) (int64, bool) {
+			loc, ok := s.entityRepo.getLocator(identity{name: name, group: group})
+			return resolveQueryGateRevision(streamReg, schema.KindStream, group, name, loc.ModRevision, ok)
+		}, s.maxWaitDuration)
+	recordQueryGateStatuses(s.metrics, rpcLabel, gatedStatuses)
+	return gatedStatuses, shortCircuit
+}
+
+// applyClamp moves req.TimeRange.Begin up to schema.CreatedAt for schema-aware queries,
+// copying timestamp.DefaultTimeRange first so the package global is never mutated.
+func (s *streamService) applyClamp(req *streamv1.QueryRequest) bool {
+	if req.TimeRange == timestamp.DefaultTimeRange {
+		req.TimeRange = &modelv1.TimeRange{
+			Begin: timestamp.DefaultTimeRange.GetBegin(),
+			End:   timestamp.DefaultTimeRange.GetEnd(),
+		}
+	}
+	return clampQueryTimeRange(req.TimeRange, req.GroupModRevisions, req.Groups, func(group string) *timestamppb.Timestamp {
+		stream, _ := s.entityRepo.getStream(identity{name: req.Name, group: group})
+		return stream.GetCreatedAt()
+	})
 }
 
 func (s *streamService) closeIngestionAccessLog() {

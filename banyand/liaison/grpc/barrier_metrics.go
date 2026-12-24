@@ -68,6 +68,7 @@ const (
 	rpcLabelStreamQuery  = "stream_query"
 	rpcLabelTraceQuery   = "trace_query"
 
+	rpcLabelStreamStreamQuery  = "stream_stream_query"
 	rpcLabelTraceStreamQuery   = "trace_stream_query"
 	rpcLabelMeasureStreamQuery = "measure_stream_query"
 )
