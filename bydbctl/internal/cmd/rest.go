@@ -209,8 +209,9 @@ func parseTimeRangeFromFlagAndYAML(reader io.Reader) (requests []reqBody, err er
 		}
 		startTS = endTS.Add(-timeRange)
 	}
-	s := startTS.Format(time.RFC3339)
-	e := endTS.Format(time.RFC3339)
+	// The server accepts millisecond precision, including for bounds derived from time.Now().
+	s := startTS.Truncate(time.Millisecond).Format(time.RFC3339Nano)
+	e := endTS.Truncate(time.Millisecond).Format(time.RFC3339Nano)
 	var rawRequests []reqBody
 	if rawRequests, err = parseNameAndGroupFromYAML(reader); err != nil {
 		return nil, err

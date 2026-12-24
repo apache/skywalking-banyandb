@@ -19,9 +19,11 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseNameFromYAMLEmptyGroupsList(t *testing.T) {
@@ -121,4 +123,40 @@ id: test-id-123
 	assert.Equal(t, "test-property", requests[0].name)
 	assert.Equal(t, "test-group", requests[0].group)
 	assert.Equal(t, "test-id-123", requests[0].id)
+}
+
+func TestParseTimeRangePreservesMilliseconds(t *testing.T) {
+	oldPath, oldName, oldStart, oldEnd := filePath, name, start, end
+	t.Cleanup(func() { filePath, name, start, end = oldPath, oldName, oldStart, oldEnd })
+	filePath = "-"
+
+	for _, tc := range []struct {
+		label, from, to, wantBegin, wantEnd string
+	}{
+		{
+			"same second", "2026-01-01T12:00:00.125Z", "2026-01-01T12:00:00.875Z",
+			"2026-01-01T12:00:00.125Z", "2026-01-01T12:00:00.875Z",
+		},
+		{
+			"derived end", "2026-01-01T12:00:00.123456789Z", "",
+			"2026-01-01T12:00:00.123Z", "2026-01-01T12:30:00.123Z",
+		},
+		{
+			"derived begin", "", "2026-01-01T12:00:00.5+03:00",
+			"2026-01-01T11:30:00.5+03:00", "2026-01-01T12:00:00.5+03:00",
+		},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			start, end = tc.from, tc.to
+			requests, err := parseTimeRangeFromFlagAndYAML(bytes.NewBufferString("name: sw\ngroups: [default]\n"))
+			require.NoError(t, err)
+			require.Len(t, requests, 1)
+			var body struct {
+				TimeRange map[string]string `json:"timeRange"`
+			}
+			require.NoError(t, json.Unmarshal(requests[0].data, &body))
+			assert.Equal(t, tc.wantBegin, body.TimeRange["begin"])
+			assert.Equal(t, tc.wantEnd, body.TimeRange["end"])
+		})
+	}
 }
