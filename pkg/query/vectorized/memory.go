@@ -105,6 +105,9 @@ func (m *MemoryTracker) Release(bytes int64) {
 // Peak returns the most bytes the tracker has held at once.
 func (m *MemoryTracker) Peak() int64 { return m.peak.Load() }
 
+// Refunds reports whether released bytes can be reserved again, which a lease that only accumulates prevents.
+func (m *MemoryTracker) Refunds() bool { return m.charge == nil || m.refund != nil }
+
 // Limit returns the byte limit of the tracker.
 func (m *MemoryTracker) Limit() int64 { return m.limit }
 

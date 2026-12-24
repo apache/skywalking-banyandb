@@ -904,26 +904,43 @@ func TestScanSequenceMatchesTheOrderCursorsAreDecoded(t *testing.T) {
 		part uint64
 		sid  common.SeriesID
 		ts   int64
+		from int64
 	}
-	keyOf := func(bc *blockCursor) key { return key{bc.p.partMetadata.ID, bc.bm.seriesID, bc.bm.timestamps.min} }
+	keyOf := func(bc *blockCursor) key {
+		return key{bc.p.partMetadata.ID, bc.bm.seriesID, bc.bm.timestamps.min, bc.minTimestamp}
+	}
+	check := func(t *testing.T, qr *queryResult) {
+		qr.dp = nil
+		require.True(t, qr.useWindowScan())
+		var want, got []key
+		planned := 0
+		qr.scan.load = func(ctx context.Context, bc *blockCursor, desc bool) (bool, error) {
+			// The first decode after a plan: record what was planned.
+			if qr.scan.planned != planned {
+				planned = qr.scan.planned
+				for i := range qr.scan.pf.items {
+					want = append(want, keyOf(qr.scan.pf.items[i].bc))
+				}
+			}
+			got = append(got, keyOf(bc))
+			return decodeCursor(ctx, bc, desc)
+		}
+		drainRows(t, qr)
+		require.Equal(t, want, got, "the prefetch sequence is the order the scan decodes in")
+	}
 	for i, tt := range fixtures {
 		t.Run(fmt.Sprintf("query %d", i), func(t *testing.T) {
 			qr := tt.fx.newResult(t, tt.q, tt.q.schema(t))
-			qr.dp = nil
-			require.True(t, qr.useWindowScan())
-			var want, got []key
-			for _, bc := range qr.scan.sequence() {
-				want = append(want, keyOf(bc))
-			}
-			qr.scan.load = func(ctx context.Context, bc *blockCursor, desc bool) (bool, error) {
-				got = append(got, keyOf(bc))
-				return decodeCursor(ctx, bc, desc)
-			}
-			drainRows(t, qr)
-			qr.Release()
-			require.Equal(t, want, got, "the prefetch sequence is the order the scan decodes in")
+			defer qr.Release()
+			check(t, qr)
 		})
 	}
+	t.Run("slices", func(t *testing.T) {
+		qr, closeResult := smallSlices(t)
+		defer closeResult()
+		check(t, qr)
+		require.Greater(t, qr.scan.stats.slices, int64(1))
+	})
 }
 
 // TestConcurrentQueriesShareTheNodePool runs many queries, some canceled and some
