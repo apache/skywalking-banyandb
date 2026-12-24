@@ -209,7 +209,7 @@ func parseTimeRangeFromFlagAndYAML(reader io.Reader) (requests []reqBody, err er
 		}
 		startTS = endTS.Add(-timeRange)
 	}
-	// The server accepts millisecond precision, including for bounds derived from time.Now().
+	// Stream, measure and trace query bounds require millisecond precision, including when derived from time.Now().
 	s := startTS.Truncate(time.Millisecond).Format(time.RFC3339Nano)
 	e := endTS.Truncate(time.Millisecond).Format(time.RFC3339Nano)
 	var rawRequests []reqBody

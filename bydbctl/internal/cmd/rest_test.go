@@ -21,9 +21,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
 func TestParseNameFromYAMLEmptyGroupsList(t *testing.T) {
@@ -159,4 +162,58 @@ func TestParseTimeRangePreservesMilliseconds(t *testing.T) {
 			assert.Equal(t, tc.wantEnd, body.TimeRange["end"])
 		})
 	}
+}
+
+func TestParseTimeRangeDefaultBounds(t *testing.T) {
+	oldPath, oldName, oldStart, oldEnd := filePath, name, start, end
+	t.Cleanup(func() { filePath, name, start, end = oldPath, oldName, oldStart, oldEnd })
+	filePath, start, end = "-", "", ""
+
+	before := time.Now()
+	requests, err := parseTimeRangeFromFlagAndYAML(bytes.NewBufferString("name: sw\ngroups: [default]\n"))
+	after := time.Now()
+	require.NoError(t, err)
+	require.Len(t, requests, 1)
+	var body struct {
+		TimeRange map[string]string `json:"timeRange"`
+	}
+	require.NoError(t, json.Unmarshal(requests[0].data, &body))
+	for _, bound := range []struct {
+		field  string
+		offset time.Duration
+	}{
+		{"begin", -30 * time.Minute},
+		{"end", 0},
+	} {
+		value, parseErr := time.Parse(time.RFC3339Nano, body.TimeRange[bound.field])
+		require.NoError(t, parseErr, bound.field)
+		assert.NoError(t, timestamp.Check(value), bound.field)
+		assert.False(t, value.Before(before.Add(bound.offset).Truncate(time.Millisecond)), bound.field)
+		assert.False(t, value.After(after.Add(bound.offset).Truncate(time.Millisecond)), bound.field)
+	}
+}
+
+func TestParseTimeRangePreservesYAMLBounds(t *testing.T) {
+	oldPath, oldName, oldStart, oldEnd := filePath, name, start, end
+	t.Cleanup(func() { filePath, name, start, end = oldPath, oldName, oldStart, oldEnd })
+	filePath = "-"
+	start, end = "2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"
+	const yaml = `
+name: sw
+groups: [default]
+timeRange:
+  begin: "2026-01-01T12:00:00.125+03:00"
+  end: "2026-01-01T12:00:00.875+03:00"
+`
+	requests, err := parseTimeRangeFromFlagAndYAML(bytes.NewBufferString(yaml))
+	require.NoError(t, err)
+	require.Len(t, requests, 1)
+	var body struct {
+		TimeRange map[string]string `json:"timeRange"`
+	}
+	require.NoError(t, json.Unmarshal(requests[0].data, &body))
+	assert.Equal(t, map[string]string{
+		"begin": "2026-01-01T12:00:00.125+03:00",
+		"end":   "2026-01-01T12:00:00.875+03:00",
+	}, body.TimeRange)
 }
