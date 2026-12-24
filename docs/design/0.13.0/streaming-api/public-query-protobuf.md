@@ -405,7 +405,8 @@ inputs pass it or finish. Bucketed queries run in ascending time order. The publ
 stream inherits this behavior; validate compatible schema mapping, duplicate
 identities across groups, empty or slow group scans, and cancellation, and require
 the first-chunk test and applicable memory/latency gates. This behavior does not
-imply incremental index-mode or Top buckets. See
+imply incremental index-mode or Top buckets. For the memory of Top buckets, see
+[Top over time buckets](bucket-top.md). See
 [measure implementation #14298](https://github.com/apache/skywalking/issues/14298).
 
 ### Stream timestamp-window deduplication
