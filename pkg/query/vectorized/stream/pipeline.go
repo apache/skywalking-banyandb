@@ -61,3 +61,28 @@ func BuildStreamMergePipeline(
 		Apply(NewLimit(schema, offset, limit)).
 		Build()
 }
+
+// BuildOrderedStreamPipeline composes a streaming pipeline over a source that
+// already yields rows in global sort order. Omitting SortedMerge lets the first
+// batch flow through pre-merge filtering and optional Distinct/Limit without
+// draining the rest of the scan. Multi-group streaming merges pass dedup=false
+// and limit=0 because the outer merge enforces global deduplication and limits.
+func BuildOrderedStreamPipeline(
+	source vectorized.PullOperator,
+	schema *vectorized.BatchSchema,
+	offset, limit uint32,
+	dedup bool,
+	preMerge ...vectorized.FusibleOperator,
+) (*vectorized.Pipeline, error) {
+	builder := vectorized.NewPipelineBuilder().From(source)
+	for _, op := range preMerge {
+		builder = builder.Apply(op)
+	}
+	if dedup {
+		builder = builder.Apply(NewDistinct(schema))
+	}
+	if limit > 0 || offset > 0 {
+		builder = builder.Apply(NewLimit(schema, offset, limit))
+	}
+	return builder.Build()
+}
