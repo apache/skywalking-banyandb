@@ -83,6 +83,7 @@ func (s *fusedStage) NextBatch(ctx context.Context) (*RecordBatch, error) {
 			return b, nil
 		}
 		// R3: drop b to GC. Do NOT pool.Put(b).
+		b.ReleaseOwners()
 		return nil, processErr
 	}
 	return b, nil
