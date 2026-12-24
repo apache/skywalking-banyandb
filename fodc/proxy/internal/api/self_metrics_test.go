@@ -139,6 +139,18 @@ func (s *nativeLogAgentRequestSender) RequestMetrics(agentID string, _, _ *time.
 	return s.aggregator.ProcessMetricsFromAgent(context.Background(), agentID, agentInfo, request)
 }
 
+func registerDataPods(t *testing.T, reg *registry.AgentRegistry, pods ...string) {
+	t.Helper()
+	for _, pod := range pods {
+		_, err := reg.RegisterAgent(context.Background(), registry.AgentIdentity{
+			Role:           "ROLE_DATA",
+			PodName:        pod,
+			ContainerNames: []string{"banyandb"},
+		})
+		require.NoError(t, err)
+	}
+}
+
 func newCollidingSelfAndAgentServer(t *testing.T) *Server {
 	t.Helper()
 	initTestLogger(t)
@@ -146,14 +158,7 @@ func newCollidingSelfAndAgentServer(t *testing.T) *Server {
 	testRegistry := registry.NewAgentRegistry(testLogger, 5*time.Second, 10*time.Second, 100)
 	t.Cleanup(testRegistry.Stop)
 
-	for _, pod := range []string{"data-0", "data-1"} {
-		_, err := testRegistry.RegisterAgent(context.Background(), registry.AgentIdentity{
-			Role:           "ROLE_DATA",
-			PodName:        pod,
-			ContainerNames: []string{"banyandb"},
-		})
-		require.NoError(t, err)
-	}
+	registerDataPods(t, testRegistry, "data-0", "data-1")
 
 	sender := &nativeLogAgentRequestSender{agentReg: testRegistry}
 	aggregator := metrics.NewAggregator(testRegistry, sender, testLogger)
