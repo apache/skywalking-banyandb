@@ -65,6 +65,19 @@ The events are those of `TraceService.StreamQuery`, with the data points in `chu
 
 Over HTTP the route is `POST /api/v1/measure/data/stream`.
 
+### Streamed stream queries
+
+`StreamService.StreamQuery` does the same for a stream `QueryRequest`: it returns the elements as the merge produces them instead of one `QueryResponse`.
+
+The events are those of `TraceService.StreamQuery`, with the elements in `chunk` (`ElementChunk`) events. The differences:
+
+- The limit of a request that sets none is 20, as in `Query`, and a chunk holds up to 4096 elements by default.
+- By default (`stream_deduplication_window` absent), the header announces `STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT` with exact query-wide `element_id` deduplication.
+- Setting `options.stream_deduplication_window` opts into bounded timestamp-distance deduplication for timestamp-ordered queries (`order_by.index_rule_name` is rejected with `INVALID_ARGUMENT` before any `header`). The header announces `STREAM_RESULT_SEMANTICS_STREAM_TIMESTAMP_WINDOW` and echoes the exact window in nanoseconds. Duplicates within `max_timestamp_distance_ns` (inclusive) of a retained occurrence's timestamp are dropped without refreshing the anchor (`0` drops only same-timestamp duplicates).
+- With `trace` set, the trailer holds the execution trace that `Query` would return.
+
+Over HTTP the route is `POST /api/v1/stream/data/stream`.
+
 ### Streamed BydbQL
 
 `BydbQLService.StreamQuery` does the same for a [BydbQL](./bydbql.md) trace statement: `query` holds the statement and its parameters, as in `BydbQLService.Query`, and `options` are the options above. `BydbQLService.Query` is unchanged and still answers every statement type with one response. A client chooses by the RPC it calls; [`bydbctl query --stream`](./bydbctl/query/bydbql.md#stream-the-result) calls this one.
