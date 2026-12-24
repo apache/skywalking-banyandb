@@ -44,8 +44,9 @@ var _ = DescribeTable("Flight recorder capacity",
 		initialCapacity := timestamps.Cap()
 		Expect(initialCapacity).To(BeNumerically(">", 1))
 
-		// Check allocated slots independently of the capacity estimator. Each
-		// metric value and each timestamp occupies eight bytes.
+		// Check allocated slots independently of the capacity estimator. Each timestamp
+		// occupies eight bytes, each metric value eight and its time, in a buffer of the
+		// same capacity, four.
 		verify := func(lastCycle, expectedCapacity int, budget int64) {
 			GinkgoHelper()
 			Expect(recorder.GetCapacitySize()).To(Equal(budget))
@@ -58,7 +59,7 @@ var _ = DescribeTable("Flight recorder capacity",
 				Expect(buffers).To(HaveKey(metric.Name))
 				buffer := buffers[metric.Name]
 				Expect(buffer.Cap()).To(Equal(expectedCapacity))
-				allocatedBytes += int64(buffer.Cap()) * 8
+				allocatedBytes += int64(buffer.Cap()) * 12
 				expected := make([]float64, expectedCapacity)
 				for j := range expected {
 					cycle := lastCycle - expectedCapacity + 1 + j
@@ -88,6 +89,6 @@ var _ = DescribeTable("Flight recorder capacity",
 		}
 		verify(lastCycle, reducedCapacity, reducedBytes)
 	},
-	Entry("keeps the newest samples within 4 KiB and shrinks to 1 KiB", int64(4<<10)),
+	Entry("keeps the newest samples within 8 KiB and shrinks to 2 KiB", int64(8<<10)),
 	Entry("keeps the newest samples within 16 KiB and shrinks to 4 KiB", int64(16<<10)),
 )
