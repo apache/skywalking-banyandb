@@ -29,6 +29,7 @@ Release Notes.
 - Fail a trace query on a standalone server or data node when its scan fails part way through, instead of returning the traces collected so far as a complete result: the trace result loops now check the iterator error before the end-of-results flag. Fixes [apache/skywalking#14329](https://github.com/apache/skywalking/issues/14329).
 - Stop a server from keeping a compression buffer of 8 MiB per CPU once it has merged parts: a zstd input of up to 256 KiB, such as the primary block of a trace part, now uses a small window. The compressed bytes are the same.
 - Size the buffer of a sequential file reader by the file and pool only full-size readers, so a merge no longer holds, and leaves pooled, a full IO-size buffer for every small file it reads. Part of [apache/skywalking#14328](https://github.com/apache/skywalking/issues/14328).
+- Fix the FODC proxy's `/metrics-windows` and the agent's `/metrics` giving a value the time of another polling cycle when its series started late or missed a cycle. The agent now keeps the time of every value, so the same memory holds about a third less history, and a series that is no longer updated keeps its old time on the agent's `/metrics`.
 
 ### Features
 

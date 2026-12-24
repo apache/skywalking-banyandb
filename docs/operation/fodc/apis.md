@@ -37,6 +37,10 @@ GET http://localhost:17913/metrics?pod_name=banyandb-data-0
 Returns metrics within a time window as JSON time series. If the time window is omitted,
 the proxy returns the latest metrics, similar to `/metrics`, but formatted as JSON.
 
+In a time window, each value has the time of the polling cycle that read it. A series has no value for a
+cycle in which reading its endpoint failed, and loses its history once BanyanDB stops exporting it. FODC agents before
+0.13.0 can return wrong times for a series that started late or missed a cycle.
+
 **Query parameters**
 
 - `start_time` (optional): RFC3339 timestamp for the beginning of the time window.
