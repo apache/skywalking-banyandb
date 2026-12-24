@@ -20,6 +20,7 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,11 +33,10 @@ import (
 )
 
 const (
-	// defaultCollectionTimeout is the default timeout for collecting metrics from agents.
-	defaultCollectionTimeout = 10 * time.Second
-	// maxCollectionTimeout is the maximum timeout allowed for collecting metrics,
-	// preventing excessively long waits for wide time windows.
-	maxCollectionTimeout = 5 * time.Minute
+	// DefaultCollectionTimeout bounds a round when nothing else does.
+	DefaultCollectionTimeout = 8 * time.Second
+	// joinSlack is how long past its own deadline a request still waits for the round it joined.
+	joinSlack = 100 * time.Millisecond
 	// podNameLabelName and containerNameLabelName are first-class node identity labels that are
 	// already stamped per metric, so they are not re-applied as namespaced node labels.
 	podNameLabelName       = "pod_name"
@@ -89,9 +89,10 @@ type Aggregator struct {
 // Requests with the same filter that arrive while it runs wait on done and share
 // metrics, so overlapping scrapes cost one round of agent traffic and one copy.
 type collection struct {
-	err     error
-	done    chan struct{}
-	metrics []*AggregatedMetric
+	deadline time.Time
+	err      error
+	done     chan struct{}
+	metrics  []*AggregatedMetric
 }
 
 // RequestSender is an interface for sending metrics requests to agents.
@@ -294,12 +295,13 @@ func collectionKey(filter *Filter) string {
 // ProcessMetricsFromAgent hands each reply to every subscriber of that agent, so two
 // rounds asking the same agent for different things (latest values vs. a time window)
 // would each consume whichever reply arrived first. The round runs detached from the
-// first caller's context (each agent already has its own timeout), so a scraper that
-// disconnects mid-round cannot fail the others; the caller that started the round still
+// first caller's context but keeps its deadline, so a scraper that disconnects
+// mid-round cannot fail the others; the caller that started the round still
 // receives its result, while a caller waiting on someone else's round returns as soon as
 // its context ends.
 func (ma *Aggregator) CollectMetricsFromAgents(ctx context.Context, filter *Filter) ([]*AggregatedMetric, error) {
 	key := collectionKey(filter)
+	deadline, bounded := ctx.Deadline()
 
 	var current *collection
 	for current == nil {
@@ -310,6 +312,11 @@ func (ma *Aggregator) CollectMetricsFromAgents(ctx context.Context, filter *Filt
 			case <-same.done:
 				return same.metrics, same.err
 			case <-ctx.Done():
+				// Requests made together expire together with their round, which is about to hand over what it has.
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) && !same.deadline.After(deadline.Add(joinSlack)) {
+					<-same.done
+					return same.metrics, same.err
+				}
 				return nil, ctx.Err()
 			}
 		}
@@ -322,12 +329,17 @@ func (ma *Aggregator) CollectMetricsFromAgents(ctx context.Context, filter *Filt
 				return nil, ctx.Err()
 			}
 		}
-		current = &collection{done: make(chan struct{})}
+		if !bounded {
+			deadline = time.Now().Add(DefaultCollectionTimeout)
+		}
+		current = &collection{done: make(chan struct{}), deadline: deadline}
 		ma.inflight[key] = current
 		ma.inflightMu.Unlock()
 	}
 
-	current.metrics, current.err = ma.collectOnce(context.WithoutCancel(ctx), filter)
+	roundCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+	current.metrics, current.err = ma.collectOnce(roundCtx, filter)
 
 	// Unregister before signaling so a request arriving after completion starts a
 	// fresh round instead of reading this one.
@@ -386,16 +398,6 @@ func (ma *Aggregator) collectOnce(ctx context.Context, filter *Filter) ([]*Aggre
 		}
 	}
 
-	timeout := defaultCollectionTimeout
-	if filter.StartTime != nil && filter.EndTime != nil {
-		windowDuration := filter.EndTime.Sub(*filter.StartTime) + 5*time.Second
-		if windowDuration < maxCollectionTimeout {
-			timeout = windowDuration
-		} else {
-			timeout = maxCollectionTimeout
-		}
-	}
-
 	allMetrics := make([]*AggregatedMetric, 0)
 	var metricsMu sync.Mutex
 	var wg sync.WaitGroup
@@ -404,11 +406,8 @@ func (ma *Aggregator) collectOnce(ctx context.Context, filter *Filter) ([]*Aggre
 		wg.Add(1)
 		go func(id string, ch chan []*AggregatedMetric) {
 			defer wg.Done()
-			agentCtx, agentCancel := context.WithTimeout(ctx, timeout)
-			defer agentCancel()
-
 			select {
-			case <-agentCtx.Done():
+			case <-ctx.Done():
 				ma.logger.Warn().
 					Str("agent_id", id).
 					Msg("Timeout waiting for metrics from agent")
