@@ -33,6 +33,8 @@ dependency has since been fully removed; see
 - [Document Index: a first-class document model](0.13.0/document-index/README.md)
 - [RCA evidence collection: bounded native-log export](0.13.0/rca/README.md)
 
+- [RCA: collect FODC metric windows](0.13.0/rca/fodc-metrics.md)
+
 ## Shipped milestones
 
 See [`archive/`](archive/README.md) for 0.11.0 and earlier.

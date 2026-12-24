@@ -78,6 +78,8 @@ type Server struct {
 	// counters, served after the metrics collected from the agents.
 	selfMetrics prometheus.Gatherer
 	startTime   time.Time
+	// writeTimeout is the HTTP server's WriteTimeout; zero or less means none.
+	writeTimeout time.Duration
 }
 
 // SetSelfMetrics serves the metrics g gathers on /metrics, after the metrics
@@ -112,6 +114,7 @@ func NewServer(
 
 // Start starts the HTTP server.
 func (s *Server) Start(listenAddr string, readTimeout, writeTimeout time.Duration) error {
+	s.writeTimeout = writeTimeout
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/metrics", s.handleMetrics)
@@ -153,6 +156,14 @@ func (s *Server) Stop() error {
 	return s.server.Shutdown(ctx)
 }
 
+// collectTimeout bounds a metrics collection, queueing included, and keeps a fifth of the write timeout for the reply.
+func (s *Server) collectTimeout() time.Duration {
+	if s.writeTimeout <= 0 {
+		return metrics.DefaultCollectionTimeout
+	}
+	return s.writeTimeout - s.writeTimeout/5
+}
+
 // handleMetrics handles GET /metrics endpoint.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -165,7 +176,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		PodName: r.URL.Query().Get("pod_name"),
 	}
 
-	ctx := r.Context()
+	ctx, cancel := context.WithTimeout(r.Context(), s.collectTimeout())
+	defer cancel()
 	aggregatedMetrics, collectErr := s.metricsAggregator.GetLatestMetrics(ctx, filter)
 	if collectErr != nil {
 		s.logger.Error().Err(collectErr).Msg("Failed to collect metrics")
@@ -439,7 +451,8 @@ func (s *Server) handleMetricsWindows(w http.ResponseWriter, r *http.Request) {
 		PodName: r.URL.Query().Get("pod_name"),
 	}
 
-	ctx := r.Context()
+	ctx, cancel := context.WithTimeout(r.Context(), s.collectTimeout())
+	defer cancel()
 	var aggregatedMetrics []*metrics.AggregatedMetric
 	var collectErr error
 
