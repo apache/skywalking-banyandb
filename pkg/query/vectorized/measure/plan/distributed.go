@@ -631,11 +631,7 @@ func (p *DistributedPlan) executeAggStream(ctx context.Context, set *scanSet, re
 			topSpec = nil
 		}
 		return p.executeBucketStream(ctx, set, req, topSpec, func() *vmeasure.PartialReducer {
-			reducer := reduce.newReducer(target, p.cfg.BatchSize, tracker)
-			if topSpec != nil {
-				reducer.RankForTop()
-			}
-			return reducer
+			return reduce.newReducer(target, p.cfg.BatchSize, tracker)
 		})
 	}
 	reduceSpan, reduceSpanCtx := startTraceSpan(ctx, "reduce-raw-frames")

@@ -472,40 +472,21 @@ func (a *BatchAggregation) Consume(_ context.Context, b *vectorized.RecordBatch)
 			}
 		}
 	}
-	var keyCols []vectorized.Column
-	if a.ranked {
-		keyCols = pickColumns(b, a.keyIndices)
-	}
+	keyCols := pickColumns(b, a.keyIndices)
 	for _, rowIdx := range active {
-		if a.ranked {
-			a.scanRow++
-			if reserveErr := a.growKeyBuffers(cellBytes(b, keyCols, int(rowIdx))); reserveErr != nil {
-				return reserveErr
-			}
+		keyBuf, replica, keyErr := a.rowKey(b, keyCols, int(rowIdx))
+		if keyErr != nil {
+			return keyErr
 		}
-		keyBuf := a.computeKey(b, int(rowIdx))
-		if a.mode == AggModeReduce {
-			seen, dedupErr := a.markDedupSeen(b, int(rowIdx), keyBuf)
-			if dedupErr != nil {
-				return dedupErr
-			}
-			if seen {
-				// This (shard, group_key) pair already arrived from a
-				// replica of the same shard; skip the row so it does not
-				// double-count.
-				if a.ranked {
-					a.claimRank(a.groups[string(keyBuf)])
-				}
-				continue
-			}
+		if replica {
+			// Skip the row so it does not double-count.
+			continue
 		}
 		group, _, groupErr := a.groupFor(b, int(rowIdx), keyBuf)
 		if groupErr != nil {
 			return groupErr
 		}
-		if a.ranked {
-			a.claimRank(group)
-		}
+		a.claimRank(group)
 		for slotIdx, spec := range a.aggs {
 			if a.mode == AggModeReduce {
 				a.combinePartial(b, int(rowIdx), &group.slots[slotIdx], spec, a.aggInputCountIdx[slotIdx])

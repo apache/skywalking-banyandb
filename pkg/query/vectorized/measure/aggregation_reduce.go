@@ -110,6 +110,27 @@ func (a *BatchAggregation) markDedupSeen(b *vectorized.RecordBatch, rowIdx int, 
 	return false, nil
 }
 
+// rowKey encodes the group key of a row. replica reports that another replica of the same shard already sent
+// this (shard, group_key) pair, which AggModeReduce drops.
+func (a *BatchAggregation) rowKey(b *vectorized.RecordBatch, keyCols []vectorized.Column, rowIdx int) (key []byte, replica bool, err error) {
+	if a.ranked {
+		a.scanRow++
+		if err = a.growKeyBuffers(cellBytes(b, keyCols, rowIdx)); err != nil {
+			return nil, false, err
+		}
+	}
+	key = a.computeKey(b, rowIdx)
+	if a.mode != AggModeReduce {
+		return key, false, nil
+	}
+	replica, err = a.markDedupSeen(b, rowIdx, key)
+	if replica && a.ranked {
+		// The group is in this scan too, maybe earlier than in the one its row was taken from.
+		a.claimRank(a.groups[string(key)])
+	}
+	return key, replica, err
+}
+
 // growKeyBuffers makes both key buffers hold a key of the given size.
 func (a *BatchAggregation) growKeyBuffers(size int64) error {
 	if size <= a.scratchCharged {
@@ -127,8 +148,12 @@ func (a *BatchAggregation) growKeyBuffers(size int64) error {
 	return nil
 }
 
-// claimRank gives group the place of the current row, unless an earlier row or scan has it.
+// claimRank gives group the place of the current row, unless an earlier row or scan has it. Only ranked groups
+// have a place.
 func (a *BatchAggregation) claimRank(group *aggGroup) {
+	if !a.ranked {
+		return
+	}
 	if group.rank.row == 0 || a.scan < group.rank.scan {
 		group.rank = groupRank{scan: a.scan, row: a.scanRow}
 	}

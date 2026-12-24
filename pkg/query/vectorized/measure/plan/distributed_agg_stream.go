@@ -127,6 +127,9 @@ func (s *bucketReduceSource) fold(src int, batch *vectorized.RecordBatch, rows [
 	reducer, ok := s.reducers[bucket]
 	if !ok {
 		reducer = s.template()
+		if s.topSpec != nil {
+			reducer.RankForTop()
+		}
 		s.reducers[bucket] = reducer
 		idx, _ := slices.BinarySearch(s.order, bucket)
 		s.order = slices.Insert(s.order, idx, bucket)
