@@ -20,7 +20,9 @@ LIMIT 20
 ```
 
 Here `LOWER` and `TRIM` run before grouping. The projection rounds the completed average, while
-`HAVING` tests the unrounded value. Ordering uses the projected value.
+`HAVING` tests the unrounded value. Ordering uses the projected value. Because `LOWER(TRIM(endpoint))`
+is a computed group key, the liaison must read complete raw input and hold the resulting groups
+within the query's shared memory budget.
 
 ## 2. Goals and non-goals
 
@@ -35,8 +37,8 @@ capture limits and replacement growth need a separate resource contract. Indexed
 keep their current source-tag restrictions.
 
 Other exclusions are runtime registration, user-defined functions, statistical aggregates (C2),
-selectors (C3), relational operators, new decimal or time types, calendar rollups and new data-node
-pushdown rules.
+selectors (C3), relational operators, new decimal or time types, standard `EXTRACT(field FROM ts)`
+syntax (reserved for a follow-up), calendar rollups and new data-node pushdown rules.
 
 ## 3. Language contract
 
@@ -78,31 +80,59 @@ Function names are ASCII case-insensitive and contextual. `lower` can still name
 
 A function over a source column does not establish an equivalent native predicate. Keep the full
 residual filter and extract only independently necessary tag and time constraints. A residual
-filter, a computed aggregate input or a new computed group key requires complete raw input.
-Apply final pagination after the local operators. A scalar call on an aggregate result can retain
-an eligible native reduction and run after the merge.
+filter, a computed aggregate input or a computed group key requires complete raw input and counts
+against the query memory budget. Apply final pagination after the local operators. A scalar call
+on an aggregate result can retain an eligible native reduction and run after the merge.
+
+In `GROUP BY`, `DATE_TRUNC` lowers to `TIME_BUCKET` when the two agree (see §5.3), preserving
+native aggregation pushdown. All other `DATE_TRUNC` groupings stay computed keys on the liaison.
 
 Keep `filterCannotFail` and `seriesScanExpressionSafe` conservative for calls. Deterministic
 functions can fail, so skipping or reordering evaluation requires a separate proof.
 
-### 3.3 Types, NULL and errors
+### 3.3 Types, NULL, argument variability and errors
 
 `INT` is signed int64 and `DOUBLE` is float64. `numeric` accepts either. Only signatures that
 require DOUBLE promote INT. Strings, booleans, arrays, bytes, timestamps and decimals receive no
 implicit numeric conversion. Use `CAST(? AS DOUBLE)` with a string parameter on the existing wire.
 
-All initial functions are strict. A NULL argument produces a typed NULL for that row. An omitted
-optional argument selects its default. An explicit NULL never selects a default. Infer untyped
-NULL from the signature, using INT for an unconstrained numeric input such as `ABS(NULL)`.
-Validate all argument types even when another argument is NULL.
+All initial functions except `CONCAT` are strict: a NULL argument produces a typed NULL for that
+row. `CONCAT` skips NULL arguments (see §5.2). An omitted optional argument selects its default; an
+explicit NULL never selects a default. Infer untyped NULL from the signature, using INT for an
+unconstrained numeric input such as `ABS(NULL)`. Validate all argument types even when another
+argument is NULL.
 
-Reject unknown names, wrong arity, illegal argument shapes and incompatible types before scanning.
-Evaluate value-dependent errors only on rows that reach the call. Strict NULL propagation makes
-no promise of argument short-circuiting. Use `CASE` or `COALESCE` to guard a failing expression.
+Argument variability is fixed per parameter:
+
+| Parameter class | Allowed expressions | Validation stage |
+| --- | --- | --- |
+| Primary value inputs (`x`, `y`, `s`, `s1..sn`, `ts`) | Any matching-type expression (per-row) | Type at bind; value errors on reached rows. |
+| Dynamic option inputs (`ROUND` `digits`, `TRIM` `chars`, `SUBSTR` `start` and `len`) | Any matching-type expression (per-row) | Type at bind; constant/parameter bounds (such as `digits` range or negative `len`) checked at bind; per-row bounds checked on reached rows. |
+| Static date/time options (`DATE_TRUNC` `unit` and `zone`, `DATE_PART` `field`, `TZ` `zone`) | STRING literal, bound scalar STRING parameter, or NULL only | Shape, type, option name and IANA zone validated at bind time before scanning. |
+
+Reject unknown names, wrong arity, illegal argument shapes, incompatible types and invalid static
+options before scanning, so queries over empty time ranges still fail immediately. Evaluate
+row-dependent value errors only on rows that reach the call. Strict NULL propagation makes no
+promise of argument short-circuiting. Use `CASE` or `COALESCE` to guard a failing expression.
 
 Invalid calls and value errors fail the query with `InvalidArgument`. Preserve `ErrInvalidExpression`
 for expression failures and `ErrMemoryBudgetExceeded` for tracker exhaustion (`ResourceExhausted`).
 Propagate cancellation and deadline errors unchanged.
+
+### 3.4 Dialect baseline
+
+Catalog C1 adopts **PostgreSQL** as its SQL dialect baseline so subsequent function batches stay
+consistent. Deliberate deviations from PostgreSQL are limited to the following:
+
+| Area | PostgreSQL behavior | Catalog C1 contract and reason |
+| --- | --- | --- |
+| `ABS`, `CEIL`, `FLOOR`, `ROUND` return type | `CEIL`/`FLOOR`/`ROUND` often return `numeric` or `double precision`; `ROUND(x, digits)` requires `numeric`. | Preserve `INT` for `INT` inputs and allow `ROUND(DOUBLE, digits)` directly. Measure QL has no general `NUMERIC` type and preserves 64-bit integer precision. |
+| `DATE_PART` return type | Returns `double precision` (fractional `second`, `millisecond`, `epoch`). | Returns `INT` (whole units) so integer comparisons and grouping avoid floating-point noise. |
+| `CONCAT` argument types | Accepts `any` via implicit text conversion. | Requires explicit `STRING` arguments (use `CAST`), keeping Measure QL's no-implicit-coercion rule. |
+| `TZ(ts, zone)` | Uses `AT TIME ZONE` and `timestamptz`. | Display-only helper returning an RFC3339Nano `STRING`, avoiding a new `TIMESTAMPTZ` logical type while `DATE_TRUNC(..., zone)` handles local calendar grouping. |
+
+`EXTRACT` is intentionally reserved for the standard `EXTRACT(field FROM ts)` grammar rather than
+shipping a non-standard comma form.
 
 ## 4. Registry and execution
 
@@ -127,23 +157,26 @@ Follow the existing [template and execution lifetimes](../../0.12.0/measure-ql-c
 | --- | --- |
 | `PreparedStatement` | Syntax tree and positional placeholder specifications in textual order. |
 | `MeasureTemplate` | Immutable call identities, child recipes, parameter indexes and schema dependencies. |
-| Bound plan | Fresh typed arguments, return types, output slots and execution clock. |
-| Operator | Compiled kernels, masks, buffers, constant results and resolved time options. |
+| Bound plan | Fresh typed arguments, return types, validated static options, lowered `time_bucket` group keys, output slots and execution clock. |
+| Operator | Compiled kernels, masks, buffers, constant results and loaded `*time.Location` instances. |
 
 Both `Prepare` and the in-place `BindParams` walk `Args` from left to right. A variadic call does
 not expand array parameters. Two occurrences of `?` have distinct identities even when their
 values agree. Use `GROUP BY 1` to reuse a parameterized first SELECT expression.
 
 `compileMeasureExpressionRecipe` resolves leaves in the current scope. At binding,
-`ResolveExpression` resolves children first and dispatches calls through the registry.
+`ResolveExpression` resolves children first and dispatches calls through the registry, validating
+argument types, constant numeric bounds (`ROUND` `digits`, constant negative `SUBSTR` `len`),
+static date/time option names (`unit`, `field`) and IANA zone names before any scan starts.
 `ResolvePredicate` accepts BOOLEAN and coerces untyped NULL to BOOLEAN NULL. Resolution is
-idempotent because operators validate their inputs again. It never evaluates a function or
-loads a time zone.
+idempotent because operators validate their inputs again; it never evaluates row-dependent
+expressions. Load `*time.Location` once per bound call (never into `MeasureTemplate` or a global
+cache) and attach it to the execution node.
 
 Keep the exact query text as the cache key and retain schema validation on hits. Rebind each
-parameter before choosing its overload. The existing `EstimatedSize` walk must cover both syntax
-and compiled recipes. Binding must leave both estimates unchanged. A literal-only query keeps
-the existing cache bypass.
+parameter before choosing its overload or lowering `DATE_TRUNC` to `TIME_BUCKET`. The existing
+`EstimatedSize` walk must cover both syntax and compiled recipes. Binding must leave both estimates
+unchanged. A literal-only query keeps the existing cache bypass.
 
 ### 4.3 Vector kernels and constants
 
@@ -154,7 +187,8 @@ batch processing and long string scans. Avoid per-row registry lookups and argum
 
 Reuse `expressionConstant` for deterministic subtrees without columns. On first use, evaluate a
 single row and retain the scalar until the operator closes. A skipped branch performs no value
-evaluation. A source `ConstColumn` can change between batches and cannot establish a query constant.
+evaluation (static option errors are still rejected at bind time). A source `ConstColumn` can
+change between batches and cannot establish a query constant.
 
 `ScalarEvaluations` counts non-leaf constant nodes. `ABS(?)` bound to -5 counts once across batches.
 `ABS(-5)` also has a separate unary minus node and counts twice.
@@ -172,12 +206,19 @@ evaluation. A source `ConstColumn` can change between batches and cannot establi
 | `POWER(x, y)`, `POW(x, y)` | DOUBLE | Promote both numeric inputs to DOUBLE and apply Go `math.Pow`. |
 | `SQRT(x)` | DOUBLE | Promote the numeric input to DOUBLE and apply Go `math.Sqrt`. |
 
-`digits` is an INT in `[-15, 15]`, defaulting to zero. Reject values outside that range. Negative
-positions round to the left of the decimal point. `ROUND(-125, -1)` returns -130 and `ROUND(2.5)`
-returns 3.0. For INT, nonnegative positions preserve the input. Use checked integer operations
-for negative positions, including `MinInt64`, and reject overflow of the rounded result.
-For DOUBLE, avoid overflow from intermediate scaling of a finite value. Rounding uses the stored
-binary value and provides no exact decimal arithmetic guarantee.
+`digits` is an INT in `[-15, 15]`, defaulting to zero, and may vary per row. Reject out-of-range
+values at bind time when `digits` is a constant or bound parameter, and on reached rows otherwise.
+Negative positions round to the left of the decimal point: `ROUND(-125, -1)` returns -130 and
+`ROUND(2.5)` returns 3.0. For INT, nonnegative positions preserve the input; use checked integer
+operations for negative positions, including `MinInt64`, and reject overflow of the rounded result.
+
+For DOUBLE, use `math.Round` when `digits == 0`. For nonzero `digits` on finite values, do **not**
+compute `math.Round(x*10^d)/10^d`: binary scaling can overflow or push a value across the `.5`
+boundary. Instead, format the shortest decimal representation with
+`strconv.AppendFloat(buf[:0], x, 'e', -1, 64)` into a stack buffer, apply ties-away-from-zero
+rounding directly on the decimal digits, and parse back with `strconv.ParseFloat` (preserving the
+sign of zero). This keeps zero per-row heap allocations and avoids scaling drift, while results
+remain IEEE-754 binary64 without exact decimal arithmetic guarantees.
 
 Follow Go's IEEE-754 behavior for DOUBLE. `ABS(-0.0)` gives positive zero, `SQRT(-0.0)` preserves
 negative zero, and `CEIL`, `FLOOR` and `ROUND` preserve NaN and both infinities. `ABS(-Inf)` gives
@@ -191,55 +232,76 @@ and DISTINCT rules for NaN and signed zero.
 | --- | --- | --- |
 | `LOWER(s)`, `UPPER(s)` | STRING | Apply Go Unicode case mappings without locale-specific rules. |
 | `LENGTH(s)` | INT | Count Unicode code points. `LENGTH('Aé😀')` returns 3. |
-| `TRIM(s [, chars])` | STRING | Strip Unicode whitespace at both ends by default. Explicit `chars` is a set of code points. An empty set leaves `s` unchanged. |
-| `SUBSTR(s, start [, len])` | STRING | Use INT positions and lengths in code points. Omitted length takes the remaining suffix. |
-| `CONCAT(s1, s2, ...)` | STRING | Join at least two STRING arguments in order. Any NULL yields NULL. |
+| `TRIM(s [, chars])` | STRING | Strip Unicode whitespace at both ends by default. Explicit `chars` (may vary per row) is a set of code points; an empty set leaves `s` unchanged. |
+| `SUBSTR(s, start [, len])` | STRING | PostgreSQL 1-based code-point substring; `start` and `len` are INT and may vary per row. Omitted `len` takes the suffix from `max(start, 1)`. |
+| `CONCAT(s1, s2, ...)` | STRING | Join at least two STRING arguments in order, skipping NULL arguments. All-NULL inputs yield `''`. |
 
-All text arguments require valid UTF-8 STRING values. Reject malformed UTF-8. Count Go runes,
-including each combining mark, without normalization or grapheme segmentation. Use explicit
-`CAST` for other types and `COALESCE(s, '')` when a missing component should contribute no text.
+All text arguments require valid UTF-8 STRING values. Protobuf string fields already enforce valid
+UTF-8 on write, so rejecting malformed UTF-8 in string kernels is a defensive check against corrupt
+inputs or non-Protobuf fixtures. Count Go runes, including each combining mark, without
+normalization or grapheme segmentation. Use explicit `CAST` for non-STRING types.
 
-`SUBSTR` starts at 1. Negative positions count from the end, with -1 selecting the last rune.
-A zero or out-of-range start yields the empty string. Reject a negative length, return the empty
-string for zero length and clamp a positive length to the available suffix. Check bounds before
-negating a position or adding a length, including at the signed integer extremes.
+`SUBSTR` follows PostgreSQL `substr(text, int [, int])`. Positions are 1-based in code points.
+Reject a negative `len` (at bind time when constant or bound parameter, and on reached rows
+otherwise) and return `''` for `len == 0`. When `start < 1`, the requested half-open window
+`[start, start + len)` starts before position 1 and returns only its overlap with `[1, runeLen]`;
+when `len` is omitted, extraction begins at `max(start, 1)` through the end of `s`. Compute
+`start + len` with checked/clamped bounds so signed integer extremes never overflow.
 
 | Expression | Result |
 | --- | --- |
-| `SUBSTR('abcdef', -2, 10)` | `'ef'` |
-| `SUBSTR('abc', 0)`, `SUBSTR('abc', -4)` | `''` |
+| `SUBSTR('abcdef', 2, 3)` | `'bcd'` |
+| `SUBSTR('abcdef', 0, 3)`, `SUBSTR('abcdef', -1, 4)` | `'ab'` |
+| `SUBSTR('abcdef', 0)`, `SUBSTR('abcdef', -5)` | `'abcdef'` |
+| `SUBSTR('abcdef', -1, 2)`, `SUBSTR('abcdef', 10)` | `''` |
 | `SUBSTR('abc', 1, -1)` | `InvalidArgument` |
-| `CONCAT('api', NULL, '/v1')` | STRING NULL |
+| `CONCAT('api', NULL, '/v1')` | `'api/v1'` |
+| `CONCAT(NULL, NULL)` | `''` |
 
 ### 5.3 Date and time
 
 | Call | Result | Semantics |
 | --- | --- | --- |
-| `DATE_TRUNC(unit, ts)` | TIMESTAMP | Start of the containing UTC calendar period. |
-| `EXTRACT(field, ts)` | INT | UTC calendar component or whole Unix seconds. |
-| `TZ(ts, zone)` | STRING | Format the same instant in the requested zone using RFC3339Nano with its UTC offset. |
+| `DATE_TRUNC(unit, ts [, zone])` | TIMESTAMP | Start of the containing calendar period in `zone` (default `'UTC'`). |
+| `DATE_PART(field, ts)` | INT | UTC calendar component or whole Unix seconds. |
+| `TZ(ts, zone)` | STRING | Format the same instant in `zone` using RFC3339Nano with its UTC offset. |
 
-`ts` requires TIMESTAMP. The other arguments accept a STRING literal, a bound scalar STRING
-parameter or NULL. Reject per-row options. Each operator node resolves its option once, on the
-first eligible row with non-NULL arguments. Unknown units, fields and zones are value errors.
+`ts` requires TIMESTAMP. `unit`, `field` and `zone` accept only a STRING literal, a bound scalar
+STRING parameter or NULL; reject per-row expressions at bind time. Validate non-NULL `unit`,
+`field` and `zone` at bind time before scanning so an invalid option fails even over an empty time
+range. Explicit NULL options follow strict NULL propagation and yield typed NULL on evaluated rows.
 
 - `DATE_TRUNC` accepts `second`, `minute`, `hour`, `day`, `week`, `month` and `year`. Weeks begin
-  Monday at 00:00 UTC. Months and years begin on their first day at 00:00 UTC.
-- `EXTRACT` accepts `year`, `month` (1–12), `day` (1–31), `hour` (0–23), `minute` (0–59),
-  `second` (0–59), `dow` (Sunday 0 through Saturday 6) and `epoch`. Use `Time.Unix()` for
-  `epoch` so the instant one nanosecond before the Unix epoch returns -1.
+  Monday at 00:00 in `zone`; months and years begin on their first day at 00:00 in `zone`. For
+  `second`, `minute` and `hour` in a non-UTC zone, subtract the sub-unit remainder in the instant's
+  offset so fall-back repeated hours stay in the same offset; for `day`, `week`, `month` and `year`,
+  construct midnight with Go `time.Date(..., 0, 0, 0, 0, loc)`.
+- `DATE_PART` accepts `year`, `quarter` (1–4), `month` (1–12), `week` (ISO-8601 week 1–53),
+  `day` (1–31), `doy` (1–366), `dow` (Sunday 0 through Saturday 6), `hour` (0–23), `minute` (0–59),
+  `second` (0–59), `millisecond` (0–59999: `second * 1000 + ts.Nanosecond()/1e6`, matching
+  PostgreSQL) and `epoch` (`Time.Unix()`, so one nanosecond before the Unix epoch returns -1).
 - Units and fields are case-insensitive. Zone names are case-sensitive. Accept `UTC` and IANA
-  locations. Reject the empty string, `Local` and unknown names. Cache the `time.LoadLocation`
-  result in the execution node. Never fall back to the host zone or keep an unbounded global
-  cache of user input. Reject historical offsets with seconds that RFC3339 cannot represent.
+  locations. Reject the empty string, `Local` and unknown names. Load `time.LoadLocation` once at
+  bind time and cache it in the execution node. Never fall back to the host zone or keep an
+  unbounded global cache of user input. Reject historical offsets with seconds that RFC3339 cannot
+  represent in `TZ`.
 
 ```sql
-SELECT DATE_TRUNC('month', time) AS month_start, COUNT(v) AS samples
+-- Calendar month grouping (liaison computed key; reads complete raw input within query budget):
+SELECT DATE_TRUNC('month', time, 'Asia/Shanghai') AS month_start, COUNT(v) AS samples
 FROM metrics.service
-WHERE time >= ? AND time < ? AND EXTRACT('hour', time) >= 9
+WHERE time >= ? AND time < ? AND DATE_PART('hour', time) >= 9
 GROUP BY 1
 ORDER BY month_start
 LIMIT 12
+
+-- Fixed UTC day grouping (lowers to TIME_BUCKET('1d') and retains native aggregation pushdown):
+SELECT DATE_TRUNC('day', time) AS day_start, COUNT(v) AS samples
+FROM metrics.service
+WHERE time >= ? AND time < ?
+GROUP BY 1
+ORDER BY day_start
+LIMIT 31
 ```
 
 `ExpressionTimestamp` stores signed int64 Unix nanoseconds. Check constructed calendar boundaries
@@ -247,14 +309,23 @@ with `expressionTimestampNanos` before conversion. Truncation can cross the lowe
 a valid input. Keep native time pruning on the existing millisecond lattice. Validate logical
 types before lowering to int64 so `SUM(DATE_TRUNC('day', time))` requires an explicit numeric cast.
 
-`TIME_BUCKET` groups the built-in time by fixed widths aligned to the Unix epoch. Its direct group
-key can supply `DataPoint.timestamp` and qualify for native aggregation. `DATE_TRUNC` takes any
-TIMESTAMP expression, works in raw projections and filters, and creates an ordinary computed key
-when grouped. It never sets `TimeBucketWidth` or replaces the data point timestamp.
+**Lowering UTC `DATE_TRUNC` to `TIME_BUCKET`.** `TIME_BUCKET` groups the built-in `time` column
+by fixed widths aligned to the Unix epoch using Euclidean floor, which matches UTC `DATE_TRUNC`
+for `second` (`1s`), `minute` (`1m`), `hour` (`1h`) and `day` (`1d`), including pre-epoch values.
+Keep `DATE_TRUNC` in `MeasureTemplate` so structural group matching (`SELECT` vs `GROUP BY`) and
+parameterized units (`DATE_TRUNC(?, time)`) work uniformly. During `bindAggregate`, when a group
+key is `DATE_TRUNC(unit, time)` or `DATE_TRUNC(unit, time, 'UTC')` with `unit` in
+`{second, minute, hour, day}`, its timestamp input is the built-in `time` column, and no
+`TIME_BUCKET` is already present in `GROUP BY`, lower that group key to `Op = "time_bucket"` and
+set `TimeBucketWidth` and `TimeBucketIndex` so `bindNativeAggregate` retains native pushdown.
+`week` (Monday-anchored rather than Unix-epoch Thursday-anchored), `month`, `year`, any non-UTC
+`zone`, non-`time` timestamp expressions, raw projections, filters and queries that already specify
+`TIME_BUCKET` remain ordinary liaison evaluations without native bucket pushdown.
 
 `TZ` is for display. At `2026-01-01T00:00:00Z`, `TZ(time, 'Asia/Shanghai')` returns
 `2026-01-01T08:00:00+08:00`. Its STRING result cannot serve as a TIMESTAMP argument to
-`DATE_TRUNC` or `EXTRACT`. Local calendar grouping is deferred.
+`DATE_TRUNC` or `DATE_PART`; use `DATE_TRUNC(unit, time, zone)` directly for local calendar
+grouping.
 
 ## 6. Memory ownership and concurrency
 
@@ -286,29 +357,31 @@ use named fields. Computed timestamps use timestamp tags in `__ql`. Preserve dup
 hidden slot removal and raw-row metadata. Clients must target a liaison that supports the new syntax.
 
 The bydbctl measure name checker already walks `Args`. Keep function names and literal options
-out of column resolution. `EXTRACT('hour', time) >= 9` alone does not satisfy the client's time
+out of column resolution. `DATE_PART('hour', time) >= 9` alone does not satisfy the client's time
 bound check. Update the MCP parser binary and query prompt together with the BydbQL user guide.
 
 ## 8. Verification and benchmarks
 
 | Layer | Required evidence |
 | --- | --- |
-| Parser and binder | Same-name columns, aliases, nesting limits, wrong arity, unknown calls, parameter order in both binders and unchanged special forms. |
-| Kernels | Exact types, values and NULLs on dense and selected rows. Cover numeric extremes, Unicode, leap days, pre-epoch values, DST transitions and invalid zones. |
-| Planner | Assert scan projections, residual filters, group slots, aggregate input reuse, eligible native leaves and DISTINCT ordering restrictions. |
-| Cache | Compare cold, warm and bypassed plans. Run concurrent bindings with different types and zones under the race detector. Check schema invalidation and stable template sizes. |
+| Parser and binder | Same-name columns, aliases, nesting limits, wrong arity, unknown calls, parameter order in both binders, unchanged special forms, bind-time rejection of invalid `unit`/`field`/`zone` and out-of-range constant `digits` or negative `SUBSTR` `len` even on empty ranges. |
+| Kernels | Exact types, values and NULLs on dense and selected rows. Cover numeric extremes, `ROUND` ties and near-ties (`2.5`, `-2.5`, `0.125`, `-0.125`, `1.005`, `0.145`, `math.Nextafter(1.005, 0)`, `-0.1`, `1e308`), per-row `digits`/`chars`/`start`/`len`, PostgreSQL `SUBSTR` `start <= 0` overlap, `CONCAT` NULL skipping and all-NULL `''`, Unicode, leap days, pre-epoch values, `DATE_PART` (`doy`/`quarter`/`week`/`millisecond`), `DATE_TRUNC(..., zone)` across DST gaps/overlaps and non-hour offsets, and invalid zones. |
+| Planner | Assert scan projections, residual filters, group slots, UTC `DATE_TRUNC` lowering to `TIME_BUCKET` for `second`/`minute`/`hour`/`day` (including parameterized units) and non-lowering for `week`/`month`/`year`/non-UTC `zone`, aggregate input reuse, eligible native leaves and DISTINCT ordering restrictions. |
+| Cache | Compare cold, warm and bypassed plans. Run concurrent bindings with different types, units and zones under the race detector. Check schema invalidation and stable template sizes. |
 | Resources | Exercise skipped arms, changing constant columns, large strings, tiny budgets, cancellation and repeated close. Check tracker usage returns to baseline and a subsequent query succeeds. |
 | End to end | Assert standalone and distributed Query RPC results, output containers and error codes. Check CLI unknown columns, MCP validation and parsed user-guide examples. |
 
 Extend `BenchmarkExpressions` with an independent scalar reference for each result type. Validate
 values before timing. Keep the existing 1, 1,024 and 65,536 row cases as regression controls.
-Cover constant and selected calls, nested math, ASCII and multibyte text, growing concatenations,
-calendar truncation and repeated time-zone formatting. Measure first-use zone loading separately.
+Cover constant and selected calls, nested math, `ROUND` with nonzero `digits`, ASCII and multibyte
+text, growing concatenations, UTC and zoned calendar truncation, and repeated time-zone formatting.
+Measure bind-time zone loading separately from per-batch execution.
 
 Report ns/active-row, B/op, allocs/op, tracker peak and scalar evaluation counts. Require no full
-vector for a scalar constant, no per-row heap allocation in numeric kernels and no per-row zone
-loads. Compare `BenchmarkQLBPlanReuse` and representative distributed queries against the same
-fixtures on the base revision. Report the cost of local grouping separately from kernel throughput.
+vector for a scalar constant, no per-row heap allocation in numeric kernels (including `ROUND` with
+nonzero `digits`) and no per-row zone loads. Compare `BenchmarkQLBPlanReuse` and representative
+distributed queries against the same fixtures on the base revision. Report the cost of local
+grouping separately from kernel throughput.
 
 ## 9. Rollout phases
 
@@ -320,16 +393,5 @@ Submit each phase as a separate PR. Phases 2 through 4 can proceed independently
 | 1 | Registry, call syntax, binding, vector execution, ownership tests and baseline benchmarks | 0 |
 | 2 | Math kernels, aliases and numeric boundary tests | 1 |
 | 3 | String kernels, payload accounting and budget tests | 1 |
-| 4 | Date and time kernels, zone reuse and calendar boundary tests | 1 |
+| 4 | Date and time kernels, `DATE_TRUNC` lowering, zone reuse and calendar boundary tests | 1 |
 | 5 | User guide, bydbctl and MCP coverage, integration results and benchmark comparison | 2, 3, 4 |
-
-## 10. Open questions
-
-1. **EXTRACT syntax.** Should the first release accept `EXTRACT('hour', ts)` or
-   `EXTRACT(hour FROM ts)`? We recommend the comma form. It uses the shared argument parser
-   and accepts a bound field name. The SQL form can later lower to the same call.
-2. **CONCAT and NULL.** Should CONCAT propagate NULL or skip NULL arguments? We recommend
-   strict propagation to preserve missing values. Callers can opt into skipping with `COALESCE`.
-3. **TZ result.** Should TZ return an RFC3339Nano STRING or introduce a time-zone-aware type?
-   We recommend STRING. It preserves the visible offset without changing comparison, grouping
-   or response encoding for TIMESTAMP.
