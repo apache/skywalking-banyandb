@@ -74,6 +74,12 @@ check time and memory.
   point; the removal ledger applies backpressure at 1,024 entries.
 - `errors.As` on a `pkg/fs` panic yields the operation, path, offset and length.
 - `ReportRecovered` leaves the supervisor context alive.
+- **Writer pool ownership.** Calling `Close` twice on a `seqWriter` or `seqReader` returns its buffer
+  to the pool once: after the second call, two `Get`s never return the same buffer. With the real
+  receive writers, a double `Close` leaves every file with exactly the bytes written to it
+  (regression for `0x249` and for the 0-byte loss case).
+- **Receiver byte counts.** A sync session whose received bytes for any file differ from the size the
+  sender declares does not seal or introduce the part and fails the session with a typed error.
 
 ## 3. Retry policy (PR 7 unit; PR 8, 9, 10 integration)
 
