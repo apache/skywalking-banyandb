@@ -18,7 +18,9 @@
 package measure
 
 import (
+	"cmp"
 	"encoding/binary"
+	"slices"
 
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query/aggregation"
@@ -81,7 +83,7 @@ func buildAggInputCountIdx(input *vectorized.BatchSchema, aggs []AggSpec, mode A
 // to the group key alone. This is the safest behavior: we cannot
 // distinguish replicas without a shard id, so we treat every (group_key)
 // pair as the single contribution.
-func (a *BatchAggregation) markDedupSeen(b *vectorized.RecordBatch, rowIdx int, groupKey []byte) bool {
+func (a *BatchAggregation) markDedupSeen(b *vectorized.RecordBatch, rowIdx int, groupKey []byte) (bool, error) {
 	var shardID int64
 	if a.shardIDIdx >= 0 {
 		if shardCol, ok := b.Columns[a.shardIDIdx].(*vectorized.TypedColumn[int64]); ok {
@@ -97,10 +99,46 @@ func (a *BatchAggregation) markDedupSeen(b *vectorized.RecordBatch, rowIdx int, 
 	a.dedupScratch = dedupKey
 	// The map-index conversion does not allocate; own the key only on insert.
 	if _, seen := a.dedupSeen[string(dedupKey)]; seen {
-		return true
+		return true, nil
+	}
+	if a.ranked {
+		if reserveErr := a.reserve(int64(len(dedupKey)) + distinctEntryOverhead); reserveErr != nil {
+			return false, reserveErr
+		}
 	}
 	a.dedupSeen[string(dedupKey)] = struct{}{}
-	return false
+	return false, nil
+}
+
+// growKeyBuffers makes both key buffers hold a key of the given size.
+func (a *BatchAggregation) growKeyBuffers(size int64) error {
+	if size <= a.scratchCharged {
+		return nil
+	}
+	// The old buffers live until the new ones replace them.
+	if reserveErr := a.reserve(2 * size); reserveErr != nil {
+		return reserveErr
+	}
+	a.keyScratch, a.dedupScratch = make([]byte, 0, size), make([]byte, 0, size)
+	old := 2 * a.scratchCharged
+	a.scratchCharged = size
+	a.tracker.Release(old)
+	a.reserved -= old
+	return nil
+}
+
+// claimRank gives group the place of the current row, unless an earlier row or scan has it.
+func (a *BatchAggregation) claimRank(group *aggGroup) {
+	if group.rank.row == 0 || a.scan < group.rank.scan {
+		group.rank = groupRank{scan: a.scan, row: a.scanRow}
+	}
+}
+
+// sortByRank puts the groups in the order a reduction of one scan after the other creates them.
+func (a *BatchAggregation) sortByRank() {
+	slices.SortFunc(a.insertion, func(x, y *aggGroup) int {
+		return cmp.Or(cmp.Compare(x.rank.scan, y.rank.scan), cmp.Compare(x.rank.row, y.rank.row))
+	})
 }
 
 // combinePartial reads one input row's Partial state into the slot's

@@ -32,6 +32,7 @@ import (
 // still stream them. Every scan, one per data node and storage group, emits its buckets in time order, so a bucket
 // is complete once every scan has emitted a bucket after it or has ended; the source then finishes that bucket's
 // reduction and emits it. Only the groups of the buckets still open are held, however long the time range is.
+// With a Top, a finished bucket goes to the Top instead, and the best rows are emitted once every scan has ended.
 type bucketReduceSource struct {
 	ctx        context.Context
 	err        error
@@ -40,19 +41,24 @@ type bucketReduceSource struct {
 	scratch    vmeasure.PartialReduceScratch
 	template   func() *vmeasure.PartialReducer
 	set        *scanSet
+	topSpec    *vmeasure.ReduceTopSpec
+	top        *vmeasure.BatchTop
 	marks      []int64
 	order      []int64
 	ready      []*vectorized.RecordBatch
 	ended      []bool
 	buckets    int
 	bucketsOut int
+	topDone    bool
 	closed     bool
 }
 
-// newBucketReduceSource reads the first chunk of every node, which gives the layout of the partials.
-func newBucketReduceSource(ctx context.Context, set *scanSet, template func() *vmeasure.PartialReducer) (*bucketReduceSource, error) {
+// newBucketReduceSource reads the first chunk of every node, which gives the layout of the partials. topSpec
+// may be nil.
+func newBucketReduceSource(ctx context.Context, set *scanSet, topSpec *vmeasure.ReduceTopSpec, template func() *vmeasure.PartialReducer,
+) (*bucketReduceSource, error) {
 	s := &bucketReduceSource{
-		ctx: ctx, set: set, template: template,
+		ctx: ctx, set: set, topSpec: topSpec, template: template,
 		reducers: make(map[int64]*vmeasure.PartialReducer),
 		marks:    make([]int64, len(set.sources)),
 		ended:    make([]bool, len(set.sources)),
@@ -128,11 +134,21 @@ func (s *bucketReduceSource) fold(src int, batch *vectorized.RecordBatch, rows [
 	}
 	part := &vectorized.RecordBatch{Schema: batch.Schema, Columns: batch.Columns, Len: batch.Len, Selection: rows}
 	// Shard ids are only unique within a storage group, so replicas are deduplicated per group.
-	if err := reducer.ConsumeScopedWithScratch(part, int64(s.set.sources[src].group), &s.scratch); err != nil {
+	if err := reducer.ConsumeScopedWithScratch(part, int64(s.set.sources[src].group), int64(src), &s.scratch); err != nil {
 		return err
 	}
 	if s.outSchema == nil {
 		s.outSchema = reducer.OutputSchema()
+		if s.topSpec != nil {
+			top, err := vmeasure.NewReduceTop(s.outSchema, *s.topSpec, s.set.batchSize, s.set.tracker)
+			if err != nil {
+				return err
+			}
+			if err = top.Init(context.Background()); err != nil {
+				return err
+			}
+			s.top = top
+		}
 	}
 	s.marks[src] = bucket
 	return nil
@@ -149,7 +165,8 @@ func (s *bucketReduceSource) frontier() int64 {
 	return frontier
 }
 
-// release finishes every bucket before the frontier, or every bucket when final is set, and queues its rows.
+// release finishes every bucket before the frontier, or every bucket when final is set, and queues its rows or
+// feeds them to the Top.
 func (s *bucketReduceSource) release(final bool) error {
 	frontier := s.frontier()
 	for len(s.order) > 0 && (final || s.order[0] < frontier) {
@@ -157,7 +174,13 @@ func (s *bucketReduceSource) release(final bool) error {
 		s.order = s.order[1:]
 		reducer := s.reducers[bucket]
 		delete(s.reducers, bucket)
-		batches, _, err := reducer.Finish()
+		var batches []*vectorized.RecordBatch
+		var err error
+		if s.top != nil {
+			err = reducer.FinishIntoTop(s.ctx, s.top)
+		} else {
+			batches, _, err = reducer.Finish()
+		}
 		reducer.Close()
 		if err != nil {
 			releaseBatches(batches)
@@ -189,7 +212,26 @@ func (s *bucketReduceSource) Init(context.Context) error { return nil }
 // OutputSchema implements vectorized.BatchOperator.
 func (s *bucketReduceSource) OutputSchema() *vectorized.BatchSchema { return s.outSchema }
 
-// NextBatch returns the rows of the next complete bucket, or nil once every bucket is out.
+// nextTop returns the next batch of the best rows once every bucket has gone to the Top, or nil without a Top.
+func (s *bucketReduceSource) nextTop(ctx context.Context) (*vectorized.RecordBatch, error) {
+	if s.top == nil {
+		return nil, nil
+	}
+	if !s.topDone {
+		s.topDone = true
+		if s.err = s.top.Finalize(ctx); s.err != nil {
+			return nil, s.err
+		}
+	}
+	batch, err := s.top.NextBatch(ctx)
+	if batch == nil {
+		_ = s.top.Close()
+	}
+	return batch, err
+}
+
+// NextBatch returns the rows of the next complete bucket, or nil once every bucket is out. With a Top it returns the
+// best rows after the last bucket.
 func (s *bucketReduceSource) NextBatch(ctx context.Context) (*vectorized.RecordBatch, error) {
 	for {
 		if len(s.ready) > 0 {
@@ -207,7 +249,7 @@ func (s *bucketReduceSource) NextBatch(ctx context.Context) (*vectorized.RecordB
 		lag := s.laggard()
 		if lag < 0 {
 			if len(s.order) == 0 {
-				return nil, nil
+				return s.nextTop(ctx)
 			}
 			// nolint:contextcheck // pure in-memory reducer; no cancelable I/O downstream
 			s.err = s.release(true)
@@ -231,6 +273,9 @@ func (s *bucketReduceSource) Close() error {
 	for bucket, reducer := range s.reducers {
 		reducer.Close()
 		delete(s.reducers, bucket)
+	}
+	if s.top != nil {
+		_ = s.top.Close()
 	}
 	s.scratch.Close()
 	releaseBatches(s.ready)

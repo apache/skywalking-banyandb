@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"unsafe"
 
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
@@ -169,6 +170,11 @@ type BatchAggregation struct {
 	runsFolded       int64
 	rowsOut          int64
 	dedupScope       int64
+	// scan and scanRow are the scan the partials consumed next come from and the rows consumed so far.
+	scan    int64
+	scanRow int64
+	// scratchCharged is the size of each of the two key buffers, charged only when ranked.
+	scratchCharged int64
 	// spanFolds counts how many times Consume resolved a group once for an
 	// entire span (consumeSpan) rather than once per row — the
 	// test-observable counter for design §7.7's stage-8a magnitude claim.
@@ -182,6 +188,8 @@ type BatchAggregation struct {
 	// is false (today's per-row behavior) until a caller opts in.
 	allKeysIndexResolved bool
 	closed               bool
+	// ranked prepares the groups for a Top: they remember their scan order and are charged at their real size.
+	ranked bool
 }
 
 // aggGroup carries one group's reduction state plus a copy of every
@@ -208,6 +216,13 @@ type aggGroup struct {
 	slots     []aggSlot
 	shardID   int64
 	timeValue int64
+	rank      groupRank
+}
+
+// groupRank is the first scan that has the group, and where in that scan.
+type groupRank struct {
+	scan int64
+	row  int64
 }
 
 // aggSlot holds either:
@@ -457,17 +472,39 @@ func (a *BatchAggregation) Consume(_ context.Context, b *vectorized.RecordBatch)
 			}
 		}
 	}
+	var keyCols []vectorized.Column
+	if a.ranked {
+		keyCols = pickColumns(b, a.keyIndices)
+	}
 	for _, rowIdx := range active {
+		if a.ranked {
+			a.scanRow++
+			if reserveErr := a.growKeyBuffers(cellBytes(b, keyCols, int(rowIdx))); reserveErr != nil {
+				return reserveErr
+			}
+		}
 		keyBuf := a.computeKey(b, int(rowIdx))
-		if a.mode == AggModeReduce && a.markDedupSeen(b, int(rowIdx), keyBuf) {
-			// markDedupSeen returns true ⇒ this (shard, group_key) pair
-			// already arrived from a replica of the same shard; skip the
-			// row so it does not double-count.
-			continue
+		if a.mode == AggModeReduce {
+			seen, dedupErr := a.markDedupSeen(b, int(rowIdx), keyBuf)
+			if dedupErr != nil {
+				return dedupErr
+			}
+			if seen {
+				// This (shard, group_key) pair already arrived from a
+				// replica of the same shard; skip the row so it does not
+				// double-count.
+				if a.ranked {
+					a.claimRank(a.groups[string(keyBuf)])
+				}
+				continue
+			}
 		}
 		group, _, groupErr := a.groupFor(b, int(rowIdx), keyBuf)
 		if groupErr != nil {
 			return groupErr
+		}
+		if a.ranked {
+			a.claimRank(group)
 		}
 		for slotIdx, spec := range a.aggs {
 			if a.mode == AggModeReduce {
@@ -563,13 +600,16 @@ func (a *BatchAggregation) groupFor(b *vectorized.RecordBatch, rowIdx int, keyBu
 	}
 	group, exists := a.groups[string(keyBuf)]
 	if !exists {
-		key := string(keyBuf)
 		if a.entrySize > 0 {
-			if reserveErr := a.tracker.Reserve(a.entrySize); reserveErr != nil {
-				return nil, false, fmt.Errorf("aggregation memory budget exceeded: %w", reserveErr)
+			charge := a.entrySize
+			if a.ranked {
+				charge += int64(unsafe.Sizeof(groupRank{})) + int64(len(keyBuf)) + copiedRowBytes(b, pickColumns(b, a.tagIndices), rowIdx)
 			}
-			a.reserved += a.entrySize
+			if reserveErr := a.reserve(charge); reserveErr != nil {
+				return nil, false, reserveErr
+			}
 		}
+		key := string(keyBuf)
 		newGroup, newErr := a.newGroup(b, rowIdx, key)
 		if newErr != nil {
 			return nil, false, newErr
@@ -580,6 +620,15 @@ func (a *BatchAggregation) groupFor(b *vectorized.RecordBatch, rowIdx int, keyBu
 	}
 	a.lastGroup = group
 	return group, !exists, nil
+}
+
+// reserve charges n bytes that Close refunds.
+func (a *BatchAggregation) reserve(n int64) error {
+	if reserveErr := a.tracker.Reserve(n); reserveErr != nil {
+		return fmt.Errorf("aggregation memory budget exceeded: %w", reserveErr)
+	}
+	a.reserved += n
+	return nil
 }
 
 // foldSpan folds spec's value for every row in active into slot, which
@@ -870,10 +919,9 @@ func (a *BatchAggregation) foldDistinct(col vectorized.Column, rowIdx int, slot 
 		return nil
 	}
 	charge := int64(len(encoded)) + distinctEntryOverhead
-	if reserveErr := a.tracker.Reserve(charge); reserveErr != nil {
-		return fmt.Errorf("aggregation memory budget exceeded: %w", reserveErr)
+	if reserveErr := a.reserve(charge); reserveErr != nil {
+		return reserveErr
 	}
-	a.reserved += charge
 	slot.distinct.In(encoded)
 	return nil
 }

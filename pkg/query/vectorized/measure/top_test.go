@@ -19,7 +19,10 @@ package measure
 
 import (
 	"context"
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
@@ -310,4 +313,36 @@ func TestBatchTop_Close_AfterPartialConsume_ReleasesHeapAllocation(t *testing.T)
 	if err := top.Close(); err != nil {
 		t.Fatalf("second Close must be no-op, got %v", err)
 	}
+}
+
+func TestReduceTopRefundsALargeRowThatLeavesTheTop(t *testing.T) {
+	schema := vectorized.NewBatchSchema([]vectorized.ColumnDef{
+		{Role: vectorized.RoleTag, TagFamily: "default", Name: "svc", Type: vectorized.ColumnTypeString},
+		{Role: vectorized.RoleField, Name: "value", Type: vectorized.ColumnTypeInt64},
+	})
+	tracker := vectorized.NewMemoryTracker(1 << 30)
+	top, err := NewReduceTop(schema, ReduceTopSpec{FieldName: "value", N: 1}, 4, tracker)
+	require.NoError(t, err)
+	require.NoError(t, top.Init(t.Context()))
+	add := func(svc string, value int64) {
+		batch := vectorized.NewRecordBatch(schema, 1)
+		batch.Columns[0].(*vectorized.TypedColumn[string]).Append(svc)
+		batch.Columns[1].(*vectorized.TypedColumn[int64]).Append(value)
+		batch.Len = 1
+		require.NoError(t, top.Consume(t.Context(), batch))
+	}
+	const large = 1 << 20
+	add("small", 1)
+	small := tracker.Used()
+	add(strings.Repeat("x", large), 2)
+	require.GreaterOrEqual(t, tracker.Used(), int64(large))
+	require.GreaterOrEqual(t, tracker.Peak(), small+large, "both rows exist while one replaces the other")
+	add("small", 3)
+	require.Equal(t, small, tracker.Used())
+	add(strings.Repeat("x", large), 0)
+	require.Equal(t, small, tracker.Used(), "a row that does not enter is not charged")
+	require.NoError(t, top.Finalize(t.Context()))
+	require.Equal(t, small+emptyBatchBytes(schema, 4), tracker.Used(), "the output batch is charged")
+	require.NoError(t, top.Close())
+	require.Zero(t, tracker.Used())
 }
