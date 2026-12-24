@@ -1133,55 +1133,17 @@ func (c *Client) RetrieveAndSendMetrics(_ context.Context, filter *MetricsReques
 	}
 
 	ds := datasources[0]
-	allMetrics := ds.GetMetrics()
-	timestamps := ds.GetTimestamps()
 	descriptions := ds.GetDescriptions()
 	types := ds.GetTypes()
 
 	if filter != nil && (filter.StartTime != nil || filter.EndTime != nil) {
-		if timestamps == nil {
-			req := &fodcv1.StreamMetricsRequest{
-				Metrics:   []*fodcv1.Metric{},
-				Timestamp: timestamppb.Now(),
-			}
-			c.streamsMu.Lock()
-			if c.metricsStream != metricsStream {
-				c.streamsMu.Unlock()
-				return fmt.Errorf("metrics stream changed during send")
-			}
-			sendErr := metricsStream.Send(req)
-			c.streamsMu.Unlock()
-			if sendErr != nil {
-				return fmt.Errorf("failed to send empty metrics response: %w", sendErr)
-			}
-			return nil
-		}
-
-		timestampValues := timestamps.GetAllValues()
-		if len(timestampValues) == 0 {
-			req := &fodcv1.StreamMetricsRequest{
-				Metrics:   []*fodcv1.Metric{},
-				Timestamp: timestamppb.Now(),
-			}
-			c.streamsMu.Lock()
-			if c.metricsStream != metricsStream {
-				c.streamsMu.Unlock()
-				return fmt.Errorf("metrics stream changed during send")
-			}
-			sendErr := metricsStream.Send(req)
-			c.streamsMu.Unlock()
-			if sendErr != nil {
-				return fmt.Errorf("failed to send empty metrics response: %w", sendErr)
-			}
-			return nil
-		}
-
+		samples := ds.GetSamples(filter.StartTime, filter.EndTime)
 		c.streamsMu.Lock()
 		if c.metricsStream != metricsStream {
 			c.streamsMu.Unlock()
 			return fmt.Errorf("metrics stream changed during send")
 		}
-		sendErr := c.sendFilteredMetrics(metricsStream, allMetrics, timestampValues, descriptions, types, filter)
+		sendErr := c.sendFilteredMetrics(metricsStream, samples, descriptions, types)
 		c.streamsMu.Unlock()
 		return sendErr
 	}
@@ -1191,7 +1153,7 @@ func (c *Client) RetrieveAndSendMetrics(_ context.Context, filter *MetricsReques
 		c.streamsMu.Unlock()
 		return fmt.Errorf("metrics stream changed during send")
 	}
-	sendErr := c.sendLatestMetrics(metricsStream, allMetrics, descriptions, types)
+	sendErr := c.sendLatestMetrics(metricsStream, ds.GetMetrics(), descriptions, types)
 	c.streamsMu.Unlock()
 	return sendErr
 }
@@ -1288,34 +1250,20 @@ func (c *Client) sendMetricsChunks(stream fodcv1.FODCService_StreamMetricsClient
 	return nil
 }
 
-// sendFilteredMetrics sends metrics filtered by time window.
+// sendFilteredMetrics sends the samples of a time window.
 func (c *Client) sendFilteredMetrics(
 	stream fodcv1.FODCService_StreamMetricsClient,
-	allMetrics map[string]*flightrecorder.MetricRingBuffer,
-	timestampValues []int64,
+	samples map[string][]flightrecorder.Sample,
 	descriptions map[string]string,
 	types map[string]string,
-	filter *MetricsRequestFilter,
 ) error {
 	protoMetrics := make([]*fodcv1.Metric, 0)
 
-	for metricKey, metricBuffer := range allMetrics {
-		metricValues := metricBuffer.GetAllValues()
-		if len(metricValues) == 0 {
-			continue
-		}
-
+	for metricKey, metricSamples := range samples {
 		parsedKey, parseErr := c.parseMetricKey(metricKey)
 		if parseErr != nil {
 			c.logger.Warn().Err(parseErr).Str("metric_key", metricKey).Msg("Failed to parse metric key")
 			continue
-		}
-
-		description := descriptions[parsedKey.Name]
-
-		minLen := len(metricValues)
-		if len(timestampValues) < minLen {
-			minLen = len(timestampValues)
 		}
 
 		labelsMap := make(map[string]string)
@@ -1323,27 +1271,15 @@ func (c *Client) sendFilteredMetrics(
 			labelsMap[label.Name] = label.Value
 		}
 
-		for idx := 0; idx < minLen; idx++ {
-			timestampUnix := timestampValues[idx]
-			timestamp := time.Unix(timestampUnix, 0)
-
-			if filter.StartTime != nil && timestamp.Before(*filter.StartTime) {
-				continue
-			}
-			if filter.EndTime != nil && timestamp.After(*filter.EndTime) {
-				continue
-			}
-
-			protoMetric := &fodcv1.Metric{
+		for _, sample := range metricSamples {
+			protoMetrics = append(protoMetrics, &fodcv1.Metric{
 				Name:        parsedKey.Name,
 				Labels:      labelsMap,
-				Value:       metricValues[idx],
-				Description: description,
-				Timestamp:   timestamppb.New(timestamp),
+				Value:       sample.Value,
+				Description: descriptions[parsedKey.Name],
+				Timestamp:   timestamppb.New(sample.Time),
 				Type:        toProtoMetricType(metrics.ResolveMetricType(types, parsedKey.Name)),
-			}
-
-			protoMetrics = append(protoMetrics, protoMetric)
+			})
 		}
 	}
 
