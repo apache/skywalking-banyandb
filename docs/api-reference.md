@@ -122,6 +122,8 @@
     - [QueryRequest.GroupModRevisionsEntry](#banyandb-stream-v1-QueryRequest-GroupModRevisionsEntry)
     - [QueryResponse](#banyandb-stream-v1-QueryResponse)
     - [QueryResponse.GroupStatusesEntry](#banyandb-stream-v1-QueryResponse-GroupStatusesEntry)
+    - [StreamQueryRequest](#banyandb-stream-v1-StreamQueryRequest)
+    - [StreamQueryResponse](#banyandb-stream-v1-StreamQueryResponse)
   
 - [banyandb/trace/v1/query.proto](#banyandb_trace_v1_query-proto)
     - [InternalQueryResponse](#banyandb-trace-v1-InternalQueryResponse)
@@ -2374,6 +2376,42 @@ QueryResponse is the response for a query to the Query module.
 | ----- | ---- | ----- | ----------- |
 | key | [string](#string) |  |  |
 | value | [banyandb.model.v1.Status](#banyandb-model-v1-Status) |  |  |
+
+
+
+
+
+
+<a name="banyandb-stream-v1-StreamQueryRequest"></a>
+
+### StreamQueryRequest
+StreamQueryRequest wraps the unary query with the options of its streamed response.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| query | [QueryRequest](#banyandb-stream-v1-QueryRequest) |  | query is the same request Query accepts, with the same defaults. |
+| options | [banyandb.model.v1.StreamOptions](#banyandb-model-v1-StreamOptions) |  | options requests chunk sizes and progress events. Absence selects the defaults. |
+
+
+
+
+
+
+<a name="banyandb-stream-v1-StreamQueryResponse"></a>
+
+### StreamQueryResponse
+StreamQueryResponse is one event of a streamed query. A successful stream is one header,
+any number of chunks and progress events, and one trailer. A failed stream ends with a
+non-OK status and has no trailer.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| header | [banyandb.model.v1.StreamHeader](#banyandb-model-v1-StreamHeader) |  |  |
+| chunk | [ElementChunk](#banyandb-stream-v1-ElementChunk) |  |  |
+| progress | [banyandb.model.v1.StreamProgress](#banyandb-model-v1-StreamProgress) |  |  |
+| trailer | [banyandb.model.v1.StreamTrailer](#banyandb-model-v1-StreamTrailer) |  |  |
 
 
 
@@ -8036,6 +8074,7 @@ TagFamilySpec defines the specification of a tag family.
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | Query | [QueryRequest](#banyandb-stream-v1-QueryRequest) | [QueryResponse](#banyandb-stream-v1-QueryResponse) |  |
+| StreamQuery | [StreamQueryRequest](#banyandb-stream-v1-StreamQueryRequest) | [StreamQueryResponse](#banyandb-stream-v1-StreamQueryResponse) stream | StreamQuery runs the same query as Query and returns the elements as they are merged. |
 | Write | [WriteRequest](#banyandb-stream-v1-WriteRequest) stream | [WriteResponse](#banyandb-stream-v1-WriteResponse) stream |  |
 | DeleteExpiredSegments | [DeleteExpiredSegmentsRequest](#banyandb-stream-v1-DeleteExpiredSegmentsRequest) | [DeleteExpiredSegmentsResponse](#banyandb-stream-v1-DeleteExpiredSegmentsResponse) |  |
 

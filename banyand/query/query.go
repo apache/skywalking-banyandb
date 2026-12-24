@@ -112,6 +112,7 @@ func (q *queryService) PreRun(ctx context.Context) error {
 	return multierr.Combine(
 		q.pipeline.Subscribe(data.TopicStreamQuery, q.sqp),
 		q.pipeline.SubscribeStream(data.TopicStreamQuery, q.sqp),
+		q.pipeline.SubscribeStream(data.TopicInternalStreamQuery, q.sqp),
 		q.pipeline.Subscribe(data.TopicMeasureQuery, q.mqp),
 		q.pipeline.Subscribe(data.TopicInternalMeasureQuery, q.imqp),
 		q.pipeline.Subscribe(data.TopicInternalMeasurePatternQuery, q.imqp),
