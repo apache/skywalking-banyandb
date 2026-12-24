@@ -55,6 +55,13 @@ type StreamVecScanSource interface {
 	Release()
 }
 
+// OrderedStreamVecScanSource is optionally implemented by a StreamVecScanSource
+// whose output batches already arrive in the query's global sort order, allowing
+// OpenVectorized to stream through Distinct and Limit without a SortedMerge breaker.
+type OrderedStreamVecScanSource interface {
+	Ordered() bool
+}
+
 // StreamCloser releases the resources a stream plan node holds. It is separate
 // from StreamExecutable so a plan tree can be released without asserting the row
 // Execute capability.

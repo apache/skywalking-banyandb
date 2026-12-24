@@ -36,6 +36,7 @@ Release Notes.
 
 ### Features
 
+- Stream multi-group stream queries on data nodes incrementally by k-way merging progressive ordered group scans (timestamp and inverted-index ASC/DESC without a full-scan sort breaker), emitting native columnar frames on the distributed raw-wire non-traced path, and accounting for retained dedup and in-flight chunk memory under the query budget. Part of [apache/skywalking#14297](https://github.com/apache/skywalking/issues/14297).
 - Reduce a multi-group time-bucketed measure aggregation bucket by bucket while the data nodes stream, as a single group already did, so the liaison only holds the buckets still open instead of every group's partials. Index-mode groups and Top still reduce after the scan. Part of [apache/skywalking#14298](https://github.com/apache/skywalking/issues/14298).
 - Show a cluster on the Canopy Monitor page when `CANOPY_FODC_TARGET` points at the FODC proxy: liaison and data nodes with their own write and query rates, query p99 from the liaison and data-node histograms, the tier-2 publish to each data node, and nodes that are not reporting.
 - Show a staged cluster on the Canopy Monitor page: data nodes grouped into hot, warm and cold tiers by their `type` label, the lifecycle between tiers, storage per tier, and each group's stages.

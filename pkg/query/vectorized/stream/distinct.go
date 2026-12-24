@@ -20,7 +20,17 @@ package stream
 import (
 	"context"
 
+	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
+)
+
+const (
+	// seenElementIDBytes estimates the per-entry memory of map[uint64]struct{}
+	// (Go Swiss table group slots + control bytes + table split slack).
+	seenElementIDBytes = 24
+	// distinctChargeGranularity amortizes budget charges across map growth slabs
+	// instead of taking an atomic lease charge on every unique row.
+	distinctChargeGranularity = 4096
 )
 
 // Distinct deduplicates stream rows by ElementID, keeping the first occurrence
@@ -32,6 +42,8 @@ import (
 type Distinct struct {
 	schema  *vectorized.BatchSchema
 	seen    map[uint64]struct{}
+	lease   query.BudgetLease
+	charged uint64
 	elemIdx int
 	closed  bool
 }
@@ -41,9 +53,16 @@ func NewDistinct(schema *vectorized.BatchSchema) *Distinct {
 	return &Distinct{schema: schema, elemIdx: schema.ElementIDIndex()}
 }
 
-// Init resets the seen set.
-func (d *Distinct) Init(context.Context) error {
+// Init resets the seen set and captures the active budget lease so Close can
+// refund accumulated charges without a context.
+func (d *Distinct) Init(ctx context.Context) error {
 	d.seen = make(map[uint64]struct{})
+	d.charged = 0
+	if lease, ok := query.BudgetLeaseFromContext(ctx); ok {
+		d.lease = lease
+	} else {
+		d.lease = nil
+	}
 	return nil
 }
 
@@ -54,7 +73,7 @@ func (d *Distinct) OutputSchema() *vectorized.BatchSchema {
 
 // Process rewrites the selection to keep only rows whose ElementID is seen for
 // the first time. Later duplicates are dropped by omission from the selection.
-func (d *Distinct) Process(_ context.Context, batch *vectorized.RecordBatch) error {
+func (d *Distinct) Process(ctx context.Context, batch *vectorized.RecordBatch) error {
 	ids := batch.Columns[d.elemIdx].(*vectorized.TypedColumn[int64]).Data()
 	active := activeIndices(batch)
 	out := make([]uint16, 0, len(active))
@@ -63,6 +82,14 @@ func (d *Distinct) Process(_ context.Context, batch *vectorized.RecordBatch) err
 		if _, ok := d.seen[id]; ok {
 			continue
 		}
+		needed := uint64(len(d.seen)+1) * seenElementIDBytes
+		if needed > d.charged {
+			delta := ((needed - d.charged + distinctChargeGranularity - 1) / distinctChargeGranularity) * distinctChargeGranularity
+			if err := query.Charge(ctx, delta); err != nil {
+				return err
+			}
+			d.charged += delta
+		}
 		d.seen[id] = struct{}{}
 		out = append(out, rowIdx)
 	}
@@ -70,11 +97,16 @@ func (d *Distinct) Process(_ context.Context, batch *vectorized.RecordBatch) err
 	return nil
 }
 
-// Close is idempotent and a no-op.
+// Close releases the seen set and refunds its budget charge. It is idempotent.
 func (d *Distinct) Close() error {
 	if d.closed {
 		return nil
 	}
 	d.closed = true
+	if d.lease != nil && d.charged > 0 {
+		d.lease.Refund(d.charged)
+		d.charged = 0
+	}
+	d.seen = nil
 	return nil
 }
