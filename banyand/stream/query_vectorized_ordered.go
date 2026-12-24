@@ -226,7 +226,69 @@ func (v *orderedTSVecScan) Schema() *vectorized.BatchSchema { return v.schema }
 
 func (v *orderedTSVecScan) Ordered() bool { return true }
 
-func (v *orderedTSVecScan) initOutputBatch(ctx context.Context, batchTarget int) (*vectorized.RecordBatch, uint64) {
+// chargeTimestampOutput reserves copied output independently of its source block.
+// The batch owns this charge until its consumer releases it, even after scan Release.
+func chargeTimestampOutput(owner *leaseChargeOwner, target uint64) error {
+	if owner.lease == nil {
+		return nil
+	}
+	target = roundUpSlab(target)
+	if target <= owner.bytes {
+		return nil
+	}
+	if err := owner.lease.Charge(target - owner.bytes); err != nil {
+		return err
+	}
+	owner.bytes = target
+	return nil
+}
+
+// timestampOutputRowBytes includes the actual projected payload, protobuf wrappers,
+// and array backing storage. A block average would undercount an unusually large row.
+func timestampOutputRowBytes(bc *blockCursor, schema *vectorized.BatchSchema, row int) uint64 {
+	total := uint64(24)
+	for _, family := range bc.tagFamilies {
+		for _, tag := range family.tags {
+			if _, projected := schema.TagIndex(family.name, tag.name); !projected {
+				continue
+			}
+			schemaType, known := bc.schemaTagTypes[tag.name]
+			if len(tag.values) <= row || !known || schemaType != tag.valueType || tag.values[row] == nil {
+				continue
+			}
+			// Includes TagValue, oneof wrapper, and the nested scalar/array message.
+			total += 192
+			size := uint64(len(tag.values[row]))
+			switch tag.valueType {
+			case pbv1.ValueTypeInt64Arr:
+				// append-grown decoded arrays may retain up to twice their logical size.
+				total += 2 * size
+			case pbv1.ValueTypeStrArr:
+				// Count escaped, delimiter-terminated elements without decoding or
+				// allocating. Include string headers and append-grown array capacity.
+				var elements uint64
+				encoded := tag.values[row]
+				for i := 0; i < len(encoded); i++ {
+					if encoded[i] == escape {
+						i++
+						continue
+					}
+					if encoded[i] == entityDelimiter {
+						elements++
+					}
+				}
+				total += size + 32*elements
+			default:
+				total += size
+			}
+		}
+	}
+	return total
+}
+
+func (v *orderedTSVecScan) initOutputBatch(
+	ctx context.Context, batchTarget int, owner *leaseChargeOwner,
+) (*vectorized.RecordBatch, int, uint64, error) {
 	maxBytes := query.BatchBytes(ctx, query.ScanChunkRowBytes)
 	initCap := batchTarget
 	if maxBytes > 0 {
@@ -240,12 +302,18 @@ func (v *orderedTSVecScan) initOutputBatch(ctx context.Context, batchTarget int)
 			initCap = max(byteCap, 1)
 		}
 	}
-	return vectorized.NewRecordBatch(v.schema, initCap), maxBytes
+	if err := chargeTimestampOutput(owner, orderedBatchCapBytes(v.schema, initCap)); err != nil {
+		return nil, 0, 0, err
+	}
+	batch := vectorized.NewRecordBatch(v.schema, initCap)
+	if owner.bytes > 0 {
+		batch.Owners.Pin(owner)
+	}
+	return batch, initCap, maxBytes, nil
 }
 
-func (v *orderedTSVecScan) popTopCursorRow(batch *vectorized.RecordBatch) uint64 {
+func (v *orderedTSVecScan) popTopCursorRow(batch *vectorized.RecordBatch) {
 	top := &v.active.cursors[0]
-	rowBytes := max(top.held.bc.bm.uncompressedSizeBytes/uint64(max(len(top.held.bc.timestamps), 1)), 64)
 	appendBlockCursorRow(batch, v.schema, top.held.bc, top.held.bc.idx)
 	if v.asc {
 		top.held.bc.idx++
@@ -258,33 +326,45 @@ func (v *orderedTSVecScan) popTopCursorRow(batch *vectorized.RecordBatch) uint64
 	} else {
 		heap.Fix(&v.active, 0)
 	}
-	return rowBytes
 }
 
-func (v *orderedTSVecScan) NextBatch(ctx context.Context) (*vectorized.RecordBatch, error) {
+func (v *orderedTSVecScan) outputBatchTarget() int {
+	if v.nextBatchSize > 0 {
+		return v.nextBatchSize
+	}
+	if v.qo.MaxElementSize > 0 && v.qo.MaxElementSize < v.batchSize {
+		v.nextBatchSize = v.qo.MaxElementSize
+		return v.nextBatchSize
+	}
+	return v.batchSize
+}
+
+func (v *orderedTSVecScan) growOutputBatchTarget() {
+	if v.nextBatchSize > 0 && v.nextBatchSize < v.batchSize {
+		v.nextBatchSize = min(v.nextBatchSize*2, v.batchSize)
+	}
+}
+
+func (v *orderedTSVecScan) NextBatch(ctx context.Context) (result *vectorized.RecordBatch, err error) {
 	if v.closed {
 		return nil, nil
 	}
 	if v.failErr != nil {
 		return nil, v.failErr
 	}
-	batchTarget := v.batchSize
-	if v.nextBatchSize > 0 {
-		batchTarget = v.nextBatchSize
-	} else if v.qo.MaxElementSize > 0 && v.qo.MaxElementSize < batchTarget {
-		batchTarget = v.qo.MaxElementSize
-		v.nextBatchSize = batchTarget
-	}
-	growBatchTarget := func() {
-		if v.nextBatchSize > 0 && v.nextBatchSize < v.batchSize {
-			v.nextBatchSize = min(v.nextBatchSize*2, v.batchSize)
-		}
-	}
+	batchTarget := v.outputBatchTarget()
 	var (
 		batch      *vectorized.RecordBatch
 		batchBytes uint64
 		maxBytes   uint64
 	)
+	owner := &leaseChargeOwner{lease: v.lease}
+	var outputBytes uint64
+	defer func() {
+		if batch != nil && result == nil {
+			batch.ReleaseOwners()
+		}
+	}()
 	for batch == nil || batch.Len < batchTarget {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			v.failErr = ctxErr
@@ -295,7 +375,7 @@ func (v *orderedTSVecScan) NextBatch(ctx context.Context) (*vectorized.RecordBat
 			// before opening the next segment or part group, so consumers receive
 			// the first chunk without touching later storage input.
 			if batch != nil && batch.Len > 0 {
-				growBatchTarget()
+				v.growOutputBatchTarget()
 				return batch, nil
 			}
 			ok, advErr := v.advancePartGroup(ctx)
@@ -309,7 +389,7 @@ func (v *orderedTSVecScan) NextBatch(ctx context.Context) (*vectorized.RecordBat
 			continue
 		}
 		if batch != nil && batch.Len > 0 && maxBytes > 0 && batchBytes >= maxBytes {
-			growBatchTarget()
+			v.growOutputBatchTarget()
 			return batch, nil
 		}
 		if admitErr := v.admitPending(ctx); admitErr != nil {
@@ -320,21 +400,33 @@ func (v *orderedTSVecScan) NextBatch(ctx context.Context) (*vectorized.RecordBat
 			continue
 		}
 		if batch == nil {
-			batch, maxBytes = v.initOutputBatch(ctx, batchTarget)
+			var initErr error
+			batch, batchTarget, maxBytes, initErr = v.initOutputBatch(ctx, batchTarget, owner)
+			if initErr != nil {
+				v.failErr = initErr
+				return nil, initErr
+			}
+			outputBytes = orderedBatchCapBytes(v.schema, batchTarget)
 		}
 		top := &v.active.cursors[0]
-		rowBytes := max(top.held.bc.bm.uncompressedSizeBytes/uint64(max(len(top.held.bc.timestamps), 1)), 64)
+		rowBytes := timestampOutputRowBytes(top.held.bc, v.schema, top.held.bc.idx)
 		if batch.Len > 0 && maxBytes > 0 && batchBytes+rowBytes > maxBytes {
-			growBatchTarget()
+			v.growOutputBatchTarget()
 			return batch, nil
 		}
-		batchBytes += v.popTopCursorRow(batch)
+		if chargeErr := chargeTimestampOutput(owner, outputBytes+rowBytes); chargeErr != nil {
+			v.failErr = chargeErr
+			return nil, chargeErr
+		}
+		outputBytes += rowBytes
+		batchBytes += rowBytes
+		v.popTopCursorRow(batch)
 		if maxBytes > 0 && batchBytes >= maxBytes {
-			growBatchTarget()
+			v.growOutputBatchTarget()
 			return batch, nil
 		}
 	}
-	growBatchTarget()
+	v.growOutputBatchTarget()
 	return batch, nil
 }
 
@@ -1106,6 +1198,7 @@ func buildIndexTableWindows(hits []orderedIndexHit) map[int]*orderedIndexTableWi
 }
 
 type indexStagingState struct {
+	hits          []orderedIndexHit
 	staged        *vectorized.RecordBatch
 	rowIndex      map[orderedIndexHit][]int
 	chargeStaged  func(targetBytes uint64) error
@@ -1155,6 +1248,19 @@ func (v *orderedIndexVecScan) stageIndexTable(
 			break
 		}
 		p := ti.piHeap[0]
+		// The table window spans all hit timestamps, but each series may need
+		// only a few of its blocks. Check the already-retained hits before decode.
+		wanted := false
+		for _, hit := range st.hits {
+			if hit.tableIdx == tabIdx && hit.seriesID == p.curBlock.seriesID &&
+				hit.ts >= p.curBlock.timestamps.min && hit.ts <= p.curBlock.timestamps.max {
+				wanted = true
+				break
+			}
+		}
+		if !wanted {
+			continue
+		}
 		var bs blockScanResult
 		bs.p = p.p
 		bs.qo.copyFrom(&qo)
@@ -1331,6 +1437,7 @@ func (v *orderedIndexVecScan) materializeSubWindow(
 	// staging memory stays accounted after decoded blocks are released.
 	stagedCap := len(hits)
 	st := &indexStagingState{
+		hits:          hits,
 		chargeStaged:  chargeStaged,
 		colCapBytes:   orderedBatchCapBytes(v.schema, stagedCap),
 		rowIndexBytes: uint64(len(hits)) * orderedRowIndexEntryBytes,

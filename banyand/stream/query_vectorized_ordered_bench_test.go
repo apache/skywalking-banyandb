@@ -1068,3 +1068,33 @@ func TestOrderedStorageCursorComparison(t *testing.T) {
 	}
 	t.Logf("%s", formatOrderedBenchTable(all))
 }
+
+// TestOrderedIndexStorageReadAmplification catches re-decoding unrelated blocks
+// when a sorted hit window spans a wide timestamp range across many series.
+func TestOrderedIndexStorageReadAmplification(t *testing.T) {
+	fixture := buildOrderedBenchFixture(t, orderedBenchFixtureSpec{
+		name: "index-read-amplification", segments: 2, partsPerSeg: 2,
+		seriesCount: 125, seriesPerPBM: 25, blocksPerSeries: 2,
+		rowsPerBlock: 4, payloadBytes: 4096, populateIndex: true,
+	})
+	for _, desc := range []bool{false, true} {
+		direction := modelv1.Sort_SORT_ASC
+		if desc {
+			direction = modelv1.Sort_SORT_DESC
+		}
+		t.Run(direction.String(), func(t *testing.T) {
+			tc := orderedBenchCase{
+				name: "index-read-amplification", fixture: fixture,
+				order: &index.OrderBy{Index: benchInvertedRule(), Sort: direction},
+				limit: 10000, desc: desc, protectorLimit: benchGenerousProtectorLimit,
+			}
+			old := runOrderedBenchCase(t, tc, benchPathOldSortBreaker)
+			current := runOrderedBenchCase(t, tc, benchPathNewOrdered)
+			require.Equal(t, "ok", old.outcome)
+			require.Equal(t, "ok", current.outcome)
+			assertOrderedBenchParity(t, tc, []orderedBenchResult{old, current})
+			require.LessOrEqual(t, current.totalSnap.dataReads, 2*old.totalSnap.dataReads,
+				"ordered windows must not repeatedly decode unrelated blocks")
+		})
+	}
+}
