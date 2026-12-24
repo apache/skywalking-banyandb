@@ -18,7 +18,6 @@
 package measure
 
 import (
-	"context"
 	"fmt"
 	"runtime"
 	"testing"
@@ -29,7 +28,6 @@ import (
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
-	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
 
@@ -62,144 +60,122 @@ func releaseUnits(units []scanUnit) {
 	}
 }
 
-// A merge over many series whose blocks span the whole range would be cut into slices whose clones
-// all live at once and need several times the query's allowance. Slicing is refused instead: the
-// clones are never made, the query fails with the tracker's exhaustion, which the query reports as
-// RESOURCE_EXHAUSTED, and the refusal is recorded as a rejection.
-func TestSliceClonesStayWithinQueryAllowance(t *testing.T) {
-	verifyNoScanLeaks(t)
-	const (
-		limit   = int64(32 << 20)
-		series  = 2200
-		span    = int64(1024) * 1_000_000_000
-		rows    = 1024
-		encoded = 64 << 10
-	)
-	ctx := vectorized.WithQueryMemoryTracker(context.Background(), limit)
+// cloneTestBudget is a budget of limit bytes for a scan of so many series, and the lease it charges.
+func cloneTestBudget(t *testing.T, limit int64, series int) (*scanBudget, *liveScanLease) {
+	ctx, lease := liveLeaseContext(t, uint64(limit))
 	budget := newScanBudget(-1, nil)
 	require.NoError(t, budget.attachShared(ctx, 3, vectorized.DefaultBatchSize, series))
-	defer budget.releaseWorkspace()
+	t.Cleanup(budget.releaseWorkspace)
 	budget.rowBytes = 48
-	unit := cloneTestUnit(series, span, rows, encoded)
+	return budget, lease
+}
+
+// A merge over many series whose blocks span the whole range is cut into slices whose clones together need several times
+// the query's allowance. Only the clones of the slice in use are made and charged, to the tracker and to the lease, and the
+// blocks are kept until the last slice has cloned them.
+func TestSliceClonesAreMadeOneSliceAtATime(t *testing.T) {
+	verifyNoScanLeaks(t)
+	const (
+		limit  = int64(32 << 20)
+		series = 2200
+		span   = int64(1024) * 1_000_000_000
+	)
+	budget, lease := cloneTestBudget(t, limit, series)
+	unit := cloneTestUnit(series, span, 1024, 64<<10)
 	cursors := make([]*blockCursor, 0, series)
 	for i := range unit.windows {
 		cursors = append(cursors, unit.windows[i].cursors...)
 	}
-	width := sliceWidth(cursors, budget.perRowBytes(), budget.sliceNeed, budget.sliceBudget, 0, span-1)
-	require.Positive(t, width, "precondition: the unit does not fit whole and is to be sliced")
-	slices := (span + width - 1) / width
-	need := int64(series) * slices * sliceCloneBytes(cursors[0])
-	require.Greater(t, need, limit, "precondition: the clones of every slice exceed the allowance")
-
-	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
-	usedBefore := budget.shared.Used()
-	var stats scanStats
-	units, err := sliceUnits([]scanUnit{unit}, budget, false, &stats)
-	runtime.GC()
-	runtime.ReadMemStats(&after)
-	defer releaseUnits(units)
-	growth := int64(after.HeapAlloc) - int64(before.HeapAlloc)
-	if growth > limit {
-		t.Fatalf("slicing allocated %d bytes outside the budget (tracker charge grew by %d), above the query's whole allowance of %d bytes",
-			growth, budget.shared.Used()-usedBefore, limit)
-	}
-	require.Error(t, err, "slicing is refused")
-	require.ErrorIs(t, err, vectorized.ErrMemoryBudgetExceeded)
-	require.Equal(t, modelv1.Status_STATUS_RESOURCE_EXHAUSTED, protector.QueryFailure(err, "query").Status())
-	require.Contains(t, err.Error(), fmt.Sprintf("into %d time slices", slices))
-	require.Equal(t, usedBefore, budget.shared.Used(), "nothing stays charged")
-	require.Zero(t, stats.slicedUnits)
-	require.Len(t, units, 1, "the unit is kept whole")
-	for i := range units[0].windows {
-		require.Equal(t, cursors[i:i+1], units[0].windows[i].cursors, "with its own cursors")
-		require.EqualValues(t, 1, cursors[i].refs.Load())
-	}
-	counts, last := budget.telemetry().rejectSummary()
-	require.Equal(t, rejectSharedTracker+"=1", counts)
-	require.Equal(t, err.Error(), last)
-}
-
-// A unit whose clones fit is sliced. Every clone is charged to the query's tracker, and through it
-// to the lease, from the moment it is made until it is released.
-func TestSliceClonesAreChargedUntilReleased(t *testing.T) {
-	verifyNoScanLeaks(t)
-	const (
-		limit   = int64(32 << 20)
-		series  = 40
-		span    = int64(1024) * 1_000_000_000
-		rows    = 1024
-		encoded = 1 << 20
-	)
-	lease := &liveScanLease{scanReuseLease{limit: uint64(limit)}}
-	ctx := vectorized.WithLiveLeaseAccounting(query.WithBudgetLease(t.Context(), lease))
-	ctx = vectorized.WithQueryMemoryTracker(ctx, limit)
-	budget := newScanBudget(-1, nil)
-	require.NoError(t, budget.attachShared(ctx, 3, vectorized.DefaultBatchSize, series))
-	defer budget.releaseWorkspace()
-	budget.rowBytes = 48
-	unit := cloneTestUnit(series, span, rows, encoded)
-	per := sliceCloneBytes(unit.windows[0].cursors[0])
+	perSlice := series * sliceCloneBytes(cursors[0])
 	usedBefore, leaseBefore := budget.shared.Used(), lease.used.Load()
-
 	var stats scanStats
-	units, err := sliceUnits([]scanUnit{unit}, budget, false, &stats)
-	defer releaseUnits(units)
-	require.NoError(t, err)
-	require.Greater(t, len(units), 1, "precondition: the unit is sliced")
-	clones := 0
+	heapBefore := settledHeap()
+	units := sliceUnits([]scanUnit{unit}, budget, false, &stats)
+	require.Less(t, settledHeap()-heapBefore, perSlice/4, "planning makes no clones, charged or not")
+	require.Greater(t, int64(len(units))*perSlice, limit, "precondition: the clones of every slice exceed the allowance")
+	require.Equal(t, usedBefore, budget.shared.Used(), "a slice that was not reached has no clones")
 	for i := range units {
-		for _, w := range units[i].windows {
-			for _, bc := range w.cursors {
-				require.Equal(t, per, bc.sliceCharge)
-				require.Same(t, budget.shared, bc.sliceTracker)
-				clones++
-			}
+		for _, bc := range cursors {
+			require.EqualValues(t, 1, bc.refs.Load(), "slice %d still needs the blocks", i)
 		}
+		require.NoError(t, units[i].openSlice())
+		require.Len(t, units[i].windows, series)
+		require.Equal(t, perSlice, budget.shared.Used()-usedBefore)
+		require.Equal(t, uint64(perSlice), lease.used.Load()-leaseBefore)
+		releaseUnits(units[i : i+1])
+		require.Equal(t, usedBefore, budget.shared.Used(), "releasing the clones releases their charge")
+		require.Equal(t, leaseBefore, lease.used.Load())
 	}
-	require.Equal(t, series*len(units), clones, "every block overlaps every slice")
-	require.Equal(t, int64(clones)*per, budget.shared.Used()-usedBefore, "the clones are charged")
-	require.Equal(t, uint64(clones)*uint64(per), lease.used.Load()-leaseBefore, "and so is the lease")
-
-	// The first slice's clones are released when its merge is done; the others stay charged.
-	first := 0
-	for _, w := range units[0].windows {
-		first += len(w.cursors)
+	for _, bc := range cursors {
+		require.Zero(t, bc.refs.Load(), "the last slice releases the blocks")
 	}
-	releaseUnits(units[:1])
-	require.Equal(t, int64(clones-first)*per, budget.shared.Used()-usedBefore)
-	releaseUnits(units[1:])
-	require.Equal(t, usedBefore, budget.shared.Used(), "releasing the clones releases their charge")
-	require.Equal(t, leaseBefore, lease.used.Load())
 }
 
-// A time-ordered scan whose merge is to be sliced but whose clones do not fit what is left of the
-// allowance fails at its first batch, without slicing, with the refusal recorded on the scan.
-func TestScanFailsWhenSliceClonesDoNotFit(t *testing.T) {
+// smallSlices is a time-ordered scan of 4 series cut into slices of about 40 rows, which are gathered into larger batches.
+func smallSlices(t *testing.T) (*queryResult, func()) {
 	var part fxPart
-	for sid := common.SeriesID(1); sid <= 40; sid++ {
+	for sid := common.SeriesID(1); sid <= 4; sid++ {
 		part = append(part, fxRange{sid: sid, from: 1, to: 240, version: 1})
 	}
-	fx := newFixture(t, part)
-	q := prefetchQuery(0, 400, true, true)
-	result, tracker, _, closeResult := reuseTestResult(t.Context(), t, fx, q, 128<<20)
-	result.budget.sliceNeed, result.budget.sliceBudget = 2<<20, 2<<20
-	// Leave the scan only a few clones' worth of its allowance.
-	filler := tracker.Limit() - tracker.Used() - 4<<10
-	require.NoError(t, tracker.Reserve(filler))
+	result, closeResult := liveResult(t, newFixture(t, part), prefetchQuery(0, 400, true, true), 128<<20)
+	result.budget.sliceBudget = int64(sliceCost(result.data, result.budget.perRowBytes(), 10))
+	result.budget.sliceNeed = result.budget.sliceBudget
+	return result, closeResult
+}
 
-	_, err := drainRowsErr(result)
-	require.ErrorIs(t, err, vectorized.ErrMemoryBudgetExceeded)
-	require.Contains(t, err.Error(), "time slices")
-	require.NotNil(t, result.scan)
-	require.Zero(t, result.scan.stats.slices, "the merge is not sliced")
-	counts, last := result.budget.telemetry().rejectSummary()
-	require.Equal(t, rejectSharedTracker+"=1", counts)
-	require.Equal(t, err.Error(), last)
-	closeResult()
-	tracker.Release(filler)
-	require.Zero(t, tracker.Used())
+// The rows of small slices are copied into one batch, which keeps their cursors alive. It goes out before the next slice is
+// opened, so the scan never holds the memory of two slices.
+func TestSliceIsReleasedBeforeTheNextIsOpened(t *testing.T) {
+	result, closeResult := smallSlices(t)
+	defer closeResult()
+	batches, rows := 0, 0
+	idle := int64(-1)
+	for {
+		b, err := result.PullBatch(t.Context())
+		require.NoError(t, err)
+		if b == nil {
+			break
+		}
+		batches++
+		rows += b.ActiveRows()
+		b.Release()
+		if used := result.budget.shared.Used(); idle < 0 {
+			idle = used
+		} else {
+			require.Equal(t, idle, used, "batch %d leaves memory of its slice", batches)
+		}
+	}
+	require.Equal(t, 4*240, rows)
+	require.Greater(t, result.scan.stats.slices, int64(4))
+	require.EqualValues(t, result.scan.stats.slices, batches, "a batch does not span slices")
+	require.Positive(t, result.scan.pf.peak, "the blocks of a slice are decoded ahead")
+}
+
+// A time-ordered scan fails when the clones of a slice, the first or a later one, do not fit what is left of the allowance.
+// The refusal is recorded on the scan, and closing it releases the slices it has not reached.
+func TestScanFailsWhenSliceClonesDoNotFit(t *testing.T) {
+	for _, batches := range []int{0, 1} {
+		result, closeResult := smallSlices(t)
+		tracker := result.budget.shared
+		for range batches {
+			b, err := result.PullBatch(t.Context())
+			require.NoError(t, err)
+			b.Release()
+		}
+		// Leave the scan less than the clones of a slice take.
+		filler := tracker.Limit() - tracker.Used() - 1<<10
+		require.NoError(t, tracker.Reserve(filler))
+		_, err := drainRowsErr(result)
+		require.ErrorIs(t, err, vectorized.ErrMemoryBudgetExceeded)
+		require.ErrorContains(t, err, "time slice")
+		require.Equal(t, modelv1.Status_STATUS_RESOURCE_EXHAUSTED, protector.QueryFailure(err, "query").Status())
+		counts, last := result.budget.telemetry().rejectSummary()
+		require.Equal(t, rejectSharedTracker+"=1", counts)
+		require.Equal(t, err.Error(), last)
+		closeResult()
+		tracker.Release(filler)
+		require.Zero(t, tracker.Used())
+	}
 }
 
 // sliceCloneBytes is derived from the structures cloneForSlice allocates. It must cover what a

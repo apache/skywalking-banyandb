@@ -30,6 +30,7 @@ Release Notes.
 - Stop a server from keeping a compression buffer of 8 MiB per CPU once it has merged parts: a zstd input of up to 256 KiB, such as the primary block of a trace part, now uses a small window. The compressed bytes are the same.
 - Size the buffer of a sequential file reader by the file and pool only full-size readers, so a merge no longer holds, and leaves pooled, a full IO-size buffer for every small file it reads. Part of [apache/skywalking#14328](https://github.com/apache/skywalking/issues/14328).
 - Fix the FODC proxy's `/metrics-windows` and the agent's `/metrics` giving a value the time of another polling cycle when its series started late or missed a cycle. The agent now keeps the time of every value, so the same memory holds about a third less history, and a series that is no longer updated keeps its old time on the agent's `/metrics`.
+- Fix measure queries failing with `query memory pool exhausted` when a time-ordered merge just fits the query's memory, or has many blocks. The scan now slices such a merge when that saves enough memory, and opens one slice at a time.
 
 ### Features
 
