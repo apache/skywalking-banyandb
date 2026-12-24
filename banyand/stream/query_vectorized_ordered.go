@@ -1271,7 +1271,15 @@ func (v *orderedIndexVecScan) stageIndexTable(
 		}
 		held, loadErr := loadHeldBlock(ctx, &bs, is, v.tmpBlock, v.lease, v.mem, &v.budgetEngaged, true)
 		if loadErr != nil {
-			iterErr = loadErr
+			isBudget := errors.Is(loadErr, protector.ErrQueryResourceExhausted) ||
+				errors.Is(loadErr, ErrQueryMemoryBudgetExceeded) ||
+				errors.Is(loadErr, vectorized.ErrMemoryBudgetExceeded)
+			blockFits := v.lease == nil || v.lease.Limit() == 0 || bs.bm.uncompressedSizeBytes <= v.lease.Limit()
+			if len(st.hits) > 1 && isBudget && blockFits {
+				iterErr = errIndexWindowTooLarge
+			} else {
+				iterErr = loadErr
+			}
 			break
 		}
 		if held.bc == nil {

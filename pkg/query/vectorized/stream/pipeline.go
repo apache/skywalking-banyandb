@@ -51,15 +51,36 @@ func BuildStreamMergePipeline(
 	batchSize, maxRows int,
 	preMerge ...vectorized.FusibleOperator,
 ) (*vectorized.Pipeline, error) {
+	return BuildStreamMergePipelineWithDedup(source, schema, desc, offset, limit, batchSize, maxRows, true, preMerge...)
+}
+
+// BuildStreamMergePipelineWithDedup composes the merge pipeline with optional
+// Distinct and Limit stages. When dedup is false, SortedMerge runs unbounded
+// (maxRows = 0) and Distinct/Limit are omitted so outer window deduplication
+// receives every candidate row in sort order.
+func BuildStreamMergePipelineWithDedup(
+	source vectorized.PullOperator,
+	schema *vectorized.BatchSchema,
+	desc bool,
+	offset, limit uint32,
+	batchSize, maxRows int,
+	dedup bool,
+	preMerge ...vectorized.FusibleOperator,
+) (*vectorized.Pipeline, error) {
+	if !dedup {
+		maxRows = 0
+	}
 	builder := vectorized.NewPipelineBuilder().From(source)
 	for _, op := range preMerge {
 		builder = builder.Apply(op)
 	}
-	return builder.
-		Break(NewSortedMergeWithCap(schema, desc, batchSize, maxRows)).
-		Apply(NewDistinct(schema)).
-		Apply(NewLimit(schema, offset, limit)).
-		Build()
+	builder = builder.Break(NewSortedMergeWithCap(schema, desc, batchSize, maxRows))
+	if dedup {
+		builder = builder.
+			Apply(NewDistinct(schema)).
+			Apply(NewLimit(schema, offset, limit))
+	}
+	return builder.Build()
 }
 
 // BuildOrderedStreamPipeline composes a streaming pipeline over a source that

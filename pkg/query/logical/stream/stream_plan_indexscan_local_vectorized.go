@@ -366,15 +366,10 @@ func (i *localIndexScan) OpenVectorized(ctx context.Context) (executor.BatchIter
 	return i.openVectorized(ctx, true)
 }
 
-// OpenForMerge opens the group scan for a streaming multi-group merge that
-// performs global deduplication and limit enforcement itself. When the
-// storage source already emits globally ordered batches, skipping per-group
-// Distinct avoids duplicating the exact seen set per group.
-func (g VecMergeGroup) OpenForMerge(ctx context.Context) (executor.BatchIterator, *vectorized.BatchSchema, error) {
-	if scan, ok := g.Scan.(*localIndexScan); ok {
-		return scan.openVectorized(ctx, false)
-	}
-	return g.Scan.OpenVectorized(ctx)
+// OpenVectorizedNoDedup opens the scan without Distinct, Limit, or SortedMerge cap
+// pruning so outer window deduplication sees every candidate row in sort order.
+func (i *localIndexScan) OpenVectorizedNoDedup(ctx context.Context) (executor.BatchIterator, *vectorized.BatchSchema, error) {
+	return i.openVectorized(ctx, false)
 }
 
 func (i *localIndexScan) openVectorized(ctx context.Context, dedup bool) (executor.BatchIterator, *vectorized.BatchSchema, error) {
@@ -461,9 +456,9 @@ func (i *localIndexScan) openVectorized(ctx context.Context, dedup bool) (execut
 			&vecSourceOperator{source: source, schema: schema},
 			schema, 0, orderedLimit, dedup, preMerge...)
 	} else {
-		pipeline, buildErr = vstream.BuildStreamMergePipeline(
+		pipeline, buildErr = vstream.BuildStreamMergePipelineWithDedup(
 			&vecSourceOperator{source: source, schema: schema},
-			schema, desc, 0, limitRows, batchSize, i.maxElementSize, preMerge...)
+			schema, desc, 0, limitRows, batchSize, i.maxElementSize, dedup, preMerge...)
 	}
 	if buildErr != nil {
 		source.Release()

@@ -26,6 +26,7 @@ import (
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/iter"
+	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 	vstream "github.com/apache/skywalking-banyandb/pkg/query/vectorized/stream"
@@ -102,6 +103,9 @@ type StreamVecExecutable interface {
 	// when the scan found no source, and the iterator is then empty. The caller must
 	// Close the iterator, which releases the pipeline and the scan source.
 	OpenVectorized(ctx context.Context) (BatchIterator, *vectorized.BatchSchema, error)
+	// OpenVectorizedNoDedup opens the same execution without Distinct, Limit, or
+	// SortedMerge cap pruning so outer streaming window deduplication sees every candidate.
+	OpenVectorizedNoDedup(ctx context.Context) (BatchIterator, *vectorized.BatchSchema, error)
 	// ProjectionTags returns the projected tag families/names in projection order,
 	// so the egress builds the same tag families/tags the row path would.
 	ProjectionTags() []model.TagProjection
@@ -173,4 +177,15 @@ type TraceStreamExecutable interface {
 	// them all when it returns. The memory charged for a result is refunded once emit returns, unless
 	// emit moved the result's Charge to a new owner.
 	ExecuteStream(ctx context.Context, emit func(model.TraceResult) error) error
+}
+
+// StreamElementResult carries a batch of streamed elements and their shared held memory charge.
+type StreamElementResult struct {
+	Charge   *query.HeldCharge
+	Elements []*streamv1.Element
+}
+
+// StreamStreamExecutable streams merged stream elements lazily.
+type StreamStreamExecutable interface {
+	ExecuteStream(ctx context.Context, dedupWindow *modelv1.StreamDeduplicationWindow, emit func(StreamElementResult) error) error
 }

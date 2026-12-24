@@ -71,15 +71,32 @@ var _ bus.StreamListener = (*streamQueryProcessor)(nil)
 // Rev does, then sends the result to the sink in chunks as the plan produces its output
 // batches, instead of collecting the whole response first.
 func (p *streamQueryProcessor) RevStream(ctx context.Context, message bus.Message, sink bus.Sink) (err error) {
-	queryCriteria, ok := message.Data().(*streamv1.QueryRequest)
-	if !ok {
+	var (
+		queryCriteria  *streamv1.QueryRequest
+		dedupWindow    *modelv1.StreamDeduplicationWindow
+		isPublicStream bool
+	)
+	switch req := message.Data().(type) {
+	case *streamv1.StreamQueryRequest:
+		if req.GetQuery() == nil {
+			return streamFailure(executor.InvalidQuery(errors.New("query request is nil")))
+		}
+		queryCriteria = req.GetQuery()
+		dedupWindow = req.GetOptions().GetStreamDeduplicationWindow()
+		isPublicStream = true
+	case *streamv1.QueryRequest:
+		queryCriteria = req
+	default:
 		return errors.New("invalid event data type")
+	}
+	if dedupWindow != nil && queryCriteria.GetOrderBy().GetIndexRuleName() != "" {
+		return streamFailure(executor.InvalidQuery(errors.New("stream_deduplication_window requires timestamp order")))
 	}
 	budget := p.queryBudget
 	if budget == nil {
 		budget = protector.QueryBudgetFor(nil)
 	}
-	admittedCtx, release, admissionErr := budget.AdmitRequestContext(ctx, queryCriteria.GetLimit(), queryCriteria.GetOffset(), 20)
+	admittedCtx, release, admissionErr := budget.AdmitStreamContext(ctx)
 	if admissionErr != nil {
 		return streamFailure(fmt.Errorf("query admission failed: %w", admissionErr))
 	}
@@ -90,14 +107,31 @@ func (p *streamQueryProcessor) RevStream(ctx context.Context, message bus.Messag
 			err = fmt.Errorf("stream query panicked: %v", r)
 		}
 	}()
-	return p.executeStreamQuery(admittedCtx, message.ID(), queryCriteria, sink)
+	if execErr := p.executeStreamQuery(admittedCtx, message.ID(), queryCriteria, dedupWindow, isPublicStream, sink); execErr != nil {
+		return streamFailure(execErr)
+	}
+	return nil
 }
 
-func (p *streamQueryProcessor) executeStreamQuery(ctx context.Context, id bus.MessageID, queryCriteria *streamv1.QueryRequest, sink bus.Sink) error {
+func (p *streamQueryProcessor) executeStreamQuery(ctx context.Context, id bus.MessageID, queryCriteria *streamv1.QueryRequest,
+	dedupWindow *modelv1.StreamDeduplicationWindow, isPublicStream bool, sink bus.Sink,
+) error {
 	n := time.Now()
 	scopedQuery, plan, err := p.buildStreamPlan(queryCriteria)
 	if err != nil {
+		if isPublicStream && !p.distributed {
+			return executor.InvalidQuery(err)
+		}
 		return streamFailure(err)
+	}
+	if isPublicStream && !p.distributed {
+		semantics := modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT
+		if dedupWindow != nil {
+			semantics = modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_STREAM_TIMESTAMP_WINDOW
+		}
+		if sendErr := sink.Send(ctx, bus.NewMessage(id, &executor.StreamPlan{Semantics: semantics})); sendErr != nil {
+			return sendErr
+		}
 	}
 	var tracer *query.Tracer
 	var span *query.Span
@@ -120,6 +154,10 @@ func (p *streamQueryProcessor) executeStreamQuery(ctx context.Context, id bus.Me
 		return sendEmptyStreamResponse(ctx, id, sink, resp)
 	}
 	defer plan.(executor.StreamCloser).Close()
+	execCtx := query.WithIncrementalResults(ctx)
+	if isPublicStream && !p.distributed {
+		execCtx = query.WithPublicStream(execCtx)
+	}
 	limits := bus.ChunkLimitsFrom(ctx)
 	maxRows, maxBytes := int(limits.MaxRows), limits.MaxBytes
 	if maxRows <= 0 {
@@ -130,7 +168,7 @@ func (p *streamQueryProcessor) executeStreamQuery(ctx context.Context, id bus.Me
 	}
 	chunker := &streamChunker{sink: sink, id: id, maxRows: maxRows, maxBytes: maxBytes, hold: tracer != nil}
 	defer chunker.release()
-	count, runErr := p.streamPlanChunks(ctx, plan, scopedQuery, chunker)
+	count, runErr := p.streamPlanChunksWithOptions(execCtx, plan, scopedQuery, dedupWindow, chunker)
 	if runErr == nil {
 		runErr = chunker.finish(ctx, func(last *streamv1.QueryResponse) {
 			if tracer != nil {
@@ -159,8 +197,14 @@ func (p *streamQueryProcessor) executeStreamQuery(ctx context.Context, id bus.Me
 func (p *streamQueryProcessor) streamPlanChunks(ctx context.Context, plan logical.Plan, queryCriteria *streamv1.QueryRequest,
 	chunker *streamChunker,
 ) (int, error) {
+	return p.streamPlanChunksWithOptions(ctx, plan, queryCriteria, nil, chunker)
+}
+
+func (p *streamQueryProcessor) streamPlanChunksWithOptions(ctx context.Context, plan logical.Plan, queryCriteria *streamv1.QueryRequest,
+	dedupWindow *modelv1.StreamDeduplicationWindow, chunker *streamChunker,
+) (int, error) {
 	if merge, isMerge := logical_stream.VecMergeExecutable(plan); isMerge {
-		return p.streamMergeChunks(ctx, merge, queryCriteria, chunker)
+		return p.streamMergeChunksWithWindow(ctx, merge, queryCriteria, dedupWindow, chunker)
 	}
 	vecExec := logical_stream.VecExecutable(plan)
 	if vecExec == nil {
@@ -170,7 +214,16 @@ func (p *streamQueryProcessor) streamPlanChunks(ctx context.Context, plan logica
 		return 0, common.NewError("no execution path for stream %s: %s; row execution was removed in 0.12.0 (apache/skywalking#13998)",
 			queryCriteria.GetName(), reason)
 	}
-	batches, schema, openErr := vecExec.OpenVectorized(ctx)
+	var (
+		batches executor.BatchIterator
+		schema  *vectorized.BatchSchema
+		openErr error
+	)
+	if dedupWindow != nil {
+		batches, schema, openErr = vecExec.OpenVectorizedNoDedup(ctx)
+	} else {
+		batches, schema, openErr = vecExec.OpenVectorized(ctx)
+	}
 	if openErr != nil {
 		return 0, streamFailure(fmt.Errorf("execute the vectorized query plan for stream %s: %w", queryCriteria.GetName(), openErr))
 	}
@@ -180,6 +233,7 @@ func (p *streamQueryProcessor) streamPlanChunks(ctx context.Context, plan logica
 	criteria, hasFilter := logical_stream.VecTagFilter(plan)
 	asFrame := streamVecEmitAsFrame(p.distributed, data.StreamWireModeRaw(), chunker.hold)
 	var window *rowWindow
+	var windowDedup *logical_stream.StreamWindowDedup
 	if asFrame {
 		// The liaison applies the global offset and limit, so a frame carries every row.
 		chunker.encode = func(batch *vectorized.RecordBatch) (any, error) {
@@ -187,8 +241,15 @@ func (p *streamQueryProcessor) streamPlanChunks(ctx context.Context, plan logica
 		}
 	} else {
 		chunker.encode = encodeStreamElements
-		if offset, limit, ok := logical_stream.VecOffsetLimit(plan); ok {
-			window = &rowWindow{skip: int(offset), remaining: int(limit)}
+		if !p.distributed || dedupWindow == nil {
+			if offset, limit, ok := logical_stream.VecOffsetLimit(plan); ok {
+				window = &rowWindow{skip: int(offset), remaining: int(limit)}
+			}
+		}
+		if !p.distributed && dedupWindow != nil {
+			desc := queryCriteria.GetOrderBy().GetSort() == modelv1.Sort_SORT_DESC
+			windowDedup = logical_stream.NewStreamWindowDedup(dedupWindow.GetMaxTimestampDistanceNs(), desc)
+			defer windowDedup.Close(ctx)
 		}
 	}
 	stage := func(batch *vectorized.RecordBatch) (*vectorized.RecordBatch, error) {
@@ -203,7 +264,7 @@ func (p *streamQueryProcessor) streamPlanChunks(ctx context.Context, plan logica
 		}
 		return dense, nil
 	}
-	return pumpStreamBatches(ctx, batches, stage, window, chunker)
+	return pumpStreamBatchesWithWindow(ctx, batches, stage, window, windowDedup, chunker)
 }
 
 // streamMergeChunks streams a multi-group query without materializing the full
@@ -214,6 +275,12 @@ func (p *streamQueryProcessor) streamPlanChunks(ctx context.Context, plan logica
 func (p *streamQueryProcessor) streamMergeChunks(ctx context.Context, merge *logical_stream.VecMerge, queryCriteria *streamv1.QueryRequest,
 	chunker *streamChunker,
 ) (int, error) {
+	return p.streamMergeChunksWithWindow(ctx, merge, queryCriteria, nil, chunker)
+}
+
+func (p *streamQueryProcessor) streamMergeChunksWithWindow(ctx context.Context, merge *logical_stream.VecMerge, queryCriteria *streamv1.QueryRequest,
+	dedupWindow *modelv1.StreamDeduplicationWindow, chunker *streamChunker,
+) (int, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return 0, ctxErr
 	}
@@ -221,17 +288,29 @@ func (p *streamQueryProcessor) streamMergeChunks(ctx context.Context, merge *log
 		return 0, nil
 	}
 	streamName := queryCriteria.GetName()
-	cursors, mergeHeap, openErr := openStreamMergeCursors(ctx, merge, streamName)
+	cursors, mergeHeap, openErr := openStreamMergeCursors(ctx, merge, streamName, dedupWindow != nil)
 	if openErr != nil {
 		return 0, openErr
 	}
 	defer closeStreamMergeCursors(cursors)
 
-	seen := make(map[uint64]struct{})
-	var seenCharged uint64
-	defer func() {
-		query.Refund(ctx, seenCharged)
-	}()
+	bypassDedupAndLimit := p.distributed && dedupWindow != nil
+	var (
+		seen        map[uint64]struct{}
+		seenCharged uint64
+		windowDedup *logical_stream.StreamWindowDedup
+	)
+	if !bypassDedupAndLimit {
+		if dedupWindow != nil {
+			windowDedup = logical_stream.NewStreamWindowDedup(dedupWindow.GetMaxTimestampDistanceNs(), merge.Desc)
+			defer windowDedup.Close(ctx)
+		} else {
+			seen = make(map[uint64]struct{})
+			defer func() {
+				query.Refund(ctx, seenCharged)
+			}()
+		}
+	}
 
 	acc := &streamMergeAccumulator{
 		chunker:    chunker,
@@ -249,7 +328,7 @@ func (p *streamQueryProcessor) streamMergeChunks(ctx context.Context, merge *log
 		last    *streamMergeCursor
 	)
 
-	for emitted < limit {
+	for bypassDedupAndLimit || emitted < limit {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return acc.sent, ctxErr
 		}
@@ -271,19 +350,35 @@ func (p *streamQueryProcessor) streamMergeChunks(ctx context.Context, merge *log
 		top := heap.Pop(mergeHeap).(*streamMergeCursor)
 		last = top
 
-		id := top.elementID()
-		if _, dup := seen[id]; dup {
-			continue
+		if !bypassDedupAndLimit {
+			id := top.elementID()
+			if windowDedup != nil {
+				keep, dedupErr := windowDedup.SeenUint64(ctx, id, top.timestamp())
+				if dedupErr != nil {
+					return acc.sent, streamFailure(fmt.Errorf("query dedup memory exhausted: %w", dedupErr))
+				}
+				if !keep {
+					continue
+				}
+			} else {
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				if seenErr := chargeSeenEntry(ctx, len(seen)+1, &seenCharged); seenErr != nil {
+					return acc.sent, streamFailure(fmt.Errorf("query dedup memory exhausted: %w", seenErr))
+				}
+				seen[id] = struct{}{}
+			}
+			if skipped < offset {
+				skipped++
+				continue
+			}
 		}
-		if seenErr := chargeSeenEntry(ctx, len(seen)+1, &seenCharged); seenErr != nil {
-			return acc.sent, streamFailure(fmt.Errorf("query dedup memory exhausted: %w", seenErr))
+		remaining := uint64(max(chunker.maxRows, 1))
+		if !bypassDedupAndLimit {
+			remaining = limit - emitted
 		}
-		seen[id] = struct{}{}
-		if skipped < offset {
-			skipped++
-			continue
-		}
-		if addErr := acc.addRow(ctx, top, limit-emitted); addErr != nil {
+		if addErr := acc.addRow(ctx, top, remaining); addErr != nil {
 			return acc.sent, addErr
 		}
 		emitted++
@@ -663,7 +758,7 @@ func chargeWithFlushRetry(ctx context.Context, bytes uint64, canFlush bool, flus
 	return streamFailure(fmt.Errorf("query response memory exhausted: %w", err))
 }
 
-func openStreamMergeCursors(ctx context.Context, merge *logical_stream.VecMerge, streamName string) ([]*streamMergeCursor, *streamMergeHeap, error) {
+func openStreamMergeCursors(ctx context.Context, merge *logical_stream.VecMerge, streamName string, noDedup bool) ([]*streamMergeCursor, *streamMergeHeap, error) {
 	cursors := make([]*streamMergeCursor, 0, len(merge.Groups))
 	succeeded := false
 	defer func() {
@@ -682,7 +777,16 @@ func openStreamMergeCursors(ctx context.Context, merge *logical_stream.VecMerge,
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, nil, ctxErr
 		}
-		it, schema, openErr := group.OpenForMerge(ctx)
+		var (
+			it      executor.BatchIterator
+			schema  *vectorized.BatchSchema
+			openErr error
+		)
+		if noDedup {
+			it, schema, openErr = group.Scan.OpenVectorizedNoDedup(ctx)
+		} else {
+			it, schema, openErr = group.Scan.OpenVectorized(ctx)
+		}
 		if openErr != nil {
 			return nil, nil, streamFailure(fmt.Errorf("execute the vectorized query plan for stream %s: %w", streamName, openErr))
 		}
@@ -849,6 +953,10 @@ func (c *streamMergeCursor) elementID() uint64 {
 	return vstream.ColumnToElementID(raw)
 }
 
+func (c *streamMergeCursor) timestamp() int64 {
+	return c.batch.Columns[c.tsIdx].(*vectorized.TypedColumn[int64]).Data()[c.row]
+}
+
 func (c *streamMergeCursor) materialize() (*streamv1.Element, error) {
 	element, err := vstream.BuildElementFromBatchRow(c.batch, c.projection, c.row)
 	if err != nil {
@@ -981,6 +1089,13 @@ func (w *rowWindow) exhausted() bool { return w != nil && w.remaining <= 0 }
 func pumpStreamBatches(ctx context.Context, batches executor.BatchIterator,
 	stage func(*vectorized.RecordBatch) (*vectorized.RecordBatch, error), window *rowWindow, chunker *streamChunker,
 ) (int, error) {
+	return pumpStreamBatchesWithWindow(ctx, batches, stage, window, nil, chunker)
+}
+
+func pumpStreamBatchesWithWindow(ctx context.Context, batches executor.BatchIterator,
+	stage func(*vectorized.RecordBatch) (*vectorized.RecordBatch, error),
+	window *rowWindow, windowDedup *logical_stream.StreamWindowDedup, chunker *streamChunker,
+) (int, error) {
 	count := 0
 	for !window.exhausted() {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1009,6 +1124,15 @@ func pumpStreamBatches(ctx context.Context, batches executor.BatchIterator,
 			}
 			continue
 		}
+		if windowDedup != nil {
+			added, dedupErr := pumpWindowDedupBatch(ctx, dense, window, windowDedup, chunker)
+			dense.ReleaseOwners()
+			if dedupErr != nil {
+				return count, dedupErr
+			}
+			count += added
+			continue
+		}
 		lo, hi := 0, dense.Len
 		if window != nil {
 			lo, hi = window.take(dense.Len)
@@ -1025,6 +1149,74 @@ func pumpStreamBatches(ctx context.Context, batches executor.BatchIterator,
 		count += hi - lo
 	}
 	return count, nil
+}
+
+func pumpWindowDedupBatch(ctx context.Context, dense *vectorized.RecordBatch,
+	window *rowWindow, windowDedup *logical_stream.StreamWindowDedup, chunker *streamChunker,
+) (int, error) {
+	tsIdx := dense.Schema.TimestampIndex()
+	elemIdx := dense.Schema.ElementIDIndex()
+	if tsIdx < 0 || elemIdx < 0 {
+		return 0, fmt.Errorf("stream batch lacks timestamp or element ID column")
+	}
+	tsCol := dense.Columns[tsIdx].(*vectorized.TypedColumn[int64]).Data()
+	eidCol := dense.Columns[elemIdx].(*vectorized.TypedColumn[int64]).Data()
+	added := 0
+	runStart := -1
+	flushRun := func(runEnd int) error {
+		if runStart < 0 || runEnd <= runStart {
+			runStart = -1
+			return nil
+		}
+		if err := chunker.add(ctx, dense, runStart, runEnd); err != nil {
+			runStart = -1
+			return err
+		}
+		added += runEnd - runStart
+		runStart = -1
+		return nil
+	}
+	for row := 0; row < dense.Len; row++ {
+		if window.exhausted() {
+			break
+		}
+		keep, err := windowDedup.SeenUint64(ctx, vstream.ColumnToElementID(eidCol[row]), tsCol[row])
+		if err != nil {
+			return added, streamFailure(fmt.Errorf("query dedup memory exhausted: %w", err))
+		}
+		if !keep {
+			if err = flushRun(row); err != nil {
+				return added, err
+			}
+			continue
+		}
+		if window != nil {
+			if window.skip > 0 {
+				window.skip--
+				if err = flushRun(row); err != nil {
+					return added, err
+				}
+				continue
+			}
+			if window.remaining <= 0 {
+				break
+			}
+			window.remaining--
+		}
+		if runStart < 0 {
+			runStart = row
+		}
+		if window.exhausted() {
+			if err = flushRun(row + 1); err != nil {
+				return added, err
+			}
+			return added, nil
+		}
+	}
+	if err := flushRun(dense.Len); err != nil {
+		return added, err
+	}
+	return added, nil
 }
 
 func encodeStreamElements(batch *vectorized.RecordBatch) (any, error) {
