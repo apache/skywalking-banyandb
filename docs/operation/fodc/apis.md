@@ -41,6 +41,9 @@ In a time window, each value has the time of the polling cycle that read it. A s
 cycle in which reading its endpoint failed, and loses its history once BanyanDB stops exporting it. FODC agents before
 0.13.0 can return wrong times for a series that started late or missed a cycle.
 
+Like `/metrics`, a request takes up to 80% of `--http-write-timeout`, or 8 seconds without a write timeout, to collect from
+the agents. That includes waiting for another request with a different filter. An agent that hasn't answered by then is left out.
+
 **Query parameters**
 
 - `start_time` (optional): RFC3339 timestamp for the beginning of the time window.
@@ -312,5 +315,5 @@ The proxy binary is `fodc-proxy` (see `fodc/proxy/cmd/proxy`).
 | `--max-agents` | `1000` | Maximum number of agents that can register. |
 | `--grpc-max-msg-size` | `4194304` | Maximum gRPC message size in bytes. |
 | `--http-read-timeout` | `10s` | HTTP server read timeout. |
-| `--http-write-timeout` | `10s` | HTTP server write timeout. |
+| `--http-write-timeout` | `10s` | HTTP server write timeout. A metrics request waits for a silent agent for up to 80% of it. |
 | `--heartbeat-interval` | `10s` | Default heartbeat interval communicated to agents on registration. |
