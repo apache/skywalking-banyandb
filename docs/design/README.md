@@ -34,6 +34,8 @@ dependency has since been fully removed; see
 - [RCA evidence collection: bounded native-log export](0.13.0/rca/README.md)
 - [Measure QL Catalog C1: scalar functions](0.13.0/measure-ql-functions/README.md)
 
+- [RCA: collect FODC metric windows](0.13.0/rca/fodc-metrics.md)
+
 ## Shipped milestones
 
 See [`archive/`](archive/README.md) for 0.11.0 and earlier.

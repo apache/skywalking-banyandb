@@ -476,6 +476,45 @@ func TestCircuitBreakerSingleProbeFailure(t *testing.T) {
 	assert.False(t, m.IsRequestAllowed(node), "requests should be denied in open state")
 }
 
+func TestCircuitBreakerSingleProbeNonTransientFailure(t *testing.T) {
+	m := newTestConnManager()
+	defer m.GracefulStop()
+	node := testNodeName
+
+	// Setup half-open state with probe in flight
+	m.RecordSuccess(node)
+	for i := 0; i < defaultCBThreshold; i++ {
+		m.RecordFailure(node, errTransient)
+	}
+
+	m.cbMu.Lock()
+	cb := m.cbStates[node]
+	cb.openTime = time.Now().Add(-defaultCBResetTimeout - time.Second)
+	m.cbMu.Unlock()
+
+	// Transition to half-open
+	allowed := m.IsRequestAllowed(node)
+	assert.True(t, allowed, "first request should be allowed")
+
+	// Verify probe is in flight
+	m.cbMu.RLock()
+	assert.True(t, cb.halfOpenProbeInFlight, "probe should be in flight")
+	m.cbMu.RUnlock()
+
+	// Record non-transient failure (probe should release flag without reopening)
+	m.RecordFailure(node, errNonRetry)
+
+	// Verify circuit remains half-open and probe token is cleared
+	m.cbMu.RLock()
+	assert.Equal(t, StateHalfOpen, cb.state, "circuit should remain half-open after non-transient probe failure")
+	assert.False(t, cb.halfOpenProbeInFlight, "probe token should be cleared")
+	assert.Equal(t, defaultCBThreshold, cb.consecutiveFailures, "non-transient failure should not increment failure count")
+	m.cbMu.RUnlock()
+
+	// Subsequent probe request should be allowed immediately
+	assert.True(t, m.IsRequestAllowed(node), "subsequent probe request should be allowed immediately")
+}
+
 func TestCircuitBreakerConcurrentProbeAttempts(t *testing.T) {
 	m := newTestConnManager()
 	defer m.GracefulStop()
