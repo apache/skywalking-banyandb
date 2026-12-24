@@ -101,6 +101,10 @@ func streamQuery(base time.Time, from, to, limit int) *streamv1.QueryRequest {
 }
 
 func writeHotStream(conn *grpc.ClientConn, base time.Time) {
+	writeHotStreamRange(conn, base, 0, streamElements)
+}
+
+func writeHotStreamRange(conn *grpc.ClientConn, base time.Time, from, to int) {
 	resp, err := databasev1.NewStreamRegistryServiceClient(conn).Get(context.Background(),
 		&databasev1.StreamRegistryServiceGetRequest{Metadata: &commonv1.Metadata{Name: streamName, Group: streamGroup}})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -118,7 +122,7 @@ func writeHotStream(conn *grpc.ClientConn, base time.Time) {
 		defer cancel()
 		writeClient, writeErr := client.Write(ctx)
 		innerGm.Expect(writeErr).NotTo(gomega.HaveOccurred())
-		for i := 0; i < streamElements; i++ {
+		for i := from; i < to; i++ {
 			searchable := make([]*modelv1.TagValue, streamSearchable)
 			for t := range searchable {
 				searchable[t] = &modelv1.TagValue{Value: &modelv1.TagValue_Null{}}
@@ -155,6 +159,52 @@ func writeHotStream(conn *grpc.ClientConn, base time.Time) {
 				succeeded++
 			}
 		}
-		innerGm.Expect(succeeded).To(gomega.Equal(streamElements), "every element must be accepted")
+		innerGm.Expect(succeeded).To(gomega.Equal(to-from), "every element must be accepted")
 	}, 3*flags.EventuallyTimeout).Should(gomega.Succeed())
+}
+
+// RunStreamBounded verifies that a data node streams a result larger than its lease.
+// Chronological writes become visible before the next batch is sent, preventing
+// asynchronously ingested parts from creating arbitrarily overlapping time ranges.
+func RunStreamBounded(conn *grpc.ClientConn, base time.Time, leaseBytes uint64) {
+	const writeBatch = 16
+	client := streamv1.NewStreamServiceClient(conn)
+	for from := 0; from < streamElements; from += writeBatch {
+		to := min(from+writeBatch, streamElements)
+		writeHotStreamRange(conn, base, from, to)
+		gomega.Eventually(func(inner gomega.Gomega) {
+			ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
+			defer cancel()
+			response, err := client.Query(ctx, streamQuery(base, from, to, to-from))
+			inner.Expect(err).NotTo(gomega.HaveOccurred())
+			inner.Expect(response.GetElements()).To(gomega.HaveLen(to - from))
+		}, 3*flags.EventuallyTimeout, 50*time.Millisecond).Should(gomega.Succeed())
+	}
+	gomega.Expect(uint64(streamElements * streamPayload)).To(gomega.BeNumerically(">", leaseBytes))
+	// Repeat the complete read so retained reservations or cursor state cannot hide
+	// behind a successful first query.
+	for attempt := 0; attempt < 3; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
+		response, err := client.Query(ctx, streamQuery(base, 0, streamElements, streamElements))
+		cancel()
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(response.GetElements()).To(gomega.HaveLen(streamElements))
+		for row, element := range response.GetElements() {
+			expected := streamElements - 1 - row
+			gomega.Expect(element.GetElementId()).NotTo(gomega.BeEmpty())
+			gomega.Expect(element.GetTimestamp().AsTime()).To(gomega.BeTemporally("==", base.Add(time.Duration(expected)*time.Second)))
+			gomega.Expect(element.GetTagFamilies()).To(gomega.HaveLen(2))
+			gomega.Expect(element.GetTagFamilies()[1].GetTags()).To(gomega.HaveLen(1))
+			gomega.Expect(element.GetTagFamilies()[1].GetTags()[0].GetValue().GetStr().GetValue()).To(
+				gomega.Equal(fmt.Sprintf("trace-%04d", expected)))
+			gomega.Expect(element.GetTagFamilies()[0].GetTags()).To(gomega.HaveLen(1))
+			payload := element.GetTagFamilies()[0].GetTags()[0].GetValue().GetBinaryData()
+			gomega.Expect(payload).To(gomega.HaveLen(streamPayload))
+			for offset, value := range payload {
+				if value != byte(offset*31) {
+					gomega.Expect(value).To(gomega.Equal(byte(offset*31)), "element %d payload byte %d", expected, offset)
+				}
+			}
+		}
+	}
 }

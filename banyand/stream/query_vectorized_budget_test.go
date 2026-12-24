@@ -479,3 +479,59 @@ func TestQueryVectorized_LimitScanOfHotSeriesHoldsOneBlock(t *testing.T) {
 		})
 	}
 }
+
+// A single decoded block must fit the query allowance even when the response is
+// streamed. Construct it directly so ingestion flushes and compaction cannot
+// change whether the query exceeds its budget.
+func TestQueryVectorized_OversizedBlockRefundsAndAllowsRecovery(t *testing.T) {
+	const payloadBytes = 15 << 19 // 7.5 MiB leaves room under the 8 MiB values-block limit.
+	t.Cleanup(protector.SetHostMemoryForTest(0))
+	large, largeRange, _, largeEntities := buildBudgetStreamOf(t, 1, 1, 1, payloadBytes)
+	small, smallRange, smallRows, smallEntities := buildBudgetStreamOf(t, 1, 1, budgetLimit, 128)
+	for _, desc := range []bool{false, true} {
+		t.Run(fmt.Sprintf("descending=%t", desc), func(t *testing.T) {
+			budget := protector.NewQueryBudget(nil)
+			admit := func() (context.Context, *peakLease, func()) {
+				ctx, release, err := budget.AdmitRequestContext(context.Background(), budgetLimit, 0, 20)
+				require.NoError(t, err)
+				lease, ok := query.BudgetLeaseFromContext(ctx)
+				require.True(t, ok)
+				peak := &peakLease{BudgetLease: lease}
+				t.Cleanup(release)
+				return query.WithBudgetLease(ctx, peak), peak, release
+			}
+			order := &index.OrderBy{Sort: modelv1.Sort_SORT_ASC}
+			if desc {
+				order.Sort = modelv1.Sort_SORT_DESC
+			}
+			ctx, lease, release := admit()
+			base := lease.Used()
+			require.Greater(t, uint64(payloadBytes), lease.Limit()-base,
+				"one decoded block must exceed the allowance remaining after admission")
+			src, err := large.queryVectorized(ctx, budgetQuery(largeRange, largeEntities, order))
+			require.NoError(t, err)
+			t.Cleanup(src.Release)
+			batch, err := src.NextBatch(ctx)
+			require.Nil(t, batch)
+			require.ErrorIs(t, err, protector.ErrQueryResourceExhausted)
+			exhausted, ok := protector.ExhaustionReason(err)
+			require.True(t, ok)
+			require.Equal(t, protector.ReasonPerQueryLimit, exhausted.Reason)
+			require.GreaterOrEqual(t, exhausted.Requested, uint64(payloadBytes), "the decoded block must trigger refusal")
+			require.Equal(t, modelv1.Status_STATUS_RESOURCE_EXHAUSTED, protector.QueryFailure(err, "scan failed: %v", err).Status())
+			src.Release()
+			require.Equal(t, base+lease.lookup.Load(), lease.Used(), "closing the failed scan must refund its working set")
+			release()
+			require.Zero(t, budget.Reserved(), "the rejected query must return its reservation")
+
+			ctx, lease, release = admit()
+			base = lease.Used()
+			got := runBudgetPipeline(ctx, t, small, budgetQuery(smallRange, smallEntities, order), desc)
+			require.Equal(t, expectedBudgetIDs(smallRows, false, desc), got,
+				"a small query through the same budget must succeed after rejection")
+			require.Equal(t, base+lease.lookup.Load(), lease.Used(), "closing the recovery scan must refund its working set")
+			release()
+			require.Zero(t, budget.Reserved())
+		})
+	}
+}
