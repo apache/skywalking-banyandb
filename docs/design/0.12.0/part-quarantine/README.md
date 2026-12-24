@@ -92,13 +92,29 @@ Two findings from the data shaped the design:
 
 - **A whole-part size sum is not enough.** For four of the core parts, the sum of the counted file
   sizes differed from `metadata.json`'s `compressedSizeBytes` by exactly the missing bytes. For
-  `0x249` it matched: the writer had accounted 0 bytes for the empty file. Only a per-file check
-  against the extents in the block metadata finds it.
+  `0x249` it matched, because the bytes of the empty `shared.tm` had been written into another file
+  of the same part (see below). Only a per-file check against the extents in the block metadata
+  finds it.
 - **Empty files are normal in healthy sidx parts.** An empty `.tf` or `keys.bin` is legal when
   nothing references it. "Empty" is not evidence; "shorter than a referenced extent" is.
 
-Why the files were empty is not established. The write path fsyncs. The leads are in
-[section 10](#10-unverified-items).
+**Probable cause.** The data node's receive writers wrote whole files into the wrong place. In
+`0x249`, `timestamp_millis.t` is 307 bytes where its metadata expects 253, and its last 54 bytes
+are a complete, valid copy of `shared.tm`. In the other parts every other file has exactly its
+expected size, so the missing bytes were lost rather than misplaced inside the part. Files arrive
+whole and in that order only on the sync receiver, which receives every `.t` file and then every
+`.tm` file; the writers on the liaison interleave them per block.
+
+The leading explanation is a pooled buffered file writer that has two owners. `seqWriter.Close`
+returns its `bufio.Writer` to a shared pool and never clears the reference
+(`pkg/fs/local_file_system.go:882-886 @ 3ac4d0444`), so a second `Close` returns the same buffer
+again. Afterwards two writers share it: bytes meant for one file are flushed into the other, or a
+reset discards them, and the victim file stays empty, is fsynced and reports no error. Scratch
+tests reproduce both outcomes deterministically with the real receive writers. What is not
+established is the code path that closed a writer twice at that moment: every writer holder
+audited is guarded, and the node's logs for the window are gone. The defect itself is still on
+`main`. The design therefore makes `Close` idempotent and verifies per-file byte counts on the
+receiver (PRs 2 and 3), and treats the trigger as unverified ([section 10](#10-unverified-items)).
 
 ## 3. Goals and non-goals
 
@@ -114,7 +130,8 @@ Goals:
 
 Non-goals:
 
-- Finding the root cause of the empty files (leads only, section 10).
+- Finding the code path that triggered the double ownership of a pooled writer (section 10). The
+  design removes the defect it exposed and detects its effect either way.
 - Repairing data in place. Salvage of the readable rows and peer repair from replicas are later
   work, outside the safety release.
 - Rebuilding the native inverted index from parts (follow-up F1).
@@ -264,9 +281,11 @@ Details, the bounds and the constants are in [Failure handling](failure-handling
 10. Helm chart probe settings (the chart is in a separate repository).
 11. The I/O evidence gap (5 min) and the recovery-probe schedule against real transient storage
     behaviour, and the portability of the page-cache bypass for the control read.
-12. Why the incident files were empty. Leads: the liaison write and flush path and memory-part
-    buffer reuse (for the part whose writer accounted 0 bytes), and chunked-sync receive (for the
-    parts whose bytes were accounted and later lost).
+12. What closed a pooled file writer twice (or wrote after `Close`) on the data node at the time of
+    the incident. A double `Close` explains every observation; the trigger is not found. A scan of
+    the node's other files modified in the window, or its logs at any level (`panicdiag`,
+    `grpc.queue-sub`, "cannot close file", "Sync File error"), would settle it, and neither is
+    available.
 13. Whether a native index rebuild path exists (F1).
 14. The writer-bound constants for sidx, stream and measure metadata blocks used by bounded
     decompression; trace is 128 KiB (`banyand/trace/trace.go:46 @ 3ac4d0444`).
@@ -281,8 +300,8 @@ safety release is cut only when every gate below has merged.
 | PR | Content | Guarantee it proves | Depends on |
 |---|---|---|---|
 | 1 | This design | — | — |
-| 2 | `pkg/fs` typed `IOError{Op, Path, Offset, Length, Errno}` panics; error-returning `RemoveAll`, `Close`, `GetFreeInodes`; `panicdiag.ReportRecovered`; typed startup errors mapped to exit codes 3 and 4; termination-message writer | `errors.As` keeps offset and length; the supervisor survives `ReportRecovered`; exit codes mapped | — |
-| 3 | EOF becomes a typed `ShortReadError` in the four sequential readers | A truncated input never yields a successful merge | 2 |
+| 2 | `pkg/fs` `Close` made idempotent on `seqWriter` and `seqReader`, so a buffer is returned to the pool once; typed `IOError{Op, Path, Offset, Length, Errno}` panics; error-returning `RemoveAll`, `Close`, `GetFreeInodes`; `panicdiag.ReportRecovered`; typed startup errors mapped to exit codes 3 and 4; termination-message writer | a second `Close` leaves the pooled buffer with one owner; `errors.As` keeps offset and length; the supervisor survives `ReportRecovered`; exit codes mapped | — |
+| 3 | EOF becomes a typed `ShortReadError` in the four sequential readers; the sync receiver checks the bytes it wrote for each file against the size the sender declares, and refuses to seal a part on a mismatch | A truncated input never yields a successful merge; a part whose file is short or oversize is not introduced | 2 |
 | 4 | `partcheck`: per-model extent enumerators (L0-L3) with checked arithmetic, bounded decompression, count validation, allocation and work limits, cancellation; legit-empty rule; native adapter; findings with a `structural` flag and an `Unverifiable` class; report-all with an unknown remainder; the part incarnation helper | Zero findings on healthy fixtures from every writer; exact findings on the incident fixtures; overflow and compression-bomb fixtures stay within the memory bound | 2 |
 | 5 | Startup fail-stop for every model; every open-time deletion removed; newest-snapshot authority with no fallback; orphans computed against the newest snapshot and moved to `.trash`; `%w` wrapping in `segment.initialize`; worker pool and finding cap; reopen cache; FODC artifact | Exact refusal, nothing deleted at open, transient errors distinct, rollback fixtures lose nothing | 2, 4 |
 | 6 | Ownership `Scope` and removal ledger with backpressure | No fd, refcount or directory leak after injected panics | 2 |
