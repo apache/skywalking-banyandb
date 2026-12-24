@@ -176,3 +176,10 @@ func TestQueryMemoryTrackerWithoutLeaseHasNoChargeHook(t *testing.T) {
 	require.NoError(t, tracker.Reserve(1), "unadmitted charging remains a no-op after cancellation")
 	tracker.Release(1)
 }
+
+func TestMemoryTrackerRefunds(t *testing.T) {
+	require.True(t, NewMemoryTracker(1).Refunds())
+	ctx := query.WithBudgetLease(t.Context(), &trackerTestLease{limit: 1})
+	require.False(t, newQueryMemoryTracker(ctx, 1).Refunds())
+	require.True(t, newQueryMemoryTracker(WithLiveLeaseAccounting(ctx), 1).Refunds())
+}

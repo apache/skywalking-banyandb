@@ -57,7 +57,7 @@ import (
 //     when the merge reaches it.
 //
 // Decoding goes through the scan's prefetcher (scan_prefetch.go): the plan (units,
-// windows and their segments) is known up front, so the node-wide decode pool of step
+// windows and their segments; of a time slice, when the scan reaches it) is known up front, so the node-wide decode pool of step
 // 4b decodes the next cursors while the current one is emitted, in the order the scan
 // will take them, each under a reservation released with the cursor.
 
@@ -139,6 +139,8 @@ type seriesWindow struct {
 // scanUnit is what the scan visits as one step: a single window, or a group of
 // windows whose rows interleave in time and are merged together.
 type scanUnit struct {
+	// slice is set until the scan reaches a unit that is a time slice of a merge: its windows are made then.
+	slice *mergeSlice
 	// windows holds one window for a window unit and two or more for a merge unit.
 	windows []seriesWindow
 }
@@ -161,10 +163,12 @@ type windowScan struct {
 	boundary []int
 	stats    scanStats
 	unitIdx  int
-	segIdx   int
-	desc     bool
-	started  bool
-	closed   bool
+	// planned is the end of the units whose cursors the prefetcher has.
+	planned int
+	segIdx  int
+	desc    bool
+	started bool
+	closed  bool
 }
 
 // newWindowScan plans the scan over qr.data and takes ownership of its cursors.
@@ -184,39 +188,24 @@ func newWindowScan(qr *queryResult) *windowScan {
 		qr.budget.reuse = &scanDecodeReuse{tracker: qr.budget.shared}
 	}
 	s.units = planUnits(qr, groupWindows(qr.data), s.desc)
-	// A unit that cannot be sliced fails the scan: its first batch returns the error.
-	s.units, s.err = sliceUnits(s.units, qr.budget, s.desc, &s.stats)
+	s.units = sliceUnits(s.units, qr.budget, s.desc, &s.stats)
 	for i := range qr.data {
 		qr.data[i] = nil
 	}
 	qr.data = qr.data[:0]
-	for i := range s.units {
-		if len(s.units[i].windows) != 1 {
-			continue
-		}
-		w := &s.units[i].windows[0]
-		w.segments = planSegments(w.cursors, s.desc)
-		w.cursors = nil
-	}
-	s.pf = newPrefetcher(qr.ctx, qr.dp, qr.budget, qr.qm, &s.stats, &s.load, s.desc, s.sequence())
+	s.pf = newPrefetcher(qr.ctx, qr.dp, qr.budget, qr.qm, &s.stats, &s.load, s.desc, nil)
+	// A slice that cannot be opened fails the scan: its first batch returns the error.
+	s.err = s.planDecodes()
 	s.tel.planNS.Add(time.Since(planStart).Nanoseconds())
 	return s
 }
 
-// sliceUnits cuts the merge units that do not fit the slice budget into time slices. It stops
-// at the first unit that cannot be sliced and returns its error, with the units it has not
-// reached kept as they are, so every cursor stays in the returned plan.
-func sliceUnits(units []scanUnit, budget *scanBudget, desc bool, stats *scanStats) ([]scanUnit, error) {
+// sliceUnits cuts the merge units into time slices where sliceMergeUnit does.
+func sliceUnits(units []scanUnit, budget *scanBudget, desc bool, stats *scanStats) []scanUnit {
 	var out []scanUnit
 	changed := false
 	for i := range units {
-		replacement, err := sliceMergeUnit(&units[i], budget, desc, stats)
-		if err != nil {
-			if !changed {
-				return units, err
-			}
-			return append(out, units[i:]...), err
-		}
+		replacement := sliceMergeUnit(&units[i], budget, desc, stats)
 		if replacement == nil {
 			if changed {
 				out = append(out, units[i])
@@ -230,16 +219,42 @@ func sliceUnits(units []scanUnit, budget *scanBudget, desc bool, stats *scanStat
 		out = append(out, replacement...)
 	}
 	if !changed {
-		return units, nil
+		return units
 	}
-	return out, nil
+	return out
 }
 
-// sequence lists every cursor of the plan in the order the scan decodes them.
-func (s *windowScan) sequence() []*blockCursor {
+// planDecodes gives the prefetcher the cursors of the units from unitIdx on: those of one time slice, made now, or of
+// every unit up to the next slice.
+func (s *windowScan) planDecodes() error {
+	end := s.unitIdx
+	if end < len(s.units) && s.units[end].slice != nil {
+		if err := s.units[end].openSlice(); err != nil {
+			return err
+		}
+		end++
+	} else {
+		for end < len(s.units) && s.units[end].slice == nil {
+			end++
+		}
+	}
+	for i := s.unitIdx; i < end; i++ {
+		if len(s.units[i].windows) == 1 {
+			w := &s.units[i].windows[0]
+			w.segments = planSegments(w.cursors, s.desc)
+			w.cursors = nil
+		}
+	}
+	s.pf.reset(s.sequence(s.units[s.unitIdx:end]))
+	s.planned = end
+	return nil
+}
+
+// sequence lists every cursor of units in the order the scan decodes them.
+func (s *windowScan) sequence(units []scanUnit) []*blockCursor {
 	var seq []*blockCursor
-	for i := range s.units {
-		unit := &s.units[i]
+	for i := range units {
+		unit := &units[i]
 		if len(unit.windows) == 1 {
 			for _, seg := range unit.windows[0].segments {
 				if len(seg.cursors) == 1 {
@@ -422,9 +437,17 @@ func (s *windowScan) nextUnmarked(ctx context.Context) (*model.MeasureBatch, err
 		}
 		if piece == nil {
 			if s.builder != nil {
+				// It pins the cursors of the slice before, and the next slice needs their memory.
 				return s.takeBuilder(), nil
 			}
-			return nil, nil
+			if s.unitIdx >= len(s.units) {
+				return nil, nil
+			}
+			if s.err = s.planDecodes(); s.err != nil {
+				return nil, s.err
+			}
+			s.pf.pump()
+			continue
 		}
 		if piece.ActiveRows() < model.SmallBatchRows {
 			s.appendToBuilder(piece)
@@ -442,7 +465,7 @@ func (s *windowScan) nextUnmarked(ctx context.Context) (*model.MeasureBatch, err
 }
 
 // nextPiece returns the next batch of one unit: a lent block, or one page of a
-// merge. nil means the scan is exhausted.
+// merge. nil means the planned units are exhausted.
 func (s *windowScan) nextPiece(ctx context.Context) (*model.MeasureBatch, error) {
 	for {
 		if s.merge != nil {
@@ -457,7 +480,7 @@ func (s *windowScan) nextPiece(ctx context.Context) (*model.MeasureBatch, error)
 			continue
 		}
 		if s.cur == nil || s.segIdx >= len(s.cur.segments) {
-			if s.unitIdx >= len(s.units) {
+			if s.unitIdx == s.planned {
 				s.cur = nil
 				return nil, nil
 			}
@@ -550,6 +573,7 @@ func (s *windowScan) startMergeUnit(unit *scanUnit) {
 		qm.scanWindowsOverlapped.Inc(float64(n))
 	}
 	s.countSegment(false)
+	unit.windows = nil
 	s.cur = nil
 	s.merge = s.newMerge(cursors)
 }
@@ -684,6 +708,9 @@ func (s *windowScan) close() {
 	}
 	s.spare = nil
 	for i := range s.units {
+		if sl := s.units[i].slice; sl != nil {
+			sl.of.release()
+		}
 		for j := range s.units[i].windows {
 			w := &s.units[i].windows[j]
 			releaseCursors(w.cursors)
