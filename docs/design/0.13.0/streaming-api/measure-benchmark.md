@@ -82,3 +82,31 @@ DQB_ENGINE=measure DQB_STREAM_LARGE=1 DQB_STREAM_REPEATS=3 test/integration/dist
 - **The gate uses 1,000 entities.** With 10,000 entities overlapping in time, a data node still refuses the scan on the 48 MiB limit, in both modes: its time-ordered merge keeps a block of every entity open. That was one run, with `measureLargeEntities` changed.
 - **Memory still grows a little with the scan.** From 100,000 to 1,000,000 points the data nodes' RSS growth goes from about 31 to 40 MiB, 1.26 and 1.34 times. It isn't a gate.
 - **Not measured:** how fast a cancellation frees the servers, and 4 or 16 clients.
+
+## Follow-up measurement: 1M points, ten repetitions
+
+A Docker rerun on 2026-12-23–24 tested the previously inconclusive slow-node completion gate with ten repetitions at 1,000,000 points. It used PR #1555 at `e4d60a093`, with the source and test changes from #1564 (`f5a89b010` and `4e387d649`) applied locally. The harness and thresholds were unchanged. Go 1.27.5, one liaison, two data nodes and the client shared a container limited to 4 CPUs and 6 GiB; each server retained the 1.5 GiB allowance. Other containers were running on the host, so this was not an isolated-host measurement.
+
+```sh
+DQB_ENGINE=measure DQB_STREAM_COMPARE=1 DQB_CARDINALITIES=1000000 \
+  DQB_STREAM_REPEATS=10 \
+  test/integration/distributed/querybench/run-docker.sh --cpus 4 --memory 6g
+```
+
+Apply the two dependency commits before running this command on `e4d60a093`. The `dirty` revision in the report records that dependency overlay, not a benchmark modification. Each repetition starts fresh servers and seeds the data again; unary and streaming execution order alternates.
+
+Ratios below are streamed over unary, with 95% confidence intervals. Completion must have an upper bound no greater than 1.10; throughput must have a lower bound no smaller than 0.90.
+
+| Case | First result | Completion | Throughput | Completion / throughput gates |
+| --- | --- | --- | --- | --- |
+| window_100 | 1.00 [0.98, 1.02] | 1.00 [0.97, 1.02] | 1.00 [0.98, 1.03] | pass / pass |
+| buckets | 0.40 [0.39, 0.42] | 1.00 [0.98, 1.03] | 0.99 [0.96, 1.02] | pass / pass |
+| buckets_slow_node | 0.16 [0.15, 0.16] | 0.99 [0.97, 1.01] | 1.00 [0.98, 1.02] | pass / pass |
+
+All six comparable gates passed. The slow-node completion interval is now below the 1.10 threshold; this rerun did not reproduce a significant completion regression. It does not establish the cause of the earlier uncertainty, whose results remain above.
+
+All successful calls reported zero mismatches. The window checks only row count; the other cases also check contents. Unary full scans were refused by the 48 MiB per-query limit in all 1,625 attempts. All 30 streamed `full` calls succeeded, with median first-row latency of 41.07 ms and completion of 4.17 s. The separate `full_memory` case also completed all 30 calls: median peak RSS was 113 MiB on the largest data node (+44 MiB over baseline) and 125 MiB on the liaison (+36 MiB).
+
+This rerun covers only 1M points. It does not replace the original cardinality matrix or repeat the 10M memory gate. The generated report's 100k-to-1M memory-growth rows are unavailable (`NaN`/inconclusive), because no 100k baseline was collected in this run.
+
+Artifacts: [full report](benchmarks/measure-2026-12-24/report.md), [raw samples (gzip JSON)](benchmarks/measure-2026-12-24/samples.json.gz), and [revision, dependency and Docker image manifest](benchmarks/measure-2026-12-24/manifest.json). Decompress the samples with `gzip -dc samples.json.gz`.
