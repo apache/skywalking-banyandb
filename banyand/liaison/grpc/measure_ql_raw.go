@@ -75,30 +75,11 @@ func collectPlannedMeasure(ctx context.Context, scan vectorized.PullOperator, st
 	if err != nil {
 		return nil, queryStatus(err)
 	}
-	defer func() {
-		if closeErr := iterator.Close(); err == nil {
-			err = queryStatus(closeErr)
-		}
-	}()
 	response := &measurev1.QueryResponse{GroupStatuses: statuses}
-	for iterator.Next() {
-		if cancelErr := ctx.Err(); cancelErr != nil {
-			return nil, queryStatus(cancelErr)
-		}
-		current := iterator.Current()
-		if len(current) > 0 {
-			response.DataPoints = append(response.DataPoints, current[0].GetDataPoint())
-		}
-	}
-	if failed, hasError := iterator.(interface{ Err() error }); hasError {
-		if err = failed.Err(); err != nil {
-			return nil, queryStatus(err)
-		}
-	}
-	if err = ctx.Err(); err != nil {
-		return nil, queryStatus(err)
-	}
-	if err = iterator.Close(); err != nil {
+	if err = forEachDataPoint(ctx, iterator, func(point *measurev1.DataPoint) error {
+		response.DataPoints = append(response.DataPoints, point)
+		return nil
+	}); err != nil {
 		return nil, queryStatus(err)
 	}
 	return response, nil

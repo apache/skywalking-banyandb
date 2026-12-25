@@ -17,10 +17,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	grpclib "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -39,19 +41,23 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/partition"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
+	"github.com/apache/skywalking-banyandb/pkg/query/ql"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
+	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
 )
 
 // pointStep returns the i-th data point of a scripted result; (nil, nil) ends it.
 type pointStep func(ctx context.Context, i int) (*measurev1.DataPoint, error)
 
-// scriptedMeasureResult plays the in-process result the measure query hands the liaison.
+// scriptedMeasureResult fakes a measure result: native reads get step's points, planned reads get batches.
 type scriptedMeasureResult struct {
-	step   pointStep
-	nodes  *executor.NodeProgress
-	trace  *commonv1.Trace
-	batch  int
-	closed atomic.Bool
+	step    pointStep
+	nodes   *executor.NodeProgress
+	schema  *vectorized.BatchSchema
+	trace   *commonv1.Trace
+	batches []*vectorized.RecordBatch
+	batch   int
+	closed  atomic.Bool
 	// streamed is whether the rows were read as streamed ones, whose memory is given back as they go.
 	streamed atomic.Bool
 	// charged is whether converting the rows counts against the memory of the query.
@@ -62,10 +68,15 @@ func (r *scriptedMeasureResult) Nodes() *executor.NodeProgress { return r.nodes 
 
 func (*scriptedMeasureResult) Init(context.Context) error { return nil }
 
-func (*scriptedMeasureResult) OutputSchema() *vectorized.BatchSchema { return nil }
+func (r *scriptedMeasureResult) OutputSchema() *vectorized.BatchSchema { return r.schema }
 
-func (*scriptedMeasureResult) NextBatch(context.Context) (*vectorized.RecordBatch, error) {
-	return nil, nil
+func (r *scriptedMeasureResult) NextBatch(context.Context) (*vectorized.RecordBatch, error) {
+	if len(r.batches) == 0 {
+		return nil, nil
+	}
+	batch := r.batches[0]
+	r.batches = r.batches[1:]
+	return batch, nil
 }
 
 func (r *scriptedMeasureResult) Close() error {
@@ -123,11 +134,16 @@ type measureResultListener struct {
 	result *scriptedMeasureResult
 	// failure is the answer instead of result, if set.
 	failure any
+	// request is the last query the data nodes got.
+	request atomic.Pointer[vmeasure.BatchQueryRequest]
 	scans   atomic.Int32
 }
 
-func (l *measureResultListener) Rev(ctx context.Context, _ bus.Message) bus.Message {
+func (l *measureResultListener) Rev(ctx context.Context, msg bus.Message) bus.Message {
 	l.scans.Add(1)
+	if request, ok := msg.Data().(*vmeasure.BatchQueryRequest); ok {
+		l.request.Store(request)
+	}
 	if l.failure != nil {
 		return bus.NewMessage(1, l.failure)
 	}
@@ -156,30 +172,32 @@ type measureStreamHarness struct {
 
 func newMeasureStreamHarness(t *testing.T, step pointStep) *measureStreamHarness {
 	t.Helper()
-	h := &measureStreamHarness{result: &scriptedMeasureResult{step: step}, budget: protector.NewQueryBudget(&protector.Nop{})}
-	pipeline := queue.Local()
-	h.listener = &measureResultListener{result: h.result}
-	require.NoError(t, pipeline.Subscribe(data.TopicMeasureQuery, h.listener))
-	svc := &measureService{
-		discoveryService: &discoveryService{
-			groupRepo:  &groupRepo{inflight: make(map[string]*groupInflight)},
-			entityRepo: newEmptyEntityRepo(),
-		},
-		metrics:     newBypassMetrics(),
-		broadcaster: pipeline,
-		queryBudget: h.budget,
-		l:           logger.GetLogger("measure-stream-query-test"),
-	}
-	svc.entityRepo.measureMap = make(map[identity]*databasev1.Measure)
-	h.svc = svc
+	h := newScriptedMeasureService(t, newEmptyEntityRepo(), step, protector.NewQueryBudget(&protector.Nop{}))
 	server := grpclib.NewServer(grpclib.StatsHandler(queryAdmissionStatsHandler{}))
-	measurev1.RegisterMeasureServiceServer(server, svc)
+	measurev1.RegisterMeasureServiceServer(server, h.svc)
 	h.client = measurev1.NewMeasureServiceClient(serveBufconn(t, server, h.released))
 	return h
 }
 
 func (h *measureStreamHarness) released() bool {
 	return h.budget.Reserved() == 0 && !senderRunning()
+}
+
+// newScriptedMeasureService is a measure service over repo whose data nodes answer with step.
+func newScriptedMeasureService(t *testing.T, repo *entityRepo, step pointStep, budget *protector.QueryBudget) *measureStreamHarness {
+	t.Helper()
+	h := &measureStreamHarness{result: &scriptedMeasureResult{step: step}, budget: budget}
+	pipeline := queue.Local()
+	h.listener = &measureResultListener{result: h.result}
+	require.NoError(t, pipeline.Subscribe(data.TopicMeasureQuery, h.listener))
+	h.svc = &measureService{
+		discoveryService: &discoveryService{groupRepo: &groupRepo{inflight: make(map[string]*groupInflight)}, entityRepo: repo},
+		metrics:          newBypassMetrics(),
+		broadcaster:      pipeline,
+		queryBudget:      budget,
+		l:                logger.GetLogger("measure-stream-query-test"),
+	}
+	return h
 }
 
 func measureStreamRequest(limit uint32) *measurev1.StreamQueryRequest {
@@ -339,6 +357,45 @@ func TestMeasureStreamQueryBatchesOfRows(t *testing.T) {
 	}
 }
 
+// A GROUP BY reads the whole scan and then emits batch after batch, here half empty after its HAVING. Each is handed over
+// before the next is made.
+func TestPlannedRowsAreHandedOverPerBatch(t *testing.T) {
+	const size, batches = 1024, 3
+	key := vectorized.ColumnDef{Name: "k", Role: vectorized.RoleField, Type: vectorized.ColumnTypeInt64}
+	value := vectorized.ColumnDef{Name: "v", Role: vectorized.RoleField, Type: vectorized.ColumnTypeInt64}
+	sum := vectorized.ColumnDef{Name: "sum", Role: vectorized.RoleField, Type: vectorized.ColumnTypeInt64}
+	result := &scriptedMeasureResult{schema: vectorized.NewBatchSchema([]vectorized.ColumnDef{key, value})}
+	for n := range batches {
+		b := vectorized.NewRecordBatch(result.schema, size)
+		for i := range size {
+			b.Columns[0].(*vectorized.TypedColumn[int64]).Append(int64(n*size + i))
+			b.Columns[1].(*vectorized.TypedColumn[int64]).Append(int64(i % 2))
+		}
+		b.Len = size
+		result.batches = append(result.batches, b)
+	}
+	plan := &ql.RawPlan{
+		Slots: []ql.Slot{{Source: key, Output: key}, {Source: value, Output: value}},
+		Aggregate: &ql.AggregatePlan{
+			GroupBy: []vectorized.ColumnDef{key},
+			Calls:   []ql.AggregateCall{{Source: value, Function: ql.AggregateSum}},
+			Outputs: []ql.AggregateOutput{{Index: 0, IsGroup: true, Column: key}, {Index: 0, Column: sum}},
+		},
+		Having: &ql.HavingPlan{
+			Predicate: &ql.Expression{Op: ">", Args: []*ql.Expression{{Op: "column", Source: sum}, {Op: "literal", Type: ql.ExpressionInt}}},
+			Outputs:   []ql.Slot{{Source: key, Output: key}},
+		},
+	}
+	rows := make(chan []*measurev1.DataPoint, size*batches)
+	require.NoError(t, readDataPoints(vectorized.WithQueryMemoryTracker(t.Context(), 64<<20), result, result, plan, rows))
+	close(rows)
+	var sizes []int
+	for points := range rows {
+		sizes = append(sizes, len(points))
+	}
+	require.Equal(t, []int{size / 2, size / 2, size / 2}, sizes)
+}
+
 func TestMeasureStreamQueryFailsWhenTheResultFails(t *testing.T) {
 	h := newMeasureStreamHarness(t, func(_ context.Context, i int) (*measurev1.DataPoint, error) {
 		if i == 0 {
@@ -448,20 +505,6 @@ func TestMeasureStreamQueryReportsTheNodes(t *testing.T) {
 	require.EqualValues(t, 2, got.trailer.GetStats().GetNodesQueried())
 }
 
-func TestMeasureStreamQueryExecutionTrace(t *testing.T) {
-	h := newMeasureStreamHarness(t, numberedPoints(3))
-	h.result.trace = &commonv1.Trace{Spans: []*commonv1.Span{{Message: "node-span"}}}
-	req := measureStreamRequest(10)
-	req.Query.Trace = true
-	got := receiveMeasureEvents(t, h.open(t.Context(), t, req))
-	require.NoError(t, got.err)
-	require.Len(t, got.versions, 3)
-	trace := got.trailer.GetTraceQueryResult().String()
-	require.Contains(t, trace, "node-span")
-	require.Contains(t, trace, "measure-grpc")
-	require.Regexp(t, `key:\s*"response_data_point_count"\s+value:\s*"3"`, trace)
-}
-
 func (h *measureStreamHarness) open(ctx context.Context, t *testing.T, req *measurev1.StreamQueryRequest) measurev1.MeasureService_StreamQueryClient {
 	t.Helper()
 	stream, err := h.client.StreamQuery(ctx, req)
@@ -524,6 +567,45 @@ func TestMeasureStreamQueryNoNode(t *testing.T) {
 	require.Empty(t, got.versions)
 	require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED, got.trailer.GetCompletion())
 	require.Zero(t, got.trailer.GetStats().GetNodesQueried())
+}
+
+// The trailer of a traced scan carries the execution trace of the data nodes and the number of points sent.
+func TestMeasureStreamQueryExecutionTrace(t *testing.T) {
+	h := newMeasureStreamHarness(t, numberedPoints(3))
+	h.result.trace = &commonv1.Trace{Spans: []*commonv1.Span{{Message: "node-span"}}}
+	req := measureStreamRequest(10)
+	req.Query.Trace = true
+	got := receiveMeasureEvents(t, h.open(t.Context(), t, req))
+	require.NoError(t, got.err)
+	require.Len(t, got.versions, 3)
+	trace := got.trailer.GetTraceQueryResult().String()
+	require.Contains(t, trace, "node-span")
+	require.Contains(t, trace, "measure-grpc")
+	require.Regexp(t, `key:\s*"response_data_point_count"\s+value:\s*"3"`, trace)
+}
+
+// With no data node, each traced unary query gets its own empty response with its gate statuses.
+func TestMeasureQueryNoNodeTraced(t *testing.T) {
+	h := newMeasureStreamHarness(t, numberedPoints(3))
+	h.svc.broadcaster = noNodeClient{Client: h.svc.broadcaster}
+	// The gate passes a measure it knows at the revision of the request, so the query reaches the data nodes.
+	h.svc.entityRepo.OnAddOrUpdate(measureAddEvent(minimalMeasure("g", "m", 1)))
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := measureStreamRequest(10).GetQuery()
+			req.Trace = true
+			req.GroupModRevisions = map[string]int64{"g": 1}
+			resp, err := h.svc.Query(t.Context(), req)
+			assert.NoError(t, err)
+			assert.Empty(t, resp.GetDataPoints())
+			assert.NotEmpty(t, resp.GetTrace().GetSpans())
+			assert.Equal(t, map[string]modelv1.Status{"g": modelv1.Status_STATUS_SUCCEED}, resp.GetGroupStatuses())
+		}()
+	}
+	wg.Wait()
 }
 
 // endlessPoints never ends, and each point is large enough for flow control to block the sender soon.

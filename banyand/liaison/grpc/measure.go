@@ -43,6 +43,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
+	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/query/ql"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
@@ -439,8 +440,6 @@ func (ms *measureService) sendResponse(measure measurev1.MeasureService_WriteSer
 	return errResp
 }
 
-var emptyMeasureQueryResponse = &measurev1.QueryResponse{DataPoints: make([]*measurev1.DataPoint, 0)}
-
 func (ms *measureService) Query(ctx context.Context, req *measurev1.QueryRequest) (*measurev1.QueryResponse, error) {
 	return ms.query(ctx, req, false)
 }
@@ -543,14 +542,8 @@ func (ms *measureService) executeQueryWithRawPlan(ctx context.Context, req *meas
 	if shortCircuit {
 		return &measurev1.QueryResponse{GroupStatuses: gatedStatuses}, nil
 	}
-	if ms.applyClamp(req) {
-		return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
-	}
-	if isEmptyRawQuery(rawPlan) {
-		return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
-	}
-	if ms.canUseNativeAggregate(req, rawPlan) {
-		return ms.executeNativeAggregate(ctx, req, gatedStatuses, rawPlan)
+	if completed, _, completedErr := ms.completedResult(ctx, req, rawPlan, gatedStatuses); completed != nil || completedErr != nil {
+		return completed, completedErr
 	}
 	var payload any = req
 	if batches {
@@ -563,10 +556,8 @@ func (ms *measureService) executeQueryWithRawPlan(ctx context.Context, req *meas
 	msg, err := feat.Get()
 	if err != nil {
 		if errors.Is(err, io.EOF) {
-			if rawPlan != nil && rawPlan.Aggregate != nil {
-				return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
-			}
-			return emptyMeasureQueryResponse, nil
+			// No node holds the measure.
+			return emptyPlannedMeasure(ctx, gatedStatuses, rawPlan)
 		}
 		return nil, err
 	}
@@ -629,8 +620,12 @@ func collectMeasureBatches(ctx context.Context, result vmeasure.BatchQueryResult
 			err = closeErr
 		}
 	}()
+	iter, err := result.NativeIteratorFrom(ctx, scan)
+	if err != nil {
+		return nil, err
+	}
 	resp := &measurev1.QueryResponse{}
-	if err = forEachDataPoint(ctx, result, scan, func(point *measurev1.DataPoint) error {
+	if err = forEachDataPoint(ctx, iter, func(point *measurev1.DataPoint) error {
 		resp.DataPoints = append(resp.DataPoints, point)
 		return nil
 	}); err != nil {
@@ -640,15 +635,9 @@ func collectMeasureBatches(ctx context.Context, result vmeasure.BatchQueryResult
 	return resp, nil
 }
 
-// forEachDataPoint reads the data points of result through scan and hands each to emit. The iterator is closed when
-// it returns, so the query trace of result is complete.
-func forEachDataPoint(ctx context.Context, result vmeasure.BatchQueryResult, scan vectorized.PullOperator,
-	emit func(*measurev1.DataPoint) error,
-) (err error) {
-	iter, err := result.NativeIteratorFrom(ctx, scan)
-	if err != nil {
-		return err
-	}
+// forEachDataPoint hands every data point of iter to emit. iter is closed when it returns, so the query trace of its
+// result is complete.
+func forEachDataPoint(ctx context.Context, iter executor.MIterator, emit func(*measurev1.DataPoint) error) (err error) {
 	defer func() {
 		if closeErr := iter.Close(); err == nil {
 			err = closeErr

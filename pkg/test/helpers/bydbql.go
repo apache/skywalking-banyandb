@@ -20,6 +20,8 @@ package helpers
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
+	"regexp"
 	"strings"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -60,4 +62,42 @@ func ExtractQL(content string) (string, []*modelv1.TagValue, error) {
 		query.WriteString(trimmed)
 	}
 	return query.String(), params, nil
+}
+
+// qlTimeClause matches the TIME clause of the .ql files.
+var qlTimeClause = regexp.MustCompile(`(?i)TIME\s*>\s*('[^']*'|\?)`)
+
+// QLOverTimeRange replaces the TIME clause of a statement of a .ql file with the given range, so the statement reads
+// the same data as the native query of its case.
+func QLOverTimeRange(statement string, params []*modelv1.TagValue, timeRange *modelv1.TimeRange) (string, []*modelv1.TagValue, error) {
+	window := qlTimeClause.FindStringIndex(statement)
+	if window == nil {
+		return "", nil, fmt.Errorf("no TIME clause in %s", statement)
+	}
+	if strings.HasSuffix(statement[:window[1]], "?") {
+		params = params[1:]
+	}
+	return statement[:window[0]] + "TIME BETWEEN ? AND ?" + statement[window[1]:], append([]*modelv1.TagValue{
+		{Value: &modelv1.TagValue_Timestamp{Timestamp: timeRange.GetBegin()}},
+		{Value: &modelv1.TagValue_Timestamp{Timestamp: timeRange.GetEnd()}},
+	}, params...), nil
+}
+
+// qlInClause matches the groups of the IN clause of a statement.
+var qlInClause = regexp.MustCompile(`(?i)\s+IN\s+(\([^)]+\)|[a-zA-Z0-9_-]+(?:\s*,\s*[a-zA-Z0-9_-]+)*)`)
+
+// ReadQL returns the BydbQL statement of the .ql file of args, on the stages of args, and its parameters.
+func ReadQL(qlFS fs.ReadFileFS, args Args) (string, []*modelv1.TagValue, error) {
+	content, err := qlFS.ReadFile("input/" + args.Input + ".ql")
+	if err != nil {
+		return "", nil, err
+	}
+	statement, params, err := ExtractQL(string(content))
+	if err != nil {
+		return "", nil, err
+	}
+	if len(args.Stages) > 0 {
+		statement = qlInClause.ReplaceAllString(statement, " IN $1 ON "+strings.Join(args.Stages, ", ")+" STAGES")
+	}
+	return statement, params, nil
 }
