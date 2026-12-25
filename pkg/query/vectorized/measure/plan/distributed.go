@@ -566,11 +566,11 @@ func (p *DistributedPlan) ExecuteBatches(ctx context.Context) (result *BatchResu
 }
 
 // streamsBuckets reports whether the request is a time-bucketed group-by that is reduced bucket by bucket: an
-// aggregation over part-scan measures without Top. Index-mode measures have no ascending-timestamp guarantee and Top
-// needs every partial, so those reduce after the scan. Several groups stream too: their partials are reshaped onto
-// the layout planned before the scan, and a bucket is only finished once every group's scans have passed it.
+// aggregation over part-scan measures. Index-mode measures have no ascending-timestamp guarantee, so those reduce
+// after the scan. Several groups stream too: their partials are reshaped onto the layout planned before the scan, and
+// a bucket is only finished once every group's scans have passed it.
 func (p *DistributedPlan) streamsBuckets(req *measurev1.QueryRequest) bool {
-	if req.GetAgg() == nil || req.GetGroupBy().GetTimeBucket() == nil || req.GetTop() != nil || len(p.measureSchemas) == 0 {
+	if req.GetAgg() == nil || req.GetGroupBy().GetTimeBucket() == nil || len(p.measureSchemas) == 0 {
 		return false
 	}
 	for _, schema := range p.measureSchemas {
@@ -627,7 +627,10 @@ func (p *DistributedPlan) executeAggStream(ctx context.Context, set *scanSet, re
 	topSpec := reduce.top
 	tracker := vectorized.QueryMemoryTracker(ctx, int64(p.cfg.QueryMemoryMiB)*1024*1024)
 	if p.streamsBuckets(req) {
-		return p.executeBucketStream(ctx, set, req, func() *vmeasure.PartialReducer {
+		if topSpec != nil && topSpec.N <= 0 {
+			topSpec = nil
+		}
+		return p.executeBucketStream(ctx, set, req, topSpec, func() *vmeasure.PartialReducer {
 			return reduce.newReducer(target, p.cfg.BatchSize, tracker)
 		})
 	}
@@ -729,13 +732,18 @@ func (p *DistributedPlan) failReduce(span *query.Span, err error) error {
 	return err
 }
 
-// executeBucketStream returns the result of a bucket-by-bucket reduction, which is pulled as the data nodes stream.
+// executeBucketStream returns the result of a bucket-by-bucket reduction, which is pulled as the data nodes
+// stream. topSpec may be nil.
 func (p *DistributedPlan) executeBucketStream(ctx context.Context, set *scanSet, req *measurev1.QueryRequest,
-	template func() *vmeasure.PartialReducer,
+	topSpec *vmeasure.ReduceTopSpec, template func() *vmeasure.PartialReducer,
 ) (*BatchResult, error) {
 	reduceSpan, reduceSpanCtx := startTraceSpan(ctx, "reduce-raw-frames")
 	set.summaryCtx = reduceSpanCtx
-	source, err := newBucketReduceSource(ctx, set, template)
+	if topSpec != nil {
+		addTraceTagf(reduceSpan, tracelabels.TagTopN, "%d", topSpec.N)
+		addTraceTagf(reduceSpan, tracelabels.TagTopAsc, "%t", topSpec.Asc)
+	}
+	source, err := newBucketReduceSource(ctx, set, topSpec, template)
 	if err != nil {
 		return nil, p.failReduce(reduceSpan, fmt.Errorf("vec distributed plan: reduce raw frames: %w", err))
 	}
