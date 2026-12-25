@@ -14,7 +14,7 @@ The backup tool performs the following operations:
   - **Trace Catalog:** Uses the `trace-root-path`.
 - Computes a time-based directory name (formatted as daily or hourly).
 - Uploads files that are not found in the remote storage to the specified destination.
-- Deletes orphaned files in the remote destination that no longer exist locally.
+- Deletes orphaned files in the remote destination that no longer exist locally. If the data node reports an incomplete snapshot, the backup fails and nothing is deleted for that catalog.
 - Optionally schedules periodic backups using cron-style expressions.
 
 ## Prerequisites

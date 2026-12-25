@@ -38,6 +38,7 @@ import (
 	"go.uber.org/multierr"
 	"golang.org/x/sync/errgroup"
 
+	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	"github.com/apache/skywalking-banyandb/banyand/backup/snapshot"
 	nativelog "github.com/apache/skywalking-banyandb/banyand/observability/logging"
 	cfg "github.com/apache/skywalking-banyandb/pkg/config"
@@ -229,6 +230,15 @@ func backupAction(ctx context.Context, options backupOptions) error {
 
 	var errs error
 	for _, snp := range snapshots {
+		partial := snp.Error != ""
+		if partial {
+			errs = multierr.Append(errs, fmt.Errorf("snapshot %s of %s is incomplete: %s", snp.Name, snp.Catalog, snp.Error))
+			// Property snapshots are copied in place and may stop halfway through a shard.
+			// The other catalogs remove a failed group, so what they leave is safe to upload.
+			if snp.Catalog == commonv1.Catalog_CATALOG_PROPERTY {
+				continue
+			}
+		}
 		var snapshotDir string
 		snapshotDir, err = snapshot.Dir(snp, options.streamRoot, options.measureRoot, options.propertyRoot, options.traceRoot, options.schemaRoot)
 		if err != nil {
@@ -239,7 +249,7 @@ func backupAction(ctx context.Context, options backupOptions) error {
 		if strings.HasPrefix(snp.Name, snapshot.SchemaPropertyCatalogName+"/") {
 			catalogName = snapshot.SchemaPropertyCatalogName
 		}
-		multierr.AppendInto(&errs, backupSnapshot(ctx, fs, snapshotDir, catalogName, timeDir, options.uploadConcurrency))
+		multierr.AppendInto(&errs, backupSnapshot(ctx, fs, snapshotDir, catalogName, timeDir, options.uploadConcurrency, partial))
 	}
 	return errs
 }
@@ -274,7 +284,10 @@ func getTimeDir(style string) string {
 	}
 }
 
-func backupSnapshot(ctx context.Context, fs remote.FS, snapshotDir, catalog, timeDir string, concurrency int) error {
+// backupSnapshot uploads the files of snapshotDir that are missing remotely, then deletes the remote
+// files the snapshot no longer has. A partial snapshot lacks the groups that failed, so their absence
+// does not mean the data is gone and nothing is deleted.
+func backupSnapshot(ctx context.Context, fs remote.FS, snapshotDir, catalog, timeDir string, concurrency int, partial bool) error {
 	prefix := path.Join(timeDir, catalog)
 
 	remoteFiles, err := fs.List(ctx, prefix+"/")
@@ -354,6 +367,9 @@ func backupSnapshot(ctx context.Context, fs remote.FS, snapshotDir, catalog, tim
 		return waitErr
 	}
 
+	if partial {
+		return nil
+	}
 	// Remaining entries exist remotely but no longer locally: delete them.
 	for orphan := range remoteSet {
 		if delErr := fs.Delete(ctx, orphan); delErr != nil {

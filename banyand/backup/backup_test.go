@@ -224,7 +224,7 @@ func TestBackupSnapshot(t *testing.T) {
 	os.WriteFile(filepath.Join(tmpDir, "newfile.txt"), nil, 0o600)
 
 	m := &mockFS{}
-	err := backupSnapshot(context.Background(), m, tmpDir, "test-snapshot", "daily", 4)
+	err := backupSnapshot(context.Background(), m, tmpDir, "test-snapshot", "daily", 4, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func TestBackupSnapshotConcurrent(t *testing.T) {
 	}
 
 	m := &mockFS{}
-	if err := backupSnapshot(context.Background(), m, tmpDir, "test-snapshot", "daily", 8); err != nil {
+	if err := backupSnapshot(context.Background(), m, tmpDir, "test-snapshot", "daily", 8, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -294,7 +294,7 @@ func TestBackupSnapshotUploadError(t *testing.T) {
 	}
 
 	m := &mockFS{uploadErrOn: "boom.tm"}
-	err := backupSnapshot(context.Background(), m, tmpDir, "test-snapshot", "daily", 4)
+	err := backupSnapshot(context.Background(), m, tmpDir, "test-snapshot", "daily", 4, false)
 	if err == nil {
 		t.Fatal("expected an error when an upload fails, got nil")
 	}
@@ -451,6 +451,79 @@ func TestBackupActionCatalogResults(t *testing.T) {
 				t.Errorf("backed up catalogs = %v, want %v", backed, tt.wantBacked)
 			}
 		})
+	}
+}
+
+// TestBackupActionPartialSnapshot verifies that a snapshot the server reports as incomplete fails the
+// run, keeps the earlier remote files of the group that failed, and still backs up the other groups.
+func TestBackupActionPartialSnapshot(t *testing.T) {
+	const (
+		snapshotName = "snp"
+		failure      = "group sw_failed: no space left on device"
+	)
+	tests := []struct {
+		name         string
+		snapshotName string
+		remoteDir    string
+		catalog      commonv1.Catalog
+		wantUploaded bool
+	}{
+		{name: "stream", snapshotName: snapshotName, remoteDir: "stream", catalog: commonv1.Catalog_CATALOG_STREAM, wantUploaded: true},
+		{name: "measure", snapshotName: snapshotName, remoteDir: "measure", catalog: commonv1.Catalog_CATALOG_MEASURE, wantUploaded: true},
+		{name: "trace", snapshotName: snapshotName, remoteDir: "trace", catalog: commonv1.Catalog_CATALOG_TRACE, wantUploaded: true},
+		{name: "property", snapshotName: snapshotName, remoteDir: "property", catalog: commonv1.Catalog_CATALOG_PROPERTY},
+		{
+			name: "schema property", snapshotName: snapshot.SchemaPropertyCatalogName + "/" + snapshotName,
+			remoteDir: snapshot.SchemaPropertyCatalogName, catalog: commonv1.Catalog_CATALOG_PROPERTY,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dataRoot := t.TempDir()
+			destRoot := t.TempDir()
+			snp := &databasev1.Snapshot{Catalog: tt.catalog, Name: tt.snapshotName, Error: failure}
+			snapshotDir, err := snapshot.Dir(snp, dataRoot, dataRoot, dataRoot, dataRoot, dataRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, filepath.Join(snapshotDir, "sw_healthy", "new.tm"))
+			remoteDir := filepath.Join(destRoot, getTimeDir("daily"), tt.remoteDir)
+			earlier := filepath.Join(remoteDir, "sw_failed", "earlier.tm")
+			writeTestFile(t, earlier)
+
+			err = backupAction(context.Background(), backupOptions{
+				gRPCAddr:          startSnapshotServer(t, &fakeSnapshotServer{snapshots: []*databasev1.Snapshot{snp}}),
+				dest:              "file://" + destRoot,
+				timeStyle:         "daily",
+				streamRoot:        dataRoot,
+				measureRoot:       dataRoot,
+				propertyRoot:      dataRoot,
+				traceRoot:         dataRoot,
+				schemaRoot:        dataRoot,
+				uploadConcurrency: 2,
+			})
+
+			if err == nil || !strings.Contains(err.Error(), failure) {
+				t.Errorf("backupAction() error = %v, want it to report %q", err, failure)
+			}
+			if _, statErr := os.Stat(earlier); statErr != nil {
+				t.Errorf("earlier backup of the failed group must be kept: %v", statErr)
+			}
+			_, statErr := os.Stat(filepath.Join(remoteDir, "sw_healthy", "new.tm"))
+			if uploaded := statErr == nil; uploaded != tt.wantUploaded {
+				t.Errorf("healthy group uploaded = %v, want %v", uploaded, tt.wantUploaded)
+			}
+		})
+	}
+}
+
+func writeTestFile(t *testing.T, file string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(file), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
