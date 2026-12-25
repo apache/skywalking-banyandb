@@ -71,7 +71,9 @@ func (s *Service) Export(stream transferv1.ExportService_ExportServer) error {
 	audit := s.l.Info().Str("caller", caller).Str("session", id).Str("target", init.GetTargetNode()).
 		Stringer("format", init.GetFormat()).Stringer("compress", init.GetCompress())
 	audit.Msg("export stream opened")
-	if err = stream.Send(&transferv1.ExportResponse{Frame: &transferv1.ExportResponse_Ready{Ready: &transferv1.Ready{}}}); err != nil {
+	// The producer applies the selection and the limits as they are, which ready confirms.
+	ready := &transferv1.Ready{Selection: init.GetSelection(), MaxRows: init.MaxRows, MaxTotalBytes: init.MaxTotalBytes}
+	if err = stream.Send(&transferv1.ExportResponse{Frame: &transferv1.ExportResponse_Ready{Ready: ready}}); err != nil {
 		return err
 	}
 	var units, rows uint64
@@ -107,6 +109,9 @@ type unitProducer interface {
 	// Property produces a property unit; groupDir is <root>/<group> and every requested
 	// shard directory under it exists.
 	Property(unit *transferv1.PropertyUnit, groupDir string) ([]string, uint64, error)
+	// SelectionResult returns what the selection and the limits of the stream did to the unit
+	// produced last; nil without them.
+	SelectionResult() *transferv1.SelectionResult
 }
 
 // exportUnit renews the session, locates the unit in the snapshot and produces it,
@@ -159,7 +164,7 @@ func (s *Service) exportUnit(id string, req *transferv1.ExportRequest, producer 
 		return 0, err
 	}
 	return rows, send(&transferv1.ExportResponse{Frame: &transferv1.ExportResponse_UnitFinished{
-		UnitFinished: &transferv1.UnitFinished{Warnings: warnings},
+		UnitFinished: &transferv1.UnitFinished{Warnings: warnings, Selection: producer.SelectionResult()},
 	}})
 }
 
@@ -242,10 +247,14 @@ func validPathComponent(name string) bool {
 }
 
 // producerFor returns the unit producer of a format for one stream; a format with no
-// producer is Unimplemented, and stream settings the format cannot honor InvalidArgument.
+// producer is Unimplemented, and stream settings the format cannot honor InvalidArgument, a
+// selection and limits included.
 func (s *Service) producerFor(ctx context.Context, init *transferv1.ExportRequest_Init,
 	send func(*transferv1.ExportResponse) error,
 ) (unitProducer, error) {
+	if err := csv.CheckSelection(ctx, s.meta, init); err != nil {
+		return nil, err
+	}
 	switch init.GetFormat() {
 	case transferv1.Format_FORMAT_CSV:
 		indexMode, _ := s.backends[commonv1.Catalog_CATALOG_MEASURE].(csv.IndexModeReader)

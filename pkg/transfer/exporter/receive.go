@@ -40,6 +40,7 @@ import (
 	transferv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/transfer/v1"
 	pkgfs "github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/cluster"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/format/artifactpath"
@@ -150,7 +151,8 @@ type nodeExport struct {
 	schema   *schemasync.Result // nil when the schema is not exported
 	idle     *idleTimer
 	progress *nodeProgress
-	track    *tracker // records the units in the progress file; nil records nothing
+	track    *tracker   // records the units in the progress file; nil records nothing
+	guard    *unitGuard // holds the node to its selection and limits; nil for an export without them
 	log      io.Writer
 	root     string // <output>/nodes/<node-dir>
 	relRoot  string // nodes/<node-dir>
@@ -298,6 +300,11 @@ func (n *nodeExport) openOnce(ctx context.Context, via *cluster.Liaison) (transf
 	if resp.GetReady() == nil {
 		return nil, exitcode.Exit(exitcode.ExitRuntime, "node %s: the first export frame must be ready, got %T", n.job.nodeID, resp.GetFrame())
 	}
+	if n.guard != nil {
+		if err = checkConfirmed(n.init, resp.GetReady()); err != nil {
+			return nil, err
+		}
+	}
 	n.idle.touch()
 	return stream, nil
 }
@@ -315,6 +322,13 @@ func (n *nodeExport) receiveUnit(stream transferv1.ExportService_ExportClient, u
 	var start time.Time
 	orderErr := func(frame any) error {
 		return exitcode.Exit(exitcode.ExitRuntime, "node %s unit %s: unexpected %T frame", n.job.nodeID, u.label(), frame)
+	}
+	refused := func(guardErr error) error {
+		var exceeded *allowance.ExceededError
+		if errors.As(guardErr, &exceeded) {
+			return exitcode.Exit(exitcode.ExitRuntime, "node %s unit %s: %w", n.job.nodeID, u.label(), guardErr)
+		}
+		return exitcode.Exit(exitcode.ExitRuntime, "node %s unit %s: the node confirmed the selection and the limits but sent %w", n.job.nodeID, u.label(), guardErr)
 	}
 	for {
 		resp, recvErr := stream.Recv()
@@ -342,6 +356,9 @@ func (n *nodeExport) receiveUnit(stream transferv1.ExportService_ExportClient, u
 			if !started || cur != nil {
 				return orderErr(f)
 			}
+			if err = n.guard.startFile(f.FileStarted); err != nil {
+				return refused(err)
+			}
 			if cur, err = n.startFile(u, f.FileStarted); err != nil {
 				return err
 			}
@@ -350,6 +367,9 @@ func (n *nodeExport) receiveUnit(stream transferv1.ExportService_ExportClient, u
 			if cur == nil {
 				return orderErr(f)
 			}
+			if err = n.guard.addChunk(len(f.Chunk.GetContent())); err != nil {
+				return refused(err)
+			}
 			if err = cur.write(f.Chunk.GetContent()); err != nil {
 				return fmt.Errorf("node %s: write %s: %w", n.job.nodeID, cur.tmp, err)
 			}
@@ -357,6 +377,9 @@ func (n *nodeExport) receiveUnit(stream transferv1.ExportService_ExportClient, u
 		case *transferv1.ExportResponse_FileFinished:
 			if cur == nil {
 				return orderErr(f)
+			}
+			if err = n.guard.finishFile(f.FileFinished); err != nil {
+				return refused(err)
 			}
 			rf, finishErr := n.finishFile(u, cur, f.FileFinished)
 			if finishErr != nil {
@@ -368,6 +391,12 @@ func (n *nodeExport) receiveUnit(stream transferv1.ExportService_ExportClient, u
 		case *transferv1.ExportResponse_UnitFinished:
 			if !started || cur != nil {
 				return orderErr(f)
+			}
+			if err = n.guard.finishUnit(f.UnitFinished.GetSelection()); err != nil {
+				return refused(err)
+			}
+			if err = n.guard.addWarnings(n.job.nodeID, u, f.UnitFinished.GetWarnings()); err != nil {
+				return refused(err)
 			}
 			u.warnings = append(u.warnings, f.UnitFinished.GetWarnings()...)
 			u.elapsed = time.Since(start)

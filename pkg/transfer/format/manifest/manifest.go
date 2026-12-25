@@ -18,6 +18,7 @@
 package manifest
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -26,6 +27,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/resume"
 )
 
@@ -51,12 +53,14 @@ const (
 
 // Manifest is the content of manifest.json.
 type Manifest struct {
-	Format          string   `json:"format"`
-	Compress        string   `json:"compress"`
-	ExportedAt      string   `json:"exportedAt"`
-	Source          Source   `json:"source"`
-	Groups          []Group  `json:"groups"`
-	Units           []Unit   `json:"units"`
+	Format     string  `json:"format"`
+	Compress   string  `json:"compress"`
+	ExportedAt string  `json:"exportedAt"`
+	Source     Source  `json:"source"`
+	Groups     []Group `json:"groups"`
+	Units      []Unit  `json:"units"`
+	// RCA describes evidence collected for an incident; nil in an ordinary export.
+	RCA             *RCA     `json:"rca,omitempty"`
 	SchemaFiles     []File   `json:"schemaFiles"`
 	Warnings        []string `json:"warnings"`
 	ArtifactVersion int      `json:"artifactVersion"`
@@ -211,7 +215,19 @@ func FormatCRC32(v uint32) string {
 // Write atomically writes m as indented JSON to path with mode 0600: it writes a temp file
 // in the same directory, fsyncs it, renames it over path and fsyncs the directory.
 // Nil top-level slices are written as empty arrays.
-func Write(path string, m *Manifest) (err error) {
+func Write(path string, m *Manifest) error {
+	return resume.WriteFile(path, withoutNilLists(m))
+}
+
+// WriteWithin is Write that takes every byte from disk before it writes it and does not hold the
+// encoded manifest in memory. The files are the same. When ctx ends before the manifest is written
+// there is none.
+func WriteWithin(ctx context.Context, path string, m *Manifest, disk *allowance.Allowance) error {
+	return resume.WriteFileWithin(ctx, path, withoutNilLists(m), disk)
+}
+
+// withoutNilLists is a copy of m whose lists are written as [] instead of null.
+func withoutNilLists(m *Manifest) *Manifest {
 	out := *m
 	if out.Groups == nil {
 		out.Groups = []Group{}
@@ -228,7 +244,7 @@ func Write(path string, m *Manifest) (err error) {
 	if out.Source.Nodes == nil {
 		out.Source.Nodes = []Node{}
 	}
-	return resume.WriteFile(path, &out)
+	return &out
 }
 
 // Read loads a manifest written by Write.

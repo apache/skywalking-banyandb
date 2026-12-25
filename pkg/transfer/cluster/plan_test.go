@@ -18,11 +18,15 @@
 package cluster
 
 import (
+	"errors"
+	"io"
 	"testing"
 
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	transferv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/transfer/v1"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 )
 
 func TestMergeShardPieces_AddsContinuationsToTheShard(t *testing.T) {
@@ -49,5 +53,59 @@ func TestMergeShardPieces_AddsContinuationsToTheShard(t *testing.T) {
 		if !proto.Equal(merged[i], want[i]) {
 			t.Fatalf("shard %d: got %v, want %v", i, merged[i], want[i])
 		}
+	}
+}
+
+// planFrames is a Plan stream that sends its frames.
+type planFrames struct {
+	grpc.ClientStream
+	frames []*transferv1.PlanResponse
+}
+
+func (p *planFrames) Recv() (*transferv1.PlanResponse, error) {
+	if len(p.frames) == 0 {
+		return nil, io.EOF
+	}
+	next := p.frames[0]
+	p.frames = p.frames[1:]
+	return next, nil
+}
+
+func TestCollectPlanFramesWithin_CountsEveryFrameOfEveryNode(t *testing.T) {
+	unit := func(node string, shard uint32) *transferv1.PlanResponse {
+		return &transferv1.PlanResponse{Frame: &transferv1.PlanResponse_Units{Units: &transferv1.UnitFrame{
+			NodeId: node, Units: []*transferv1.UnitInventory{{Kind: &transferv1.UnitInventory_Segment{Segment: &transferv1.SegmentInventory{
+				Unit:   &transferv1.SegmentUnit{Group: "g", SegmentSuffix: "20261222", ShardIds: []uint32{shard}},
+				Shards: []*transferv1.ShardStat{{ShardId: shard, PartsCount: 1}},
+			}}}},
+		}}}
+	}
+	// The plan of node a is split over three frames, which must not start the count again.
+	frames := func() []*transferv1.PlanResponse {
+		return []*transferv1.PlanResponse{unit("a", 1), unit("a", 2), unit("a", 3), unit("b", 1), {Frame: &transferv1.PlanResponse_Summary{
+			Summary: &transferv1.PlanSummary{AnsweredNodes: []string{"a", "b"}},
+		}}}
+	}
+	var total, last uint64
+	for _, f := range frames() {
+		last = uint64(proto.Size(f))
+		total += last
+	}
+	for limit, fits := range map[uint64]bool{total + 1: true, total: true, total - 1: false, total - last - 1: false, 1: false} {
+		size := allowance.New("the plan", limit)
+		res, err := CollectPlanFramesWithin(&planFrames{frames: frames()}, size)
+		if size.Used() > limit {
+			t.Fatalf("limit %d: %d bytes kept", limit, size.Used())
+		}
+		var exceeded *allowance.ExceededError
+		if fits && (err != nil || len(res.Frames) != 2) {
+			t.Fatalf("limit %d: %v %v", limit, res, err)
+		}
+		if !fits && !errors.As(err, &exceeded) {
+			t.Fatalf("limit %d: want the limit exceeded, got %v", limit, err)
+		}
+	}
+	if _, err := CollectPlanFrames(&planFrames{frames: frames()}); err != nil {
+		t.Fatalf("an ordinary export has no limit: %v", err)
 	}
 }

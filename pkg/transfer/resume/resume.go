@@ -22,10 +22,14 @@
 package resume
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,6 +38,7 @@ import (
 	"time"
 
 	"github.com/apache/skywalking-banyandb/pkg/fs"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
 )
 
@@ -106,6 +111,56 @@ func WriteFile(path string, v any) error {
 	return err
 }
 
+// WriteFileWithin is WriteFile that takes every byte of the new file from disk before it writes
+// it, and that encodes v while it writes: neither the disk nor the memory ever holds more than the
+// limit lets through. The old file at path stays until the new one replaces it, so its bytes,
+// taken when it was written this way, are given back only then. A write that fails gives back what
+// it took and leaves the old file, and so does one that ctx ends while v is encoded.
+func WriteFileWithin(ctx context.Context, path string, v any, disk *allowance.Allowance) error {
+	var old uint64
+	if info, err := os.Stat(path); err == nil {
+		old = uint64(info.Size())
+	}
+	out := &allowedWriter{disk: disk, stopped: ctx.Err}
+	err := replaceFile(path, true, func(w io.Writer) error {
+		out.w = w
+		buf := bufio.NewWriter(out)
+		// The options are those of EncodeJSON, which holds the whole encoding in memory.
+		if err := jsonv2.MarshalWrite(buf, v, json.DefaultOptionsV1(), jsontext.WithIndent("  ")); err != nil {
+			return err
+		}
+		if err := buf.WriteByte('\n'); err != nil {
+			return err
+		}
+		return buf.Flush()
+	})
+	if err != nil {
+		disk.Give(out.taken)
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	disk.Give(old)
+	return nil
+}
+
+// allowedWriter asks stopped and disk before each write.
+type allowedWriter struct {
+	w       io.Writer
+	disk    *allowance.Allowance
+	stopped func() error
+	taken   uint64
+}
+
+func (w *allowedWriter) Write(p []byte) (int, error) {
+	if err := w.stopped(); err != nil {
+		return 0, err
+	}
+	if err := w.disk.Take(uint64(len(p))); err != nil {
+		return 0, err
+	}
+	w.taken += uint64(len(p))
+	return w.w.Write(p)
+}
+
 // writeJSON is WriteFile returning the bytes written.
 func writeJSON(path string, v any) ([]byte, error) {
 	data, err := EncodeJSON(v)
@@ -141,12 +196,20 @@ func ReplaceFileUnsynced(path string, data []byte) error {
 func RemoveFile(path string) error { return removeFile(path) }
 
 func writeAtomic(path string, data []byte, sync bool) error {
+	return replaceFile(path, sync, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// replaceFile replaces the file at path with what write writes, through a temporary file beside it.
+func replaceFile(path string, sync bool, write func(io.Writer) error) error {
 	f, err := os.CreateTemp(filepath.Dir(path), TempPattern(path))
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
-	_, err = f.Write(data)
+	err = write(f)
 	if err == nil && sync {
 		err = f.Sync()
 	}

@@ -250,7 +250,8 @@ in time order gives the longest complete start of the window.
   reads on until it finds one more matching row or the end of the unit. A unit that uses exactly the
   rest of the budget with nothing left out is complete.
 - The first limit that stops a unit ends the reading, also when a later, smaller row would fit. The
-  result is then a prefix in reading order, not a sample.
+  result is then a prefix in reading order, not a sample. If the same row breaks both limits, `rows`
+  is reported.
 - When a unit ends without being stopped and no budget is left, the client opens no more streams.
   The remaining relevant units are `not_collected`. The result is then `partial`, even if those
   units hold no matching row, because nobody looked. Using exactly the budget gives `complete` only
@@ -264,7 +265,8 @@ in time order gives the longest complete start of the window.
   Renaming a temporary file does not count its bytes again. After a unit finishes, the client
   reconciles this counter with the received file sizes, whose size and CRC-32 it already checks.
   **Rows** are counted by the node. The client does not read the CSV to count them; it checks that the numbers agree: `rows` is the sum of `tuple_rows` and the sum of
-  the row counts the node reports for each file (`FileFinished.row_counts`, which exists today). A
+  the row counts the node reports for each file (`FileFinished.row_counts`, which exists today). The
+  client accepts one file per shard and row counts of the selected stream only. A
   unit with more rows or bytes than it was allowed, or with numbers that do not agree, ends the run
   with exit `3` and no manifest.
 - `--max-bytes` counts only CSV bytes, not the entire collection directory or process memory.
@@ -328,7 +330,11 @@ covers all shards the node holds for the segment.
 `undecidable_rows` matters because the exporter leaves out a row whose series metadata is missing or
 cannot be decoded, and only adds a warning. The time of such a row is still readable, so only rows
 inside the window count. Such a row might belong to a requested producer, so the unit is not proven
-complete. Reading goes on after it, because it is not a limit.
+complete. Reading goes on after it, because it is not a limit. A row of the selected stream whose
+number of entity values differs from the schema counts as undecidable too.
+
+If the selected stream is no longer in the schema when a unit is read, the unit fails and the run
+ends with exit `3`; its rows are never left out silently.
 
 - `resultCoverage` is `complete` when every relevant unit is complete, else `partial`.
 - `coveredUntil` (`covered_until` on the issue; the manifest uses camel case) is set only for
@@ -526,7 +532,7 @@ uses `1` for one that is not empty.
 |---|---|
 | `0` | `complete`, and every requested tuple has rows |
 | `8` | manifest written, but the evidence has gaps: `partial`, or a requested tuple has no rows |
-| `1` | invalid flags, more than 64 tuples, `_monitoring_log` does not exist |
+| `1` | invalid flags, more than 64 tuples, `_monitoring_log` or its stream `log` does not exist |
 | `2` | nothing was collected and this run left no session: `--output` exists, no liaison reachable, permission denied, no data export on the server, or another export session is held |
 | `3` | failed at run time: a data node unreachable while the session is created, also when the rollback then fails and a session is left, a node that does not confirm the selection, a broken stream, `--timeout`, Ctrl-C |
 

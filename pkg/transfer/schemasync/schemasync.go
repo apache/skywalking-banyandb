@@ -38,6 +38,7 @@ import (
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/resume"
 )
 
@@ -97,13 +98,26 @@ func (r *Result) GroupRevisions(catalog commonv1.Catalog, group string) map[stri
 // catalog can hold are listed. Every kind gets a file, possibly empty, so the artifact's
 // file set does not depend on the data. Files are 0600 and the directory 0700.
 func Export(ctx context.Context, conn *grpc.ClientConn, groups []*commonv1.Group, dir string) (*Result, error) {
+	return ExportWithin(ctx, conn, groups, dir, nil, nil)
+}
+
+// ExportWithin is Export that takes the encoded size of every resource from memory before it
+// keeps the resource, and every line from disk before it writes the line. On an error the files
+// written so far are left to the caller, which gives the whole artifact up.
+func ExportWithin(ctx context.Context, conn *grpc.ClientConn, groups []*commonv1.Group, dir string, memory, disk *allowance.Allowance) (*Result, error) {
 	res := &Result{revisions: map[resourceKey]int64{}, fingerprints: map[string]string{}}
 	lines := map[string][]proto.Message{KindGroup: nil}
 	for _, g := range groups {
+		if err := memory.Take(uint64(proto.Size(g))); err != nil {
+			return nil, err
+		}
 		lines[KindGroup] = append(lines[KindGroup], g)
 		res.addFingerprint(KindGroup, g)
 		catalog := g.GetCatalog()
 		if err := ListGroup(ctx, conn, g, func(kind string, m proto.Message) error {
+			if err := memory.Take(uint64(proto.Size(m))); err != nil {
+				return err
+			}
 			lines[kind] = append(lines[kind], m)
 			res.record(kind, catalog, m)
 			return nil
@@ -118,7 +132,7 @@ func Export(ctx context.Context, conn *grpc.ClientConn, groups []*commonv1.Group
 	for _, kind := range Kinds {
 		// Registries list in no fixed order; sorting keeps the files byte-identical for the same schema.
 		slices.SortFunc(lines[kind], compareByMetadata)
-		f, err := writeKind(schemaDir, kind, lines[kind])
+		f, err := writeKind(schemaDir, kind, lines[kind], disk)
 		if err != nil {
 			return nil, err
 		}
@@ -313,8 +327,9 @@ func visitAll[T proto.Message](kind string, msgs []T, visit func(kind string, m 
 var marshalOptions = protojson.MarshalOptions{EmitUnpopulated: true}
 
 // writeKind writes one JSON Lines file and fsyncs it. On any error the partial file is
-// removed, so a failed export leaves no half-written schema file behind.
-func writeKind(schemaDir, kind string, msgs []proto.Message) (out File, err error) {
+// removed, so a failed export leaves no half-written schema file behind. disk is asked before each
+// line; it may be nil.
+func writeKind(schemaDir, kind string, msgs []proto.Message, disk *allowance.Allowance) (out File, err error) {
 	name := kind + ".jsonl"
 	out = File{Path: path.Join(Dir, name)}
 	target := filepath.Join(schemaDir, name)
@@ -340,6 +355,9 @@ func writeKind(schemaDir, kind string, msgs []proto.Message) (out File, err erro
 			return out, fmt.Errorf("encode %s: %w", out.Path, marshalErr)
 		}
 		line = append(line, '\n')
+		if err = disk.Take(uint64(len(line))); err != nil {
+			return out, fmt.Errorf("write %s: %w", out.Path, err)
+		}
 		_, _ = crc.Write(line)
 		out.Bytes += uint64(len(line))
 		if _, err = w.Write(line); err != nil {

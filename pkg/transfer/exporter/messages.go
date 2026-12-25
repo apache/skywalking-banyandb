@@ -83,6 +83,12 @@ func keptHint(w io.Writer, sessID, path, outputDir string) {
 		sessID, path, giveUpSteps(sessID, giveUpFiles(path, outputDir)))
 }
 
+// collectionKeptHint names what a collection that failed after its session was created leaves.
+func collectionKeptHint(w io.Writer, sessID, outputDir string) {
+	fmt.Fprintf(w, "export session %s is kept; %s has no manifest and is not evidence, and a collection cannot be resumed\n"+
+		"  release the session with: %s\n  then delete %s\n", sessID, outputDir, releaseCommand(sessID), outputDir)
+}
+
 func warnReleaseFailed(w io.Writer, sessID string, err error) {
 	warnf(w, "release of export session %s failed (its lease expires on its own): %v", sessID, err)
 }
