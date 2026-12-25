@@ -18,9 +18,13 @@
 package measure
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
@@ -491,4 +495,155 @@ func TestApplyTopToReduce_OverUint16Boundary_SelectsCorrectTopN(t *testing.T) {
 			t.Fatalf("top-3 row %d: got value=%d, want %d (all: %v)", i, got[i], wantVal, got)
 		}
 	}
+}
+
+func TestRankedReducerChargesEveryCopyOfAKey(t *testing.T) {
+	tracker := vectorized.NewMemoryTracker(1 << 30)
+	reducer := NewPartialReducer(nil, "default", []string{"g"}, true, []AggReduceSpec{{OutputName: "out", Func: AggSum}}, 4, tracker)
+	reducer.RankForTop()
+	const mib = int64(1 << 20)
+	// A key is kept in the group's key, its tag and the dedup set, and the longest one also in the two key buffers.
+	for _, tc := range []struct {
+		name     string
+		size     int64
+		wantHeld int64
+	}{{"first", mib, 5 * mib}, {"short", 8, 5 * mib}, {"longer", 2 * mib, 13 * mib}} {
+		batch := bucketPartialBatch(bucketPartialRow{g: strings.Repeat("x", int(tc.size)), ts: 1000, v: 1})
+		require.NoError(t, reducer.Consume(batch))
+		require.InDelta(t, tc.wantHeld+4096, tracker.Used(), 4096, tc.name)
+	}
+	reducer.Close()
+	require.Zero(t, tracker.Used())
+}
+
+func TestRankedReducerChargesItsBatches(t *testing.T) {
+	const batchSize = 2
+	held := func(size int) (*PartialReducer, *vectorized.MemoryTracker) {
+		tracker := vectorized.NewMemoryTracker(1 << 30)
+		reducer := NewPartialReducer(nil, "default", []string{"g"}, true, []AggReduceSpec{{OutputName: "out", Func: AggSum}}, size, tracker)
+		reducer.RankForTop()
+		require.NoError(t, reducer.Consume(bucketPartialBatch(
+			bucketPartialRow{g: "a", ts: 1000}, bucketPartialRow{g: "b", ts: 1000}, bucketPartialRow{g: "c", ts: 1000})))
+		return reducer, tracker
+	}
+	whole, wholeTracker := held(3)
+	defer whole.Close()
+	reducer, tracker := held(batchSize)
+	require.Equal(t, wholeTracker.Used()+emptyBatchBytes(bucketPartialSchema(), batchSize), tracker.Used(), "a partial over the batch size is copied in chunks")
+
+	before := tracker.Used()
+	top, err := NewReduceTop(reducer.OutputSchema(), ReduceTopSpec{FieldName: "out", N: 1}, batchSize, nil)
+	require.NoError(t, err)
+	require.NoError(t, top.Init(t.Context()))
+	require.NoError(t, reducer.FinishIntoTop(t.Context(), top))
+	require.Equal(t, before+emptyBatchBytes(reducer.OutputSchema(), batchSize), tracker.Peak(), "one batch of finished rows")
+	require.Equal(t, before, tracker.Used())
+	require.NoError(t, top.Close())
+	reducer.Close()
+	require.Zero(t, tracker.Used())
+}
+
+func TestRankedReducerChargesTagsApartFromTheKey(t *testing.T) {
+	const tags, mib = 30, int64(1 << 20)
+	defs := bucketPartialSchema().Columns
+	for i := range tags {
+		defs = append(defs, vectorized.ColumnDef{Role: vectorized.RoleTag, TagFamily: "default", Name: fmt.Sprintf("t%d", i), Type: vectorized.ColumnTypeString})
+	}
+	charge := func(tag string) int64 {
+		batch := vectorized.NewRecordBatch(vectorized.NewBatchSchema(defs), 1)
+		batch.Columns[0].(*vectorized.TypedColumn[int64]).Append(0)
+		batch.Columns[1].(*vectorized.TypedColumn[int64]).Append(1000)
+		batch.Columns[2].(*vectorized.TypedColumn[string]).Append("k")
+		batch.Columns[3].(*vectorized.TypedColumn[int64]).Append(1)
+		for i := range tags {
+			batch.Columns[4+i].(*vectorized.TypedColumn[string]).Append(tag)
+		}
+		batch.Len = 1
+		tracker := vectorized.NewMemoryTracker(1 << 30)
+		reducer := NewPartialReducer(nil, "default", []string{"g"}, true, []AggReduceSpec{{OutputName: "out", Func: AggSum}}, 4, tracker)
+		defer reducer.Close()
+		reducer.RankForTop()
+		require.NoError(t, reducer.Consume(batch))
+		return tracker.Used()
+	}
+	short := charge("x")
+	require.Greater(t, short, int64(tags*columnStructBytes), "each tag has a column of its own")
+	require.InDelta(t, tags*mib, charge(strings.Repeat("x", int(mib)))-short, 4096, "a tag that is not a key is held once")
+}
+
+// rankedReducer holds groups in one bucket, to be finished in batches of two.
+func rankedReducer(t *testing.T, tracker *vectorized.MemoryTracker, groups int) *PartialReducer {
+	t.Helper()
+	reducer := NewPartialReducer(nil, "default", []string{"g"}, true, []AggReduceSpec{{OutputName: "out", Func: AggSum}}, 2, tracker)
+	t.Cleanup(reducer.Close)
+	reducer.RankForTop()
+	for g := range groups {
+		require.NoError(t, reducer.Consume(bucketPartialBatch(bucketPartialRow{g: fmt.Sprintf("g%d", g), ts: 1000, v: int64(g)})))
+	}
+	return reducer
+}
+
+func TestFinishIntoTopRejectsAnotherLayout(t *testing.T) {
+	tracker := vectorized.NewMemoryTracker(1 << 30)
+	defs := bucketPartialSchema().Columns
+	defs = append(defs[:3:3], vectorized.ColumnDef{Role: vectorized.RoleField, Name: "out", Type: vectorized.ColumnTypeFloat64})
+	aggregated := vectorized.NewBatchSchema(defs[1:])
+	top, err := NewReduceTop(aggregated, ReduceTopSpec{FieldName: "out", N: 2}, 2, tracker)
+	require.NoError(t, err)
+	require.NoError(t, top.Init(t.Context()))
+	defer top.Close()
+	require.ErrorContains(t, rankedReducer(t, tracker, 3).FinishIntoTop(t.Context(), top), "schema mismatch")
+}
+
+func TestFinishIntoTopStopsWhenCanceled(t *testing.T) {
+	tracker := vectorized.NewMemoryTracker(1 << 30)
+	reducer := rankedReducer(t, tracker, 3)
+	top, err := NewReduceTop(reducer.OutputSchema(), ReduceTopSpec{FieldName: "out", N: 2}, 2, tracker)
+	require.NoError(t, err)
+	require.NoError(t, top.Init(t.Context()))
+	defer top.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, reducer.FinishIntoTop(ctx, top), context.Canceled)
+}
+
+// The groups are already held, so each budget below what the Top needs is refused by one of its own reservations: the batch
+// of finished rows, a row that enters, a row that replaces another, or the output batch.
+func TestReduceTopReturnsItsMemoryWhereverTheBudgetEnds(t *testing.T) {
+	refusedAt := map[string]int{}
+	run := func(spare int64) bool {
+		sizing := vectorized.NewMemoryTracker(1 << 30)
+		rankedReducer(t, sizing, 6)
+		tracker := vectorized.NewMemoryTracker(sizing.Peak() + spare)
+		reducer := rankedReducer(t, tracker, 6)
+		held := tracker.Used()
+		// A wide output batch makes Finalize need more than the rows did.
+		top, err := NewReduceTop(reducer.OutputSchema(), ReduceTopSpec{FieldName: "out", N: 2}, 64, tracker)
+		require.NoError(t, err)
+		require.NoError(t, top.Init(t.Context()))
+		step := "finish"
+		err = reducer.FinishIntoTop(t.Context(), top)
+		if err != nil && top.inputCount > 0 {
+			step = "enter"
+			if top.inputCount > 2 {
+				step = "replace"
+			}
+		}
+		if err == nil {
+			step = "output"
+			err = top.Finalize(t.Context())
+		}
+		require.NoError(t, top.Close())
+		require.Equal(t, held, tracker.Used())
+		if err == nil {
+			return true
+		}
+		require.ErrorIs(t, err, vectorized.ErrMemoryBudgetExceeded)
+		refusedAt[step]++
+		return false
+	}
+	for spare := int64(0); !run(spare); spare += 16 {
+		require.Less(t, spare, int64(1<<20))
+	}
+	require.Len(t, refusedAt, 4, "every reservation must have been refused: %v", refusedAt)
 }

@@ -20,6 +20,8 @@ package measure
 import (
 	"container/heap"
 	"context"
+	"fmt"
+	"math"
 
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
@@ -35,6 +37,7 @@ import (
 type BatchTop struct {
 	schema     *vectorized.BatchSchema
 	pool       *vectorized.BatchPool
+	tracker    *vectorized.MemoryTracker // nil when the kept rows are not charged
 	heapState  *topHeap
 	span       *query.Span
 	sorted     []*topRow
@@ -45,6 +48,7 @@ type BatchTop struct {
 	inputCount int
 	cursor     int
 	rowsOut    int64
+	reserved   int64
 	asc        bool
 	closed     bool
 }
@@ -54,6 +58,7 @@ type topRow struct {
 	cols     []vectorized.Column // schema-shaped, exactly 1 row each
 	floatVal float64
 	intVal   int64
+	charge   int64
 	seq      int
 	isNull   bool
 	isFloat  bool
@@ -171,6 +176,9 @@ func (t *BatchTop) Consume(_ context.Context, b *vectorized.RecordBatch) error {
 		if t.heapState.Len() < t.n {
 			row := &topRow{seq: seq}
 			t.extractKey(b, ri, row)
+			if reserveErr := t.chargeRow(b, ri, row); reserveErr != nil {
+				return reserveErr
+			}
 			row.cols = t.materializeCols(b, ri)
 			heap.Push(t.heapState, row)
 			continue
@@ -186,6 +194,10 @@ func (t *BatchTop) Consume(_ context.Context, b *vectorized.RecordBatch) error {
 		if t.shouldReplace(&t.cand, root) {
 			// The displaced root leaves the heap, so its row and column
 			// storage are recycled instead of allocating a fresh copy.
+			if reserveErr := t.chargeRow(b, ri, &t.cand); reserveErr != nil {
+				return reserveErr
+			}
+			displaced := root.charge
 			cols := root.cols
 			for i := range cols {
 				cols[i].Reset()
@@ -194,6 +206,7 @@ func (t *BatchTop) Consume(_ context.Context, b *vectorized.RecordBatch) error {
 			*root = t.cand
 			root.cols = cols
 			heap.Fix(t.heapState, 0)
+			t.refund(displaced)
 		}
 	}
 	return nil
@@ -210,8 +223,70 @@ func (t *BatchTop) shouldReplace(candidate, root *topRow) bool {
 	return c > 0
 }
 
+const (
+	// topRowBytes is a kept row's struct with its slots in the heap, also while that grows, and in the sorted result.
+	topRowBytes = 128
+	// columnStructBytes is the struct of a one-row column.
+	columnStructBytes = 128
+)
+
+// chargeRow charges the tracker for keeping row rowIdx of b.
+func (t *BatchTop) chargeRow(b *vectorized.RecordBatch, rowIdx int, row *topRow) error {
+	if t.tracker == nil {
+		return nil
+	}
+	row.charge = topRowBytes + copiedRowBytes(b, b.Columns, rowIdx)
+	return t.reserve(row.charge)
+}
+
+func (t *BatchTop) reserve(n int64) error {
+	if reserveErr := t.tracker.Reserve(n); reserveErr != nil {
+		return fmt.Errorf("top memory budget exceeded: %w", reserveErr)
+	}
+	t.reserved += n
+	return nil
+}
+
+func (t *BatchTop) refund(n int64) {
+	if t.tracker != nil {
+		t.tracker.Release(n)
+		t.reserved -= n
+	}
+}
+
+// copiedRowBytes estimates what a copy of row rowIdx of cols takes in one-row columns.
+func copiedRowBytes(b *vectorized.RecordBatch, cols []vectorized.Column, rowIdx int) int64 {
+	return int64(len(cols))*columnStructBytes + cellBytes(b, cols, rowIdx)
+}
+
+// cellBytes estimates the cells of row rowIdx in cols, columns of b. It is more than their encoded key.
+func cellBytes(b *vectorized.RecordBatch, cols []vectorized.Column, rowIdx int) int64 {
+	view := vectorized.RecordBatch{Columns: cols, Len: b.Len, Selection: []uint16{uint16(rowIdx)}}
+	// The cap keeps sums of a few estimates from overflowing.
+	return int64(min(vectorized.EstimatedActiveBytes(&view), math.MaxInt64/8))
+}
+
+func pickColumns(b *vectorized.RecordBatch, indices []int) []vectorized.Column {
+	cols := make([]vectorized.Column, len(indices))
+	for i, idx := range indices {
+		cols[i] = b.Columns[idx]
+	}
+	return cols
+}
+
+// emptyBatchBytes is the storage of a batch of rows whose payloads belong to someone else: at most a slice header
+// and a validity bit per cell.
+func emptyBatchBytes(schema *vectorized.BatchSchema, rows int) int64 {
+	return int64(rows) * int64(len(schema.Columns)) * 25
+}
+
 // Finalize drains the heap into a sorted slice in user-facing order.
 func (t *BatchTop) Finalize(_ context.Context) error {
+	if t.tracker != nil {
+		if reserveErr := t.reserve(emptyBatchBytes(t.schema, t.batchSize)); reserveErr != nil {
+			return reserveErr
+		}
+	}
 	out := make([]*topRow, 0, t.heapState.Len())
 	for t.heapState.Len() > 0 {
 		out = append(out, heap.Pop(t.heapState).(*topRow))
@@ -267,6 +342,7 @@ func (t *BatchTop) Close() error {
 		t.span.Stop()
 	}
 	t.sorted = nil
+	t.refund(t.reserved)
 	return nil
 }
 
