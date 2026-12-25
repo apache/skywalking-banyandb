@@ -21,9 +21,7 @@ import (
 	"cmp"
 	"context"
 	"io/fs"
-	"regexp"
 	"slices"
-	"strings"
 	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
@@ -37,9 +35,6 @@ import (
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/pkg/test/helpers"
 )
-
-// qlTimeClause matches the TIME clause of the .ql files.
-var qlTimeClause = regexp.MustCompile(`TIME\s*>\s*('[^']*'|\?)`)
 
 const (
 	defaultStreamLimit = 20
@@ -178,16 +173,9 @@ func verifyQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.Client
 // that window is replaced by two bound parameters.
 func qlRequest(innerGm gm.Gomega, args helpers.Args, query *tracev1.QueryRequest) *bydbqlv1.QueryRequest {
 	statement, params := readQL(innerGm, args)
-	window := qlTimeClause.FindStringIndex(statement)
-	innerGm.Expect(window).NotTo(gm.BeNil(), "no TIME clause in %s", statement)
-	if strings.HasSuffix(statement[:window[1]], "?") {
-		params = params[1:]
-	}
-	statement = statement[:window[0]] + "TIME BETWEEN ? AND ?" + statement[window[1]:]
-	return &bydbqlv1.QueryRequest{Query: statement, Params: append([]*modelv1.TagValue{
-		{Value: &modelv1.TagValue_Timestamp{Timestamp: query.GetTimeRange().GetBegin()}},
-		{Value: &modelv1.TagValue_Timestamp{Timestamp: query.GetTimeRange().GetEnd()}},
-	}, params...)}
+	statement, params, err := helpers.QLOverTimeRange(statement, params, query.GetTimeRange())
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	return &bydbqlv1.QueryRequest{Query: statement, Params: params}
 }
 
 // RegroupTraces merges the entries with one trace ID into the first of them, as a client does that needs the whole

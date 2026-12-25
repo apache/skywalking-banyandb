@@ -64,39 +64,20 @@ func (s *traceService) StreamQuery(request *tracev1.StreamQueryRequest, stream t
 	if req == nil {
 		return status.Error(codes.InvalidArgument, "query request is nil")
 	}
-	return s.streamQuery(stream.Context(), req, traceStreamCall{
-		start:   start,
-		options: request.GetOptions(),
-		events:  traceStreamEvents,
-		send:    func(event proto.Message) error { return stream.Send(event.(*tracev1.StreamQueryResponse)) },
-	})
-}
-
-// traceStreamCall is how one RPC delivers the result of a streamed trace query.
-type traceStreamCall struct {
-	start   time.Time
-	options *modelv1.StreamOptions
-	send    func(proto.Message) error
-	events  streamEvents[*tracev1.Trace]
-	// empty is set when the statement asks for no row. A request has no way to say so: its limit of zero is the default.
-	empty bool
+	return s.streamQuery(stream.Context(), req, newStreamCall(start, request.GetOptions(), traceStreamEvents, stream.Send))
 }
 
 // streamQuery runs an authorized query and sends its events with the call.
-func (s *traceService) streamQuery(ctx context.Context, req *tracev1.QueryRequest, call traceStreamCall) error {
+func (s *traceService) streamQuery(ctx context.Context, req *tracev1.QueryRequest, call streamCall[*tracev1.Trace]) error {
 	if req.GetTimeRange() == nil {
 		req.TimeRange = timestamp.DefaultTimeRange
 	}
 	return runStreamQuery(ctx, s.streamDeps(), streamQuery[*tracev1.Trace]{
-		start:        call.start,
+		streamCall:   call,
 		req:          req,
-		options:      call.options,
-		send:         call.send,
-		events:       call.events,
 		model:        "trace",
 		defaultLimit: defaultTraceQueryLimit,
 		defaultRows:  defaultTraceStreamRows,
-		empty:        call.empty,
 	}, func(ctx context.Context, out *resultStream[*tracev1.Trace]) error {
 		return s.streamTraces(ctx, req, out)
 	})

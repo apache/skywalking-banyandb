@@ -32,7 +32,7 @@ bydbctl query --stream --output ndjson -f query.yaml | jq -r .traceId
 
 A summary such as `stream complete: 100 rows, limit_reached` goes to the standard error. Only a command that exits with `0` printed the whole result. If the query fails, the connection breaks or you press Ctrl-C after some rows were printed, the command exits with `1` and says that these rows are an incomplete result. Ctrl-C also stops the query on the server.
 
-Only trace queries can be streamed at present. For other statements, and with a server older than 0.13.0, the command fails and asks you to run it without `--stream`. It never does that by itself.
+`bydbctl` streams only trace queries at present. For other statements, and with a server older than 0.13.0, the command fails and asks you to run it without `--stream`. It never does that by itself.
 
 ### One trace in several rows
 

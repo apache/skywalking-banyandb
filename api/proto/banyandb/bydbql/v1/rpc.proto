@@ -40,7 +40,7 @@ service BydbQLService {
   }
 
   // StreamQuery executes a BydbQL query and returns its result as a stream of events.
-  // Trace queries are supported. Stream, measure, TopN and property queries return UNIMPLEMENTED; use Query for them.
+  // Trace and measure queries are supported. Stream, TopN and property queries return UNIMPLEMENTED; use Query for them.
   rpc StreamQuery(StreamQueryRequest) returns (stream StreamQueryResponse) {
     option (google.api.http) = {
       post: "/v1/bydbql/query/stream"
