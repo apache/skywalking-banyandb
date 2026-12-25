@@ -2774,7 +2774,7 @@ BydbQLService provides query interface for BanyanDB Query Language (BydbQL)
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | Query | [QueryRequest](#banyandb-bydbql-v1-QueryRequest) | [QueryResponse](#banyandb-bydbql-v1-QueryResponse) | Query executes a generic BydbQL query with explicit FROM clause This endpoint requires the query to specify the resource type and name in the FROM clause (e.g., &#34;FROM STREAM sw&#34;, &#34;FROM MEASURE metrics&#34;) |
-| StreamQuery | [StreamQueryRequest](#banyandb-bydbql-v1-StreamQueryRequest) | [StreamQueryResponse](#banyandb-bydbql-v1-StreamQueryResponse) stream | StreamQuery executes a BydbQL query and returns its result as a stream of events. Trace queries are supported. Stream, measure, TopN and property queries return UNIMPLEMENTED; use Query for them. |
+| StreamQuery | [StreamQueryRequest](#banyandb-bydbql-v1-StreamQueryRequest) | [StreamQueryResponse](#banyandb-bydbql-v1-StreamQueryResponse) stream | StreamQuery executes a BydbQL query and returns its result as a stream of events. Trace and measure queries are supported. Stream, TopN and property queries return UNIMPLEMENTED; use Query for them. |
 
  
 

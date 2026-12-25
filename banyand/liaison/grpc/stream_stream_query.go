@@ -71,11 +71,8 @@ func (s *streamService) StreamQuery(request *streamv1.StreamQueryRequest, stream
 		req.TimeRange = timestamp.DefaultTimeRange
 	}
 	return runStreamQuery(stream.Context(), s.streamDeps(), streamQuery[*streamv1.Element]{
-		start:            start,
+		streamCall:       newStreamCall(start, options, streamStreamEvents, stream.Send),
 		req:              req,
-		options:          options,
-		send:             func(event proto.Message) error { return stream.Send(event.(*streamv1.StreamQueryResponse)) },
-		events:           streamStreamEvents,
 		model:            "stream",
 		defaultLimit:     logical_stream.DefaultLimit,
 		defaultRows:      defaultStreamStreamRows,

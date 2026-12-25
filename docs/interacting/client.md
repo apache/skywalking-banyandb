@@ -80,12 +80,12 @@ Over HTTP the route is `POST /api/v1/stream/data/stream`.
 
 ### Streamed BydbQL
 
-`BydbQLService.StreamQuery` does the same for a [BydbQL](./bydbql.md) trace statement: `query` holds the statement and its parameters, as in `BydbQLService.Query`, and `options` are the options above. `BydbQLService.Query` is unchanged and still answers every statement type with one response. A client chooses by the RPC it calls; [`bydbctl query --stream`](./bydbctl/query/bydbql.md#stream-the-result) calls this one.
+`BydbQLService.StreamQuery` does the same for a [BydbQL](./bydbql.md) trace or measure statement: `query` holds the statement and its parameters, as in `BydbQLService.Query`, and `options` are the options above. `BydbQLService.Query` is unchanged and still answers every statement type with one response. A client chooses by the RPC it calls; [`bydbctl query --stream`](./bydbctl/query/bydbql.md#stream-the-result) calls this one, for trace statements.
 
-The events are those of `TraceService.StreamQuery` with two differences. The header is a `StreamQueryHeader`, which holds the header above and `result_type`, the type of the rows even if there are none. The traces come in `trace_chunk` events.
+The events are those of `TraceService.StreamQuery` with two differences. The header is a `StreamQueryHeader`, which holds the header above and `result_type`, the type of the rows even if there are none. The traces come in `trace_chunk` events and the data points of a measure statement in `measure_chunk` events. A measure statement runs with the operators of `BydbQLService.Query`, and one without `LIMIT` that `BydbQLService.Query` answers in full has the effective limit 4294967295.
 
-- Stream, measure, Top-N and property statements answer `UNIMPLEMENTED` before any event. Use `BydbQLService.Query` for them.
-- `LIMIT 0` asks for no row: the stream is a header with `short_circuit` set and a trailer with `STREAM_COMPLETION_SHORT_CIRCUITED`, and nothing is scanned. Without `LIMIT`, the limit is 20, as in `BydbQLService.Query`.
+- Stream, Top-N and property statements answer `UNIMPLEMENTED` before any event. Use `BydbQLService.Query` for them.
+- `LIMIT 0` asks for no row: the stream is a header with `short_circuit` set and a trailer with `STREAM_COMPLETION_SHORT_CIRCUITED`, and nothing is scanned. A measure statement that is just a native request, such as `SELECT svc FROM MEASURE m IN g`, reads it as the default limit of 100 instead, as in `BydbQLService.Query`. A trace statement without `LIMIT` has the limit 20, as in `BydbQLService.Query`.
 
 Over HTTP the route is `POST /api/v1/bydbql/query/stream`:
 

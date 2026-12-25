@@ -1424,7 +1424,7 @@ integer_literal       ::= [0-9]+
 
 **Note**: The `TIME` clause and `IN groups` clause are **required** for all trace queries. At least one group must be specified. Parentheses around the group list are optional.
 
-A trace statement can also be streamed: `BydbQLService.StreamQuery` takes the same statement and parameters and returns the traces as they are merged. See [Streamed BydbQL](./client.md#streamed-bydbql).
+A trace or measure statement can also be streamed: `BydbQLService.StreamQuery` takes the same statement and parameters and returns the traces or data points as the query produces them. See [Streamed BydbQL](./client.md#streamed-bydbql).
 
 ### 8.2. Trace Model Characteristics
 

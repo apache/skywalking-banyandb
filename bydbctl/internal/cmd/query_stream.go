@@ -160,7 +160,7 @@ func (p *streamPrinter) relay(body io.Reader, errW io.Writer) error {
 			started = true
 			p.groupStatuses = event.Header.Header.GroupStatuses
 			if event.Header.ResultType != bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_TRACE.String() {
-				return fmt.Errorf("this bydbctl cannot print the result type %q", event.Header.ResultType)
+				return fmt.Errorf("this bydbctl cannot print the result type %q: %s", event.Header.ResultType, withoutStreamHint)
 			}
 			switch semantics := event.Header.Header.ResultSemantics; semantics {
 			case modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT.String():
