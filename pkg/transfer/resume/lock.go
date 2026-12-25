@@ -60,7 +60,7 @@ const (
 	maxHolderBytes = 4096
 )
 
-// LockPath is the lock file of the progress file at path.
+// LockPath is the lock file of the file at path.
 func LockPath(path string) string { return path + ".lock" }
 
 // Holder is who holds a lock: what the holder writes into the lock file.
@@ -85,7 +85,7 @@ func Lock(path string) (unlock func() error, err error) {
 	return LockWith(path, os.Stderr)
 }
 
-// LockWith makes this process the only one working on the progress file at path, creating the
+// LockWith makes this process the only one working on the file at path, creating the
 // directory of LockPath(path) as needed. It takes the file lock on the lock
 // file (flock, LockFileEx on Windows) and writes who holds it (Holder) into the file. The kernel
 // releases the lock when its holder ends, however it ends; a lock file a killed run left behind
@@ -102,7 +102,7 @@ func LockWith(path string, warn io.Writer) (unlock func() error, err error) {
 	}
 	lockPath := LockPath(path)
 	if err = MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return nil, fmt.Errorf("progress file %s cannot be locked: %w", path, err)
+		return nil, fmt.Errorf("%s cannot be locked: %w", path, err)
 	}
 	for attempt := 0; attempt < lockAttempts; attempt++ {
 		f, held, prev, lockErr := acquire(path, lockPath)
@@ -119,7 +119,7 @@ func LockWith(path string, warn io.Writer) (unlock func() error, err error) {
 		unlock = releaser(f, lockPath, held)
 		if err = writeHolder(f, self()); err != nil {
 			_ = unlock()
-			return nil, fmt.Errorf("progress file %s cannot be locked: write %s: %w", path, lockPath, err)
+			return nil, fmt.Errorf("%s cannot be locked: write %s: %w", path, lockPath, err)
 		}
 		return unlock, nil
 	}
@@ -143,7 +143,7 @@ func acquire(path, lockPath string) (lockFile, os.FileInfo, *Holder, error) {
 		}
 		// Not a lock another process holds (a read-only file system, an I/O error, no locks
 		// available): saying another bydbctl uses the file would send the operator after none.
-		return nil, nil, nil, fmt.Errorf("progress file %s cannot be locked: %w", path, err)
+		return nil, nil, nil, fmt.Errorf("%s cannot be locked: %w", path, err)
 	}
 	// The holder removes the lock file while it holds the lock: a file opened before that is no
 	// longer at the path, and its lock excludes nobody.
@@ -163,7 +163,7 @@ func lockFileInfo(path, lockPath string) (os.FileInfo, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		f, createErr := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if createErr != nil && !errors.Is(createErr, os.ErrExist) {
-			return nil, fmt.Errorf("progress file %s cannot be locked: %w", path, createErr)
+			return nil, fmt.Errorf("%s cannot be locked: %w", path, createErr)
 		}
 		if createErr == nil {
 			_ = f.Close()
@@ -173,10 +173,10 @@ func lockFileInfo(path, lockPath string) (os.FileInfo, error) {
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("progress file %s cannot be locked: %w", path, err)
+		return nil, fmt.Errorf("%s cannot be locked: %w", path, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("progress file %s cannot be locked: %s is not a regular file (%s); remove it if no bydbctl uses %s",
+		return nil, fmt.Errorf("%s cannot be locked: %s is not a regular file (%s); remove it if no bydbctl uses %s",
 			path, lockPath, info.Mode().Type(), path)
 	}
 	return info, nil
