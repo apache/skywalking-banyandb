@@ -118,8 +118,15 @@ func buildClient(cfg *config.FsConfig) (*azblob.Client, error) {
 		return azblob.NewClientFromConnectionString(connStr, nil)
 	}
 
+	if endpoint == "" && azureCfg.AzureAccountName != "" {
+		endpoint = fmt.Sprintf("https://%s.blob.core.windows.net/", azureCfg.AzureAccountName)
+	}
+
 	// Prefer SAS token if supplied
 	if azureCfg.AzureSASToken != "" {
+		if endpoint == "" {
+			return nil, errors.New("missing Azure account name or endpoint for SAS authentication")
+		}
 		// Ensure the token starts without leading "?"
 		sas := strings.TrimPrefix(azureCfg.AzureSASToken, "?")
 		var serviceURL string
@@ -132,10 +139,6 @@ func buildClient(cfg *config.FsConfig) (*azblob.Client, error) {
 	}
 
 	if azureCfg.AzureAccountName != "" && azureCfg.AzureAccountKey != "" {
-		endpoint := azureCfg.AzureEndpoint
-		if endpoint == "" {
-			endpoint = fmt.Sprintf("https://%s.blob.core.windows.net/", azureCfg.AzureAccountName)
-		}
 		cred, err := azblob.NewSharedKeyCredential(
 			azureCfg.AzureAccountName,
 			azureCfg.AzureAccountKey,
