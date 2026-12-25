@@ -11,9 +11,9 @@ These are proposed changes; the implementation status and historical decisions
 below are not claims that this replacement has shipped. The new design takes
 precedence over their trace-specific whole-entry and equal-key-run rules.
 
-Status: **partially implemented on main for 0.13.0**. Native trace StreamQuery,
-native measure StreamQuery, BydbQL trace streaming and `bydbctl query --stream` are
-implemented. BydbQL measure and stream-model streaming remain pending. Decisions recorded in §13 on 2026-10-14
+Status: **partially implemented on main for 0.13.0**. Native and BydbQL
+StreamQuery for trace and measure and `bydbctl query --stream` for trace are merged. Public
+stream-model StreamQuery remains pending. Decisions recorded in §13 on 2026-10-14
 and 2026-10-15; implementation status checked on 2026-12-23.
 
 | Public streaming capability | Status on main |
@@ -21,8 +21,8 @@ and 2026-10-15; implementation status checked on 2026-12-23.
 | Shared streaming messages, handler infrastructure and native trace RPC/gateway | Implemented in [#1547](https://github.com/apache/skywalking-banyandb/pull/1547). |
 | BydbQL dispatcher and trace streaming | Implemented in [#1548](https://github.com/apache/skywalking-banyandb/pull/1548). |
 | `bydbctl query --stream`, YAML and NDJSON output | Implemented for trace in [#1549](https://github.com/apache/skywalking-banyandb/pull/1549). |
-| Native measure RPC and gateway | Implemented in [#1555](https://github.com/apache/skywalking-banyandb/pull/1555). |
-| BydbQL streaming for measure, native and BydbQL streaming for the stream data model | Pending; their BydbQL streaming statements currently return UNIMPLEMENTED. |
+| Native and BydbQL streaming for measure | Implemented in [#1555](https://github.com/apache/skywalking-banyandb/pull/1555) and [#1556](https://github.com/apache/skywalking-banyandb/pull/1556). |
+| Native and BydbQL streaming for the stream data model | Pending; its BydbQL streaming statements currently return UNIMPLEMENTED. |
 | Stream-model timestamp-window deduplication | Design only; not activated by the trace implementation. |
 
 For current usage, see the [client guide](../../../interacting/client.md#streamed-trace-queries)
@@ -112,7 +112,7 @@ What the unary `Query` gains:
 **Next milestone: the public streaming API.** `StreamQuery` per model (§5.1, §5.2, §5.5), its
 gateway route, `AdmitStreamContext` and the footprint invariant for streams (§7.1), the streaming
 bydbctl options (§10), BydbQL streaming (§5.4) and their tests and benchmarks. BydbQL streams a
-model as soon as that model has its `StreamQuery`: trace is done, stream and measure follow. Decisions 1, 2 and
+model as soon as that model has its `StreamQuery`: trace and measure are done, stream follows. Decisions 1, 2 and
 4 of §13 apply there. It reuses the 0.12.0 transport unchanged: the public stream is the liaison
 merge of 0.12.0 with chunks forwarded to the client instead of collected.
 
@@ -512,7 +512,8 @@ models, so nothing waits for a table result.
 | Statement | `StreamQuery` |
 |---|---|
 | Trace | Implemented, on the executor of `TraceService.StreamQuery` |
-| Stream, measure | `UNIMPLEMENTED` until the model has its `StreamQuery` |
+| Measure | Implemented, on the executor of `MeasureService.StreamQuery` |
+| Stream | `UNIMPLEMENTED` until the model has its `StreamQuery` |
 | Property, `SHOW TOP` | `UNIMPLEMENTED`; not designed |
 
 **The client chooses.** A client that wants a stream calls `StreamQuery`; with bydbctl, that is

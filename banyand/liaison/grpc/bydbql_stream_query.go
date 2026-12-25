@@ -19,6 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
+	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/pkg/bydbql"
@@ -42,6 +43,11 @@ func bydbQLStreamEvents[R proto.Message](resultType bydbqlv1.StreamQueryResultTy
 	}
 }
 
+var bydbQLMeasureStreamEvents = bydbQLStreamEvents(bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_MEASURE,
+	func(points []*measurev1.DataPoint) *bydbqlv1.StreamQueryResponse {
+		return &bydbqlv1.StreamQueryResponse{Event: &bydbqlv1.StreamQueryResponse_MeasureChunk{MeasureChunk: &measurev1.DataPointChunk{DataPoints: points}}}
+	})
+
 var bydbQLTraceStreamEvents = bydbQLStreamEvents(bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_TRACE,
 	func(traces []*tracev1.Trace) *bydbqlv1.StreamQueryResponse {
 		return &bydbqlv1.StreamQueryResponse{Event: &bydbqlv1.StreamQueryResponse_TraceChunk{TraceChunk: &tracev1.TraceChunk{Traces: traces}}}
@@ -57,19 +63,28 @@ func (b *bydbQLService) StreamQuery(request *bydbqlv1.StreamQueryRequest, stream
 	ctx := stream.Context()
 	call := b.startCall(req, streamQueryMethod, bydbqlv1.BydbQLService_StreamQuery_FullMethodName)
 	defer func() { b.finishCall(call, err) }()
-	result, _, planHandle, err := b.prepareCall(ctx, call)
+	result, rawPlan, planHandle, err := b.prepareCall(ctx, call)
 	defer planHandle.Release()
 	if err != nil {
 		return err
 	}
 	switch result.Type {
 	case bydbql.QueryTypeTrace:
-		return b.traceSvc.streamQuery(ctx, result.QueryRequest.(*tracev1.QueryRequest), traceStreamCall{
-			start:   call.start,
-			options: request.GetOptions(),
-			events:  bydbQLTraceStreamEvents,
-			send:    func(event proto.Message) error { return stream.Send(event.(*bydbqlv1.StreamQueryResponse)) },
-			empty:   result.Empty,
+		traceCall := newStreamCall(call.start, request.GetOptions(), bydbQLTraceStreamEvents, stream.Send)
+		if result.Empty {
+			traceCall.window = func() (uint32, uint32) { return 0, 0 }
+		}
+		return b.traceSvc.streamQuery(ctx, result.QueryRequest.(*tracev1.QueryRequest), traceCall)
+	case bydbql.QueryTypeMeasure:
+		measureReq := result.QueryRequest.(*measurev1.QueryRequest)
+		// The checks and the plan of queryQLMeasure, run incrementally.
+		if err = b.validateQLIndexes(ctx, measureReq, rawPlan); err != nil {
+			return planQueryStatus(err)
+		}
+		return b.measureSvc.streamQuery(ctx, measureReq, measureStreamCall{
+			streamCall: newStreamCall(call.start, request.GetOptions(), bydbQLMeasureStreamEvents, stream.Send),
+			plan:       rawPlan,
+			fromQL:     true,
 		})
 	default:
 		return status.Errorf(codes.Unimplemented, "%s queries cannot be streamed, use BydbQLService.Query", result.Type)

@@ -290,6 +290,9 @@ var _ = Describe("BydbQL query", Ordered, func() {
 	It("does not fall back to the plain query", func() {
 		var out bytes.Buffer
 		_, err := runQuery(context.Background(), &out, addr, "query: SELECT * FROM MEASURE service_cpm_minute IN sw_metric TIME > '-15m'", "--stream")
+		Expect(err).To(MatchError(ContainSubstring("cannot print the result type")))
+		Expect(err).To(MatchError(ContainSubstring("without --stream")))
+		_, err = runQuery(context.Background(), &out, addr, "query: SELECT * FROM STREAM sw IN default TIME > '-15m'", "--stream")
 		Expect(err).To(MatchError(ContainSubstring("the server cannot stream this query")))
 		Expect(err).To(MatchError(ContainSubstring("without --stream")))
 
