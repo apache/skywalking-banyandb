@@ -40,6 +40,10 @@ distributed-{nodeID}
 └── build-iterator
 ```
 
+A time-bucketed aggregation has no `apply-top-to-reduce` span, except on index-mode measures: its Top runs inside
+`reduce-raw-frames`, which then carries `top_n` and `top_asc` but not the
+rows that went in and out of the Top.
+
 Rows path:
 
 ```text

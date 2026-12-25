@@ -1,6 +1,6 @@
 # Top over time buckets in bounded memory
 
-Part of [#14298](https://github.com/apache/skywalking/issues/14298).
+Part of [#14298](https://github.com/apache/skywalking/issues/14298). Implemented; "today" below is the liaison before it.
 
 ## Problem
 
