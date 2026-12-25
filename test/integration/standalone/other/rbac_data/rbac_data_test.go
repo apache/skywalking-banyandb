@@ -768,14 +768,54 @@ var _ = g.Describe("rbac-data group-scoped data authorization through the real l
 		gm.Expect(forbiddenStatus).To(gm.Equal(http.StatusForbidden), "the alpha reader's beta HTTP ByDBQL query returned %s", forbiddenPayload)
 		gm.Expect(forbiddenPayload).NotTo(gm.ContainSubstring(markerBeta))
 
-		// The streaming method decides in the same way, before it looks at whether the type can be streamed.
-		streamStatus := func(a actor, query string) codes.Code {
-			stream, openErr := bydbql.StreamQuery(a.ctx(), &bydbqlv1.StreamQueryRequest{Query: &bydbqlv1.QueryRequest{Query: query}})
-			gm.Expect(openErr).NotTo(gm.HaveOccurred())
-			_, recvErr := stream.Recv()
-			return status.Code(recvErr)
+		// Measure statements can be streamed. Use a valid time range and wait for both markers,
+		// so an allowed response proves scope enforcement against readable data in both groups.
+		gm.Eventually(func() []string {
+			resp, queryErr := measures.Query(adminActor.ctx(), markerQuery(baseTime, groupAlpha, groupBeta))
+			if queryErr != nil {
+				return nil
+			}
+			return markersIn(resp)
+		}, flags.EventuallyTimeout).Should(gm.ConsistOf(markerAlpha, markerBeta))
+		streamRequest := func(query string) *bydbqlv1.StreamQueryRequest {
+			return &bydbqlv1.StreamQueryRequest{Query: &bydbqlv1.QueryRequest{
+				Query: query + " TIME BETWEEN ? AND ?",
+				Params: []*modelv1.TagValue{
+					{Value: &modelv1.TagValue_Timestamp{Timestamp: timestamppb.New(baseTime.Add(-time.Hour))}},
+					{Value: &modelv1.TagValue_Timestamp{Timestamp: timestamppb.New(baseTime.Add(time.Hour))}},
+				},
+			}}
 		}
-		gm.Expect(streamStatus(readerAlphaActor, allowed)).To(gm.Equal(codes.Unimplemented))
+		allowedStream, openErr := bydbql.StreamQuery(readerAlphaActor.ctx(), streamRequest(allowed))
+		gm.Expect(openErr).NotTo(gm.HaveOccurred())
+		header, recvErr := allowedStream.Recv()
+		gm.Expect(recvErr).NotTo(gm.HaveOccurred())
+		gm.Expect(header.GetHeader().GetResultType()).To(gm.Equal(bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_MEASURE))
+		streamed := &measurev1.QueryResponse{}
+		var trailer *modelv1.StreamTrailer
+		for {
+			event, eventErr := allowedStream.Recv()
+			if errors.Is(eventErr, io.EOF) {
+				break
+			}
+			gm.Expect(eventErr).NotTo(gm.HaveOccurred())
+			streamed.DataPoints = append(streamed.DataPoints, event.GetMeasureChunk().GetDataPoints()...)
+			if event.GetTrailer() != nil {
+				trailer = event.GetTrailer()
+			}
+		}
+		gm.Expect(trailer).NotTo(gm.BeNil(), "an allowed stream must complete successfully")
+		gm.Expect(trailer.GetCompletion()).To(gm.Equal(modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED))
+		gm.Expect(markersIn(streamed)).To(gm.ConsistOf(markerAlpha), "a streamed query must not leak beta's marker")
+
+		// Refused streams must fail before any header or data is sent.
+		streamStatus := func(a actor, query string) codes.Code {
+			stream, streamErr := bydbql.StreamQuery(a.ctx(), streamRequest(query))
+			gm.Expect(streamErr).NotTo(gm.HaveOccurred())
+			event, eventErr := stream.Recv()
+			gm.Expect(event).To(gm.BeNil())
+			return status.Code(eventErr)
+		}
 		gm.Expect(streamStatus(readerAlphaActor, fmt.Sprintf("SELECT * FROM MEASURE %s IN %s, %s", fixtureMeasure, groupAlpha, groupBeta))).
 			To(gm.Equal(codes.PermissionDenied))
 		gm.Expect(streamStatus(monitorActor, allowed)).To(gm.Equal(codes.PermissionDenied))

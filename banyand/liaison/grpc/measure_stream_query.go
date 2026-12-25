@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -30,6 +31,7 @@ import (
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/query/ql"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 	vmeasure "github.com/apache/skywalking-banyandb/pkg/query/vectorized/measure"
@@ -62,18 +64,44 @@ func (ms *measureService) StreamQuery(request *measurev1.StreamQueryRequest, str
 	if req == nil {
 		return status.Error(codes.InvalidArgument, "query request is nil")
 	}
-	return runStreamQuery(stream.Context(), ms.streamDeps(), streamQuery[*measurev1.DataPoint]{
-		start:        start,
+	return ms.streamQuery(stream.Context(), req, measureStreamCall{
+		streamCall: newStreamCall(start, request.GetOptions(), measureStreamEvents, stream.Send),
+	})
+}
+
+// measureStreamCall is a streamed measure call plus what BydbQL adds.
+type measureStreamCall struct {
+	streamCall[*measurev1.DataPoint]
+	// plan is the compiled plan of a BydbQL statement, run over the rows as in BydbQLService.Query. It is nil for MeasureService.
+	plan *ql.RawPlan
+	// fromQL is set for a BydbQL statement. Without a plan, its empty count distinct is one row of zero.
+	fromQL bool
+}
+
+// streamQuery runs an authorized query and sends its events with the call.
+func (ms *measureService) streamQuery(ctx context.Context, req *measurev1.QueryRequest, call measureStreamCall) error {
+	q := streamQuery[*measurev1.DataPoint]{
+		streamCall:   call.streamCall,
 		req:          req,
-		options:      request.GetOptions(),
-		send:         func(event proto.Message) error { return stream.Send(event.(*measurev1.StreamQueryResponse)) },
-		events:       measureStreamEvents,
 		model:        "measure",
 		defaultLimit: vmeasure.DefaultLimit,
 		defaultRows:  defaultMeasureStreamRows,
-	}, func(ctx context.Context, out *resultStream[*measurev1.DataPoint]) error {
-		return ms.streamDataPoints(vectorized.WithQueryMemoryScope(ctx), req, out)
+	}
+	if call.plan != nil {
+		q.window = func() (uint32, uint32) { return planWindow(call.plan) }
+	}
+	return runStreamQuery(ctx, ms.streamDeps(), q, func(ctx context.Context, out *resultStream[*measurev1.DataPoint]) error {
+		return ms.streamDataPoints(vectorized.WithQueryMemoryScope(ctx), req, call, out)
 	})
+}
+
+// planWindow is the limit and offset of a plan, which applies them after its operators. A statement without LIMIT
+// returns every row, as in BydbQLService.Query, so its limit is the list-all one.
+func planWindow(plan *ql.RawPlan) (limit, offset uint32) {
+	if plan.Limit == nil {
+		return math.MaxUint32, 0
+	}
+	return *plan.Limit, plan.Offset
 }
 
 func (ms *measureService) streamDeps() streamQueryDeps {
@@ -84,27 +112,38 @@ func (ms *measureService) streamDeps() streamQueryDeps {
 }
 
 // streamDataPoints gates and runs the query, sending every event from the header to the trailer.
-func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.QueryRequest, out *resultStream[*measurev1.DataPoint]) error {
+func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.QueryRequest, call measureStreamCall,
+	out *resultStream[*measurev1.DataPoint],
+) error {
 	if req.Trace {
 		out.startTrace(ctx, req, "measure-grpc", "response_data_point_count")
 	}
+	running := measureStream{req: req, call: call, out: out}
+	plan := call.plan
 	gatedStatuses, shortCircuit := ms.gateQuery(req, rpcLabelMeasureStreamQuery)
-	if shortCircuit || ms.applyClamp(req) {
-		// Nothing is scanned, and the empty result is the one of the unary query.
-		return out.shortCircuit(ctx, gatedStatuses)
+	if shortCircuit {
+		return running.whole(ctx, &measurev1.QueryResponse{GroupStatuses: gatedStatuses}, false)
+	}
+	resp, scanned, err := ms.completedResult(ctx, req, plan, gatedStatuses)
+	if err != nil {
+		return err
+	}
+	if resp != nil {
+		return running.whole(ctx, resp, scanned)
 	}
 	feat, err := ms.broadcaster.Publish(ctx, data.TopicMeasureQuery,
-		bus.NewMessage(bus.MessageID(out.start.UnixNano()), measureBatchRequest(req, nil)))
+		bus.NewMessage(bus.MessageID(out.start.UnixNano()), measureBatchRequest(req, plan)))
 	if err != nil {
 		return err
 	}
 	msg, err := feat.Get()
 	if errors.Is(err, io.EOF) {
 		// No node holds the measure: the result is empty, as in the unary query.
-		if err = out.sendHeader(ctx, gatedStatuses, false, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
-			return err
+		resp, emptyErr := emptyPlannedMeasure(ctx, gatedStatuses, plan)
+		if emptyErr != nil {
+			return emptyErr
 		}
-		return out.complete(ctx, nil)
+		return running.whole(ctx, resp, true)
 	}
 	if err != nil {
 		return err
@@ -112,8 +151,16 @@ func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.Q
 	switch result := msg.Data().(type) {
 	case vmeasure.BatchQueryResult:
 		out.nodes = result.Nodes()
-		if err = ms.relayDataPoints(ctx, gatedStatuses, result, out); err != nil {
+		if err = ms.relayDataPoints(ctx, gatedStatuses, result, plan, out); err != nil {
 			return err
+		}
+		if out.rows+uint64(len(out.pending)) == 0 {
+			// Only a row the unary query adds to an empty result can be due here.
+			for _, point := range running.withEmptyRow(&measurev1.QueryResponse{GroupStatuses: gatedStatuses}).GetDataPoints() {
+				if err = out.add(ctx, point); err != nil {
+					return err
+				}
+			}
 		}
 		return out.complete(ctx, result.QueryTrace())
 	case *common.Error:
@@ -125,9 +172,59 @@ func (ms *measureService) streamDataPoints(ctx context.Context, req *measurev1.Q
 	}
 }
 
+// completedResult is the result of a query that needs no rows from the data nodes, or nil. scanned is false when nothing was
+// read for it.
+func (ms *measureService) completedResult(ctx context.Context, req *measurev1.QueryRequest, plan *ql.RawPlan,
+	statuses map[string]modelv1.Status,
+) (resp *measurev1.QueryResponse, scanned bool, err error) {
+	if ms.applyClamp(req) || isEmptyRawQuery(plan) {
+		// An aggregate of a statement still has its row over no input.
+		resp, err = emptyPlannedMeasure(ctx, statuses, plan)
+		return resp, false, err
+	}
+	if ms.canUseNativeAggregate(req, plan) {
+		// The data nodes merge the groups of the aggregate, so its result comes at once. MaxGroups bounds it.
+		resp, err = ms.executeNativeAggregate(ctx, req, statuses, plan)
+		return resp, true, err
+	}
+	return nil, false, nil
+}
+
+// measureStream is one running streamed measure query.
+type measureStream struct {
+	req  *measurev1.QueryRequest
+	out  *resultStream[*measurev1.DataPoint]
+	call measureStreamCall
+}
+
+// withEmptyRow adds the zero row of an empty BydbQL count distinct, as the unary query does.
+func (s measureStream) withEmptyRow(resp *measurev1.QueryResponse) *measurev1.QueryResponse {
+	if isUnplannedQL(s.call.fromQL, s.call.plan) {
+		return completeEmptyQLCountDistinct(s.req, resp)
+	}
+	return resp
+}
+
+// whole sends a result completed at once. scanned is false when nothing was read.
+func (s measureStream) whole(ctx context.Context, resp *measurev1.QueryResponse, scanned bool) error {
+	resp = s.withEmptyRow(resp)
+	if !scanned && len(resp.GetDataPoints()) == 0 {
+		return s.out.shortCircuit(ctx, resp.GetGroupStatuses())
+	}
+	if err := s.out.sendHeader(ctx, resp.GetGroupStatuses(), false, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
+		return err
+	}
+	for _, point := range resp.GetDataPoints() {
+		if err := s.out.add(ctx, point); err != nil {
+			return err
+		}
+	}
+	return s.out.complete(ctx, resp.GetTrace())
+}
+
 // relayDataPoints sends the header and then the data points of result until it ends or the limit is reached.
 func (ms *measureService) relayDataPoints(ctx context.Context, statuses map[string]modelv1.Status,
-	result vmeasure.BatchQueryResult, out *resultStream[*measurev1.DataPoint],
+	result vmeasure.BatchQueryResult, plan *ql.RawPlan, out *resultStream[*measurev1.DataPoint],
 ) (err error) {
 	scan := ql.NewNativeScan(result)
 	defer func() {
@@ -138,7 +235,7 @@ func (ms *measureService) relayDataPoints(ctx context.Context, statuses map[stri
 	if err = out.sendHeader(ctx, statuses, false, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
 		return err
 	}
-	rows := startDataPointRows(ctx, ms.l, result, scan)
+	rows := startDataPointRows(ctx, ms.l, result, scan, plan)
 	defer func() {
 		if closeErr := rows.close(); err == nil {
 			err = closeErr
@@ -173,22 +270,28 @@ type dataPointRows struct {
 	ended  bool
 }
 
-func startDataPointRows(ctx context.Context, log *logger.Logger, result vmeasure.BatchQueryResult, scan vectorized.PullOperator) *dataPointRows {
+func startDataPointRows(ctx context.Context, log *logger.Logger, result vmeasure.BatchQueryResult, scan vectorized.PullOperator,
+	plan *ql.RawPlan,
+) *dataPointRows {
 	readCtx, cancel := context.WithCancel(ctx)
 	r := &dataPointRows{rows: make(chan []*measurev1.DataPoint), cancel: cancel}
 	r.task = run.Go(readCtx, "measure-stream-query-read", log, func(readCtx context.Context) {
 		defer close(r.rows)
-		r.err = readDataPoints(readCtx, result, scan, r.rows)
+		r.err = readDataPoints(readCtx, result, scan, plan, r.rows)
 	})
 	return r
 }
 
-func readDataPoints(ctx context.Context, result vmeasure.BatchQueryResult, scan vectorized.PullOperator,
+func readDataPoints(ctx context.Context, result vmeasure.BatchQueryResult, scan vectorized.PullOperator, plan *ql.RawPlan,
 	rows chan<- []*measurev1.DataPoint,
 ) error {
 	var batch rowBatch
 	ctx = vectorized.WithStreamedRows(ctx, func(ctx context.Context) error { return batch.handOff(ctx, rows) })
-	err := forEachDataPoint(ctx, result, scan, func(point *measurev1.DataPoint) error {
+	iter, err := measureRowIterator(ctx, result, scan, plan)
+	if err != nil {
+		return err
+	}
+	err = forEachDataPoint(ctx, iter, func(point *measurev1.DataPoint) error {
 		batch = append(batch, point)
 		return nil
 	})
@@ -212,6 +315,21 @@ func (b *rowBatch) handOff(ctx context.Context, rows chan<- []*measurev1.DataPoi
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// measureRowIterator returns the rows of the result as the unary query reads them: with the operators of the plan of a
+// BydbQL statement, or with the native limit and projection.
+func measureRowIterator(ctx context.Context, result vmeasure.BatchQueryResult, scan vectorized.PullOperator,
+	plan *ql.RawPlan,
+) (executor.MIterator, error) {
+	if plan == nil {
+		return result.NativeIteratorFrom(ctx, scan)
+	}
+	operator, err := ql.WrapRaw(ctx, scan, plan)
+	if err != nil {
+		return nil, err
+	}
+	return ql.RawIterator(ctx, operator)
 }
 
 func (r *dataPointRows) Node() string { return "" }

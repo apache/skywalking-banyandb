@@ -21,6 +21,7 @@ import (
 	"cmp"
 	"errors"
 	"io"
+	"math"
 
 	gm "github.com/onsi/gomega"
 
@@ -57,8 +58,12 @@ type StreamContract struct {
 	Options           *modelv1.StreamOptions
 	DefaultChunkRows  uint32
 	DefaultChunkBytes uint64
-	Limit             uint64
+	// Limit is the effective limit the header must have, or AnyLimit.
+	Limit uint64
 }
+
+// AnyLimit skips the effective limit check, for statements whose limit the planner picks.
+const AnyLimit uint64 = math.MaxUint64
 
 // CollectStreamEvents receives a streamed query to its end and checks the order of the events, the bounds of every
 // chunk and the statistics of the trailer. It returns the status error of a failed query, which must not have had a
@@ -102,10 +107,13 @@ func CollectStreamEvents[R any](innerGm gm.Gomega, contract StreamContract, recv
 	innerGm.Expect(stats.GetRows()).To(gm.Equal(uint64(len(result.Rows))))
 	innerGm.Expect(stats.GetChunks()).To(gm.Equal(chunks))
 	innerGm.Expect(stats.GetBytes()).To(gm.Equal(chunkBytes))
-	innerGm.Expect(result.Header.GetEffectiveLimit()).To(gm.Equal(contract.Limit))
+	limit := result.Header.GetEffectiveLimit()
+	if contract.Limit != AnyLimit {
+		innerGm.Expect(limit).To(gm.Equal(contract.Limit), "the effective limit")
+	}
 	if !result.Header.GetShortCircuit() {
 		completion := modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED
-		if stats.GetRows() == contract.Limit {
+		if stats.GetRows() == limit {
 			completion = modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED
 		}
 		innerGm.Expect(result.Trailer.GetCompletion()).To(gm.Equal(completion))
