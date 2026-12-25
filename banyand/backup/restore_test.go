@@ -25,6 +25,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	"github.com/apache/skywalking-banyandb/banyand/backup/snapshot"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
@@ -85,6 +87,7 @@ func TestRestoreDelete(t *testing.T) {
 	}
 
 	timeDir := testTimeDir
+	writeRestoreTestFile(t, filepath.Join(remoteDir, timeDir, "measure", "test.txt"), "remote")
 	err = restoreCatalog(fs, timeDir, localRestoreDir, commonv1.Catalog_CATALOG_STREAM)
 	if err != nil {
 		t.Fatalf("restoreCatalog failed: %v", err)
@@ -146,6 +149,7 @@ func TestRestoreSchemaPropertyDelete(t *testing.T) {
 	}
 
 	timeDir := testTimeDir
+	writeRestoreTestFile(t, filepath.Join(remoteDir, timeDir, "measure", "test.txt"), "remote")
 	err = restoreByName(fs, timeDir, localRestoreDir, snapshot.SchemaPropertyCatalogName)
 	if err != nil {
 		t.Fatalf("restoreByName failed: %v", err)
@@ -288,4 +292,67 @@ func (r *restoreTraversalFS) Delete(_ context.Context, _ string) error {
 
 func (r *restoreTraversalFS) Close() error {
 	return nil
+}
+
+func TestRestoreMissingBackup(t *testing.T) {
+	tests := []struct {
+		name       string
+		timeDir    string
+		remoteFile string
+	}{
+		{name: "no such time dir", timeDir: "2025-02-13", remoteFile: "2025-02-12/stream/test.txt"},
+		{name: "part of a time dir name", timeDir: "2025-02", remoteFile: "2025-02-12/stream/test.txt"},
+		{name: "empty time dir", timeDir: "", remoteFile: "2025-02-12/stream/test.txt"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			remoteDir := t.TempDir()
+			writeRestoreTestFile(t, filepath.Join(remoteDir, filepath.FromSlash(tt.remoteFile)), "remote")
+			fs, err := local.NewFS(remoteDir)
+			require.NoError(t, err)
+			defer fs.Close()
+
+			localRoot := t.TempDir()
+			localFile := filepath.Join(localRoot, "stream", storage.DataDir, "local.txt")
+			writeRestoreTestFile(t, localFile, "local")
+			timeDirFile := filepath.Join(localRoot, "stream", "time-dir")
+			writeRestoreTestFile(t, timeDirFile, tt.timeDir)
+
+			require.Error(t, restoreFromTimeDir(fs, localRoot, "stream"))
+			require.FileExists(t, localFile, "local data must be kept")
+			require.FileExists(t, timeDirFile, "time-dir must be kept for a retry")
+		})
+	}
+}
+
+func TestCheckBackupExistsIgnoresLongerNames(t *testing.T) {
+	// Object stores return this for the prefix "2025-02".
+	fs := &restoreTraversalFS{files: []string{"2025-02-12/stream/test.txt"}}
+	require.ErrorContains(t, checkBackupExists(fs, "2025-02"), "no backup found")
+	require.NoError(t, checkBackupExists(fs, "2025-02-12"))
+	require.NoError(t, checkBackupExists(fs, "2025-02-12/"))
+}
+
+func TestRestoreEmptyCatalog(t *testing.T) {
+	remoteDir := t.TempDir()
+	writeRestoreTestFile(t, filepath.Join(remoteDir, "2025-02-12", "measure", "test.txt"), "remote")
+	fs, err := local.NewFS(remoteDir)
+	require.NoError(t, err)
+	defer fs.Close()
+
+	localRoot := t.TempDir()
+	localFile := filepath.Join(localRoot, "stream", storage.DataDir, "local.txt")
+	writeRestoreTestFile(t, localFile, "local")
+	timeDirFile := filepath.Join(localRoot, "stream", "time-dir")
+	writeRestoreTestFile(t, timeDirFile, "2025-02-12")
+
+	require.NoError(t, restoreFromTimeDir(fs, localRoot, "stream"))
+	require.NoFileExists(t, localFile)
+	require.NoFileExists(t, timeDirFile)
+}
+
+func writeRestoreTestFile(t *testing.T, name, content string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(name), storage.DirPerm))
+	require.NoError(t, os.WriteFile(name, []byte(content), storage.FilePerm))
 }

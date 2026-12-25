@@ -165,6 +165,9 @@ func restoreFromTimeDir(fs remote.FS, rootPath, catalogName string) error {
 		return err
 	}
 	timeDir := strings.TrimSpace(string(data))
+	if timeDir == "" {
+		return fmt.Errorf("%s restore failed: time-dir file %s is empty", catalogName, timeDirPath)
+	}
 	if err = restoreByName(fs, timeDir, rootPath, catalogName); err != nil {
 		return fmt.Errorf("%s restore failed: %w", catalogName, err)
 	}
@@ -183,6 +186,13 @@ func restoreByName(fs remote.FS, timeDir, rootPath, catalogName string) error {
 	remoteFiles, err := fs.List(context.Background(), remotePrefix)
 	if err != nil {
 		return fmt.Errorf("failed to list remote files: %w", err)
+	}
+	if len(remoteFiles) == 0 {
+		// The catalog may have been empty when the backup ran. Only trust that if the backup itself exists,
+		// because everything missing from the remote is deleted locally below.
+		if err = checkBackupExists(fs, timeDir); err != nil {
+			return err
+		}
 	}
 
 	localDir := filepath.Join(rootPath, catalogName, storage.DataDir)
@@ -240,6 +250,22 @@ func restoreByName(fs remote.FS, timeDir, rootPath, catalogName string) error {
 	}
 
 	return nil
+}
+
+// checkBackupExists returns an error if the remote storage has no file under timeDir.
+func checkBackupExists(fs remote.FS, timeDir string) error {
+	cleanTimeDir := path.Clean(filepath.ToSlash(timeDir))
+	files, err := fs.List(context.Background(), cleanTimeDir)
+	if err != nil {
+		return fmt.Errorf("failed to list remote files: %w", err)
+	}
+	// Object stores match by plain prefix, so "2025-02" also lists "2025-02-12/...".
+	for _, file := range files {
+		if strings.HasPrefix(filepath.ToSlash(file), cleanTimeDir+"/") {
+			return nil
+		}
+	}
+	return fmt.Errorf("no backup found for time dir %q in the remote storage", timeDir)
 }
 
 func validatedRemoteRelPath(timeDir, catalogName, remoteFile string) (string, error) {

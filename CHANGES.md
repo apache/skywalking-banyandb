@@ -33,6 +33,7 @@ Release Notes.
 - Fix the FODC proxy's `/metrics-windows` and the agent's `/metrics` giving a value the time of another polling cycle when its series started late or missed a cycle. The agent now keeps the time of every value, so the same memory holds about a third less history, and a series that is no longer updated keeps its old time on the agent's `/metrics`.
 - Fix measure queries failing with `query memory pool exhausted` when a time-ordered merge just fits the query's memory, or has many blocks. The scan now slices such a merge when that saves enough memory, and opens one slice at a time.
 - Stop one silent FODC agent from holding up every metrics request on the proxy for up to 5 minutes: `/metrics` and `/metrics-windows` now wait for their agents for at most 80% of `--http-write-timeout`, whatever the window.
+- Fail `restore` when the `time-dir` file is empty or names a backup that the remote storage does not have, instead of deleting all local data of the catalog and reporting success. Fixes [apache/skywalking#14430](https://github.com/apache/skywalking/issues/14430).
 
 ### Features
 

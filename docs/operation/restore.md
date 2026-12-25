@@ -114,6 +114,7 @@ restore run \
 
 - The tool reads the timedir files (e.g., `/data/stream/time-dir`) to fetch the appropriate timestamp.
 - Local data is compared with the remote backup snapshot; orphaned files in local directories are removed.
+- If a timedir file is empty, or the source has no backup under its timestamp, the restore fails without changing that catalog's local data or its timedir file.
 - Upon success, the timedir marker files are deleted to ensure a clean recovery state.
 
 #### Cloud Storage Examples
