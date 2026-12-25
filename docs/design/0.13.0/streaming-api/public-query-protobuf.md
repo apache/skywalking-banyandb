@@ -7,8 +7,9 @@ streaming in [#1548](https://github.com/apache/skywalking-banyandb/pull/1548), a
 `bydbctl query --stream` in
 [#1549](https://github.com/apache/skywalking-banyandb/pull/1549).
 
-Public native and BydbQL streaming for measure and the stream data model remain
-pending. The stream timestamp-window option below is still a proposal, not a
+Native measure streaming is in
+[#1555](https://github.com/apache/skywalking-banyandb/pull/1555). BydbQL measure
+streaming and the stream data model remain pending. The stream timestamp-window option below is still a proposal, not a
 feature of the implemented trace API. BydbQL streaming currently rejects measure,
 stream, property and dedicated TopN statements with UNIMPLEMENTED before output.
 Existing unary APIs remain available.
@@ -572,7 +573,7 @@ stream drained node streams before merging. The merged trace StreamQuery now use
 a lazy ordered merge and incremental data-node scanning, shared by native and
 BydbQL entry points. Its unary Query retains the whole-result merge.
 
-The public measure and stream-model handlers remain implementation work.
+The public stream-model handler remains implementation work.
 Multi-group stream data-node materialization must also be addressed to meet the
 intended memory behavior. Wrapping an existing unary response in chunks would
 implement the protobuf shape without delivering progressive execution.
@@ -605,8 +606,10 @@ specification for all three models. Trace now has implemented coverage in
 `test/integration/standalone/trace_stream` and
 `test/integration/distributed/trace_stream`, including BydbQL fixture coverage;
 its measured results and gate history are in [trace-benchmark.md](trace-benchmark.md).
-These results do not establish coverage or performance for the pending measure
-and stream-model APIs.
+The measure suites are `test/integration/standalone/measure_stream` and
+`test/integration/distributed/measure_stream`, with results in
+[measure-benchmark.md](measure-benchmark.md). These results do not establish coverage
+or performance for the pending stream-model API.
 
 ### Correctness oracle and comparison procedure
 

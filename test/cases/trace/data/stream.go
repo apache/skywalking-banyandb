@@ -20,8 +20,6 @@ package data
 import (
 	"cmp"
 	"context"
-	"errors"
-	"io"
 	"io/fs"
 	"regexp"
 	"slices"
@@ -49,29 +47,11 @@ const (
 	defaultChunkBytes  = 2 << 20
 )
 
-// streamOptionSets are the chunk sizes every streamed query is checked with. The result must not depend on them.
-var streamOptionSets = []*modelv1.StreamOptions{
-	nil,
-	{MaxChunkRows: 1},
-	{MaxChunkRows: 7},
-	{MaxChunkBytes: 1 << 10},
-	{MaxChunkBytes: 64 << 10},
-	{MaxChunkRows: 2, MaxChunkBytes: 1 << 10},
-}
-
 // StreamedQuery is the checked result of one successful streamed query.
 type StreamedQuery struct {
 	Header  *modelv1.StreamHeader
 	Trailer *modelv1.StreamTrailer
 	Traces  []*tracev1.Trace
-}
-
-// streamedEvent is one event of either API. It has the size of the response it came in.
-type streamedEvent struct {
-	header  *modelv1.StreamHeader
-	trailer *modelv1.StreamTrailer
-	traces  []*tracev1.Trace
-	size    uint64
 }
 
 // CollectStream runs a streamed query to its end and checks the order of the events, the bounds of every chunk and the
@@ -81,10 +61,10 @@ func CollectStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientC
 	if err != nil {
 		return &StreamedQuery{}, err
 	}
-	return collectEvents(innerGm, request.GetOptions(), uint64(cmp.Or(request.GetQuery().GetLimit(), defaultStreamLimit)), func() (*streamedEvent, error) {
+	return collectEvents(innerGm, request.GetOptions(), uint64(cmp.Or(request.GetQuery().GetLimit(), defaultStreamLimit)), func() (*traceEvent, error) {
 		event, recvErr := stream.Recv()
-		return &streamedEvent{
-			header: event.GetHeader(), trailer: event.GetTrailer(), traces: event.GetChunk().GetTraces(), size: uint64(proto.Size(event)),
+		return &traceEvent{
+			Header: event.GetHeader(), Trailer: event.GetTrailer(), Rows: event.GetChunk().GetTraces(), Size: uint64(proto.Size(event)),
 		}, recvErr
 	})
 }
@@ -95,65 +75,25 @@ func CollectQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.Clien
 	if err != nil {
 		return &StreamedQuery{}, err
 	}
-	return collectEvents(innerGm, request.GetOptions(), limit, func() (*streamedEvent, error) {
+	return collectEvents(innerGm, request.GetOptions(), limit, func() (*traceEvent, error) {
 		event, recvErr := stream.Recv()
 		if header := event.GetHeader(); header != nil {
 			innerGm.Expect(header.GetResultType()).To(gm.Equal(bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_TRACE))
 		}
-		return &streamedEvent{
-			header: event.GetHeader().GetHeader(), trailer: event.GetTrailer(), traces: event.GetTraceChunk().GetTraces(), size: uint64(proto.Size(event)),
+		return &traceEvent{
+			Header: event.GetHeader().GetHeader(), Trailer: event.GetTrailer(), Rows: event.GetTraceChunk().GetTraces(), Size: uint64(proto.Size(event)),
 		}, recvErr
 	})
 }
 
-func collectEvents(innerGm gm.Gomega, options *modelv1.StreamOptions, limit uint64, recv func() (*streamedEvent, error)) (*StreamedQuery, error) {
-	maxRows := cmp.Or(options.GetMaxChunkRows(), defaultChunkRows)
-	maxBytes := cmp.Or(options.GetMaxChunkBytes(), defaultChunkBytes)
-	result := &StreamedQuery{}
-	var chunks, chunkBytes uint64
-	for {
-		event, recvErr := recv()
-		if errors.Is(recvErr, io.EOF) {
-			break
-		}
-		if recvErr != nil {
-			innerGm.Expect(result.Trailer).To(gm.BeNil(), "a failed stream must not have a trailer")
-			return result, recvErr
-		}
-		innerGm.Expect(result.Trailer).To(gm.BeNil(), "the trailer must be the last event")
-		if event.header != nil {
-			innerGm.Expect(result.Header).To(gm.BeNil(), "the header must be sent once")
-			result.Header = event.header
-			continue
-		}
-		innerGm.Expect(result.Header).NotTo(gm.BeNil(), "the header must be the first event")
-		if event.trailer != nil {
-			result.Trailer = event.trailer
-			continue
-		}
-		innerGm.Expect(event.traces).NotTo(gm.BeEmpty(), "a chunk must not be empty, and progress was not requested")
-		innerGm.Expect(len(event.traces)).To(gm.BeNumerically("<=", maxRows))
-		if len(event.traces) > 1 {
-			innerGm.Expect(event.size).To(gm.BeNumerically("<=", maxBytes))
-		}
-		chunks++
-		chunkBytes += event.size
-		result.Traces = append(result.Traces, event.traces...)
-	}
-	innerGm.Expect(result.Trailer).NotTo(gm.BeNil(), "a successful stream must have a trailer")
-	stats := result.Trailer.GetStats()
-	innerGm.Expect(stats.GetRows()).To(gm.Equal(uint64(len(result.Traces))))
-	innerGm.Expect(stats.GetChunks()).To(gm.Equal(chunks))
-	innerGm.Expect(stats.GetBytes()).To(gm.Equal(chunkBytes))
-	innerGm.Expect(result.Header.GetEffectiveLimit()).To(gm.Equal(limit))
-	if !result.Header.GetShortCircuit() {
-		completion := modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED
-		if stats.GetRows() == limit {
-			completion = modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED
-		}
-		innerGm.Expect(result.Trailer.GetCompletion()).To(gm.Equal(completion))
-	}
-	return result, nil
+// traceEvent is one event of either trace API.
+type traceEvent = helpers.StreamEvent[*tracev1.Trace]
+
+func collectEvents(innerGm gm.Gomega, options *modelv1.StreamOptions, limit uint64, recv func() (*traceEvent, error)) (*StreamedQuery, error) {
+	result, err := helpers.CollectStreamEvents(innerGm, helpers.StreamContract{
+		Options: options, DefaultChunkRows: defaultChunkRows, DefaultChunkBytes: defaultChunkBytes, Limit: limit,
+	}, recv)
+	return &StreamedQuery{Header: result.Header, Trailer: result.Trailer, Traces: result.Rows}, err
 }
 
 // VerifyStreamFn verifies that the streamed query returns the wanted result and that of the unary query, for every
@@ -188,7 +128,7 @@ var VerifyStreamFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext
 	} else {
 		expectWanted(innerGm, args, proto.Clone(unary).(*tracev1.QueryResponse))
 	}
-	for _, options := range streamOptionSets {
+	for _, options := range helpers.StreamOptionSets {
 		streamed, streamErr := CollectStream(ctx, innerGm, sharedContext.Connection, &tracev1.StreamQueryRequest{Query: query, Options: options})
 		innerGm.Expect(streamErr).NotTo(gm.HaveOccurred(), "options %v", options)
 		expectStreamed(innerGm, args, query, unary.Traces, streamed, options)
@@ -227,7 +167,7 @@ func verifyQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.Client
 	unary, err := bydbqlv1.NewBydbQLServiceClient(conn).Query(ctx, request)
 	innerGm.Expect(err).NotTo(gm.HaveOccurred(), request.GetQuery())
 	limit := uint64(cmp.Or(query.GetLimit(), defaultStreamLimit))
-	for _, options := range streamOptionSets {
+	for _, options := range helpers.StreamOptionSets {
 		streamed, streamErr := CollectQLStream(ctx, innerGm, conn, &bydbqlv1.StreamQueryRequest{Query: request, Options: options}, limit)
 		innerGm.Expect(streamErr).NotTo(gm.HaveOccurred(), "%s, options %v", request.GetQuery(), options)
 		expectStreamed(innerGm, args, query, unary.GetTraceResult().GetTraces(), streamed, options)

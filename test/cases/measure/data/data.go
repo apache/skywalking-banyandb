@@ -82,6 +82,18 @@ func verifyWithContext(ctx context.Context, innerGm gm.Gomega, sharedContext hel
 		innerGm.Expect(resp.DataPoints).To(gm.BeEmpty())
 		return
 	}
+	if !expectWanted(innerGm, args, query, resp) {
+		return
+	}
+	query.Trace = true
+	resp, err = c.Query(ctx, query)
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	innerGm.Expect(resp.Trace).NotTo(gm.BeNil())
+	innerGm.Expect(resp.Trace.GetSpans()).NotTo(gm.BeEmpty())
+}
+
+// expectWanted checks resp, the result of query, against the wanted fixture of args.
+func expectWanted(innerGm gm.Gomega, args helpers.Args, query *measurev1.QueryRequest, resp *measurev1.QueryResponse) bool {
 	if args.Want == "" {
 		args.Want = args.Input
 	}
@@ -90,24 +102,8 @@ func verifyWithContext(ctx context.Context, innerGm gm.Gomega, sharedContext hel
 	want := &measurev1.QueryResponse{}
 	helpers.UnmarshalYAML(ww, want)
 	if args.DisOrder {
-		slices.SortFunc(want.DataPoints, func(a, b *measurev1.DataPoint) int {
-			if a.Sid != b.Sid {
-				if a.Sid < b.Sid {
-					return -1
-				}
-				return 1
-			}
-			return a.Timestamp.AsTime().Compare(b.Timestamp.AsTime())
-		})
-		slices.SortFunc(resp.DataPoints, func(a, b *measurev1.DataPoint) int {
-			if a.Sid != b.Sid {
-				if a.Sid < b.Sid {
-					return -1
-				}
-				return 1
-			}
-			return a.Timestamp.AsTime().Compare(b.Timestamp.AsTime())
-		})
+		slices.SortFunc(want.DataPoints, compareBySeries)
+		slices.SortFunc(resp.DataPoints, compareBySeries)
 	}
 	// Version/Sid describe a single stored row, so this only holds for a
 	// non-aggregated result (raw scan or raw GroupBy's first-seen-row
@@ -123,7 +119,7 @@ func verifyWithContext(ctx context.Context, innerGm gm.Gomega, sharedContext hel
 			}
 		}
 	}
-	success := innerGm.Expect(cmp.Equal(resp, want,
+	return innerGm.Expect(cmp.Equal(resp, want,
 		protocmp.IgnoreUnknown(),
 		protocmp.IgnoreFields(&measurev1.DataPoint{}, "timestamp"),
 		protocmp.IgnoreFields(&measurev1.DataPoint{}, "version"),
@@ -142,14 +138,6 @@ func verifyWithContext(ctx context.Context, innerGm gm.Gomega, sharedContext hel
 			}
 			return string(y)
 		})
-	if !success {
-		return
-	}
-	query.Trace = true
-	resp, err = c.Query(ctx, query)
-	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-	innerGm.Expect(resp.Trace).NotTo(gm.BeNil())
-	innerGm.Expect(resp.Trace.GetSpans()).NotTo(gm.BeEmpty())
 }
 
 // VerifyFn verify whether the query response matches the wanted result.
