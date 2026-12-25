@@ -45,6 +45,7 @@ type BatchResult struct {
 	plan           *DistributedPlan
 	request        *measurev1.QueryRequest
 	tracker        *vectorized.MemoryTracker
+	nodes          *executor.NodeProgress
 	onClose        []func()
 	batchSize      int
 	reserved       int64
@@ -177,6 +178,12 @@ func (r *BatchResult) NativeIteratorFrom(ctx context.Context, source vectorized.
 // QueryTrace returns the completed native execution trace after Close.
 // Calling it before Close does not complete or snapshot an unfinished trace.
 func (r *BatchResult) QueryTrace() *commonv1.Trace { return r.Trace }
+
+// SetNodes sets the progress of the data nodes the result reads from.
+func (r *BatchResult) SetNodes(nodes *executor.NodeProgress) { r.nodes = nodes }
+
+// Nodes returns the progress of the data nodes the result reads from, nil when it reads from none.
+func (r *BatchResult) Nodes() *executor.NodeProgress { return r.nodes }
 
 // TraceIterator records final serialized consumption under the query processor's span.
 // It must be configured before NativeIteratorFrom transfers consumption ownership.

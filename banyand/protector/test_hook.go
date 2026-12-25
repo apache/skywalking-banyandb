@@ -45,6 +45,19 @@ func CountMemories() int {
 	return len(memoryRoster)
 }
 
+// QueryBudgetByIndexForTest returns the i-th protector's query budget, or nil if it does not exist.
+func QueryBudgetByIndexForTest(i int) *QueryBudget {
+	memoryRosterMu.Lock()
+	defer memoryRosterMu.Unlock()
+	if i < 0 || i >= len(memoryRoster) {
+		return nil
+	}
+	return memoryRoster[i].QueryBudget()
+}
+
+// ActiveForTest reports the number of query reservations that have not been fully released.
+func (b *QueryBudget) ActiveForTest() int64 { return b.active.Load() }
+
 // ForceHighByIndex makes the i-th protector created by NewMemory report StateHigh while high is true, regardless of
 // its real usage. It reports whether such a protector exists. It is intended for tests.
 func ForceHighByIndex(i int, high bool) bool {

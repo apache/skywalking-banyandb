@@ -55,7 +55,22 @@ func WithQueryMemoryScope(ctx context.Context) context.Context {
 	return context.WithValue(ctx, queryMemoryScopeKey{}, &queryMemoryScope{})
 }
 
-type responseEncodingRunKey struct{}
+type (
+	responseEncodingRunKey struct{}
+	streamedRowsKey        struct{}
+)
+
+// WithStreamedRows marks the final iterator of a query whose rows are sent as they are produced, so nothing keeps them.
+// The iterator calls handOff before it pulls a batch, and handOff returns once the consumer took every row before it.
+func WithStreamedRows(ctx context.Context, handOff func(context.Context) error) context.Context {
+	return context.WithValue(ctx, streamedRowsKey{}, handOff)
+}
+
+// StreamedRows returns the handOff of WithStreamedRows, or nil when the rows are not streamed.
+func StreamedRows(ctx context.Context) func(context.Context) error {
+	handOff, _ := ctx.Value(streamedRowsKey{}).(func(context.Context) error)
+	return handOff
+}
 
 type responseEncodingRun struct {
 	scope    *queryMemoryScope
@@ -70,7 +85,7 @@ type responseEncodingRun struct {
 // replaces any unfinished or unconsumed predecessor in the same query scope.
 func BeginResponseEncoding(ctx context.Context) context.Context {
 	scope, ok := ctx.Value(queryMemoryScopeKey{}).(*queryMemoryScope)
-	if !ok {
+	if !ok || StreamedRows(ctx) != nil {
 		return ctx
 	}
 	run := &responseEncodingRun{scope: scope, covered: true}

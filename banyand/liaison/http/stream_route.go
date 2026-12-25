@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc"
 
 	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
+	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 )
 
@@ -29,16 +30,19 @@ const (
 	// writeTimeout bounds a whole response. On a streaming route it bounds one write instead.
 	writeTimeout = 30 * time.Second
 
-	traceStreamQueryPath  = "/v1/trace/data/stream"
-	bydbqlStreamQueryPath = "/v1/bydbql/query/stream"
+	traceStreamQueryPath   = "/v1/trace/data/stream"
+	measureStreamQueryPath = "/v1/measure/data/stream"
+	bydbqlStreamQueryPath  = "/v1/bydbql/query/stream"
 )
 
 func isStreamQueryMethod(fullMethod string) bool {
-	return fullMethod == tracev1.TraceService_StreamQuery_FullMethodName || fullMethod == bydbqlv1.BydbQLService_StreamQuery_FullMethodName
+	return fullMethod == tracev1.TraceService_StreamQuery_FullMethodName ||
+		fullMethod == measurev1.MeasureService_StreamQuery_FullMethodName ||
+		fullMethod == bydbqlv1.BydbQLService_StreamQuery_FullMethodName
 }
 
 func isStreamQueryPath(path string) bool {
-	return path == traceStreamQueryPath || path == bydbqlStreamQueryPath
+	return path == traceStreamQueryPath || path == measureStreamQueryPath || path == bydbqlStreamQueryPath
 }
 
 // receiveWholeChunks lets the gateway's client receive every chunk the liaison may send. An HTTP caller cannot raise

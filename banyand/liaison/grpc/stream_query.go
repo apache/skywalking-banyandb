@@ -26,14 +26,18 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/apache/skywalking-banyandb/api/common"
+	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
+	"github.com/apache/skywalking-banyandb/pkg/accesslog"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
+	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/run"
+	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
 const (
@@ -198,6 +202,7 @@ type resultStream[R proto.Message] struct {
 	events       streamEvents[R]
 	sender       *streamSender
 	nodes        *executor.NodeProgress
+	trace        *queryTrace
 	// held is the charge of the message whose rows are being added. It covers them until each has its own charge.
 	held         *query.HeldCharge
 	pending      []R
@@ -271,7 +276,7 @@ func (s *resultStream[R]) flush(ctx context.Context) error {
 		return nil
 	}
 	event := s.events.chunk(s.pending)
-	size := uint64(proto.Size(event))
+	size := chunkEventSize(s.pendingBytes)
 	if err := s.sender.send(ctx, event); err != nil {
 		return err
 	}
@@ -337,6 +342,55 @@ func (s *resultStream[R]) next(ctx context.Context, source bus.NodeStream) (bus.
 	}
 }
 
+// queryTrace is the execution trace of a traced streamed query.
+type queryTrace struct {
+	tracer   *query.Tracer
+	span     *query.Span
+	countTag string
+}
+
+// startTrace starts the execution trace that the trailer carries.
+func (s *resultStream[R]) startTrace(ctx context.Context, req proto.Message, spanName, countTag string) {
+	tracer, _ := query.NewTracer(ctx, s.start.Format(time.RFC3339Nano))
+	span, _ := tracer.StartSpan(ctx, "%s", spanName)
+	span.Tag("request", convert.BytesToString(logger.Proto(req)))
+	s.trace = &queryTrace{tracer: tracer, span: span, countTag: countTag}
+}
+
+// sendTrailer sends the trailer with the execution trace, if any. nodeTrace is nil when nothing was scanned.
+func (s *resultStream[R]) sendTrailer(ctx context.Context, stats *modelv1.StreamStats, completion modelv1.StreamCompletion,
+	nodeTrace *commonv1.Trace,
+) error {
+	var executionTrace *commonv1.Trace
+	if t := s.trace; t != nil {
+		t.span.Tagf(t.countTag, "%d", s.rows)
+		if nodeTrace != nil {
+			t.span.AddSubTrace(nodeTrace)
+		}
+		t.span.Stop()
+		executionTrace = t.tracer.ToProto()
+	}
+	return s.sender.send(ctx, s.events.trailer(&modelv1.StreamTrailer{Stats: stats, TraceQueryResult: executionTrace, Completion: completion}))
+}
+
+// shortCircuit sends the header and trailer of a query that scans nothing.
+func (s *resultStream[R]) shortCircuit(ctx context.Context, statuses map[string]modelv1.Status) error {
+	if err := s.sendHeader(ctx, statuses, true, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
+		return err
+	}
+	return s.sendTrailer(ctx, &modelv1.StreamStats{DurationMs: uint64(time.Since(s.start).Milliseconds())},
+		modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED, nil)
+}
+
+// complete sends the waiting rows and then the trailer.
+func (s *resultStream[R]) complete(ctx context.Context, nodeTrace *commonv1.Trace) error {
+	stats, completion, err := s.finish(ctx)
+	if err != nil {
+		return err
+	}
+	return s.sendTrailer(ctx, stats, completion, nodeTrace)
+}
+
 // finish sends the waiting rows and returns the statistics of the trailer.
 func (s *resultStream[R]) finish(ctx context.Context) (*modelv1.StreamStats, modelv1.StreamCompletion, error) {
 	if err := s.flush(ctx); err != nil {
@@ -353,4 +407,102 @@ func (s *resultStream[R]) finish(ctx context.Context) (*modelv1.StreamStats, mod
 		NodesQueried: s.nodes.Total(),
 		DurationMs:   uint64(time.Since(s.start).Milliseconds()),
 	}, completion, nil
+}
+
+// streamedQueryRequest is the unary request a streamed query wraps.
+type streamedQueryRequest interface {
+	proto.Message
+	GetGroups() []string
+	GetLimit() uint32
+	GetOffset() uint32
+	GetTimeRange() *modelv1.TimeRange
+}
+
+// streamQueryDeps are the parts of a model's service that every streamed query uses.
+type streamQueryDeps struct {
+	l           *logger.Logger
+	metrics     *metrics
+	queryBudget *protector.QueryBudget
+	groupRepo   *groupRepo
+	accessLog   accesslog.Log
+	// sendTimeout bounds one blocked send. Zero selects the default.
+	sendTimeout time.Duration
+}
+
+// streamQuery is one streamed query of a model.
+type streamQuery[R proto.Message] struct {
+	start   time.Time
+	req     streamedQueryRequest
+	options *modelv1.StreamOptions
+	send    func(proto.Message) error
+	events  streamEvents[R]
+	// model labels the metrics and the access log.
+	model string
+	// defaultLimit is the limit of a request that sets none; defaultRows is the default chunk size.
+	defaultLimit uint32
+	defaultRows  uint32
+	// empty is set when the statement asks for no row. A request has no way to say so: its limit of zero is the default.
+	empty bool
+}
+
+// runStreamQuery admits a streamed query, keeps its groups, metrics and access log, and runs body with its result stream.
+func runStreamQuery[R proto.Message](ctx context.Context, d streamQueryDeps, q streamQuery[R],
+	body func(context.Context, *resultStream[R]) error,
+) (err error) {
+	if q.options.GetStreamDeduplicationWindow() != nil {
+		return status.Error(codes.InvalidArgument, "stream_deduplication_window applies to stream queries only")
+	}
+	var limit uint32
+	if !q.empty {
+		if limit = q.req.GetLimit(); limit == 0 {
+			limit = q.defaultLimit
+		}
+		var release func()
+		if ctx, release, err = admitStreamQuery(ctx, d.queryBudget, limit, q.req.GetOffset()); err != nil {
+			return err
+		}
+		defer release()
+	}
+	releaseGroups, err := d.groupRepo.acquireGroups(q.req.GetGroups())
+	if err != nil {
+		return err
+	}
+	defer releaseGroups()
+	for _, g := range q.req.GetGroups() {
+		d.metrics.totalStarted.Inc(1, g, q.model, streamQueryMethod)
+	}
+	defer func() { d.record(q.model, q.req, q.start, err) }()
+	if err = timestamp.CheckTimeRange(q.req.GetTimeRange()); err != nil {
+		return status.Errorf(codes.InvalidArgument, "%v is invalid :%s", q.req.GetTimeRange(), err)
+	}
+	timeout := d.sendTimeout
+	if timeout <= 0 {
+		timeout = defaultStreamSendTimeout
+	}
+	sender := newStreamSender(ctx, d.l, timeout, q.send)
+	defer sender.close()
+	out := &resultStream[R]{
+		start:    q.start,
+		events:   q.events,
+		sender:   sender,
+		settings: newStreamSettings(q.options, q.defaultRows),
+		limit:    uint64(limit),
+	}
+	return streamScanStatus(ctx, body(ctx, out))
+}
+
+func (d streamQueryDeps) record(model string, req streamedQueryRequest, start time.Time, err error) {
+	duration := time.Since(start)
+	for _, g := range req.GetGroups() {
+		d.metrics.totalFinished.Inc(1, g, model, streamQueryMethod)
+		if err != nil {
+			d.metrics.totalErr.Inc(1, g, model, streamQueryMethod)
+		}
+		d.metrics.totalLatency.Inc(duration.Seconds(), g, model, streamQueryMethod)
+	}
+	if d.accessLog != nil {
+		if errAccessLog := d.accessLog.WriteQuery(model, start, duration, req, err); errAccessLog != nil {
+			d.l.Error().Err(errAccessLog).Msg("query access log error")
+		}
+	}
 }

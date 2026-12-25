@@ -104,6 +104,7 @@ type streamLargeReport struct {
 	Revision    string              `json:"revision"`
 	CPULimit    string              `json:"cpu_limit"`
 	MemoryLimit string              `json:"memory_limit"`
+	Engine      string              `json:"engine"`
 	Samples     []streamLargeSample `json:"samples"`
 	BaseNanos   int64               `json:"base_nanos"`
 	Spans       int                 `json:"spans"`
@@ -115,8 +116,13 @@ type streamLargeReport struct {
 // the scan holds no more than a fixed amount of memory on any server, and no server grows by more than a fixed share of its
 // memory limit.
 func TestTraceStreamLarge(t *testing.T) {
+	runStreamLargeReport(t, engineTrace, runStreamLarge)
+}
+
+// runStreamLargeReport runs every API of the engine in every repetition and judges the gates.
+func runStreamLargeReport(t *testing.T, engine string, runOne func(t *testing.T, dir, api string, repeat int, report *streamLargeReport) streamLargeSample) {
 	if !getBool(envStreamLarge) {
-		t.Skipf("set %s=1 and invoke run-docker.sh to run the large streamed trace scan", envStreamLarge)
+		t.Skipf("set %s=1 and invoke run-docker.sh to run the large streamed %s scan", envStreamLarge, engine)
 	}
 	if !getBool(envInContainer) {
 		t.Fatalf("%s=1 requires a container; invoke run-docker.sh", envStreamLarge)
@@ -126,14 +132,14 @@ func TestTraceStreamLarge(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := &streamLargeReport{
-		GoVersion: runtime.Version(), Revision: os.Getenv("DQB_REVISION"), CPULimit: os.Getenv(envCPULimit), MemoryLimit: os.Getenv(envMemoryLimit),
+		Engine: engine, GoVersion: runtime.Version(), Revision: os.Getenv("DQB_REVISION"), CPULimit: os.Getenv(envCPULimit), MemoryLimit: os.Getenv(envMemoryLimit),
 		BaseNanos: time.Now().Truncate(time.Minute).UnixNano(), NodeBytes: streamCompareNodeBytes, SpanBytes: getInt(envSpanBytes, 128),
 		Spans: getInt(envStreamLargeSpans, streamLargeSpans),
 	}
 	dir := getString(envReportDir, defaultReportDir)
 	for repeat := range getInt(envStreamRepeats, streamLargeRepeats) {
-		for _, api := range []string{apiNative, apiBydbQL} {
-			report.Samples = append(report.Samples, runStreamLarge(t, dir, api, repeat, report))
+		for _, api := range report.apis() {
+			report.Samples = append(report.Samples, runOne(t, dir, api, repeat, report))
 			if err := report.write(dir); err != nil {
 				t.Fatal(err)
 			}
@@ -151,8 +157,7 @@ func runStreamLarge(t *testing.T, dir, api string, repeat int, report *streamLar
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	kills := oomKills()
-	cluster := startStreamCompareCluster(t, logDir, streamLargeTTLDays)
+	cluster := startStreamCompareCluster(t, logDir, traceCompareModel(streamLargeTTLDays))
 	defer cluster.stop()
 	cfg := Config{
 		Engine: engineTrace, Cardinality: report.Spans, SpansPerTrace: defaultSpansPerTrace, SpanDist: spanDistUniform,
@@ -163,7 +168,10 @@ func runStreamLarge(t *testing.T, dir, api string, repeat int, report *streamLar
 	defer cancel()
 	written := time.Now()
 	shape := deriveTraceShape(report.Spans, cfg.SpansPerTrace, cfg.SpanDist)
-	if err := cluster.writeSlices(ctx, cfg, shape, base); err != nil {
+	writer := tracev1.NewTraceServiceClient(cluster.conn)
+	if err := cluster.writeSlices(ctx, shape.TraceCount, cfg.SpansPerTrace, func(ctx context.Context, first, end int) error {
+		return writeTraceRange(ctx, writer, cfg, shape, first, end, base)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("%s/%d: wrote %d spans in %s", api, repeat, report.Spans, time.Since(written).Round(time.Second))
@@ -175,22 +183,31 @@ func runStreamLarge(t *testing.T, dir, api string, repeat int, report *streamLar
 	if api == apiBydbQL {
 		client = bydbqlTraceClient{client: bydbqlv1.NewBydbQLServiceClient(cluster.conn)}
 	}
-	if err := cluster.recordSeededRSS(); err != nil {
+	return cluster.largeSample(ctx, t, api, repeat,
+		func() (streamCompareCall, error) { return callStreaming(ctx, client, &full) },
+		func() (streamCompareCall, error) { return callUnary(ctx, client, &full) })
+}
+
+// largeSample measures the streamed scan as the first query of the servers, and then the unary one.
+func (c *streamCompareCluster) largeSample(ctx context.Context, t *testing.T, api string, repeat int,
+	streamed, unary func() (streamCompareCall, error),
+) streamLargeSample {
+	if err := c.recordSeededRSS(); err != nil {
 		t.Fatal(err)
 	}
-
+	kills := oomKills()
 	sample := streamLargeSample{
 		API: api, Repeat: repeat, GrowthMiB: make(map[string]float64), BaselineMiB: make(map[string]float64), CPUSeconds: make(map[string]float64),
 	}
-	heaps, err := cluster.startHeldWatch(ctx)
+	heaps, err := c.startHeldWatch(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	usage := cluster.startUsage()
+	usage := c.startUsage()
 	started := time.Now()
-	call, err := callStreaming(ctx, client, &full)
-	cluster.finishUsage(usage)
-	heaps.finish(&sample)
+	call, err := streamed()
+	c.finishUsage(usage)
+	heaps.finish(ctx, &sample)
 	if err != nil {
 		sample.StreamError = err.Error()
 		call.completion = time.Since(started)
@@ -202,18 +219,18 @@ func runStreamLarge(t *testing.T, dir, api string, repeat int, report *streamLar
 		sample.GrowthMiB[role] = (float64(used.PeakRSSBytes) - float64(used.IdleRSSBytes)) / (1 << 20)
 		sample.CPUSeconds[role] = used.CPUSeconds
 	}
-	t.Logf("%s/%d: streamed %d traces in %.1fs, match %t, held %v, growth %v %s", api, repeat, sample.Traces, sample.ScanSeconds, sample.Match,
+	t.Logf("%s/%d: streamed %d rows in %.1fs, match %t, held %v, growth %v %s", api, repeat, sample.Spans, sample.ScanSeconds, sample.Match,
 		sample.HeldMiB, sample.GrowthMiB, sample.StreamError)
 
-	usage = cluster.startUsage()
-	_, err = callUnary(ctx, client, &full)
-	cluster.finishUsage(usage)
+	usage = c.startUsage()
+	_, err = unary()
+	c.finishUsage(usage)
 	sample.UnaryPeakLiaMiB = float64(usage["liaison"].PeakRSSBytes) / (1 << 20)
 	sample.UnarySucceeded = err == nil
 	if err != nil {
 		sample.UnaryError = err.Error()
 	}
-	for _, server := range cluster.servers {
+	for _, server := range c.servers {
 		if server.exited() {
 			sample.Dead = append(sample.Dead, server.role)
 		}
@@ -224,22 +241,21 @@ func runStreamLarge(t *testing.T, dir, api string, repeat int, report *streamLar
 	return sample
 }
 
-// streamLargeSlice is how many spans are written before the servers get time to catch up.
+// streamLargeSlice is how many rows are written before the servers get time to catch up.
 const streamLargeSlice = 1000000
 
-// writeSlices writes the same data as writeTraceData, but it waits after every slice until the servers have stored it. They
-// reject writes under memory pressure when they get all of it at once, and a repeated write would duplicate spans.
-func (c *streamCompareCluster) writeSlices(ctx context.Context, cfg Config, shape traceShape, base time.Time) error {
-	client := tracev1.NewTraceServiceClient(c.conn)
-	step := max(1, streamLargeSlice/cfg.SpansPerTrace)
-	for start := 0; start < shape.TraceCount; start += step {
-		end := min(start+step, shape.TraceCount)
-		perWriter := (end - start + cfg.Writers - 1) / cfg.Writers
+// writeSlices writes count traces or entities of rowsEach rows and waits after every slice until the servers have stored it.
+// They reject writes under memory pressure when they get all of it at once, and a repeated write would duplicate rows.
+func (c *streamCompareCluster) writeSlices(ctx context.Context, count, rowsEach int, writeRange func(ctx context.Context, first, end int) error) error {
+	step := max(1, streamLargeSlice/rowsEach)
+	for start := 0; start < count; start += step {
+		end := min(start+step, count)
+		perWriter := (end - start + defaultWriters - 1) / defaultWriters
 		write := func() error {
 			group, groupCtx := errgroup.WithContext(ctx)
 			for first := start; first < end; first += perWriter {
 				group.Go(func() error {
-					return writeTraceRange(groupCtx, client, cfg, shape, first, min(first+perWriter, end), base)
+					return writeRange(groupCtx, first, min(first+perWriter, end))
 				})
 			}
 			return group.Wait()
@@ -248,7 +264,7 @@ func (c *streamCompareCluster) writeSlices(ctx context.Context, cfg Config, shap
 			// The schema reaches the liaison a moment after it is healthy.
 			gomega.Eventually(write, time.Minute, time.Second).Should(gomega.Succeed())
 		} else if err := write(); err != nil {
-			return fmt.Errorf("cannot write the traces %d to %d: %w", start, end, err)
+			return fmt.Errorf("cannot write %d to %d: %w", start, end, err)
 		}
 		if err := c.waitQuiet(3); err != nil {
 			return err
@@ -257,13 +273,15 @@ func (c *streamCompareCluster) writeSlices(ctx context.Context, cfg Config, shap
 	return nil
 }
 
-// streamQueryFrames are the functions under which a streamed trace scan allocates: the query packages and processors, the
+// streamQueryFrames are the functions under which a streamed trace or measure scan allocates: the query packages and processors, the
 // scan of a data node and its sink, the stream of the liaison, its senders and its receivers from the data nodes, and the
 // gRPC transport. The transport serves other calls too, and all of it is counted.
 var streamQueryFrames = regexp.MustCompile(`skywalking-banyandb/(pkg/query|banyand/query|banyand/dquery)[/.]|` +
-	`banyand/trace\.\(\*queryResult\)\.loadTraceCursors|banyand/queue/sub\.\(\*server\)\.Scan$|banyand/queue/sub\.\(\*scanSink\)|` +
+	`banyand/trace\.\(\*queryResult\)\.loadTraceCursors|banyand/measure\.\(\*(decodePool|queryResult|windowScan)\)|` +
+	`banyand/queue/sub\.\(\*server\)\.Scan$|banyand/queue/sub\.\(\*scanSink\)|` +
 	`banyand/queue/pub\.\(\*nodeStream\)|banyand/queue/pub\.\(\*pub\)\.(Scatter|openScan)|` +
-	`banyand/liaison/grpc\.\(\*(traceService|bydbQLService)\)\.(StreamQuery|streamTraces)|banyand/liaison/grpc\.(newStreamSender|\(\*streamSender\)|\(\*resultStream)|` +
+	`banyand/liaison/grpc\.\(\*(traceService|measureService|bydbQLService)\)\.(StreamQuery|streamTraces|streamDataPoints)|` +
+	`banyand/liaison/grpc\.(newStreamSender|\(\*streamSender\)|\(\*resultStream)|` +
 	`google\.golang\.org/grpc/internal/transport\.|google\.golang\.org/grpc\.\(\*parser\)`)
 
 // heapSplit is the live heap of a process at its last collection and the part of it that the streamed scan allocated, in bytes.
@@ -371,12 +389,12 @@ func (w *heldWatch) read(ctx context.Context, server *serverProcess, during bool
 	}
 }
 
-func (w *heldWatch) finish(sample *streamLargeSample) {
+func (w *heldWatch) finish(ctx context.Context, sample *streamLargeSample) {
 	w.cancel()
 	w.group.Wait()
 	// The profile shows the heap at the last collection, which can be one of the scan.
 	for _, server := range w.servers {
-		w.read(context.Background(), server, false)
+		w.read(ctx, server, false)
 	}
 	sample.HeldMiB, sample.AttributedMiB, sample.LiveGrowthMiB = make(map[string]float64), make(map[string]float64), make(map[string]float64)
 	sample.IdleLiveMiB, sample.PeakLiveMiB = make(map[string]float64), make(map[string]float64)
@@ -450,6 +468,22 @@ type streamLargeGate struct {
 	verdict string
 }
 
+// apis are the APIs that stream the engine.
+func (r *streamLargeReport) apis() []string {
+	if r.Engine == engineMeasure {
+		return []string{apiNative}
+	}
+	return []string{apiNative, apiBydbQL}
+}
+
+// unit is what the rows of the engine are called.
+func (r *streamLargeReport) unit() string {
+	if r.Engine == engineMeasure {
+		return "data points"
+	}
+	return "spans"
+}
+
 // gates judges every repetition. One that misses a gate fails it, whatever the others did.
 func (r *streamLargeReport) gates() []streamLargeGate {
 	var out []streamLargeGate
@@ -465,13 +499,13 @@ func (r *streamLargeReport) gates() []streamLargeGate {
 		case len(misses) > 0:
 			gate.verdict = "FAIL: " + strings.Join(misses, "; ")
 		case r.Spans != streamLargeSpans:
-			gate.verdict = fmt.Sprintf("inconclusive: the gate is for %d spans", streamLargeSpans)
+			gate.verdict = fmt.Sprintf("inconclusive: the gate is for %d %s", streamLargeSpans, r.unit())
 		case len(samples) < streamLargeRepeats:
 			gate.verdict = fmt.Sprintf("inconclusive: %d of at least %d repetitions", len(samples), streamLargeRepeats)
 		}
 		out = append(out, gate)
 	}
-	for _, api := range []string{apiNative, apiBydbQL} {
+	for _, api := range r.apis() {
 		samples := slices.DeleteFunc(slices.Clone(r.Samples), func(s streamLargeSample) bool { return s.API != api })
 		judge(api+": the unary full scan does not succeed", samples, func(s *streamLargeSample) string {
 			if s.UnarySucceeded {
@@ -484,7 +518,7 @@ func (r *streamLargeReport) gates() []streamLargeGate {
 			case s.StreamError != "":
 				return s.StreamError
 			case !s.Match:
-				return fmt.Sprintf("returned wrong data: %d traces and %d spans", s.Traces, s.Spans)
+				return fmt.Sprintf("returned wrong data: %d %s", s.Spans, r.unit())
 			}
 			return ""
 		})
@@ -535,16 +569,20 @@ func (r *streamLargeReport) write(dir string) error {
 	if err != nil {
 		return err
 	}
-	if err = os.WriteFile(filepath.Join(dir, "trace-stream-large.json"), append(body, '\n'), 0o600); err != nil {
+	if err = os.WriteFile(filepath.Join(dir, r.Engine+"-stream-large.json"), append(body, '\n'), 0o600); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "trace-stream-large.md"), []byte(r.markdown()), 0o600)
+	return os.WriteFile(filepath.Join(dir, r.Engine+"-stream-large.md"), []byte(r.markdown()), 0o600)
 }
 
 func (r *streamLargeReport) markdown() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Large streamed trace scan\n\n%s, revision %s, %s CPUs and %s memory for all processes, %d spans of %d bytes.\n\n",
-		r.GoVersion, r.Revision, r.CPULimit, r.MemoryLimit, r.Spans, r.SpanBytes)
+	fmt.Fprintf(&b, "# Large streamed %s scan\n\n%s, revision %s, %s CPUs and %s memory for all processes, %d %s", r.Engine,
+		r.GoVersion, r.Revision, r.CPULimit, r.MemoryLimit, r.Spans, r.unit())
+	if r.Engine == engineTrace {
+		fmt.Fprintf(&b, " of %d bytes", r.SpanBytes)
+	}
+	b.WriteString(".\n\n")
 	b.WriteString("| Gate | Result |\n| --- | --- |\n")
 	for _, gate := range r.gates() {
 		fmt.Fprintf(&b, "| %s | %s |\n", gate.name, gate.verdict)
@@ -562,14 +600,14 @@ func (r *streamLargeReport) markdown() string {
 	}
 	fmt.Fprintf(&b, "\nPeak RSS of the first streamed scan over the RSS before it, in MiB, with the baseline in brackets. The servers may grow by "+
 		"%.0f MiB.\n\n", r.growthLimitMiB())
-	b.WriteString("| API | Repetition | data-0 | data-1 | liaison | client | Traces | Spans | Correct | First s | Scan s | Spans/s | Data node CPU s | Unary |\n" +
-		"| --- | ---: | --- | --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | --- | --- |\n")
+	b.WriteString("| API | Repetition | data-0 | data-1 | liaison | client | Rows | Correct | First s | Scan s | Rows/s | Data node CPU s | Unary |\n" +
+		"| --- | ---: | --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | --- | --- |\n")
 	for _, s := range r.Samples {
 		fmt.Fprintf(&b, "| %s | %d |", s.API, s.Repeat+1)
 		for _, role := range append(slices.Clone(streamLargeServers), roleClient) {
 			fmt.Fprintf(&b, " +%.1f (%.0f) |", s.GrowthMiB[role], s.BaselineMiB[role])
 		}
-		fmt.Fprintf(&b, " %d | %d | %t | %.2f | %.1f | %.0f | %.1f, %.1f | %s |\n", s.Traces, s.Spans, s.Match, s.FirstSeconds, s.ScanSeconds,
+		fmt.Fprintf(&b, " %d | %t | %.2f | %.1f | %.0f | %.1f, %.1f | %s |\n", s.Spans, s.Match, s.FirstSeconds, s.ScanSeconds,
 			float64(s.Spans)/max(s.ScanSeconds, 0.001), s.CPUSeconds["data-0"], s.CPUSeconds["data-1"], s.UnaryOutcome)
 	}
 	b.WriteString("\n## Unary errors\n\n")

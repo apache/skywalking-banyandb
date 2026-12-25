@@ -109,8 +109,15 @@ func TestTraceStreamCompareNode(t *testing.T) {
 // TestTraceStreamCompare compares the unary and the streamed trace query on the same data. Every repetition starts new
 // processes, writes the data again and alternates which mode runs first.
 func TestTraceStreamCompare(t *testing.T) {
+	runStreamCompareReport(t, engineTrace, "1000,10000,100000,1000000,2000000", runStreamCompare)
+}
+
+// runStreamCompareReport runs the comparison of a model at every size and repetition and writes its report after each.
+func runStreamCompareReport(t *testing.T, model, sizes string,
+	run func(t *testing.T, dir string, size, repeat int, report *streamCompareReport) []streamCompareSample,
+) {
 	if !getBool(envStreamCompare) {
-		t.Skipf("set %s=1 and invoke run-docker.sh to compare unary with streamed trace queries", envStreamCompare)
+		t.Skipf("set %s=1 and invoke run-docker.sh to compare unary with streamed %s queries", envStreamCompare, model)
 	}
 	if !getBool(envInContainer) {
 		t.Fatalf("%s=1 requires a container; invoke run-docker.sh", envStreamCompare)
@@ -120,18 +127,18 @@ func TestTraceStreamCompare(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := &streamCompareReport{
-		Repeats: getInt(envStreamRepeats, 5), CaseSeconds: getInt(envStreamSeconds, 10),
+		Model: model, Repeats: getInt(envStreamRepeats, 5), CaseSeconds: getInt(envStreamSeconds, 10),
 		GoVersion: runtime.Version(), CPULimit: os.Getenv(envCPULimit), MemoryLimit: os.Getenv(envMemoryLimit),
 		Revision: os.Getenv("DQB_REVISION"), BaseNanos: time.Now().Truncate(time.Minute).UnixNano(), NodeBytes: streamCompareNodeBytes,
 	}
 	dir := getString(envReportDir, defaultReportDir)
-	for _, field := range strings.Split(getString(envStreamSizes, "1000,10000,100000,1000000,2000000"), ",") {
-		spans, err := strconv.Atoi(strings.TrimSpace(field))
+	for _, field := range strings.Split(getString(envStreamSizes, sizes), ",") {
+		size, err := strconv.Atoi(strings.TrimSpace(field))
 		if err != nil {
 			t.Fatalf("invalid %s: %v", envStreamSizes, err)
 		}
 		for repeat := range report.Repeats {
-			report.Samples = append(report.Samples, runStreamCompare(t, dir, spans, repeat, report)...)
+			report.Samples = append(report.Samples, run(t, dir, size, repeat, report)...)
 			if err = report.write(dir); err != nil {
 				t.Fatal(err)
 			}
@@ -187,15 +194,45 @@ func (p *serverProcess) stop() {
 	_ = p.command.Wait()
 }
 
-// scanning reports whether a trace scan runs in the process.
-func (p *serverProcess) scanning() (bool, error) {
+// scanning reports whether a scan runs in the process: whether marker is on one of its stacks.
+func (p *serverProcess) scanning(marker string) (bool, error) {
 	resp, err := http.Get("http://" + p.pprof + "/debug/pprof/goroutine?debug=1") //nolint:noctx // a probe of a local process
 	if err != nil {
 		return false, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	return strings.Contains(string(body), "traceQueryProcessor).Rev"), err
+	return strings.Contains(string(body), marker), err
+}
+
+// memStats returns the bytes and objects the process has allocated since it started.
+func (p *serverProcess) memStats() (allocBytes, mallocs uint64, err error) {
+	resp, err := http.Get("http://" + p.pprof + "/debug/pprof/heap?debug=1") //nolint:noctx // a probe of a local process
+	if err != nil {
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	for _, line := range strings.Split(string(body), "\n") {
+		if value, ok := strings.CutPrefix(line, "# TotalAlloc = "); ok {
+			allocBytes, _ = strconv.ParseUint(value, 10, 64)
+		}
+		if value, ok := strings.CutPrefix(line, "# Mallocs = "); ok {
+			mallocs, _ = strconv.ParseUint(value, 10, 64)
+		}
+	}
+	return allocBytes, mallocs, err
+}
+
+// compareModel is what the comparison cluster loads, and the function on the stack of a data node that scans it.
+type compareModel struct {
+	preload func(context.Context, schema.Registry) error
+	scan    string
+	kind    schema.Kind
+}
+
+func traceCompareModel(ttlDays uint32) compareModel {
+	return compareModel{preload: preloadTraceBenchSchema(defaultShardNum, ttlDays), kind: schema.KindTrace, scan: "traceQueryProcessor).Rev"}
 }
 
 type streamCompareCluster struct {
@@ -203,16 +240,17 @@ type streamCompareCluster struct {
 	// seededRSS is the RSS of every process after the data was written and before the first query.
 	seededRSS map[string]uint64
 	root      string
+	scan      string
 	servers   []*serverProcess
 }
 
-func startStreamCompareCluster(t *testing.T, logDir string, ttlDays uint32) *streamCompareCluster {
+func startStreamCompareCluster(t *testing.T, logDir string, model compareModel) *streamCompareCluster {
 	t.Helper()
 	root, err := os.MkdirTemp("", "stream-compare")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cluster := &streamCompareCluster{root: root}
+	cluster := &streamCompareCluster{root: root, scan: model.scan}
 	writer := setup.NewDiscoveryFileWriter(root)
 	config := setup.PropertyClusterConfig(writer)
 	dialOptions := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
@@ -235,8 +273,8 @@ func startStreamCompareCluster(t *testing.T, logDir string, ttlDays uint32) *str
 		config.AddSchemaServerAddr(fmt.Sprintf("127.0.0.1:%d", ports[3]))
 		writer.AddNode(fmt.Sprintf("127.0.0.1:%d", ports[0]), fmt.Sprintf("127.0.0.1:%d", ports[0]))
 	}
-	setup.PreloadSchemaViaProperty(config, preloadTraceBenchSchema(defaultShardNum, ttlDays))
-	config.AddLoadedKinds(schema.KindTrace)
+	setup.PreloadSchemaViaProperty(config, model.preload)
+	config.AddLoadedKinds(model.kind)
 	ports, err := test.AllocateFreePorts(3)
 	if err != nil {
 		t.Fatal(err)
@@ -271,7 +309,7 @@ func (c *streamCompareCluster) idle(limit time.Duration) (time.Duration, error) 
 	for time.Since(start) < limit {
 		busy := false
 		for _, server := range c.servers {
-			scanning, err := server.scanning()
+			scanning, err := server.scanning(c.scan)
 			if err != nil {
 				return 0, err
 			}
@@ -291,7 +329,24 @@ type roleUsage struct {
 	CPUSeconds    float64 `json:"cpu_seconds"`
 	IdleRSSBytes  uint64  `json:"idle_rss_bytes"`
 	PeakRSSBytes  uint64  `json:"peak_rss_bytes"`
+	AllocBytes    uint64  `json:"alloc_bytes"`
+	Mallocs       uint64  `json:"mallocs"`
 	startCPUTicks float64
+	startAlloc    uint64
+	startMallocs  uint64
+}
+
+// allocations returns the bytes and objects every process has allocated since it started.
+func (c *streamCompareCluster) allocations() map[string][2]uint64 {
+	var client runtime.MemStats
+	runtime.ReadMemStats(&client)
+	out := map[string][2]uint64{roleClient: {client.TotalAlloc, client.Mallocs}}
+	for _, server := range c.servers {
+		// A failed read leaves zeros, and the report shows no allocations for the role.
+		allocBytes, mallocs, _ := server.memStats()
+		out[server.role] = [2]uint64{allocBytes, mallocs}
+	}
+	return out
 }
 
 func (c *streamCompareCluster) pids() map[string]int {
@@ -385,18 +440,25 @@ func (c *streamCompareCluster) recordSeededRSS() error {
 func (c *streamCompareCluster) startUsage() map[string]*roleUsage {
 	debug.FreeOSMemory()
 	usage := make(map[string]*roleUsage)
+	allocs := c.allocations()
 	for role, pid := range c.pids() {
 		// Writing 5 resets the peak, so it belongs to this case.
 		_ = os.WriteFile(fmt.Sprintf("/proc/%d/clear_refs", pid), []byte("5"), 0o200)
-		usage[role] = &roleUsage{IdleRSSBytes: c.seededRSS[role], startCPUTicks: processCPU(pid)}
+		usage[role] = &roleUsage{
+			IdleRSSBytes: c.seededRSS[role], startCPUTicks: processCPU(pid), startAlloc: allocs[role][0], startMallocs: allocs[role][1],
+		}
 	}
 	return usage
 }
 
 func (c *streamCompareCluster) finishUsage(usage map[string]*roleUsage) {
+	allocs := c.allocations()
 	for role, pid := range c.pids() {
 		usage[role].PeakRSSBytes = processStatus(pid, "VmHWM")
 		usage[role].CPUSeconds = processCPU(pid) - usage[role].startCPUTicks
+		if allocs[role][0] >= usage[role].startAlloc {
+			usage[role].AllocBytes, usage[role].Mallocs = allocs[role][0]-usage[role].startAlloc, allocs[role][1]-usage[role].startMallocs
+		}
 	}
 }
 
@@ -547,6 +609,29 @@ func streamCompareCases(cfg Config, shape traceShape, base time.Time) []streamCo
 	return cases
 }
 
+// compareRun is one case of any model in one mode, as runStreamCompareCase runs it.
+type compareRun struct {
+	call    func(context.Context) (streamCompareCall, error)
+	name    string
+	workers int
+	calls   int
+	rows    int
+	spans   int
+	cold    bool
+}
+
+// run is the case in the given mode.
+func (tc *streamCompareCase) run(client tracev1.TraceServiceClient, mode string) compareRun {
+	call := callUnary
+	if mode == modeStreaming {
+		call = callStreaming
+	}
+	return compareRun{
+		call: func(ctx context.Context) (streamCompareCall, error) { return call(ctx, client, tc) },
+		name: tc.name, workers: tc.workers, calls: tc.calls, rows: tc.want.traces, spans: tc.want.spans, cold: tc.cold,
+	}
+}
+
 type streamCompareCall struct {
 	first      time.Duration
 	completion time.Duration
@@ -641,7 +726,7 @@ func runStreamCompare(t *testing.T, dir string, spans, repeat int, report *strea
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cluster := startStreamCompareCluster(t, logDir, traceBenchTTLDays)
+	cluster := startStreamCompareCluster(t, logDir, traceCompareModel(traceBenchTTLDays))
 	defer cluster.stop()
 	cfg := Config{
 		Engine: engineTrace, Cardinality: spans, SpansPerTrace: defaultSpansPerTrace, SpanDist: spanDistUniform, FilterSelectivity: defaultSelectivity,
@@ -665,7 +750,7 @@ func runStreamCompare(t *testing.T, dir string, spans, repeat int, report *strea
 	// The first query of the servers is a full streamed scan, whose memory nothing else can have left behind.
 	memory := full
 	memory.name, memory.cold = caseFullMemory, true
-	samples := []streamCompareSample{runStreamCompareCase(ctx, t, cluster, client, &memory, modeStreaming, spans, repeat, report.CaseSeconds)}
+	samples := []streamCompareSample{runStreamCompareCase(ctx, t, cluster, memory.run(client, modeStreaming), modeStreaming, spans, repeat, report.CaseSeconds)}
 	gomega.Eventually(func() error {
 		// The streamed query works at every size, and the result is checked against the written data.
 		call, err := callStreaming(ctx, client, &full)
@@ -675,18 +760,13 @@ func runStreamCompare(t *testing.T, dir string, spans, repeat int, report *strea
 		return err
 	}, 2*time.Minute, time.Second).Should(gomega.Succeed())
 
-	// A unary query over its limit can leave the liaison above its memory limit, where it rejects every query. One mode alone
-	// measures a size that only that mode can answer.
-	modes := strings.Split(getString(envStreamModes, modeUnary+","+modeStreaming), ",")
-	if repeat%2 == 1 {
-		slices.Reverse(modes)
-	}
+	modes := compareModes(repeat)
 	for i := range cases {
 		for _, mode := range modes {
 			if cases[i].streamingOnly && mode == modeUnary {
 				continue
 			}
-			samples = append(samples, runStreamCompareCase(ctx, t, cluster, client, &cases[i], mode, spans, repeat, report.CaseSeconds))
+			samples = append(samples, runStreamCompareCase(ctx, t, cluster, cases[i].run(client, mode), mode, spans, repeat, report.CaseSeconds))
 		}
 	}
 	samples = append(samples, runStreamCompareCancel(ctx, t, cluster, client, &full, spans, repeat))
@@ -695,32 +775,38 @@ func runStreamCompare(t *testing.T, dir string, spans, repeat int, report *strea
 	qlCases := bydbqlCases(cases)
 	for i := range qlCases {
 		for _, mode := range modes {
-			samples = append(samples, runStreamCompareCase(ctx, t, cluster, qlClient, &qlCases[i], mode, spans, repeat, report.CaseSeconds))
+			samples = append(samples, runStreamCompareCase(ctx, t, cluster, qlCases[i].run(qlClient, mode), mode, spans, repeat, report.CaseSeconds))
 		}
 	}
 	return samples
 }
 
-func runStreamCompareCase(ctx context.Context, t *testing.T, cluster *streamCompareCluster, client tracev1.TraceServiceClient,
-	tc *streamCompareCase, mode string, spans, repeat, seconds int,
-) streamCompareSample {
-	call := callUnary
-	if mode == modeStreaming {
-		call = callStreaming
+// compareModes returns the modes to measure, in turns with another one first. A unary query over its limit can leave the
+// liaison above its memory limit, where it rejects every query. One mode alone measures a size that only that mode can answer.
+func compareModes(repeat int) []string {
+	modes := strings.Split(getString(envStreamModes, modeUnary+","+modeStreaming), ",")
+	if repeat%2 == 1 {
+		slices.Reverse(modes)
 	}
+	return modes
+}
+
+func runStreamCompareCase(ctx context.Context, t *testing.T, cluster *streamCompareCluster, tc compareRun, mode string,
+	spans, repeat, seconds int,
+) streamCompareSample {
 	warmups := 3
 	if tc.cold {
 		warmups = 0
 	}
 	for range warmups {
-		if _, err := call(ctx, client, tc); err != nil {
+		if _, err := tc.call(ctx); err != nil {
 			break
 		}
 	}
 	if _, err := cluster.idle(time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	sample := streamCompareSample{Case: tc.name, Mode: mode, Spans: spans, Repeat: repeat, Workers: tc.workers, ResultTraces: tc.want.traces, ResultSpans: tc.want.spans}
+	sample := streamCompareSample{Case: tc.name, Mode: mode, Spans: spans, Repeat: repeat, Workers: tc.workers, ResultTraces: tc.rows, ResultSpans: tc.spans}
 	usage := cluster.startUsage()
 	calls := tc.calls
 	deadline := time.Now().Add(time.Hour)
@@ -736,7 +822,7 @@ func runStreamCompareCase(ctx context.Context, t *testing.T, cluster *streamComp
 	for worker := range tc.workers {
 		group.Go(func() error {
 			for n := 0; n < max(1, calls/tc.workers) && (n < 3 || time.Now().Before(deadline)); n++ {
-				result, err := call(ctx, client, tc)
+				result, err := tc.call(ctx)
 				if err != nil {
 					failures[worker] = append(failures[worker], err)
 					continue
@@ -764,7 +850,7 @@ func runStreamCompareCase(ctx context.Context, t *testing.T, cluster *streamComp
 		sample.Failure = fmt.Sprintf("%s: %.160s", status.Code(err), err)
 	}
 	sample.finish()
-	t.Logf("spans=%d repeat=%d %s/%s: ok=%d failed=%d first=%.2fms completion=%.2fms %s", spans, repeat, tc.name, mode,
+	t.Logf("size=%d repeat=%d %s/%s: ok=%d failed=%d first=%.2fms completion=%.2fms %s", spans, repeat, tc.name, mode,
 		sample.Successes, sample.Failures, median(sample.FirstMs), median(sample.CompletionMs), sample.Failure)
 	return sample
 }
@@ -871,6 +957,8 @@ func atMost(limit, low, high float64) string {
 
 // streamCompareReport is the machine-readable result.
 type streamCompareReport struct {
+	// Model is trace when it is empty.
+	Model       string                `json:"model,omitempty"`
 	GoVersion   string                `json:"go_version"`
 	CPULimit    string                `json:"cpu_limit"`
 	MemoryLimit string                `json:"memory_limit"`
@@ -887,10 +975,26 @@ func (r *streamCompareReport) write(dir string) error {
 	if err != nil {
 		return err
 	}
-	if err = os.WriteFile(filepath.Join(dir, "trace-stream-compare.json"), append(body, '\n'), 0o600); err != nil {
+	name := r.labels().model + "-stream-compare"
+	if err = os.WriteFile(filepath.Join(dir, name+".json"), append(body, '\n'), 0o600); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "trace-stream-compare.md"), []byte(r.markdown()), 0o600)
+	return os.WriteFile(filepath.Join(dir, name+".md"), []byte(r.markdown()), 0o600)
+}
+
+// reportLabels name the model, the size of its data and the rows of its results. The JSON keeps the names of the trace
+// report: spans is the size and result_traces the rows.
+type reportLabels struct {
+	model string
+	size  string
+	rows  string
+}
+
+func (r *streamCompareReport) labels() reportLabels {
+	if r.Model == engineMeasure {
+		return reportLabels{model: engineMeasure, size: "Data points", rows: "Rows"}
+	}
+	return reportLabels{model: engineTrace, size: "Spans", rows: "Traces"}
 }
 
 type streamCompareKey struct {
@@ -911,21 +1015,24 @@ func (r *streamCompareReport) markdown() string {
 	}
 	slices.SortStableFunc(keys, func(a, b streamCompareKey) int { return cmp.Compare(a.spans, b.spans) })
 	var b strings.Builder
+	labels := r.labels()
 	r.writeLatencies(&b, byKey, keys)
-	writeRatios(&b, byKey, keys)
-	writeResources(&b, byKey, keys)
-	writeMemoryGrowth(&b, byKey, keys)
-	writeCancellations(&b, byKey, keys)
+	writeRatios(&b, byKey, keys, labels)
+	writeResources(&b, byKey, keys, labels)
+	writeMemoryGrowth(&b, byKey, keys, labels)
+	writeCancellations(&b, byKey, keys, labels)
 	return b.String()
 }
 
 type streamCompareSamples = map[streamCompareKey]map[string][]streamCompareSample
 
 func (r *streamCompareReport) writeLatencies(b *strings.Builder, byKey streamCompareSamples, keys []streamCompareKey) {
-	fmt.Fprintf(b, "# Unary and streamed trace queries\n\n%s, revision %s, %s CPUs and %s memory for all processes, %d repetitions.\n\n",
-		r.GoVersion, r.Revision, r.CPULimit, r.MemoryLimit, r.Repeats)
-	b.WriteString("| Spans | Case | Mode | OK/failed/wrong | Traces | First p50/p95 ms | Completion p50/p95/p99 ms | Queries/s | Chunks | Payload MiB |\n")
-	b.WriteString("| ---: | --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: |\n")
+	labels := r.labels()
+	fmt.Fprintf(b, "# Unary and streamed %s queries\n\n%s, revision %s, %s CPUs and %s memory for all processes, %d repetitions.\n\n",
+		labels.model, r.GoVersion, r.Revision, r.CPULimit, r.MemoryLimit, r.Repeats)
+	fmt.Fprintf(b, "| %s | Case | Mode | OK/failed/wrong | %s | First p50/p95 ms | Completion p50/p95/p99 ms | Queries/s | %s/s | Chunks | Payload MiB |\n",
+		labels.size, labels.rows, labels.rows)
+	b.WriteString("| ---: | --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: |\n")
 	for _, key := range keys {
 		for _, mode := range []string{modeUnary, modeStreaming} {
 			samples := byKey[key][mode]
@@ -945,17 +1052,17 @@ func (r *streamCompareReport) writeLatencies(b *strings.Builder, byKey streamCom
 				p99 = fmt.Sprintf("%.2f", quantile(completion, 0.99))
 			}
 			last := samples[len(samples)-1]
-			fmt.Fprintf(b, "| %d | %s | %s | %d/%d/%d | %d | %.2f/%.2f | %.2f/%.2f/%s | %.1f | %d | %.1f |\n", key.spans, key.name, mode, ok, failed, wrong,
-				last.ResultTraces, median(first), quantile(first, 0.95), median(completion), quantile(completion, 0.95), p99, median(rate), last.Chunks,
-				float64(last.PayloadBytes)/(1<<20))
+			fmt.Fprintf(b, "| %d | %s | %s | %d/%d/%d | %d | %.2f/%.2f | %.2f/%.2f/%s | %.1f | %.0f | %d | %.1f |\n", key.spans, key.name, mode, ok, failed, wrong,
+				last.ResultTraces, median(first), quantile(first, 0.95), median(completion), quantile(completion, 0.95), p99, median(rate),
+				median(rate)*float64(last.ResultTraces), last.Chunks, float64(last.PayloadBytes)/(1<<20))
 		}
 	}
 }
 
-func writeRatios(b *strings.Builder, byKey streamCompareSamples, keys []streamCompareKey) {
+func writeRatios(b *strings.Builder, byKey streamCompareSamples, keys []streamCompareKey, labels reportLabels) {
 	b.WriteString("\n## Paired ratios, streamed over unary\n\nGeometric mean of the repetitions [95% confidence interval]. " +
 		"The completion gate is at most 1.10 and the throughput gate at least 0.90, both for the whole interval.\n\n" +
-		"| Spans | Case | First result | Completion | Gate | Throughput | Gate |\n| ---: | --- | --- | --- | --- | --- | --- |\n")
+		"| " + labels.size + " | Case | First result | Completion | Gate | Throughput | Gate |\n| ---: | --- | --- | --- | --- | --- | --- |\n")
 	for _, key := range keys {
 		var first, completion, rate []float64
 		for _, unary := range byKey[key][modeUnary] {
@@ -982,10 +1089,12 @@ func writeRatios(b *strings.Builder, byKey streamCompareSamples, keys []streamCo
 	}
 }
 
-func writeResources(b *strings.Builder, byKey streamCompareSamples, keys []streamCompareKey) {
-	b.WriteString("\n## Resources by role\n\nMedian of the repetitions. Memory is the peak RSS, with its growth over the RSS before the first query in brackets.\n\n" +
-		"| Spans | Case | Mode | Data node CPU ms/query | Liaison CPU ms/query | Client CPU ms/query | Largest data node MiB | Liaison MiB | Client MiB |\n" +
-		"| ---: | --- | --- | ---: | ---: | ---: | --- | --- | --- |\n")
+func writeResources(b *strings.Builder, byKey streamCompareSamples, keys []streamCompareKey, labels reportLabels) {
+	b.WriteString("\n## Resources by role\n\nMedian of the repetitions. Memory is the peak RSS, with its growth over the RSS before the first query in brackets. " +
+		"Allocated is what the Go heap of the role allocated per query: both data nodes together, the liaison and the client.\n\n" +
+		"| " + labels.size + " | Case | Mode | Data node CPU ms/query | Liaison CPU ms/query | Client CPU ms/query | Largest data node MiB | Liaison MiB | Client MiB " +
+		"| Allocated MiB/query data/liaison/client |\n" +
+		"| ---: | --- | --- | ---: | ---: | ---: | --- | --- | --- | --- |\n")
 	for _, key := range keys {
 		for _, mode := range []string{modeUnary, modeStreaming} {
 			samples := byKey[key][mode]
@@ -1016,8 +1125,20 @@ func writeResources(b *strings.Builder, byKey streamCompareSamples, keys []strea
 				}
 				return fmt.Sprintf("%.0f (+%.0f)", median(peaks), median(growth))
 			}
-			fmt.Fprintf(b, "| %d | %s | %s | %.1f | %.1f | %.1f | %s | %s | %s |\n", key.spans, key.name, mode, cpu("data"), cpu("liaison"), cpu(roleClient),
-				memory("data-0", "data-1"), memory("liaison"), memory(roleClient))
+			allocated := func(roles ...string) float64 {
+				var values []float64
+				for _, sample := range samples {
+					var bytes float64
+					for _, role := range roles {
+						bytes += float64(sample.Usage[role].AllocBytes)
+					}
+					values = append(values, bytes/(1<<20)/float64(max(1, sample.Successes)))
+				}
+				return median(values)
+			}
+			fmt.Fprintf(b, "| %d | %s | %s | %.1f | %.1f | %.1f | %s | %s | %s | %.1f/%.1f/%.1f |\n", key.spans, key.name, mode, cpu("data"), cpu("liaison"),
+				cpu(roleClient), memory("data-0", "data-1"), memory("liaison"), memory(roleClient),
+				allocated("data-0", "data-1"), allocated("liaison"), allocated(roleClient))
 		}
 	}
 }
@@ -1028,11 +1149,11 @@ const memoryGrowthBase = 100000
 // caseFullMemory is the full streamed scan that runs before every other query.
 const caseFullMemory = "full_memory"
 
-func writeMemoryGrowth(b *strings.Builder, byKey streamCompareSamples, keys []streamCompareKey) {
+func writeMemoryGrowth(b *strings.Builder, byKey streamCompareSamples, keys []streamCompareKey, labels reportLabels) {
 	b.WriteString("\n## Memory growth of a full streamed scan\n\nPeak RSS of the first query of the servers over their RSS before it, " +
-		"as a ratio to the same at 100000 spans [95% confidence interval]. It is not a gate; the large scan is. The last column compares " +
+		"as a ratio to the same at 100000 " + strings.ToLower(labels.size) + " [95% confidence interval]. It is not a gate; the large scan is. The last column compares " +
 		"the whole interval with 1.20, its earlier limit.\n\n" +
-		"| Spans | Role | Growth MiB at 100000 | Growth MiB | Ratio | At most 1.20 |\n| ---: | --- | ---: | ---: | --- | --- |\n")
+		"| " + labels.size + " | Role | Growth MiB at 100000 | Growth MiB | Ratio | At most 1.20 |\n| ---: | --- | ---: | ---: | --- | --- |\n")
 	growth := func(sample *streamCompareSample, role string) float64 {
 		usage := sample.Usage[role]
 		// A case that stays below its idle RSS counts as 1 MiB, so the ratio exists.
@@ -1060,11 +1181,14 @@ func writeMemoryGrowth(b *strings.Builder, byKey streamCompareSamples, keys []st
 	}
 }
 
-func writeCancellations(b *strings.Builder, byKey streamCompareSamples, keys []streamCompareKey) {
+func writeCancellations(b *strings.Builder, byKey streamCompareSamples, keys []streamCompareKey, labels reportLabels) {
+	if !slices.ContainsFunc(keys, func(key streamCompareKey) bool { return key.name == "full_cancel" }) {
+		return
+	}
 	b.WriteString("\n## Cancellation after the first chunk\n\nCleanup is the time from the cancellation until no server process scans. " +
 		"The gates are one second and 10% of the data node CPU of a full streamed scan. The share is the geometric mean of the " +
 		"repetitions [95% confidence interval], and the gate needs the whole interval.\n\n" +
-		"| Spans | Cancellations | Cleanup p50/max ms | Data node CPU of a full scan | Gate |\n| ---: | ---: | --- | --- | --- |\n")
+		"| " + labels.size + " | Cancellations | Cleanup p50/max ms | Data node CPU of a full scan | Gate |\n| ---: | ---: | --- | --- | --- |\n")
 	for _, key := range keys {
 		if key.name != "full_cancel" {
 			continue
