@@ -19,9 +19,14 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
 func TestParseNameFromYAMLEmptyGroupsList(t *testing.T) {
@@ -121,4 +126,94 @@ id: test-id-123
 	assert.Equal(t, "test-property", requests[0].name)
 	assert.Equal(t, "test-group", requests[0].group)
 	assert.Equal(t, "test-id-123", requests[0].id)
+}
+
+func TestParseTimeRangePreservesMilliseconds(t *testing.T) {
+	oldPath, oldName, oldStart, oldEnd := filePath, name, start, end
+	t.Cleanup(func() { filePath, name, start, end = oldPath, oldName, oldStart, oldEnd })
+	filePath = "-"
+
+	for _, tc := range []struct {
+		label, from, to, wantBegin, wantEnd string
+	}{
+		{
+			"same second", "2026-01-01T12:00:00.125Z", "2026-01-01T12:00:00.875Z",
+			"2026-01-01T12:00:00.125Z", "2026-01-01T12:00:00.875Z",
+		},
+		{
+			"derived end", "2026-01-01T12:00:00.123456789Z", "",
+			"2026-01-01T12:00:00.123Z", "2026-01-01T12:30:00.123Z",
+		},
+		{
+			"derived begin", "", "2026-01-01T12:00:00.5+03:00",
+			"2026-01-01T11:30:00.5+03:00", "2026-01-01T12:00:00.5+03:00",
+		},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			start, end = tc.from, tc.to
+			requests, err := parseTimeRangeFromFlagAndYAML(bytes.NewBufferString("name: sw\ngroups: [default]\n"))
+			require.NoError(t, err)
+			require.Len(t, requests, 1)
+			var body struct {
+				TimeRange map[string]string `json:"timeRange"`
+			}
+			require.NoError(t, json.Unmarshal(requests[0].data, &body))
+			assert.Equal(t, tc.wantBegin, body.TimeRange["begin"])
+			assert.Equal(t, tc.wantEnd, body.TimeRange["end"])
+		})
+	}
+}
+
+func TestParseTimeRangeDefaultBounds(t *testing.T) {
+	oldPath, oldName, oldStart, oldEnd := filePath, name, start, end
+	t.Cleanup(func() { filePath, name, start, end = oldPath, oldName, oldStart, oldEnd })
+	filePath, start, end = "-", "", ""
+
+	before := time.Now()
+	requests, err := parseTimeRangeFromFlagAndYAML(bytes.NewBufferString("name: sw\ngroups: [default]\n"))
+	after := time.Now()
+	require.NoError(t, err)
+	require.Len(t, requests, 1)
+	var body struct {
+		TimeRange map[string]string `json:"timeRange"`
+	}
+	require.NoError(t, json.Unmarshal(requests[0].data, &body))
+	for _, bound := range []struct {
+		field  string
+		offset time.Duration
+	}{
+		{"begin", -30 * time.Minute},
+		{"end", 0},
+	} {
+		value, parseErr := time.Parse(time.RFC3339Nano, body.TimeRange[bound.field])
+		require.NoError(t, parseErr, bound.field)
+		assert.NoError(t, timestamp.Check(value), bound.field)
+		assert.False(t, value.Before(before.Add(bound.offset).Truncate(time.Millisecond)), bound.field)
+		assert.False(t, value.After(after.Add(bound.offset).Truncate(time.Millisecond)), bound.field)
+	}
+}
+
+func TestParseTimeRangePreservesYAMLBounds(t *testing.T) {
+	oldPath, oldName, oldStart, oldEnd := filePath, name, start, end
+	t.Cleanup(func() { filePath, name, start, end = oldPath, oldName, oldStart, oldEnd })
+	filePath = "-"
+	start, end = "2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"
+	const yaml = `
+name: sw
+groups: [default]
+timeRange:
+  begin: "2026-01-01T12:00:00.125+03:00"
+  end: "2026-01-01T12:00:00.875+03:00"
+`
+	requests, err := parseTimeRangeFromFlagAndYAML(bytes.NewBufferString(yaml))
+	require.NoError(t, err)
+	require.Len(t, requests, 1)
+	var body struct {
+		TimeRange map[string]string `json:"timeRange"`
+	}
+	require.NoError(t, json.Unmarshal(requests[0].data, &body))
+	assert.Equal(t, map[string]string{
+		"begin": "2026-01-01T12:00:00.125+03:00",
+		"end":   "2026-01-01T12:00:00.875+03:00",
+	}, body.TimeRange)
 }
