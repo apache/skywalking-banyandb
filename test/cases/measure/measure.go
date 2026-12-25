@@ -184,6 +184,7 @@ var measureEntries = []any{
 	// test/cases/init.go).
 	g.Entry("group by time bucket", helpers.Args{Input: "group_time_bucket", Duration: 4 * time.Minute, Offset: -3 * time.Minute}),
 	g.Entry("group by time bucket and tag", helpers.Args{Input: "group_time_bucket_with_tag", Duration: 4 * time.Minute, Offset: -3 * time.Minute}),
+	g.Entry("top of the time buckets", helpers.Args{Input: "group_time_bucket_with_tag_top", Duration: 4 * time.Minute, Offset: -3 * time.Minute}),
 	// The three-way shape: TIME_BUCKET + a GroupBy tag that is NOT the
 	// routing key (id), with COUNT_DISTINCT targeting the routing key
 	// (entity_id) instead. validateCountDistinctPushdown never inspects
