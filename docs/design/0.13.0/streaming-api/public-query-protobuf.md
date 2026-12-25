@@ -1,5 +1,22 @@
 # Public streaming query protobuf API
 
+**Trace design revision (2026-12-25):** the proposed 0.13.0 trace contract is now
+[interleaved span-level streaming](trace-span-streaming.md), with a streaming
+selection/retrieval pipeline, payload fragments, result positions and explicit
+per-trace completion. It replaces the unreleased whole-trace stream; there is no
+opt-in mode. Successful gRPC termination completes a trace query without a
+mandatory application trailer. The trace-specific whole-entry, equal-key-run,
+ordering, sizing and trailer rules below describe the prior implementation, not
+the revised target. Shared rules still apply where the new design does not
+override them; measure and stream-model contracts are unchanged. See the
+[revised test plan](trace-span-benchmark.md). This is a design change, not a claim
+that the replacement is implemented.
+
+The revised trace Header uses the new TRACE_SPANS semantics; trace data byte caps
+are hard ceilings, with separate bounded control-event caps. Final statistics
+remain optional. Execution tracing (`trace=true`) is initially rejected before
+output; ordinary trace lookup/search and unary execution tracing are distinct.
+
 Status: **partially implemented on main for 0.13.0**, checked on 2026-12-23.
 The shared protocol and native trace streaming are merged in
 [#1547](https://github.com/apache/skywalking-banyandb/pull/1547), BydbQL trace

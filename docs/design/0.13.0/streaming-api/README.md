@@ -1,5 +1,16 @@
 # Streaming API: progressive queries and acknowledged write streams
 
+**Trace design revision (2026-12-25):**
+[Span-level trace streaming](trace-span-streaming.md) replaces the unreleased
+whole-trace StreamQuery contract with one pipeline from index selection through
+all-span retrieval to the client. Traces can interleave; explicit per-trace
+completion and payload fragments handle slow reads and large prompts. Successful
+gRPC termination completes the query. The [test and benchmark plan](trace-span-benchmark.md)
+specifies deterministic stall, fairness, pagination and bounded-memory scenarios.
+These are proposed changes; the implementation status and historical decisions
+below are not claims that this replacement has shipped. The new design takes
+precedence over their trace-specific whole-entry and equal-key-run rules.
+
 Status: **partially implemented on main for 0.13.0**. Native and BydbQL
 StreamQuery for trace and measure and `bydbctl query --stream` for trace are merged. Public
 stream-model StreamQuery remains pending. Decisions recorded in §13 on 2026-10-14
