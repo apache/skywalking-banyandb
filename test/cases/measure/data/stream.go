@@ -20,7 +20,9 @@ package data
 import (
 	"cmp"
 	"context"
+	"regexp"
 	"slices"
+	"strconv"
 	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
@@ -29,6 +31,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 
+	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/test/helpers"
@@ -73,6 +76,42 @@ func collectEvents(innerGm gm.Gomega, options *modelv1.StreamOptions, limit uint
 	return &StreamedQuery{Header: result.Header, Trailer: result.Trailer, DataPoints: result.Rows}, err
 }
 
+// CollectQLStream is CollectStream for a BydbQL measure statement with the given effective limit.
+func CollectQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientConn, request *bydbqlv1.StreamQueryRequest, limit uint64) (*StreamedQuery, error) {
+	stream, err := bydbqlv1.NewBydbQLServiceClient(conn).StreamQuery(ctx, request)
+	if err != nil {
+		return &StreamedQuery{}, err
+	}
+	return collectEvents(innerGm, request.GetOptions(), limit, func() (*measureEvent, error) {
+		event, recvErr := stream.Recv()
+		if header := event.GetHeader(); header != nil {
+			innerGm.Expect(header.GetResultType()).To(gm.Equal(bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_MEASURE))
+		}
+		return &measureEvent{
+			Header: event.GetHeader().GetHeader(), Trailer: event.GetTrailer(), Rows: event.GetMeasureChunk().GetDataPoints(), Size: uint64(proto.Size(event)),
+		}, recvErr
+	})
+}
+
+var (
+	qlLimitClause = regexp.MustCompile(`(?i)\bLIMIT\s+(\d+)`)
+	qlDistinct    = regexp.MustCompile(`(?i)\bDISTINCT\b`)
+)
+
+// qlLimit is n for LIMIT n (n > 0, no DISTINCT). Otherwise the planner picks the limit, so it isn't checked here.
+func qlLimit(innerGm gm.Gomega, statement string) uint64 {
+	match := qlLimitClause.FindStringSubmatch(statement)
+	if match == nil || qlDistinct.MatchString(statement) {
+		return helpers.AnyLimit
+	}
+	limit, err := strconv.ParseUint(match[1], 10, 32)
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	if limit == 0 {
+		return helpers.AnyLimit
+	}
+	return limit
+}
+
 // VerifyStreamFn verifies that the streamed query returns the wanted result and that of the unary query, for every
 // chunk size.
 var VerifyStreamFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args helpers.Args) {
@@ -98,6 +137,7 @@ var VerifyStreamFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext
 			return
 		}
 	}
+	verifyQLStream(ctx, innerGm, sharedContext.Connection, args, query)
 	traced := proto.Clone(query).(*measurev1.QueryRequest)
 	traced.Trace = true
 	streamed, err := CollectStream(ctx, innerGm, sharedContext.Connection, &measurev1.StreamQueryRequest{Query: traced})
@@ -105,26 +145,50 @@ var VerifyStreamFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext
 	innerGm.Expect(streamed.Trailer.GetTraceQueryResult().GetSpans()).NotTo(gm.BeEmpty())
 }
 
+// verifyQLStream checks that the BydbQL stream returns the unary BydbQL result, for every chunk size.
+func verifyQLStream(ctx context.Context, innerGm gm.Gomega, conn *grpclib.ClientConn, args helpers.Args, query *measurev1.QueryRequest) {
+	if args.SkipQL {
+		return
+	}
+	statement, params := readQL(innerGm, args)
+	statement, params, err := helpers.QLOverTimeRange(statement, params, query.GetTimeRange())
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	request := &bydbqlv1.QueryRequest{Query: statement, Params: params}
+	unary, err := bydbqlv1.NewBydbQLServiceClient(conn).Query(ctx, request)
+	innerGm.Expect(err).NotTo(gm.HaveOccurred(), request.GetQuery())
+	for _, options := range helpers.StreamOptionSets {
+		streamed, streamErr := CollectQLStream(ctx, innerGm, conn, &bydbqlv1.StreamQueryRequest{Query: request, Options: options}, qlLimit(innerGm, statement))
+		innerGm.Expect(streamErr).NotTo(gm.HaveOccurred(), "options %v", options)
+		expectUnary(innerGm, args, unary.GetMeasureResult().GetDataPoints(), streamed,
+			"the streamed BydbQL result (+) must be the unary one (-), options %v: %s", options, request.GetQuery())
+	}
+}
+
 // expectStreamed checks a streamed result against the fixture and the unary result; false if the fixture check failed.
 func expectStreamed(innerGm gm.Gomega, args helpers.Args, query *measurev1.QueryRequest, unary []*measurev1.DataPoint,
 	streamed *StreamedQuery, options *modelv1.StreamOptions,
 ) bool {
-	innerGm.Expect(streamed.Header.GetResultSemantics()).To(gm.Equal(modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT))
 	if args.WantEmpty {
+		innerGm.Expect(streamed.Header.GetResultSemantics()).To(gm.Equal(modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT))
 		innerGm.Expect(streamed.DataPoints).To(gm.BeEmpty())
 		return true
 	}
 	if !expectWanted(innerGm, args, query, &measurev1.QueryResponse{DataPoints: clonePoints(streamed.DataPoints)}) {
 		return false
 	}
+	expectUnary(innerGm, args, unary, streamed, "the streamed result (+) must be the unary result (-), options %v", options)
+	return true
+}
+
+// expectUnary checks that a stream is query equivalent and returns the unary rows, in any order for DisOrder.
+func expectUnary(innerGm gm.Gomega, args helpers.Args, unary []*measurev1.DataPoint, streamed *StreamedQuery, description ...any) {
+	innerGm.Expect(streamed.Header.GetResultSemantics()).To(gm.Equal(modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT))
 	want, got := clonePoints(unary), clonePoints(streamed.DataPoints)
 	if args.DisOrder {
 		slices.SortFunc(want, compareBySeries)
 		slices.SortFunc(got, compareBySeries)
 	}
-	innerGm.Expect(gocmp.Diff(want, got, protocmp.Transform())).To(gm.BeEmpty(),
-		"the streamed result (+) must be the unary result (-), options %v", options)
-	return true
+	innerGm.Expect(gocmp.Diff(want, got, protocmp.Transform())).To(gm.BeEmpty(), description...)
 }
 
 func clonePoints(points []*measurev1.DataPoint) []*measurev1.DataPoint {
