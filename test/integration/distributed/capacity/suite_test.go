@@ -16,8 +16,8 @@
 // under the License.
 
 // Package capacity_test finds, on an in-process cluster with a pinned query memory, how many results each data model can
-// return from a data set far larger than the memory. The ladder runs twice per model: once with a data node that is short
-// of memory and a liaison that is not, and once the other way round, so the capacity of each tier shows on its own.
+// return from a data set larger than the query memory. Materializing paths use a capacity ladder; the streaming data
+// node must return the complete stream within its lease. Each tier is constrained separately.
 package capacity_test
 
 import (
@@ -64,7 +64,7 @@ const (
 // The floors are the fewest results each scenario must serve with the memory short on one tier, a regression guard set below
 // what a node serves today. They are raised when a change makes a model serve more.
 func init() {
-	register(capacity.StreamHotSeries(streamPool), expects{dataShort: 35, liaisonShort: 45})
+	register(capacity.StreamHotSeries(streamPool), expects{dataShort: 35, liaisonShort: 45, streamData: true})
 	register(capacity.TraceNewest(tracePool), expects{dataShort: 40, liaisonShort: 20})
 	register(capacity.MeasurePoints(measurePool), expects{dataShort: 2000, liaisonShort: 380})
 	register(capacity.MeasureIndexMode(indexModePool), expects{dataShort: 900, liaisonShort: 1800})
@@ -73,6 +73,7 @@ func init() {
 // expects are the floors of one scenario, on a short data node and on a short liaison.
 type expects struct {
 	dataShort, liaisonShort int
+	streamData              bool
 }
 
 // register runs one scenario twice: with the data node short of query memory, and with the liaison short of it.
@@ -86,11 +87,18 @@ func register(sc *capacity.Scenario, floors expects) {
 		{name: "data node short of memory", data: sc.PoolBytes, li: sc.PoolBytes * roomyFactor, expect: capacity.Expect{Floor: floors.dataShort}},
 		{name: "liaison short of memory", data: sc.PoolBytes * roomyFactor, li: sc.PoolBytes, expect: capacity.Expect{Floor: floors.liaisonShort}},
 	} {
+		streamData := floors.streamData && tier.name == "data node short of memory"
+		if streamData {
+			// Leave room for decoded blocks and encoding copies, while the 25 MiB
+			// response remains larger than this 16 MiB data-query lease.
+			tier.data = 128 << 20
+		}
 		g.Describe("query capacity (distributed, "+tier.name+"): "+sc.Name, func() {
 			var (
-				goods []gleak.Goroutine
-				conn  *grpc.ClientConn
-				stop  func()
+				goods      []gleak.Goroutine
+				conn       *grpc.ClientConn
+				stop       func()
+				dataBudget *protector.QueryBudget
 			)
 			g.BeforeEach(func() {
 				goods = gleak.Goroutines()
@@ -98,13 +106,15 @@ func register(sc *capacity.Scenario, floors expects) {
 				dir, releaseSpace, err := test.NewSpace()
 				gm.Expect(err).NotTo(gm.HaveOccurred())
 				config := setup.PropertyClusterConfig(setup.NewDiscoveryFileWriter(dir))
-				// The data node starts an embedded schema server first, which creates a protector of its own; skip it.
+				// NewRoot constructs the standalone command before the data command; skip its protector.
+				dataProtector := protector.CountMemories() + 1
 				protector.SetQueryPoolAfter(1, tier.data)
 				closeData := setup.DataNode(config)
+				dataBudget = protector.QueryBudgetByIndexForTest(dataProtector)
+				gm.Expect(dataBudget).NotTo(gm.BeNil())
 				setup.PreloadSchemaViaProperty(config, test_stream.PreloadSchema, test_measure.PreloadSchema, test_trace.PreloadSchema)
 				config.AddLoadedKinds(schema.KindStream, schema.KindMeasure, schema.KindTrace)
-				// A liaison creates two protectors of its own, for services other than the query service, before the one the
-				// query service uses: pinning the first would leave the liaison with its default query memory.
+				// NewRoot constructs standalone and data commands before the liaison command.
 				protector.SetQueryPoolAfter(liaisonServiceProtectors, tier.li)
 				liaisonAddr, closeLiaison := setup.LiaisonNode(config)
 				stop = func() {
@@ -122,9 +132,23 @@ func register(sc *capacity.Scenario, floors expects) {
 				stop()
 				gm.Eventually(gleak.Goroutines, flags.EventuallyTimeout).ShouldNot(gleak.HaveLeaked(goods))
 			})
-			g.It("serves a limit up to its capacity and refuses a larger one with RESOURCE_EXHAUSTED", func() {
+			description := "serves a limit up to its capacity and refuses a larger one with RESOURCE_EXHAUSTED"
+			if streamData {
+				description = "streams a complete response larger than its lease and releases its reservations"
+			}
+			g.It(description, func() {
 				ns := timestamp.NowMilli().UnixNano()
 				base := time.Unix(0, ns-ns%int64(time.Minute))
+				if streamData {
+					capacity.RunStreamBounded(conn, base, dataBudget.MaxQuery())
+					gm.Eventually(dataBudget.Reserved, 10*time.Second, 50*time.Millisecond).Should(gm.BeZero())
+					gm.Eventually(dataBudget.ActiveForTest, 10*time.Second, 50*time.Millisecond).Should(gm.BeZero())
+					if protector.QueryBudgetMetricsEnabled {
+						gm.Expect(dataBudget.PeakForTest()).To(gm.BeNumerically(">", 0))
+						gm.Expect(dataBudget.PeakForTest()).To(gm.BeNumerically("<=", dataBudget.MaxQuery()))
+					}
+					return
+				}
 				capacity.Run(conn, base, sc, tier.expect, "distributed, "+tier.name)
 			})
 		})

@@ -122,7 +122,8 @@ func ExhaustionReason(err error) (*ExhaustedError, bool) {
 // is complete. It intentionally does not modify Memory.AcquireResource semantics.
 type QueryBudget struct {
 	protector Memory
-	reserved  atomic.Uint64
+	queryBudgetMetrics
+	reserved atomic.Uint64
 	// active is the number of admitted queries that have not been released.
 	active atomic.Int64
 	// refreshed is when Headroom sampled the memory usage last, in nanoseconds.
@@ -252,6 +253,7 @@ func (r *QueryReservation) release() {
 	}
 	r.refs--
 	if r.refs == 0 && r.released.CompareAndSwap(false, true) {
+		r.owner.recordPeak(r)
 		r.owner.active.Add(-1)
 		reserved := r.assigned
 		if r.incremental {
