@@ -28,9 +28,102 @@ import (
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/index"
+	"github.com/apache/skywalking-banyandb/pkg/index/native"
+	"github.com/apache/skywalking-banyandb/pkg/index/nativeadapter"
 	"github.com/apache/skywalking-banyandb/pkg/index/posting"
 	"github.com/apache/skywalking-banyandb/pkg/query/logical"
 )
+
+// BuildPostingFilter translates a stream inverted-index filter tree into a
+// native PostingFilter so secondary-index matching can run lazily per segment
+// inside SortCursor instead of materializing full matching-ID sets upfront.
+//
+// bypass reports that the filter matches every document in scope (e.g. nil,
+// ENode, or an OR containing an unindexed predicate). ok is false only for
+// custom index.Filter implementations outside this package.
+func BuildPostingFilter(filter index.Filter, maxTerms uint64) (pf *native.PostingFilter, bypass bool, ok bool, err error) {
+	switch node := filter.(type) {
+	case nil, *emptyNode, emptyNode:
+		return nil, true, true, nil
+	case *eq:
+		f, err := nativeadapter.FilterExact(node.Expr.Field(node.Key.toIndex(0, nil)))
+		if err != nil {
+			return nil, false, true, err
+		}
+		return f, false, true, nil
+	case *match:
+		bb := node.Expr.Bytes()
+		matches := make([]string, len(bb))
+		for i, v := range bb {
+			matches[i] = string(v)
+		}
+		f, err := nativeadapter.FilterMatch(node.Key.toIndex(0, nil), matches, node.opts)
+		if err != nil {
+			return nil, false, true, err
+		}
+		return f, false, true, nil
+	case *rangeOp:
+		f, err := nativeadapter.FilterRange(node.Key.toIndex(0, nil), node.Opts, maxTerms)
+		if err != nil {
+			return nil, false, true, err
+		}
+		return f, false, true, nil
+	case *not:
+		inner, innerBypass, innerOK, err := BuildPostingFilter(node.Inner, maxTerms)
+		if err != nil || !innerOK {
+			return nil, false, innerOK, err
+		}
+		if innerBypass {
+			return native.MatchNone(), false, true, nil
+		}
+		return native.NotOf(inner), false, true, nil
+	case *andNode:
+		if len(node.SubNodes) == 0 {
+			return nil, true, true, nil
+		}
+		children := make([]*native.PostingFilter, 0, len(node.SubNodes))
+		for _, sub := range node.SubNodes {
+			child, childBypass, childOK, err := BuildPostingFilter(sub, maxTerms)
+			if err != nil || !childOK {
+				return nil, false, childOK, err
+			}
+			if childBypass {
+				continue
+			}
+			children = append(children, child)
+		}
+		if len(children) == 0 {
+			return nil, true, true, nil
+		}
+		if len(children) == 1 {
+			return children[0], false, true, nil
+		}
+		return native.AllOf(children...), false, true, nil
+	case *orNode:
+		if len(node.SubNodes) == 0 {
+			return nil, true, true, nil
+		}
+		children := make([]*native.PostingFilter, 0, len(node.SubNodes))
+		for _, sub := range node.SubNodes {
+			child, childBypass, childOK, err := BuildPostingFilter(sub, maxTerms)
+			if err != nil || !childOK {
+				return nil, false, childOK, err
+			}
+			// Match orNode.merge: any unindexed/bypass branch turns the whole OR
+			// into a bypass so tag-level filtering decides instead.
+			if childBypass {
+				return nil, true, true, nil
+			}
+			children = append(children, child)
+		}
+		if len(children) == 1 {
+			return children[0], false, true, nil
+		}
+		return native.AnyOf(children...), false, true, nil
+	default:
+		return nil, false, false, nil
+	}
+}
 
 func buildLocalFilter(criteria *modelv1.Criteria, schema logical.Schema,
 	entityDict map[string]int, entity []*modelv1.TagValue,
