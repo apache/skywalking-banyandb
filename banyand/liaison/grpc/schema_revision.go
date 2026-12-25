@@ -20,8 +20,40 @@ package grpc
 import (
 	"time"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 )
+
+// clampQueryTimeRange moves the range begin up to the latest schema creation in groups and reports whether the range
+// is empty. It is opt-in via groupModRevisions, so legacy clients and fixtures that write old data into a new schema
+// still get that data.
+func clampQueryTimeRange(timeRange *modelv1.TimeRange, groupModRevisions map[string]int64, groups []string,
+	createdAt func(group string) *timestamppb.Timestamp,
+) bool {
+	if timeRange == nil || len(groupModRevisions) == 0 {
+		return false
+	}
+	createdAts := make([]time.Time, 0, len(groups))
+	for _, group := range groups {
+		if created := createdAt(group); created != nil {
+			createdAts = append(createdAts, created.AsTime())
+		}
+	}
+	var end time.Time
+	if timeRange.GetEnd() != nil {
+		end = timeRange.GetEnd().AsTime()
+	}
+	begin := timeRange.GetBegin().AsTime()
+	newBegin, empty := clampTimeRangeBegin(begin, end, createdAts)
+	if empty {
+		return true
+	}
+	if newBegin != begin {
+		timeRange.Begin = timestamppb.New(newBegin)
+	}
+	return false
+}
 
 // clampTimeRangeBegin advances begin to the maximum value in createdAts when begin
 // falls before it (Rule 7: query time-range clamp to schema.CreatedAt).

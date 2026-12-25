@@ -1,0 +1,12 @@
+{
+  "pr": 1555,
+  "head": "e4d60a0930f264bcd66e76e1c0fd5c892db8c095",
+  "dependency_commits": [
+    "f5a89b010",
+    "4e387d649"
+  ],
+  "dependency_note": "Applied source and test changes under banyand/measure and pkg/query; no benchmark changes.",
+  "command": "DQB_ENGINE=measure DQB_STREAM_COMPARE=1 DQB_CARDINALITIES=1000000 DQB_STREAM_REPEATS=10 test/integration/distributed/querybench/run-docker.sh --cpus 4 --memory 6g",
+  "host_contention": "Other containers remained running. No claim of an isolated host.",
+  "docker_image": "sha256:98fe87179903b8eae8ce09bd621d4bb3795bd677fd9e7d14cba7ca651df88fac"
+}
