@@ -108,7 +108,7 @@ Argument variability is fixed per parameter:
 | --- | --- | --- |
 | Primary value inputs (`x`, `y`, `s`, `s1..sn`, `ts`) | Any matching-type expression (per-row) | Type at bind; value errors on reached rows. |
 | Dynamic option inputs (`ROUND` `digits`, `TRIM` `chars`, `SUBSTR` `start` and `len`) | Any matching-type expression (per-row) | Type at bind; constant/parameter bounds (such as `digits` range or negative `len`) checked at bind; per-row bounds checked on reached rows. |
-| Static date/time options (`DATE_TRUNC` `unit` and `zone`, `DATE_PART` `field`, `TZ` `zone`) | STRING literal, bound scalar STRING parameter, or NULL only | Shape, type, option name and IANA zone validated at bind time before scanning. |
+| Static date/time options (`DATE_TRUNC` `unit` and `zone`, `DATE_PART` `field` and `zone`, `TZ` `zone`) | STRING literal, bound scalar STRING parameter, or NULL only | Shape, type, option name and IANA zone validated at bind time before scanning. |
 
 Reject unknown names, wrong arity, illegal argument shapes, incompatible types and invalid static
 options before scanning, so queries over empty time ranges still fail immediately. Evaluate
@@ -127,9 +127,11 @@ consistent. Deliberate deviations from PostgreSQL are limited to the following:
 | Area | PostgreSQL behavior | Catalog C1 contract and reason |
 | --- | --- | --- |
 | `ABS`, `CEIL`, `FLOOR`, `ROUND` return type | `CEIL`/`FLOOR`/`ROUND` often return `numeric` or `double precision`; `ROUND(x, digits)` requires `numeric`. | Preserve `INT` for `INT` inputs and allow `ROUND(DOUBLE, digits)` directly. Measure QL has no general `NUMERIC` type and preserves 64-bit integer precision. |
+| `ROUND(DOUBLE)` tie-breaking | `round(float8)` rounds ties to even (`round(2.5::float8) = 2`). | Rounds ties away from zero (`ROUND(2.5) = 3.0`), matching `ROUND(INT, digits)` and Go `math.Round`. |
+| `TRIM(s [, chars])` | Uses `btrim(s, chars)` or `TRIM(BOTH chars FROM s)`. | Uses the two-argument comma form `TRIM(s, chars)` through the shared call parser instead of adding `BOTH ... FROM` syntax. |
 | `DATE_PART` return type | Returns `double precision` (fractional `second`, `millisecond`, `epoch`). | Returns `INT` (whole units) so integer comparisons and grouping avoid floating-point noise. |
 | `CONCAT` argument types | Accepts `any` via implicit text conversion. | Requires explicit `STRING` arguments (use `CAST`), keeping Measure QL's no-implicit-coercion rule. |
-| `TZ(ts, zone)` | Uses `AT TIME ZONE` and `timestamptz`. | Display-only helper returning an RFC3339Nano `STRING`, avoiding a new `TIMESTAMPTZ` logical type while `DATE_TRUNC(..., zone)` handles local calendar grouping. |
+| `TZ(ts, zone)` | Uses `AT TIME ZONE` and `timestamptz`. | Display-only helper returning an RFC3339Nano `STRING`, avoiding a new `TIMESTAMPTZ` logical type while `DATE_TRUNC`/`DATE_PART` accept an optional `zone`. |
 
 `EXTRACT` is intentionally reserved for the standard `EXTRACT(field FROM ts)` grammar rather than
 shipping a non-standard comma form.
@@ -216,9 +218,10 @@ For DOUBLE, use `math.Round` when `digits == 0`. For nonzero `digits` on finite 
 compute `math.Round(x*10^d)/10^d`: binary scaling can overflow or push a value across the `.5`
 boundary. Instead, format the shortest decimal representation with
 `strconv.AppendFloat(buf[:0], x, 'e', -1, 64)` into a stack buffer, apply ties-away-from-zero
-rounding directly on the decimal digits, and parse back with `strconv.ParseFloat` (preserving the
-sign of zero). This keeps zero per-row heap allocations and avoids scaling drift, while results
-remain IEEE-754 binary64 without exact decimal arithmetic guarantees.
+rounding directly on the decimal digits, convert the slice without allocation (for example via
+`unsafe.String`) and parse back with `strconv.ParseFloat` (preserving the sign of zero). This keeps
+zero per-row heap allocations and avoids scaling drift, while results remain IEEE-754 binary64
+without exact decimal arithmetic guarantees.
 
 Follow Go's IEEE-754 behavior for DOUBLE. `ABS(-0.0)` gives positive zero, `SQRT(-0.0)` preserves
 negative zero, and `CEIL`, `FLOOR` and `ROUND` preserve NaN and both infinities. `ABS(-Inf)` gives
@@ -263,7 +266,7 @@ when `len` is omitted, extraction begins at `max(start, 1)` through the end of `
 | Call | Result | Semantics |
 | --- | --- | --- |
 | `DATE_TRUNC(unit, ts [, zone])` | TIMESTAMP | Start of the containing calendar period in `zone` (default `'UTC'`). |
-| `DATE_PART(field, ts)` | INT | UTC calendar component or whole Unix seconds. |
+| `DATE_PART(field, ts [, zone])` | INT | Calendar component in `zone` (default `'UTC'`) or whole Unix seconds. |
 | `TZ(ts, zone)` | STRING | Format the same instant in `zone` using RFC3339Nano with its UTC offset. |
 
 `ts` requires TIMESTAMP. `unit`, `field` and `zone` accept only a STRING literal, a bound scalar
@@ -280,6 +283,8 @@ range. Explicit NULL options follow strict NULL propagation and yield typed NULL
   `day` (1–31), `doy` (1–366), `dow` (Sunday 0 through Saturday 6), `hour` (0–23), `minute` (0–59),
   `second` (0–59), `millisecond` (0–59999: `second * 1000 + ts.Nanosecond()/1e6`, matching
   PostgreSQL) and `epoch` (`Time.Unix()`, so one nanosecond before the Unix epoch returns -1).
+  Calendar fields are evaluated in `zone` (default `'UTC'`); `epoch` is zone-independent, while a
+  supplied `zone` is still validated at bind time and an explicit NULL `zone` yields INT NULL.
 - Units and fields are case-insensitive. Zone names are case-sensitive. Accept `UTC` and IANA
   locations. Reject the empty string, `Local` and unknown names. Load `time.LoadLocation` once at
   bind time and cache it in the execution node. Never fall back to the host zone or keep an
@@ -290,7 +295,7 @@ range. Explicit NULL options follow strict NULL propagation and yield typed NULL
 -- Calendar month grouping (liaison computed key; reads complete raw input within query budget):
 SELECT DATE_TRUNC('month', time, 'Asia/Shanghai') AS month_start, COUNT(v) AS samples
 FROM metrics.service
-WHERE time >= ? AND time < ? AND DATE_PART('hour', time) >= 9
+WHERE time >= ? AND time < ? AND DATE_PART('hour', time, 'Asia/Shanghai') >= 9
 GROUP BY 1
 ORDER BY month_start
 LIMIT 12
@@ -316,16 +321,23 @@ Keep `DATE_TRUNC` in `MeasureTemplate` so structural group matching (`SELECT` vs
 parameterized units (`DATE_TRUNC(?, time)`) work uniformly. During `bindAggregate`, when a group
 key is `DATE_TRUNC(unit, time)` or `DATE_TRUNC(unit, time, 'UTC')` with `unit` in
 `{second, minute, hour, day}`, its timestamp input is the built-in `time` column, and no
-`TIME_BUCKET` is already present in `GROUP BY`, lower that group key to `Op = "time_bucket"` and
-set `TimeBucketWidth` and `TimeBucketIndex` so `bindNativeAggregate` retains native pushdown.
-`week` (Monday-anchored rather than Unix-epoch Thursday-anchored), `month`, `year`, any non-UTC
-`zone`, non-`time` timestamp expressions, raw projections, filters and queries that already specify
-`TIME_BUCKET` remain ordinary liaison evaluations without native bucket pushdown.
+`TIME_BUCKET` is already present in `GROUP BY`, lower only the **first** eligible `DATE_TRUNC`
+group key to `Op = "time_bucket"` and set `TimeBucketWidth` and `TimeBucketIndex` so
+`bindNativeAggregate` retains native pushdown; any additional lowerable `DATE_TRUNC` keys in the
+same `GROUP BY` stay ordinary liaison computed keys (which also keeps the query on the local
+aggregation path). Lowering is purely an execution optimization and must preserve the same response
+shape as non-lowered `DATE_TRUNC`: mark the lowered `AggregatePlan` so `aggregateOperator`,
+`nativeAggregateOperator` and `distinctBucketOutput` do not emit the synthetic `RoleTimestamp`
+`time` column (`DataPoint.timestamp`), returning projected bucket values in `__ql` timestamp tags
+just like `DATE_TRUNC('week', time)` or zoned `DATE_TRUNC`. `week` (Monday-anchored rather than
+Unix-epoch Thursday-anchored), `month`, `year`, any non-UTC `zone`, non-`time` timestamp
+expressions, raw projections, filters and queries that already specify `TIME_BUCKET` remain
+ordinary liaison evaluations without native bucket pushdown.
 
 `TZ` is for display. At `2026-01-01T00:00:00Z`, `TZ(time, 'Asia/Shanghai')` returns
 `2026-01-01T08:00:00+08:00`. Its STRING result cannot serve as a TIMESTAMP argument to
-`DATE_TRUNC` or `DATE_PART`; use `DATE_TRUNC(unit, time, zone)` directly for local calendar
-grouping.
+`DATE_TRUNC` or `DATE_PART`; use `DATE_TRUNC(unit, time, zone)` and `DATE_PART(field, time, zone)`
+directly for local-time grouping and extraction.
 
 ## 6. Memory ownership and concurrency
 
@@ -365,8 +377,8 @@ bound check. Update the MCP parser binary and query prompt together with the Byd
 | Layer | Required evidence |
 | --- | --- |
 | Parser and binder | Same-name columns, aliases, nesting limits, wrong arity, unknown calls, parameter order in both binders, unchanged special forms, bind-time rejection of invalid `unit`/`field`/`zone` and out-of-range constant `digits` or negative `SUBSTR` `len` even on empty ranges. |
-| Kernels | Exact types, values and NULLs on dense and selected rows. Cover numeric extremes, `ROUND` ties and near-ties (`2.5`, `-2.5`, `0.125`, `-0.125`, `1.005`, `0.145`, `math.Nextafter(1.005, 0)`, `-0.1`, `1e308`), per-row `digits`/`chars`/`start`/`len`, PostgreSQL `SUBSTR` `start <= 0` overlap, `CONCAT` NULL skipping and all-NULL `''`, Unicode, leap days, pre-epoch values, `DATE_PART` (`doy`/`quarter`/`week`/`millisecond`), `DATE_TRUNC(..., zone)` across DST gaps/overlaps and non-hour offsets, and invalid zones. |
-| Planner | Assert scan projections, residual filters, group slots, UTC `DATE_TRUNC` lowering to `TIME_BUCKET` for `second`/`minute`/`hour`/`day` (including parameterized units) and non-lowering for `week`/`month`/`year`/non-UTC `zone`, aggregate input reuse, eligible native leaves and DISTINCT ordering restrictions. |
+| Kernels | Exact types, values and NULLs on dense and selected rows. Cover numeric extremes, `ROUND` tie and near-tie oracles (`ROUND(2.5)=3.0`, `ROUND(-2.5)=-3.0`, `ROUND(0.125, 2)=0.13`, `ROUND(-0.125, 2)=-0.13`, `ROUND(1.005, 2)=1.01`, `ROUND(0.145, 2)=0.15`, `ROUND(math.Nextafter(1.005, 0), 2)=1.00`, `ROUND(-0.1, 0)=-0.0`, `ROUND(1e308, 2)=1e308`), per-row `digits`/`chars`/`start`/`len`, PostgreSQL `SUBSTR` `start <= 0` overlap, `CONCAT` NULL skipping and all-NULL `''`, Unicode, leap days, pre-epoch values, `DATE_PART` (`doy`/`quarter`/`week`/`millisecond`, UTC and zoned, plus bind-time zone validation on `epoch`), `DATE_TRUNC(..., zone)` across DST gaps/overlaps and non-hour offsets, and invalid zones. |
+| Planner | Assert scan projections, residual filters, group slots, UTC `DATE_TRUNC` lowering to `TIME_BUCKET` for `second`/`minute`/`hour`/`day` (including parameterized units and first-only lowering when multiple lowerable keys appear in `GROUP BY`), identical `__ql` timestamp-tag response shape without `DataPoint.timestamp` between lowered and non-lowered `DATE_TRUNC`, non-lowering for `week`/`month`/`year`/non-UTC `zone`, aggregate input reuse, eligible native leaves and DISTINCT ordering restrictions. |
 | Cache | Compare cold, warm and bypassed plans. Run concurrent bindings with different types, units and zones under the race detector. Check schema invalidation and stable template sizes. |
 | Resources | Exercise skipped arms, changing constant columns, large strings, tiny budgets, cancellation and repeated close. Check tracker usage returns to baseline and a subsequent query succeeds. |
 | End to end | Assert standalone and distributed Query RPC results, output containers and error codes. Check CLI unknown columns, MCP validation and parsed user-guide examples. |
