@@ -56,7 +56,7 @@ returned.
 
 ## Implications for BanyanDB
 
-Keep the proposed distinction between `EndTrace(trace_id)` and whole-query
+Keep the proposed distinction between `TraceComplete(trace_id)` and whole-query
 completion. A final span batch proves the included rows will not change; it does
 not prove there are no further spans for that trace. Likewise, a snapshot boundary
 cannot replace a trace-completion marker.
