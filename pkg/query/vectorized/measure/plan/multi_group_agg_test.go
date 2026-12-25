@@ -176,6 +176,8 @@ func appendCell(col vectorized.Column, cell any) error {
 	switch c := col.(type) {
 	case *vectorized.TypedColumn[int64]:
 		c.Append(cell.(int64))
+	case *vectorized.TypedColumn[float64]:
+		c.Append(cell.(float64))
 	case *vectorized.TypedColumn[string]:
 		c.Append(cell.(string))
 	case *vectorized.TypedColumn[*modelv1.TagValue]:

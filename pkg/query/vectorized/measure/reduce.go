@@ -189,7 +189,7 @@ func ReducePartialBatchesToSchema(
 	reducer := NewPartialReducer(target, keyTagFamily, keyTagNames, bucketed, aggSpecs, batchSize, tracker)
 	defer reducer.Close()
 	for i, b := range partials {
-		if consumeErr := reducer.consume(b, i, scopeAt(scopes, i), nil); consumeErr != nil {
+		if consumeErr := reducer.consume(b, i, scopeAt(scopes, i), 0, nil); consumeErr != nil {
 			return nil, reducer.path, consumeErr
 		}
 	}
@@ -215,6 +215,7 @@ type PartialReducer struct {
 	partials     int
 	batchSize    int
 	bucketed     bool
+	ranked       bool
 }
 
 // NewPartialReducer returns a reducer with the parameters of ReducePartialBatchesToSchema.
@@ -233,16 +234,19 @@ func NewPartialReducer(
 	}
 }
 
+// RankForTop prepares the reducer for FinishIntoTop. It must be called before the first partial.
+func (r *PartialReducer) RankForTop() { r.ranked = true }
+
 // Consume folds one partial into the reduction. Empty partials are skipped.
 func (r *PartialReducer) Consume(b *vectorized.RecordBatch) error {
-	return r.consume(b, r.partials, 0, nil)
+	return r.consume(b, r.partials, 0, 0, nil)
 }
 
 // ConsumeScoped is Consume for a partial from the replica-dedup scope given (its storage group, see
 // BatchAggregation.SetDedupScope). Shard ids are only unique within a group, so partials of different groups must
 // not be taken for replicas of one another.
 func (r *PartialReducer) ConsumeScoped(b *vectorized.RecordBatch, scope int64) error {
-	return r.consume(b, r.partials, scope, nil)
+	return r.consume(b, r.partials, scope, 0, nil)
 }
 
 // scopeAt returns the dedup scope of the i-th partial; a nil scopes puts every partial in scope 0.
@@ -272,12 +276,12 @@ func (s *PartialReduceScratch) Close() {
 	s.batchSize = 0
 }
 
-// ConsumeScopedWithScratch folds a partial using scratch shared by sequential reducers.
-func (r *PartialReducer) ConsumeScopedWithScratch(b *vectorized.RecordBatch, scope int64, scratch *PartialReduceScratch) error {
-	return r.consume(b, r.partials, scope, scratch)
+// ConsumeScopedWithScratch folds a partial of the given scan using scratch shared by sequential reducers.
+func (r *PartialReducer) ConsumeScopedWithScratch(b *vectorized.RecordBatch, scope, scan int64, scratch *PartialReduceScratch) error {
+	return r.consume(b, r.partials, scope, scan, scratch)
 }
 
-func (r *PartialReducer) consume(b *vectorized.RecordBatch, idx int, scope int64, shared *PartialReduceScratch) error {
+func (r *PartialReducer) consume(b *vectorized.RecordBatch, idx int, scope, scan int64, shared *PartialReduceScratch) error {
 	r.partials++
 	if b == nil || b.Len == 0 {
 		return nil
@@ -293,6 +297,7 @@ func (r *PartialReducer) consume(b *vectorized.RecordBatch, idx int, scope int64
 	}
 	op, refSchema, batchSize, target := r.op, r.refSchema, r.batchSize, r.target
 	op.SetDedupScope(scope)
+	op.scan = scan
 	if target != nil && !slices.Equal(b.Schema.Columns, target.Columns) {
 		wideScratch := r.wideScratch
 		if shared != nil {
@@ -333,6 +338,13 @@ func (r *PartialReducer) consume(b *vectorized.RecordBatch, idx int, scope int64
 		return nil
 	}
 	if r.scratch == nil {
+		if r.ranked {
+			size := emptyBatchBytes(refSchema, batchSize)
+			if reserveErr := r.tracker.Reserve(size); reserveErr != nil {
+				return fmt.Errorf("ReducePartialBatches: chunk partial %d: %w", idx, reserveErr)
+			}
+			r.reserved += size
+		}
 		r.scratch = vectorized.NewRecordBatch(refSchema, batchSize)
 	}
 	if consumeErr := vectorized.ConsumeChunked(op, r.scratch, b, batchSize); consumeErr != nil {
@@ -359,6 +371,7 @@ func (r *PartialReducer) open(first *vectorized.RecordBatch) error {
 	}
 	r.path = path
 	r.op = NewBatchAggregation(r.refSchema, keyIndices, specs, AggModeReduce, r.batchSize, r.tracker, aggEntrySize)
+	r.op.ranked = r.ranked
 	if initErr := r.op.Init(context.Background()); initErr != nil {
 		return fmt.Errorf("ReducePartialBatches: init: %w", initErr)
 	}
@@ -422,6 +435,37 @@ func (r *PartialReducer) FinishContext(ctx context.Context) ([]*vectorized.Recor
 		out = append(out, nb)
 	}
 	return out, r.path, nil
+}
+
+// FinishIntoTop feeds the reduced groups to top one batch at a time, ties in the order a reduction after the scans
+// has them. The reducer is spent afterwards.
+func (r *PartialReducer) FinishIntoTop(ctx context.Context, top *BatchTop) error {
+	if r.op == nil {
+		return nil
+	}
+	// Without a target, each reducer takes the layout of its own first partial.
+	if compatErr := schemaCompatible(top.OutputSchema(), r.op.OutputSchema()); compatErr != nil {
+		return fmt.Errorf("ReducePartialBatches: bucket schema mismatch: %w", compatErr)
+	}
+	r.op.sortByRank()
+	size := emptyBatchBytes(r.op.OutputSchema(), r.batchSize)
+	if reserveErr := r.tracker.Reserve(size); reserveErr != nil {
+		return reserveErr
+	}
+	defer r.tracker.Release(size)
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("ReducePartialBatches: %w", ctxErr)
+		}
+		batch, nextErr := r.op.NextBatch(ctx)
+		if nextErr != nil || batch == nil {
+			return nextErr
+		}
+		if consumeErr := top.Consume(ctx, batch); consumeErr != nil {
+			return consumeErr
+		}
+		r.op.pool.Put(batch)
+	}
 }
 
 // Close releases the reducer's aggregation state and the memory it reserved. It is safe to call more than once.
@@ -682,6 +726,17 @@ func columnLabel(def vectorized.ColumnDef) string {
 	return def.Name
 }
 
+// NewReduceTop returns the Top of reduced rows. A non-nil tracker is charged for what it keeps, until Close.
+func NewReduceTop(schema *vectorized.BatchSchema, spec ReduceTopSpec, batchSize int, tracker *vectorized.MemoryTracker) (*BatchTop, error) {
+	fieldIdx, ok := schema.FieldIndex(spec.FieldName)
+	if !ok {
+		return nil, fmt.Errorf("field %q not present in reduced schema", spec.FieldName)
+	}
+	top := NewBatchTop(schema, fieldIdx, spec.N, spec.Asc, batchSize)
+	top.tracker = tracker
+	return top, nil
+}
+
 // ApplyTopToReduce composes the Reduce output through a BatchTop operator,
 // returning the top-N rows by FieldName. This is the liaison-side
 // completion of the distributed Top-over-Agg pattern: data nodes emit
@@ -712,17 +767,10 @@ func ApplyTopToReduceContext(ctx context.Context, reduced []*vectorized.RecordBa
 		return reduced, nil
 	}
 	schema := reduced[0].Schema
-	fieldIdx := -1
-	for i, def := range schema.Columns {
-		if def.Role == vectorized.RoleField && def.Name == spec.FieldName {
-			fieldIdx = i
-			break
-		}
+	top, topErr := NewReduceTop(schema, spec, batchSize, nil)
+	if topErr != nil {
+		return nil, fmt.Errorf("ApplyTopToReduce: %w", topErr)
 	}
-	if fieldIdx < 0 {
-		return nil, fmt.Errorf("ApplyTopToReduce: field %q not present in reduced schema", spec.FieldName)
-	}
-	top := NewBatchTop(schema, fieldIdx, spec.N, spec.Asc, batchSize)
 	defer top.Close()
 	if initErr := top.Init(ctx); initErr != nil {
 		return nil, fmt.Errorf("ApplyTopToReduce: init: %w", initErr)
