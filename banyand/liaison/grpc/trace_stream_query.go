@@ -31,9 +31,6 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
-	"github.com/apache/skywalking-banyandb/pkg/convert"
-	"github.com/apache/skywalking-banyandb/pkg/logger"
-	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
@@ -86,94 +83,37 @@ type traceStreamCall struct {
 }
 
 // streamQuery runs an authorized query and sends its events with the call.
-func (s *traceService) streamQuery(ctx context.Context, req *tracev1.QueryRequest, call traceStreamCall) (err error) {
-	if call.options.GetStreamDeduplicationWindow() != nil {
-		return status.Error(codes.InvalidArgument, "stream_deduplication_window applies to stream queries only")
-	}
-	var limit uint32
-	if !call.empty {
-		if limit = req.GetLimit(); limit == 0 {
-			limit = defaultTraceQueryLimit
-		}
-		var release func()
-		if ctx, release, err = admitStreamQuery(ctx, s.queryBudget, limit, req.GetOffset()); err != nil {
-			return err
-		}
-		defer release()
-	}
-	releaseGroups, err := s.groupRepo.acquireGroups(req.Groups)
-	if err != nil {
-		return err
-	}
-	defer releaseGroups()
-	for _, g := range req.Groups {
-		s.metrics.totalStarted.Inc(1, g, "trace", streamQueryMethod)
-	}
-	defer func() { s.recordStreamQuery(req, call.start, err) }()
+func (s *traceService) streamQuery(ctx context.Context, req *tracev1.QueryRequest, call traceStreamCall) error {
 	if req.GetTimeRange() == nil {
 		req.TimeRange = timestamp.DefaultTimeRange
 	}
-	if err = timestamp.CheckTimeRange(req.GetTimeRange()); err != nil {
-		return status.Errorf(codes.InvalidArgument, "%v is invalid :%s", req.GetTimeRange(), err)
-	}
-
-	sender := newStreamSender(ctx, s.l, s.streamSendTimeout(), call.send)
-	defer sender.close()
-	out := &resultStream[*tracev1.Trace]{
-		start:    call.start,
-		events:   call.events,
-		sender:   sender,
-		settings: newStreamSettings(call.options, defaultTraceStreamRows),
-		limit:    uint64(limit),
-	}
-	return streamScanStatus(ctx, s.streamTraces(ctx, req, out))
+	return runStreamQuery(ctx, s.streamDeps(), streamQuery[*tracev1.Trace]{
+		start:        call.start,
+		req:          req,
+		options:      call.options,
+		send:         call.send,
+		events:       call.events,
+		model:        "trace",
+		defaultLimit: defaultTraceQueryLimit,
+		defaultRows:  defaultTraceStreamRows,
+		empty:        call.empty,
+	}, func(ctx context.Context, out *resultStream[*tracev1.Trace]) error {
+		return s.streamTraces(ctx, req, out)
+	})
 }
 
-func (s *traceService) streamSendTimeout() time.Duration {
-	if s.sendTimeout > 0 {
-		return s.sendTimeout
-	}
-	return defaultStreamSendTimeout
-}
-
-func (s *traceService) recordStreamQuery(req *tracev1.QueryRequest, start time.Time, err error) {
-	duration := time.Since(start)
-	for _, g := range req.Groups {
-		s.metrics.totalFinished.Inc(1, g, "trace", streamQueryMethod)
-		if err != nil {
-			s.metrics.totalErr.Inc(1, g, "trace", streamQueryMethod)
-		}
-		s.metrics.totalLatency.Inc(duration.Seconds(), g, "trace", streamQueryMethod)
-	}
-	if s.queryAccessLog != nil {
-		if errAccessLog := s.queryAccessLog.WriteQuery("trace", start, duration, req, err); errAccessLog != nil {
-			s.l.Error().Err(errAccessLog).Msg("query access log error")
-		}
+func (s *traceService) streamDeps() streamQueryDeps {
+	return streamQueryDeps{
+		l: s.l, metrics: s.metrics, queryBudget: s.queryBudget, groupRepo: s.groupRepo,
+		accessLog: s.queryAccessLog, sendTimeout: s.sendTimeout,
 	}
 }
 
 // streamTraces gates and runs the query, sending every event from the header to the trailer.
 func (s *traceService) streamTraces(ctx context.Context, req *tracev1.QueryRequest, out *resultStream[*tracev1.Trace]) (err error) {
-	var tracer *query.Tracer
-	var span *query.Span
 	if req.Trace {
-		tracer, _ = query.NewTracer(ctx, out.start.Format(time.RFC3339Nano))
-		span, _ = tracer.StartSpan(ctx, "trace-grpc")
-		span.Tag("request", convert.BytesToString(logger.Proto(req)))
+		out.startTrace(ctx, req, "trace-grpc", "response_trace_count")
 	}
-	// executionTrace completes the execution trace of the trailer. nodeTrace is missing when nothing was scanned.
-	executionTrace := func(nodeTrace *commonv1.Trace) *commonv1.Trace {
-		if span == nil {
-			return nil
-		}
-		span.Tagf("response_trace_count", "%d", out.rows)
-		if nodeTrace != nil {
-			span.AddSubTrace(nodeTrace)
-		}
-		span.Stop()
-		return tracer.ToProto()
-	}
-
 	traceReg := schemaRevisionRegistry(s.metadataRepo)
 	gatedStatuses, shortCircuit := checkQueryGate(req.Groups, req.Name, req.GroupModRevisions,
 		func(name, group string) (int64, bool) {
@@ -184,14 +124,7 @@ func (s *traceService) streamTraces(ctx context.Context, req *tracev1.QueryReque
 	// The limit is zero only for a statement that asks for no row.
 	if shortCircuit || out.limit == 0 || s.applyClamp(req) {
 		// Nothing is scanned, and the empty result is the one of the unary query.
-		if err = out.sendHeader(ctx, gatedStatuses, true, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
-			return err
-		}
-		return out.sender.send(ctx, out.events.trailer(&modelv1.StreamTrailer{
-			Stats:            &modelv1.StreamStats{DurationMs: uint64(time.Since(out.start).Milliseconds())},
-			TraceQueryResult: executionTrace(nil),
-			Completion:       modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED,
-		}))
+		return out.shortCircuit(ctx, gatedStatuses)
 	}
 
 	// One message is prefetched. It waits with the charge of its producer, which the rows take over when they are added.
@@ -210,13 +143,7 @@ func (s *traceService) streamTraces(ctx context.Context, req *tracev1.QueryReque
 	if err != nil {
 		return err
 	}
-	stats, completion, err := out.finish(ctx)
-	if err != nil {
-		return err
-	}
-	return out.sender.send(ctx, out.events.trailer(&modelv1.StreamTrailer{
-		Stats: stats, TraceQueryResult: executionTrace(nodeTrace), Completion: completion,
-	}))
+	return out.complete(ctx, nodeTrace)
 }
 
 // relayTraces sends the header once the query is planned and then its traces, until the query ends or the limit is

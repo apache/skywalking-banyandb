@@ -170,6 +170,52 @@ func TestFinalSerializationReservationFollowsTransportLifetime(t *testing.T) {
 	}
 }
 
+// A streamed result of any size must run in the memory of a few batches, and must not keep the rows it has handed out.
+func TestStreamedRowsReleaseTheirReservation(t *testing.T) {
+	const batches = 50
+	for _, streamed := range []bool{true, false} {
+		ctx := vectorized.WithQueryMemoryScope(t.Context())
+		rows := 0
+		var handedOver []int
+		if streamed {
+			ctx = vectorized.WithStreamedRows(ctx, func(context.Context) error {
+				handedOver = append(handedOver, rows)
+				return nil
+			})
+		}
+		tracker := vectorized.NewMemoryTracker(1 << 30)
+		source := &frameBorrowedSource{}
+		for range batches {
+			source.batches = append(source.batches, encodingBoundBatch(t))
+		}
+		source.schema = source.batches[0].Schema
+		one, err := serializationReservationBytes(source.batches[0])
+		require.NoError(t, err)
+		pipeline, err := vectorized.NewPipelineBuilder().WithMemoryTracker(tracker).From(source).Build()
+		require.NoError(t, err)
+		require.NoError(t, pipeline.Init(ctx))
+		iterCtx := WithFinalBatchSerialization(ctx)
+		require.Equal(t, !streamed, vectorized.HasResponseEncoding(iterCtx))
+		iterator := newVectorizedMIterator(iterCtx, pipeline, source.schema, nil)
+		for iterator.Next() {
+			rows++
+		}
+		require.NoError(t, iterator.Err())
+		require.Equal(t, 4*batches, rows)
+		if streamed {
+			require.Equal(t, 2*one, tracker.Peak())
+			require.Len(t, handedOver, batches+1, "before every pull")
+			for i, taken := range handedOver {
+				require.Equal(t, 4*i, taken)
+			}
+		} else {
+			require.Equal(t, batches*one, tracker.Peak(), "a unary response holds every row")
+		}
+		require.NoError(t, iterator.Close())
+		require.Zero(t, tracker.Used())
+	}
+}
+
 func encodingBoundBatch(t *testing.T) *vectorized.RecordBatch {
 	t.Helper()
 	family := strings.Repeat("family", 80)

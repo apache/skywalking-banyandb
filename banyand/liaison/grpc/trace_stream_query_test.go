@@ -115,32 +115,19 @@ func newStreamQueryHarnessWith(t *testing.T, script func(ctx context.Context, se
 	if register != nil {
 		register(h.server, h.svc)
 	}
-	listener := bufconn.Listen(1 << 20)
-	served := make(chan struct{})
-	go func() {
-		defer close(served)
-		_ = h.server.Serve(listener)
-	}()
-	conn, err := grpclib.NewClient("passthrough:///bufnet", grpclib.WithTransportCredentials(insecure.NewCredentials()),
-		grpclib.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
-	require.NoError(t, err)
-	h.conn = conn
-	h.client = tracev1.NewTraceServiceClient(conn)
-	t.Cleanup(func() {
-		_ = conn.Close()
-		h.server.Stop()
-		<-served
-		h.requireReleased(t)
-	})
+	h.conn = serveBufconn(t, h.server, h.released)
+	h.client = tracev1.NewTraceServiceClient(h.conn)
 	return h
 }
 
 // requireReleased proves that a finished query left no scan, sender or memory charge behind.
 func (h *streamQueryHarness) requireReleased(t *testing.T) {
 	t.Helper()
-	require.Eventually(t, func() bool {
-		return h.scan.calls.Load() == h.scan.ended.Load() && h.budget.Reserved() == 0 && !senderRunning()
-	}, 10*time.Second, 5*time.Millisecond, "scan, sender and memory must be released")
+	require.Eventually(t, h.released, 10*time.Second, 5*time.Millisecond, "scan, sender and memory must be released")
+}
+
+func (h *streamQueryHarness) released() bool {
+	return h.scan.calls.Load() == h.scan.ended.Load() && h.budget.Reserved() == 0 && !senderRunning()
 }
 
 func senderRunning() bool {
@@ -157,9 +144,7 @@ func (h *streamQueryHarness) open(ctx context.Context, t *testing.T, req *tracev
 
 // receivedStream is everything a client got, checked against the event grammar.
 type receivedStream struct {
-	header   *modelv1.StreamHeader
-	trailer  *modelv1.StreamTrailer
-	err      error
+	streamEnds
 	chunks   []*tracev1.StreamQueryResponse
 	progress []*modelv1.StreamProgress
 }
@@ -177,34 +162,16 @@ func (r *receivedStream) traceIDs() []string {
 func receiveEvents(t *testing.T, stream tracev1.TraceService_StreamQueryClient) *receivedStream {
 	t.Helper()
 	out := &receivedStream{}
-	for {
-		event, err := stream.Recv()
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				out.err = err
-				require.Nil(t, out.trailer, "a failed stream must have no trailer")
+	walkStream(t, &out.streamEnds, stream.Recv, func(e *tracev1.StreamQueryResponse) int { return len(e.GetChunk().GetTraces()) },
+		func(e *tracev1.StreamQueryResponse) {
+			switch {
+			case e.GetChunk() != nil:
+				out.chunks = append(out.chunks, e)
+			case e.GetProgress() != nil:
+				out.progress = append(out.progress, e.GetProgress())
 			}
-			return out
-		}
-		require.Nil(t, out.trailer, "no event may follow the trailer")
-		switch e := event.GetEvent().(type) {
-		case *tracev1.StreamQueryResponse_Header:
-			require.Nil(t, out.header, "the header must come once")
-			out.header = e.Header
-		case *tracev1.StreamQueryResponse_Chunk:
-			require.NotNil(t, out.header, "the header must come first")
-			require.NotEmpty(t, e.Chunk.GetTraces())
-			out.chunks = append(out.chunks, event)
-		case *tracev1.StreamQueryResponse_Progress:
-			require.NotNil(t, out.header, "the header must come first")
-			out.progress = append(out.progress, e.Progress)
-		case *tracev1.StreamQueryResponse_Trailer:
-			require.NotNil(t, out.header, "the header must come first")
-			out.trailer = e.Trailer
-		default:
-			t.Fatalf("unrecognized event %T", e)
-		}
-	}
+		})
+	return out
 }
 
 func streamedTrace(id string, spanBytes int) *tracev1.InternalQueryResponse {

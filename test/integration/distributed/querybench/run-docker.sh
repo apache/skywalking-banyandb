@@ -139,6 +139,8 @@ DOCKER_ARGS+=(-e DQB_WRITERS="${DQB_WRITERS:-4}")
 DOCKER_ARGS+=(-e DQB_PROFILE="${DQB_PROFILE:-1}")
 DOCKER_ARGS+=(-e DQB_REPORT_DIR="${DQB_REPORT_DIR:-/work/.omx/bench-reports/distributed-query}")
 DOCKER_ARGS+=(-e GOCACHE=/work/.omx/go-cache/build)
+# localhost needs no service config, and a DNS that stalls on TXT lookups held up every localhost dial.
+DOCKER_ARGS+=(-e GRPC_ENABLE_TXT_SERVICE_CONFIG=false)
 DOCKER_ARGS+=(-v "${REPO_ROOT}:/work")
 DOCKER_ARGS+=(-v "${REPO_ROOT}/.omx/go-cache/pkg:/go/pkg/mod")
 DOCKER_ARGS+=(-w /work)
