@@ -2,6 +2,13 @@
 
 Compares `MeasureService.StreamQuery` with the unary `MeasureService.Query` on the same data and resources, against the first result, completion and throughput gates of [Public query protobuf](public-query-protobuf.md).
 
+The measurements below are the historical whole-point streaming baseline. They
+do not establish support or bounded memory for the proposed
+[shared record fragmentation](shared-fragmentation.md), oversized tags/fields or
+the new hard frame/event flags. The [planned acceptance extension](#planned-shared-fragmentation-acceptance-not-yet-run)
+describes additional tests; none of those new cases has been run for this design
+revision. Existing results and their original limitations remain unchanged.
+
 ## Setup
 
 - One liaison, two data nodes and one client, each its own process, in one container with 4 CPUs and 6 GiB on a laptop (Intel i5-12450HX) that was also running other work. Each server has `--allowed-bytes` of 1.5 GiB and `GOMAXPROCS=2`. Go 1.27.5, commit `92f558f4` with the data node fix of [#1564](https://github.com/apache/skywalking-banyandb/pull/1564) (`4e387d64`).
@@ -110,3 +117,62 @@ All successful calls reported zero mismatches. The window checks only row count;
 This rerun covers only 1M points. It does not replace the original cardinality matrix or repeat the 10M memory gate. The generated report's 100k-to-1M memory-growth rows are unavailable (`NaN`/inconclusive), because no 100k baseline was collected in this run.
 
 Artifacts: [full report](benchmarks/measure-2026-12-24/report.md), [raw samples (gzip JSON)](benchmarks/measure-2026-12-24/samples.json.gz), and [revision, dependency and Docker image manifest](benchmarks/measure-2026-12-24/manifest.json). Decompress the samples with `gzip -dc samples.json.gz`.
+
+## Planned shared-fragmentation acceptance (not yet run)
+
+Implement these cases under [#14298](https://github.com/apache/skywalking/issues/14298),
+using shared boundary fixtures from
+[#14399](https://github.com/apache/skywalking/issues/14399). They supplement the
+historical small-point/cardinality benchmarks above; they do not replace their
+correctness, latency, throughput or 10M-row memory gates. Record the new revision,
+dataset seed, hardware, container limits and actual flag values with each run.
+
+| Case | Required scenario and assertion |
+| --- | --- |
+| Variable-size point | Raw points with a fixed deterministic mix of small values and 8 MiB string tags, binary values, typed-array tags and string/binary fields. Also use a point whose many small values collectively exceed the cap. Tags can be the only large value. Preserve types, nulls, empty values, float semantics and exact projected content. |
+| Metadata boundary | Large identities and schema/projection/control records, with splits within UTF-8, array entries and nested length prefixes. No first-fragment tag requirement; fragmented headers must complete before data. |
+| Version and finality | Conflicting replica versions, indexed/non-indexed rows, multiple groups, offset/limit and a bucket crossing fragments. Emit only the chosen version/final point, exactly once; never expose a partial aggregate as a final DataPoint. |
+| Hop ceilings | Sweep 1 KiB, 256 KiB and 2 MiB caps, unequal native/public caps, low receiver limits and both compression settings. Verify every complete native/public/BydbQL message and HTTP event, including exact wrapper and JSON/base64/delimiter bytes. |
+| Slow value producer | Hold later bytes of one large value behind a deterministic barrier. The first useful fragment must reach the client before release when the storage decode unit allows it. Also pause later scan/bucket batches independently to prove progressive execution of eligible plans. |
+| Backpressure and failure | Slow client, low memory credit, cancellation during identity/tag/field fragments, malformed offsets/lengths and mid-record EOF. Require bounded retained capacity, prompt cleanup and no success trailer/status for an incomplete record. |
+
+Run native and BydbQL requests through public gRPC and HTTP in standalone and
+distributed deployments, observing data-node Scan as a separate hop. Use the
+same shared `--streaming-max-frame-bytes` and
+`--streaming-http-max-event-bytes` flags as stream and trace. Request
+`max_chunk_bytes` is a hard data-message ceiling; control records retain their
+separate credit and shared server/transport ceiling. Incremental transcoding at
+the liaison and gateway must not rebuild a whole point or whole JSON event.
+
+For the transport boundary test, set the receiver to 1 MiB with compression off:
+one unsplit 8 MiB record must fail, while messages no larger than 256 KiB deliver
+the same logical record exactly. A held-back suffix must not prevent the first
+application fragment from returning through gRPC Recv. Reuse the shared
+server-streaming/bidirectional harness; passing this test does not require
+changing the production RPC to bidirectional streaming.
+
+Check both APIs against an independent expected-data generator for cases unary
+can complete. If unary is refused by its admitted memory or receive limit,
+record the refusal separately and validate streaming directly against that
+generator; do not report a latency speedup against a failed unary query. Count
+one logical point only after its final fragment, with physical frame/byte counts
+reported separately. Production consumers should validate large fields with a
+bounded sink; a test oracle may reconstruct a small fixture without hiding server
+or gateway reassembly.
+
+Keep concurrency, source count, operator cardinality and frame ceilings fixed
+while increasing individual values, for example from 64 KiB through 8 MiB to
+32 MiB. Report first-fragment latency, first-complete-point latency, completion,
+throughput, CPU, allocations, peak heap/RSS and retained buffer capacity per role.
+Report separately the admitted storage decode unit, exact identity/version state,
+aggregate state and input/encode/output overlap. Framing buffers must remain
+bounded by admitted caps and active records, rather than growing with the full
+point. A real storage/operator unit that cannot fit may fail cleanly with
+RESOURCE_EXHAUSTED; do not describe that as an oversized-frame rejection or omit
+it from results. Charge any metadata/length pass to measured I/O and latency.
+
+Only eligible raw-row and progressive-bucket plans must produce output before
+the remaining scan completes. Global aggregation, Top and currently blocking index-mode
+bucket plans still require correct final results and liveness; fragmentation
+does not make their execution incremental. The historical 10M-row gate measures
+many small points and cannot alone prove these large-record properties.
