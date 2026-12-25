@@ -18,6 +18,8 @@
 package encoding
 
 import (
+	"fmt"
+	"math"
 	"math/bits"
 )
 
@@ -40,8 +42,9 @@ type XOREncoder struct {
 // NewXOREncoder creates xor zstdEncoder for compressing uint64 data.
 func NewXOREncoder(bw *Writer) *XOREncoder {
 	return &XOREncoder{
-		bw:    bw,
-		first: true,
+		bw:      bw,
+		leading: math.MaxInt,
+		first:   true,
 	}
 }
 
@@ -105,6 +108,7 @@ func (d *XORDecoder) Reset() {
 	d.leading = 0
 	d.trailing = 0
 	d.val = 0
+	d.err = nil
 }
 
 // Next return if zstdDecoder has value in buffer using xor, do uncompress logic in next method,
@@ -137,6 +141,10 @@ func (d *XORDecoder) Next() bool {
 	}
 	var blockSize uint64
 	if ctrlBits == ctrlBitsNoContainMeaningful {
+		if d.leading+d.trailing >= 64 {
+			d.err = fmt.Errorf("corrupted xor block: leading=%d trailing=%d exceeds 63 bits", d.leading, d.trailing)
+			return false
+		}
 		blockSize = 64 - d.leading - d.trailing
 	} else {
 		// read leading and trailing, because block is diff with previous
@@ -149,6 +157,10 @@ func (d *XORDecoder) Next() bool {
 			return false
 		}
 		blockSize++
+		if d.leading+blockSize > 64 {
+			d.err = fmt.Errorf("corrupted xor block: leading=%d blockSize=%d exceeds 64 bits", d.leading, blockSize)
+			return false
+		}
 		d.trailing = 64 - d.leading - blockSize
 	}
 	delta, err := d.br.ReadBits(int(blockSize))
