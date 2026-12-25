@@ -117,13 +117,11 @@ type Schema struct {
 	// that signal failure only through http.status_code 5xx or otel.status_code are
 	// not covered, and need an explicit keepTagRules entry.
 	//
-	// It is also subject to an OAP-side truncation. SpanForward.java skips BOTH the
-	// bare key and "key=value" when either the value or the joined string exceeds
-	// Tag.TAG_LENGTH (256 chars), so a Zipkin "error" tag carrying a long exception
-	// message writes nothing into the array and keepErrors cannot see it — precisely
-	// the loudest errors go missing. Catching those needs a keepTagRules entry on a
-	// short-valued tag (an http.status_code regex, say) until OAP records the bare key
-	// before the length check.
+	// OAP leaves "key=value" out of the array when it exceeds Tag.TAG_LENGTH (256
+	// chars). Since 11.2.0 it still writes the bare key, so an "error" tag carrying a
+	// long exception message matches. Earlier OAP releases leave the bare key out as
+	// well, so keepErrors cannot see those errors; catching them needs a keepTagRules
+	// entry on a short-valued tag (an http.status_code regex, say).
 	ErrorTagInArray bool
 }
 
