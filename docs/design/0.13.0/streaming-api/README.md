@@ -892,7 +892,8 @@ key are charged too, but they are not batches.
 - Aggregation state. A non-bucketed group-by, a TOP, or a liaison reduce holds one entry per
   group. That state is charged to the lease as it grows and the query fails with
   `RESOURCE_EXHAUSTED` when it exceeds the assignment, exactly as today. Time-bucketed aggregation
-  streams bucket by bucket and is bounded. A spill or partial-flush for high-cardinality groups is a
+  streams bucket by bucket and is bounded, also with a TOP, which then keeps only its best rows
+  ([Top over time buckets](bucket-top.md)). A spill or partial-flush for high-cardinality groups is a
   follow-up outside this design.
 - A single row, a whole trace or an equal-key run larger than what is left of the per-query
   assignment fails as today (the two bounds of the invariant above).
@@ -967,7 +968,9 @@ Aggregation: partial results need every input. The supported shapes:
   at bucket granularity. Open bucket state is charged to the lease. Index-mode measures have no
   ascending-timestamp guarantee,
   keep their bounded non-streaming fallback, and emit their result after the scan.
-- **Group-by without buckets and TOP.** The data node sends its partial when the scan ends; the
+- **Time-bucketed group-by with TOP.** Reduced the same way, but the result is emitted at the end.
+  See [Top over time buckets](bucket-top.md).
+- **Group-by without buckets, with or without TOP.** The data node sends its partial when the scan ends; the
   liaison reduces, applies TOP and any multi-group schema merge, and emits the finalised result
   split into chunks of the normal size, never as one oversized message. The RPC is the same; only the latency profile matches the unary RPC. The
   COUNT_DISTINCT single-stage check and the lifecycle node-selector resolution are reused from
