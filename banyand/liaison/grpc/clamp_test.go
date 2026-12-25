@@ -22,6 +22,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 )
 
 // base anchors all test timestamps to a fixed, deterministic instant.
@@ -137,4 +141,49 @@ func TestClampTimeRangeBegin_MixedZeroAndNonZeroCreatedAts_IgnoresZeros(t *testi
 	gotBegin, empty := clampTimeRangeBegin(begin, end, []time.Time{{}, ca, {}})
 	assert.Equal(t, ca, gotBegin)
 	assert.False(t, empty)
+}
+
+func TestClampQueryTimeRange(t *testing.T) {
+	created := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	createdAt := func(group string) *timestamppb.Timestamp {
+		if group == "known" {
+			return timestamppb.New(created)
+		}
+		return nil
+	}
+	revisions := map[string]int64{"known": 1}
+	for _, tc := range []struct {
+		timeRange *modelv1.TimeRange
+		revisions map[string]int64
+		wantBegin time.Time
+		name      string
+		groups    []string
+		wantEmpty bool
+	}{
+		{
+			name: "legacy query", groups: []string{"known"},
+			timeRange: &modelv1.TimeRange{Begin: timestamppb.New(created.Add(-time.Hour))}, wantBegin: created.Add(-time.Hour),
+		},
+		{name: "no time range", groups: []string{"known"}, revisions: revisions},
+		{
+			name: "unknown creation", groups: []string{"unknown"}, revisions: revisions,
+			timeRange: &modelv1.TimeRange{Begin: timestamppb.New(created.Add(-time.Hour))}, wantBegin: created.Add(-time.Hour),
+		},
+		{
+			name: "begin before the creation", groups: []string{"unknown", "known"}, revisions: revisions,
+			timeRange: &modelv1.TimeRange{Begin: timestamppb.New(created.Add(-time.Hour))}, wantBegin: created,
+		},
+		{
+			name: "range before the creation", groups: []string{"known"}, revisions: revisions, wantEmpty: true,
+			timeRange: &modelv1.TimeRange{Begin: timestamppb.New(created.Add(-2 * time.Hour)), End: timestamppb.New(created.Add(-time.Hour))},
+			wantBegin: created.Add(-2 * time.Hour),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.wantEmpty, clampQueryTimeRange(tc.timeRange, tc.revisions, tc.groups, createdAt))
+			if tc.timeRange != nil {
+				require.Equal(t, tc.wantBegin, tc.timeRange.GetBegin().AsTime())
+			}
+		})
+	}
 }

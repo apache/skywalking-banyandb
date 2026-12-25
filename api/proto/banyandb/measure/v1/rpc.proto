@@ -46,6 +46,14 @@ service MeasureService {
     };
   }
 
+  // StreamQuery runs the same query as Query and returns the data points as they are produced.
+  rpc StreamQuery(StreamQueryRequest) returns (stream StreamQueryResponse) {
+    option (google.api.http) = {
+      post: "/v1/measure/data/stream"
+      body: "*"
+    };
+  }
+
   // InternalQuery is used for internal distributed query between liaison and data nodes.
   // Returns InternalQueryResponse with shard information for proper deduplication.
   rpc InternalQuery(InternalQueryRequest) returns (InternalQueryResponse);

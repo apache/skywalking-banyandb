@@ -52,6 +52,19 @@ Over HTTP, `POST /api/v1/trace/data/stream` takes the same request as JSON and a
 
 A server older than 0.13.0 answers `UNIMPLEMENTED`. Fall back to `Query` in that case.
 
+### Streamed measure queries
+
+`MeasureService.StreamQuery` does the same for a measure `QueryRequest`: it returns the data points as the query produces them instead of one `QueryResponse`.
+
+The events are those of `TraceService.StreamQuery`, with the data points in `chunk` events. The differences:
+
+- The limit of a request that sets none is 100, as in `Query`, and a chunk holds up to 1024 data points by default.
+- The header always announces `STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT`: the stream holds exactly the rows of `Query`, and a data point never comes twice.
+- With `trace` set, the trailer holds the execution trace that `Query` would return.
+- With a time bucket in the group-by, the rows arrive bucket by bucket. Index-mode measures, an aggregation without a bucket and a `top` may send theirs only once everything is read.
+
+Over HTTP the route is `POST /api/v1/measure/data/stream`.
+
 ### Streamed BydbQL
 
 `BydbQLService.StreamQuery` does the same for a [BydbQL](./bydbql.md) trace statement: `query` holds the statement and its parameters, as in `BydbQLService.Query`, and `options` are the options above. `BydbQLService.Query` is unchanged and still answers every statement type with one response. A client chooses by the RPC it calls; [`bydbctl query --stream`](./bydbctl/query/bydbql.md#stream-the-result) calls this one.

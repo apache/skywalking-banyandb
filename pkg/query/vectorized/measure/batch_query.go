@@ -48,9 +48,15 @@ type BatchExecutionCounters struct {
 	NativeFrameRows        uint64
 }
 
+// DefaultLimit is the limit of a query that sets none. It mirrors the row-path measure_analyzer.go default, so vec
+// and row produce identical paging for requests that don't set Limit.
+const DefaultLimit uint32 = 100
+
 // BatchQueryResult is the transport-free native result contract used by liaison callers.
 type BatchQueryResult interface {
 	vectorized.PullOperator
 	NativeIteratorFrom(context.Context, vectorized.PullOperator) (executor.MIterator, error)
 	QueryTrace() *commonv1.Trace
+	// Nodes reports the data nodes a distributed query reads from. It is nil on a single node.
+	Nodes() *executor.NodeProgress
 }

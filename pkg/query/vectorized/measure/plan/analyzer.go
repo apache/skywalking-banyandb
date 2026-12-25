@@ -32,9 +32,8 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
-// defaultLimit mirrors the row-path measure_analyzer.go default. Matched so
-// vec and row produce identical paging for requests that don't set Limit.
-const defaultLimit uint32 = 100
+// defaultLimit is the limit of a query that sets none.
+const defaultLimit = measure.DefaultLimit
 
 // Analyze translates a measurev1.QueryRequest + its Measure schema into a
 // VecPlan tree. It is the vec counterpart of pkg/query/logical/measure

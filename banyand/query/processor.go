@@ -294,6 +294,13 @@ func (p *streamQueryProcessor) tryStreamVecDispatch(ctx context.Context, plan lo
 		return true, bus.NewMessage(bus.MessageID(now), protector.QueryFailure(execErr,
 			"execute the vectorized query plan for stream %s: %v", queryCriteria.GetName(), execErr))
 	}
+	defer func() {
+		for _, b := range batches {
+			if b != nil {
+				b.ReleaseOwners()
+			}
+		}
+	}()
 
 	criteria, hasFilter := logical_stream.VecTagFilter(plan)
 
@@ -305,6 +312,11 @@ func (p *streamQueryProcessor) tryStreamVecDispatch(ctx context.Context, plan lo
 	if stageErr {
 		return true, stageMsg
 	}
+	defer func() {
+		if merged != nil {
+			merged.ReleaseOwners()
+		}
+	}()
 
 	// Data-node native wire mode (flag-on, no tracing): emit a columnar frame body
 	// so the send path passes it through and the liaison decodes it. The liaison
@@ -402,10 +414,11 @@ func (p *streamQueryProcessor) tryVecMergeDispatch(ctx context.Context, merge *l
 ) (bool, bus.Message) {
 	executed := make([]*vectorized.RecordBatch, 0, len(merge.Groups))
 	staged := make([]*vectorized.RecordBatch, 0, len(merge.Groups))
-	succeeded := false
 	defer func() {
-		if succeeded {
-			return
+		for _, batch := range staged {
+			if batch != nil {
+				batch.ReleaseOwners()
+			}
 		}
 		for _, batch := range executed {
 			if batch != nil {
@@ -446,7 +459,6 @@ func (p *streamQueryProcessor) tryVecMergeDispatch(ctx context.Context, merge *l
 		return true, bus.NewMessage(bus.MessageID(now), protector.QueryFailure(buildErr,
 			"materialize vectorized stream elements for stream %s: %v", queryCriteria.GetName(), buildErr))
 	}
-	succeeded = true
 	if elements == nil {
 		elements = []*streamv1.Element{}
 	}
@@ -488,7 +500,11 @@ func mergeStreamBatches(schema *vectorized.BatchSchema, batches []*vectorized.Re
 			continue
 		}
 		if appendErr := appendActiveRowsProjected(out, b, keptCols); appendErr != nil {
+			out.ReleaseOwners()
 			return nil, appendErr
+		}
+		if b.Owners.Len() > 0 {
+			b.Owners.TransferTo(&out.Owners)
 		}
 	}
 	return out, nil
