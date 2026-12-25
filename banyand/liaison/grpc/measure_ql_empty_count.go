@@ -42,7 +42,6 @@ func completeEmptyQLCountDistinct(request *measurev1.QueryRequest, response *mea
 	if name == "" {
 		name = request.Agg.FieldName
 	}
-	// Empty native responses can be a shared singleton. Never mutate them.
 	result := &measurev1.QueryResponse{Trace: response.Trace, GroupStatuses: response.GroupStatuses}
 	result.DataPoints = []*measurev1.DataPoint{{
 		Fields: []*measurev1.DataPoint_Field{{Name: name, Value: &modelv1.FieldValue{Value: &modelv1.FieldValue_Int{Int: &modelv1.Int{Value: 0}}}}},
@@ -50,10 +49,13 @@ func completeEmptyQLCountDistinct(request *measurev1.QueryRequest, response *mea
 	return result
 }
 
+// isUnplannedQL tells whether a BydbQL statement runs as a native request, whose empty count distinct lacks its zero row.
+func isUnplannedQL(fromQL bool, plan *ql.RawPlan) bool { return fromQL && plan == nil }
+
 func finalizeEmptyQLCountDistinct(ctx context.Context, request *measurev1.QueryRequest, response **measurev1.QueryResponse, queryErr *error,
 	fromQL bool, plan *ql.RawPlan,
 ) {
-	if !fromQL || plan != nil {
+	if !isUnplannedQL(fromQL, plan) {
 		return
 	}
 	if *queryErr != nil {

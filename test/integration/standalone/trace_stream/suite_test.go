@@ -134,7 +134,7 @@ var _ = ginkgo.Describe("Streamed BydbQL over the gateway", func() {
 		gomega.Expect(events[1].Result.Trailer.Completion).To(gomega.Equal("STREAM_COMPLETION_SHORT_CIRCUITED"))
 	})
 	ginkgo.It("refuses a type that cannot be streamed", func() {
-		code, events := postBydbQLStream("SELECT * FROM MEASURE service_cpm_minute IN sw_metric TIME BETWEEN ? AND ?", nil)
+		code, events := postBydbQLStream("SELECT * FROM STREAM sw IN default TIME BETWEEN ? AND ?", nil)
 		gomega.Expect(code).To(gomega.Equal(http.StatusNotImplemented))
 		gomega.Expect(events).To(gomega.HaveLen(1))
 		gomega.Expect(events[0].Error.Message).To(gomega.ContainSubstring("BydbQLService.Query"))
