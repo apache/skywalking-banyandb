@@ -32,6 +32,7 @@ dependency has since been fully removed; see
 
 - [Document Index: a first-class document model](0.13.0/document-index/README.md)
 - [RCA evidence collection: bounded native-log export](0.13.0/rca/README.md)
+- [Measure QL Catalog C1: scalar functions](0.13.0/measure-ql-functions/README.md)
 
 - [RCA: collect FODC metric windows](0.13.0/rca/fodc-metrics.md)
 
