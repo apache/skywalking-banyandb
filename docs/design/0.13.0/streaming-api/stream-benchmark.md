@@ -160,7 +160,13 @@ The corrected one-million-row diagnostic returned every expected row in 35.0 sec
 Query-attributed heap peaked at 33.8/35.4 MiB on the data nodes and 14.6 MiB on the liaison;
 server RSS growth stayed below 60 MiB. Unary refused cleanly at the per-query memory limit.
 This is a smaller diagnostic, not a passing formal gate. Three fresh ten-million-row
-repetitions are in progress. The renewed comparison above uses this same frozen binary.
+repetitions use this same frozen binary. The first completed repetition returned all
+ten million rows correctly in 667.7 seconds. Query heap was 59.4/53.9 MiB on the data
+nodes and 17.6 MiB on the liaison; server RSS growth stayed below 146 MiB. Unary
+refused cleanly at the per-query limit, with no OOM kills. The remaining two repetitions
+are running; the formal three-repetition gate is still pending. See the
+[current large report](benchmarks/stream-2026-12-26/large-after-fix.md) and
+[raw samples](benchmarks/stream-2026-12-26/large-after-fix.json.gz).
 
 The stricter ownership/accounting has a cost: the one-million-row diagnostic took 35.0
 seconds versus 13.6 seconds before this correction. The previous smaller comparison is

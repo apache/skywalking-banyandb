@@ -56,5 +56,18 @@
       "DQB_STREAM_REPEATS": "3",
       "DQB_STREAM_CASE_SECONDS": "5"
     }
+  },
+  "large_after_fix": {
+    "revision": "c309059c556ce0a469c32f08fa3f8f118c2166d8",
+    "binary_sha256": "9297cd1f7976bd454a31406c9fd322cb4682c50196d154682a71168a09456dd3",
+    "test": "TestStreamStreamLarge",
+    "environment": {
+      "DQB_IN_CONTAINER": "1",
+      "DQB_STREAM_LARGE": "1",
+      "DQB_STREAM_LARGE_SPANS": "10000000",
+      "DQB_STREAM_REPEATS": "3"
+    },
+    "completed_repetitions": 1,
+    "status": "First repetition meets correctness, heap, RSS and clean unary refusal requirements; remaining two repetitions are running."
   }
 }
