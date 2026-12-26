@@ -194,9 +194,13 @@ func (h *orderedPendingBlockHeap) Pop() any {
 // full-scan sort breaker. Segments and disjoint part groups are visited strictly
 // in timestamp order, and within each overlapping part group primary blocks and
 // block headers are decoded lazily via a two-level watermark only when their
-// [min, max] timestamp boundary can precede the active heap top.
+// [min, max] timestamp boundary can precede the active heap top. Merge heads retain
+// ordering columns; one admitted payload block materializes bounded row windows.
 type orderedTSVecScan struct {
 	sm                   *stream
+	window               *timestampRowWindow
+	payloadHead          *blockCursor
+	payload              heldCursor
 	schema               *vectorized.BatchSchema
 	tr                   *index.RangeOpts
 	ts                   *blockScanner
@@ -222,6 +226,7 @@ type orderedTSVecScan struct {
 	asc                  bool
 	budgetEngaged        bool
 	closed               bool
+	rowBytesHint         uint64
 }
 
 func (v *orderedTSVecScan) Schema() *vectorized.BatchSchema { return v.schema }
@@ -288,48 +293,6 @@ func timestampOutputRowBytes(bc *blockCursor, schema *vectorized.BatchSchema, ro
 	return total
 }
 
-func (v *orderedTSVecScan) initOutputBatch(
-	ctx context.Context, batchTarget int, owner *leaseChargeOwner,
-) (*vectorized.RecordBatch, int, uint64, error) {
-	maxBytes := query.BatchBytes(ctx, query.ScanChunkRowBytes)
-	initCap := batchTarget
-	if maxBytes > 0 {
-		top := &v.active.cursors[0]
-		perRowSlot := orderedBatchCapBytes(v.schema, 1)
-		if ncols := uint64(len(v.schema.Columns)); perRowSlot > ncols*64 {
-			perRowSlot -= ncols * 64
-		}
-		estRowBytes := max(top.held.bc.bm.uncompressedSizeBytes/uint64(max(len(top.held.bc.timestamps), 1)), perRowSlot, 64)
-		if byteCap := int(maxBytes / estRowBytes); byteCap < initCap {
-			initCap = max(byteCap, 1)
-		}
-	}
-	if err := chargeTimestampOutput(owner, orderedBatchCapBytes(v.schema, initCap)); err != nil {
-		return nil, 0, 0, err
-	}
-	batch := vectorized.NewRecordBatch(v.schema, initCap)
-	if owner.bytes > 0 {
-		batch.Owners.Pin(owner)
-	}
-	return batch, initCap, maxBytes, nil
-}
-
-func (v *orderedTSVecScan) popTopCursorRow(batch *vectorized.RecordBatch) {
-	top := &v.active.cursors[0]
-	appendBlockCursorRow(batch, v.schema, top.held.bc, top.held.bc.idx)
-	if v.asc {
-		top.held.bc.idx++
-	} else {
-		top.held.bc.idx--
-	}
-	if top.held.bc.idx < 0 || top.held.bc.idx >= len(top.held.bc.timestamps) {
-		popped := heap.Pop(&v.active).(orderedHeldCursor)
-		releaseHeldBlock(popped.held, v.lease, v.mem)
-	} else {
-		heap.Fix(&v.active, 0)
-	}
-}
-
 func (v *orderedTSVecScan) outputBatchTarget() int {
 	if v.nextBatchSize > 0 {
 		return v.nextBatchSize
@@ -345,91 +308,6 @@ func (v *orderedTSVecScan) growOutputBatchTarget() {
 	if v.nextBatchSize > 0 && v.nextBatchSize < v.batchSize {
 		v.nextBatchSize = min(v.nextBatchSize*2, v.batchSize)
 	}
-}
-
-func (v *orderedTSVecScan) NextBatch(ctx context.Context) (result *vectorized.RecordBatch, err error) {
-	if v.closed {
-		return nil, nil
-	}
-	if v.failErr != nil {
-		return nil, v.failErr
-	}
-	batchTarget := v.outputBatchTarget()
-	var (
-		batch      *vectorized.RecordBatch
-		batchBytes uint64
-		maxBytes   uint64
-	)
-	owner := &leaseChargeOwner{lease: v.lease}
-	var outputBytes uint64
-	defer func() {
-		if batch != nil && result == nil {
-			batch.ReleaseOwners()
-		}
-	}()
-	for batch == nil || batch.Len < batchTarget {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			v.failErr = ctxErr
-			return nil, ctxErr
-		}
-		if len(v.active.cursors) == 0 && len(v.pendingBlocks.blocks) == 0 && v.pbmIdx >= len(v.pendingPBMs) {
-			// Emit whatever this disjoint part group or segment already produced
-			// before opening the next segment or part group, so consumers receive
-			// the first chunk without touching later storage input.
-			if batch != nil && batch.Len > 0 {
-				v.growOutputBatchTarget()
-				return batch, nil
-			}
-			ok, advErr := v.advancePartGroup(ctx)
-			if advErr != nil {
-				v.failErr = advErr
-				return nil, advErr
-			}
-			if !ok {
-				return nil, nil
-			}
-			continue
-		}
-		if batch != nil && batch.Len > 0 && maxBytes > 0 && batchBytes >= maxBytes {
-			v.growOutputBatchTarget()
-			return batch, nil
-		}
-		if admitErr := v.admitPending(ctx); admitErr != nil {
-			v.failErr = admitErr
-			return nil, admitErr
-		}
-		if len(v.active.cursors) == 0 {
-			continue
-		}
-		if batch == nil {
-			var initErr error
-			batch, batchTarget, maxBytes, initErr = v.initOutputBatch(ctx, batchTarget, owner)
-			if initErr != nil {
-				v.failErr = initErr
-				return nil, initErr
-			}
-			outputBytes = orderedBatchCapBytes(v.schema, batchTarget)
-		}
-		top := &v.active.cursors[0]
-		rowBytes := timestampOutputRowBytes(top.held.bc, v.schema, top.held.bc.idx)
-		if batch.Len > 0 && maxBytes > 0 && batchBytes+rowBytes > maxBytes {
-			v.growOutputBatchTarget()
-			return batch, nil
-		}
-		if chargeErr := chargeTimestampOutput(owner, outputBytes+rowBytes); chargeErr != nil {
-			v.failErr = chargeErr
-			return nil, chargeErr
-		}
-		outputBytes += rowBytes
-		batchBytes += rowBytes
-		v.popTopCursorRow(batch)
-		if maxBytes > 0 && batchBytes >= maxBytes {
-			v.growOutputBatchTarget()
-			return batch, nil
-		}
-	}
-	v.growOutputBatchTarget()
-	return batch, nil
 }
 
 func (v *orderedTSVecScan) advancePartGroup(ctx context.Context) (bool, error) {
@@ -683,7 +561,6 @@ func (v *orderedTSVecScan) expandNextPBM(ctx context.Context) error {
 // when their timestamp range can precede or tie the current watermark, leaving
 // later primary blocks and data blocks unread until needed.
 func (v *orderedTSVecScan) admitPending(ctx context.Context) error {
-	is := v.sm.indexSchema.Load().(indexSchema)
 	for {
 		for v.pbmIdx < len(v.pendingPBMs) {
 			hasActive := len(v.active.cursors) > 0
@@ -742,7 +619,7 @@ func (v *orderedTSVecScan) admitPending(ctx context.Context) error {
 			v.releasePendingBlockMeta(pb.metaBytes)
 			return quotaErr
 		}
-		held, err := loadHeldBlock(ctx, &bs, is, v.tmpBlock, v.lease, v.mem, &v.budgetEngaged, v.asc)
+		held, err := v.loadTimestampHead(ctx, &bs)
 		pb.p = nil
 		pb.bm.reset()
 		v.releasePendingBlockMeta(pb.metaBytes)
@@ -751,7 +628,7 @@ func (v *orderedTSVecScan) admitPending(ctx context.Context) error {
 		}
 		if held.bc != nil {
 			v.seq++
-			heap.Push(&v.active, orderedHeldCursor{held: held, seq: v.seq})
+			heap.Push(&v.active, orderedHeldCursor{held: held, seq: v.seq, headOnly: true})
 		}
 	}
 }
@@ -761,8 +638,13 @@ func (v *orderedTSVecScan) Release() {
 		return
 	}
 	v.closed = true
+	v.releaseTimestampPayload()
+	if v.window != nil {
+		v.window.release(v)
+		v.window = nil
+	}
 	for i := range v.active.cursors {
-		releaseHeldBlock(v.active.cursors[i].held, v.lease, v.mem)
+		releaseTimestampCursor(v.active.cursors[i], v)
 	}
 	v.active.cursors = nil
 	v.clearPendingMetadata()
@@ -786,8 +668,9 @@ func (v *orderedTSVecScan) Release() {
 }
 
 type orderedHeldCursor struct {
-	held heldCursor
-	seq  uint64
+	held     heldCursor
+	seq      uint64
+	headOnly bool
 }
 
 func (c orderedHeldCursor) curTS() int64 {
