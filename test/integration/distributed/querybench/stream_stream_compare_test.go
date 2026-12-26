@@ -33,6 +33,9 @@ import (
 
 	"github.com/onsi/gomega"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -332,6 +335,7 @@ func callStreamModel(ctx context.Context, client streamv1.StreamServiceClient, t
 				break
 			}
 			if recvErr != nil {
+				call.got.spans, call.completion = got.elements, time.Since(start)
 				return call, recvErr
 			}
 			if h := event.GetHeader(); h != nil {
@@ -347,6 +351,8 @@ func callStreamModel(ctx context.Context, client streamv1.StreamServiceClient, t
 			if call.first == 0 {
 				call.first = time.Since(start)
 			}
+			call.chunks++
+			call.bytes += uint64(proto.Size(event.GetChunk()))
 			for _, row := range rows {
 				got.add(row, tc.ordered)
 			}
@@ -403,4 +409,46 @@ func writeStreamBenchData(ctx context.Context, client streamv1.StreamServiceClie
 			innerGm.Expect(ack.GetStatus()).To(gomega.Equal(modelv1.Status_STATUS_SUCCEED.String()))
 		}
 	}, time.Minute, 200*time.Millisecond).Should(gomega.Succeed())
+}
+
+// A failed stream must retain diagnostics without becoming a successful result.
+func TestStreamComparePartialFailure(t *testing.T) {
+	row := streamCompareElement(time.Unix(1, 0), 0)
+	event := &streamv1.StreamQueryResponse{Event: &streamv1.StreamQueryResponse_Chunk{
+		Chunk: &streamv1.ElementChunk{Elements: []*streamv1.Element{row}},
+	}}
+	client := &partialStreamCompareClient{event: event}
+	call, err := callStreamModel(context.Background(), client, &streamModelCompareCase{query: &streamv1.QueryRequest{}}, modeStreaming)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	require.Equal(t, 1, call.got.spans)
+	require.EqualValues(t, 1, call.chunks)
+	require.Positive(t, call.bytes)
+	require.Positive(t, call.first)
+	require.Positive(t, call.completion)
+	require.False(t, call.match)
+}
+
+type partialStreamCompareClient struct {
+	streamv1.StreamServiceClient
+	event *streamv1.StreamQueryResponse
+}
+
+func (c *partialStreamCompareClient) StreamQuery(context.Context, *streamv1.StreamQueryRequest, ...grpc.CallOption) (
+	grpc.ServerStreamingClient[streamv1.StreamQueryResponse], error,
+) {
+	return &partialStreamCompareResult{event: c.event}, nil
+}
+
+type partialStreamCompareResult struct {
+	grpc.ClientStream
+	event *streamv1.StreamQueryResponse
+}
+
+func (s *partialStreamCompareResult) Recv() (*streamv1.StreamQueryResponse, error) {
+	if s.event != nil {
+		event := s.event
+		s.event = nil
+		return event, nil
+	}
+	return nil, status.Error(codes.ResourceExhausted, "test capacity refusal")
 }

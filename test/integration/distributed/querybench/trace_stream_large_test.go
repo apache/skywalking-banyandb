@@ -206,7 +206,7 @@ func (c *streamCompareCluster) largeSample(ctx context.Context, t *testing.T, ap
 	sample := streamLargeSample{
 		API: api, Repeat: repeat, GrowthMiB: make(map[string]float64), BaselineMiB: make(map[string]float64), CPUSeconds: make(map[string]float64),
 	}
-	heaps, err := c.startHeldWatch(ctx)
+	heaps, err := c.startHeldWatch(ctx, filepath.Join(getString(envReportDir, defaultReportDir), "heap", fmt.Sprintf("%s-%d", api, repeat)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,24 +298,24 @@ type heapSplit struct {
 	query float64
 }
 
-func readHeap(ctx context.Context, addr string) (heapSplit, error) {
+func readHeap(ctx context.Context, addr string) (heapSplit, *profile.Profile, error) {
 	var split heapSplit
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/debug/pprof/heap", http.NoBody)
 	if err != nil {
-		return split, err
+		return split, nil, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return split, err
+		return split, nil, err
 	}
 	defer resp.Body.Close()
 	prof, err := profile.Parse(resp.Body)
 	if err != nil {
-		return split, err
+		return split, nil, err
 	}
 	index := slices.IndexFunc(prof.SampleType, func(t *profile.ValueType) bool { return t.Type == "inuse_space" })
 	if index < 0 {
-		return split, errors.New("the heap profile has no inuse_space")
+		return split, nil, errors.New("the heap profile has no inuse_space")
 	}
 	for _, sample := range prof.Sample {
 		value := float64(sample.Value[index])
@@ -328,29 +328,46 @@ func readHeap(ctx context.Context, addr string) (heapSplit, error) {
 			split.query += value
 		}
 	}
-	return split, nil
+	return split, prof, nil
+}
+
+// writeHeapProfile preserves evidence for diagnosing a failed memory gate.
+func writeHeapProfile(dir, name string, prof *profile.Profile) error {
+	f, err := os.Create(filepath.Join(dir, name+".pb.gz"))
+	if err != nil {
+		return err
+	}
+	writeErr := prof.Write(f)
+	return errors.Join(writeErr, f.Close())
 }
 
 // heldWatch takes a heap profile of every server every half second while the streamed scan runs. The memory that the scan holds
 // on a server is the larger of what its functions allocated and is still live, and how much the whole live heap grew over
 // the idle one, so what it leaves to other parts of the process counts as well.
 type heldWatch struct {
-	cancel  context.CancelFunc
-	idle    map[string]heapSplit
-	peak    map[string]heapSplit
-	samples map[string]int
-	errors  map[string]int
-	servers []*serverProcess
-	group   sync.WaitGroup
-	mu      sync.Mutex
+	profileDir string
+	cancel     context.CancelFunc
+	idle       map[string]heapSplit
+	peak       map[string]heapSplit
+	samples    map[string]int
+	errors     map[string]int
+	servers    []*serverProcess
+	group      sync.WaitGroup
+	mu         sync.Mutex
 }
 
-func (c *streamCompareCluster) startHeldWatch(ctx context.Context) (*heldWatch, error) {
-	w := &heldWatch{idle: make(map[string]heapSplit), peak: make(map[string]heapSplit), samples: make(map[string]int), errors: make(map[string]int)}
+func (c *streamCompareCluster) startHeldWatch(ctx context.Context, profileDir string) (*heldWatch, error) {
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		return nil, err
+	}
+	w := &heldWatch{profileDir: profileDir, idle: make(map[string]heapSplit), peak: make(map[string]heapSplit), samples: make(map[string]int), errors: make(map[string]int)}
 	for _, server := range c.servers {
-		idle, err := readHeap(ctx, server.pprof)
+		idle, prof, err := readHeap(ctx, server.pprof)
 		if err != nil {
 			return nil, fmt.Errorf("cannot read the idle heap of %s: %w", server.role, err)
+		}
+		if err = writeHeapProfile(profileDir, server.role+"-idle", prof); err != nil {
+			return nil, err
 		}
 		w.idle[server.role] = idle
 	}
@@ -381,7 +398,7 @@ const heldWatchInterval = 500 * time.Millisecond
 // read takes a heap profile of a server. Only one taken during the scan counts as a profile, and a read that failed, apart
 // from one that the end of the scan canceled, is an error.
 func (w *heldWatch) read(ctx context.Context, server *serverProcess, during bool) {
-	split, err := readHeap(ctx, server.pprof)
+	split, prof, err := readHeap(ctx, server.pprof)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err != nil {
@@ -391,6 +408,13 @@ func (w *heldWatch) read(ctx context.Context, server *serverProcess, during bool
 		return
 	}
 	peak := w.peak[server.role]
+	for name, increased := range map[string]bool{"live": split.live > peak.live, "query": split.query > peak.query} {
+		if increased {
+			if err = writeHeapProfile(w.profileDir, server.role+"-peak-"+name, prof); err != nil {
+				w.errors[server.role]++
+			}
+		}
+	}
 	w.peak[server.role] = heapSplit{live: max(peak.live, split.live), query: max(peak.query, split.query)}
 	if during {
 		w.samples[server.role]++
