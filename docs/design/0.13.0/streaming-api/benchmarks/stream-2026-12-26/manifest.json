@@ -7,8 +7,8 @@
   "server_allowance_bytes": 1610612736,
   "host_contention": "Other development checks ran on the host. The comparison ran while the separate large-scan container was loading its first fixture. This was not an isolated-host measurement.",
   "comparison": {
-    "revision": "0ff6bfdd77fba54866a4c5afd7ddb99bd7b46993",
-    "binary_sha256": "add68427ed81b81bc2f9a6f5a42ff92a7747390493884808358ceb88568a16b8",
+    "revision": "c309059c556ce0a469c32f08fa3f8f118c2166d8",
+    "binary_sha256": "9297cd1f7976bd454a31406c9fd322cb4682c50196d154682a71168a09456dd3",
     "test": "TestStreamStreamCompare",
     "environment": {
       "DQB_IN_CONTAINER": "1",
@@ -44,5 +44,17 @@
     },
     "status": "First repetition returned all 10M rows correctly but exceeded 64 MiB query heap; remaining repetitions stopped.",
     "completed_repetitions": 1
+  },
+  "comparison_before_cap": {
+    "revision": "0ff6bfdd77fba54866a4c5afd7ddb99bd7b46993",
+    "binary_sha256": "add68427ed81b81bc2f9a6f5a42ff92a7747390493884808358ceb88568a16b8",
+    "test": "TestStreamStreamCompare",
+    "environment": {
+      "DQB_IN_CONTAINER": "1",
+      "DQB_STREAM_COMPARE": "1",
+      "DQB_CARDINALITIES": "10000,100000",
+      "DQB_STREAM_REPEATS": "3",
+      "DQB_STREAM_CASE_SECONDS": "5"
+    }
   }
 }

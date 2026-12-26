@@ -45,21 +45,21 @@ The final comparison and large rerun use the same frozen binary. The initial fai
 
 ## Comparison results
 
-All 4,823 calls succeeded with zero mismatches across 66 case/mode/repetition samples.
+All 4,868 calls succeeded with zero mismatches across 66 case/mode/repetition samples.
 At 100,000 elements, median timings in milliseconds were:
 
 | Case | Unary first result | Streaming first result | Unary completion | Streaming completion |
 | --- | ---: | ---: | ---: | ---: |
-| 100-element window | 24.97 | 24.91 | 25.22 | 25.16 |
-| Full scan | 1265.94 | 98.93 | 1445.86 | 972.81 |
-| Full scan, 20 ms deduplication | 1206.15 | 101.54 | 1382.05 | 875.49 |
-| Indexed filter, ascending | 1238.19 | 447.37 | 1286.09 | 1116.85 |
-| Indexed filter, descending | 1211.54 | 378.47 | 1254.96 | 1068.48 |
+| 100-element window | 24.81 | 24.89 | 24.98 | 25.10 |
+| Full scan | 1900.61 | 118.64 | 2062.15 | 1391.00 |
+| Full scan, 20 ms deduplication | 1919.77 | 122.33 | 2080.41 | 1389.35 |
+| Indexed filter, ascending | 1134.48 | 405.59 | 1175.55 | 1018.82 |
+| Indexed filter, descending | 1175.64 | 339.96 | 1216.30 | 999.34 |
 
 Thirteen of the twenty paired completion/throughput gates pass; seven are inconclusive.
 No gate establishes a regression, but this short three-repetition run does **not** establish that every performance gate passes.
-The inconclusive gates cover both 100-element windows, indexed descending at 10,000 elements,
-and indexed ascending completion at 10,000 elements. Their confidence intervals cross the thresholds.
+The inconclusive gates cover both 100-element windows, indexed ascending at 10,000 elements,
+and indexed descending throughput at 10,000 elements. Their confidence intervals cross the thresholds.
 
 The generated [comparison report](benchmarks/stream-2026-12-26/comparison.md) includes confidence intervals,
 per-role CPU, allocation and RSS measurements. Its later-case RSS values include the process history of earlier queries;
@@ -92,9 +92,10 @@ The large scan exposed a second retention point: timestamp merge heads kept full
 payload blocks for overlapping storage parts. The replacement keeps timestamp/element-ID
 columns for ordering, selects one bounded output window, and loads projected payload from
 one contributing block at a time, with an LRU cache capped at eight entries and
-8 MiB of admitted decoded-block sizes. Cached blocks keep their reservations and are
-evicted under allocation pressure. This bound does not include all slice and metadata
-overhead; the distributed heap/RSS gate measures the complete process impact.
+8 MiB of admitted decoded capacity. Cached blocks keep their reservations and are
+evicted under allocation pressure. The charge covers decoder backing, row arrays,
+tag-value slice headers, metadata and entity values. The distributed heap/RSS gate
+measures the complete process impact, including allocations outside this cache.
 It preserves the raw storage path, including records
 that have no secondary-index entry.
 
@@ -114,7 +115,8 @@ repeatedly loads real blocks through 64-row windows and verifies both a one-bloc
 bound and zero decoder backing after release. This failed diagnostic is not evidence of
 a passing memory gate.
 
-With the decoder reset applied to both source versions, the adverse 80,000-row overlap
+Before the decoded-capacity correction below, with the decoder reset applied to both
+source versions, the adverse 80,000-row overlap
 fixture takes approximately 108 ms with whole-payload heads and 224 ms with windowed payloads,
 while admitted peak memory falls from 5.71 MB to 2.87 MB under an 8 MiB allowance. This
 source-level tradeoff is separate from public RPC performance. A bounded eight-entry
@@ -136,6 +138,36 @@ data node, including 14.8 MiB of copied tag-value slices.
 Artifacts: [windowed large run](benchmarks/stream-2026-12-26/large-window-before-cap.md)
 and [raw sample](benchmarks/stream-2026-12-26/large-window-before-cap.json.gz).
 The large memory gate is not yet passing.
+
+## Decoded-capacity correction
+
+The correction at `c309059c5` reserves decoded row headers, payload backing and decoding
+scratch before loading a payload block. It decodes into private arrays, moves them into
+the cursor, and compacts selected rows in place. This removes the second row-array copy.
+Bounded encoding-header reads identify dictionary-only blocks so they do not reserve or
+allocate unused shared backing. After decoding, unused capacity is refunded; the cache
+retains the remaining charge until eviction. Released cursors drop their arrays instead
+of leaving uncharged backing in a pool. Dictionary pools also clear borrowed payload
+references, and borrowed scratch buffers are capped for the current decode.
+
+Independent real-block tests compare retained backing capacity with its reservation,
+require capacity refusal before payload-body reads, preserve sparse filtered values, and
+keep a returned batch valid after cache eviction and source release. Existing hot-series
+LIMIT and large-body tests pass without changing their budgets. The sixteen-part,
+80,000-row regression still drains under its 4 MiB additional allowance.
+
+The corrected one-million-row diagnostic returned every expected row in 35.0 seconds.
+Query-attributed heap peaked at 33.8/35.4 MiB on the data nodes and 14.6 MiB on the liaison;
+server RSS growth stayed below 60 MiB. Unary refused cleanly at the per-query memory limit.
+This is a smaller diagnostic, not a passing formal gate. Three fresh ten-million-row
+repetitions are in progress. The renewed comparison above uses this same frozen binary.
+
+The stricter ownership/accounting has a cost: the one-million-row diagnostic took 35.0
+seconds versus 13.6 seconds before this correction. The previous smaller comparison is
+retained as [before-capacity-fix evidence](benchmarks/stream-2026-12-26/comparison-before-cap.md),
+with [raw samples](benchmarks/stream-2026-12-26/comparison-before-cap.json.gz). These runs
+were not controlled before/after measurements on an isolated host; the paired gates
+above compare streaming with unary on the final source, not final source with the old implementation.
 
 ## Scope and limits
 
