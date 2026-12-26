@@ -235,8 +235,8 @@ func listingState(dir string) error {
 	}
 	h := sha256.New()
 	for _, name := range files {
-		if name == filepath.ToSlash(resume.LockPath(exporter.ProgressFileName)) {
-			// The lock file of a killed export: the next export locks it and removes it.
+		if name == resume.LockPath(exporter.ProgressFileName) || name == resume.LockPath(manifest.FileName) {
+			// The lock files of a killed export: the next export locks them and removes them.
 			continue
 		}
 		fmt.Fprintf(h, "%s\t", name)
