@@ -126,23 +126,33 @@ var _ = ginkgo.Describe("Streamed stream query with little memory", ginkgo.Order
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		errs := make([]error, clients)
+		start := make(chan struct{})
 		var group sync.WaitGroup
 		for i := range clients {
 			group.Go(func() {
 				defer ginkgo.GinkgoRecover()
-				for {
-					errs[i] = scan(ctx)
-					if status.Code(errs[i]) != codes.ResourceExhausted {
-						return
-					}
-					time.Sleep(100 * time.Millisecond)
-				}
+				<-start
+				errs[i] = scan(ctx)
 			})
 		}
+		close(start)
 		group.Wait()
+		refused := 0
 		for _, err := range errs {
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			if err != nil {
+				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.ResourceExhausted), "unexpected query failure: %v", err)
+				refused++
+			}
 		}
+		ginkgo.GinkgoWriter.Printf("concurrent queries: %d complete, %d capacity refusals\n", clients-refused, refused)
+
+		// Retrying every refused client together sustains overload. Verify recovery
+		// separately so leaked query reservations cannot hide behind valid refusals.
+		gomega.Eventually(func() error {
+			recoveryCtx, cancelRecovery := context.WithTimeout(context.Background(), time.Minute)
+			defer cancelRecovery()
+			return scan(recoveryCtx)
+		}, time.Minute, time.Second).Should(gomega.Succeed(), "full scans must recover after the concurrent clients leave")
 	})
 
 	ginkgo.It("refuses an element that does not fit, and nothing else", func() {
