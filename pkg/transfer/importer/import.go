@@ -409,8 +409,7 @@ func lockProgress(log io.Writer, path string) (func(), error) {
 		return nil, exitcode.Exit(exitcode.ExitUsage, "%w; %s", err, anotherClusterHint)
 	}
 	if err != nil {
-		// err names the progress file already.
-		return nil, exitcode.Exit(exitcode.ExitUsage, "%w; nothing was written. Give --checkpoint <a path in a writable directory>", err)
+		return nil, exitcode.Exit(exitcode.ExitUsage, "progress file %w; nothing was written. Give --checkpoint <a path in a writable directory>", err)
 	}
 	return func() { _ = unlock() }, nil
 }
