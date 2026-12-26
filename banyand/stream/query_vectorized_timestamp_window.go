@@ -46,16 +46,17 @@ type timestampSelectedRow struct {
 }
 
 func (v *orderedTSVecScan) releaseTimestampPayload() {
-	if v.payloadHead != nil {
-		releaseHeldBlock(v.payload, v.lease, v.mem)
-		v.payload = heldCursor{}
-		v.payloadHead = nil
+	for v.payloadCache.size > 0 {
+		v.removeTimestampPayload(0)
 	}
 }
 
 func releaseTimestampCursor(cursor orderedHeldCursor, v *orderedTSVecScan) {
-	if v.payloadHead == cursor.held.bc {
-		v.releaseTimestampPayload()
+	for i := 0; i < v.payloadCache.size; i++ {
+		if v.payloadCache.entries[i].head == cursor.held.bc {
+			v.removeTimestampPayload(i)
+			break
+		}
 	}
 	if !cursor.headOnly {
 		releaseHeldBlock(cursor.held, v.lease, v.mem)
@@ -106,8 +107,6 @@ func (w *timestampRowWindow) consume(v *orderedTSVecScan, n int) {
 }
 
 func (v *orderedTSVecScan) loadTimestampHead(ctx context.Context, bs *blockScanResult) (heldCursor, error) {
-	// New heads take precedence over the optional one-block payload cache.
-	v.releaseTimestampPayload()
 	if err := ctx.Err(); err != nil {
 		return heldCursor{}, err
 	}
@@ -126,7 +125,7 @@ func (v *orderedTSVecScan) loadTimestampHead(ctx context.Context, bs *blockScanR
 	retained := roundUpSlab(bs.bm.count*16 + blockMetadataBytes(&bs.bm) + 512)
 	scratch := bs.bm.timestamps.size
 	if v.lease != nil {
-		if err := v.lease.Charge(retained + scratch); err != nil {
+		if err := v.retryTimestampReservation(nil, func() error { return v.lease.Charge(retained + scratch) }); err != nil {
 			return heldCursor{}, err
 		}
 	}
@@ -135,7 +134,7 @@ func (v *orderedTSVecScan) loadTimestampHead(ctx context.Context, bs *blockScanR
 		held.leaseBytes = 0
 	}
 	if v.mem != nil {
-		if err := v.mem.Reserve(int64(retained + scratch)); err != nil {
+		if err := v.retryTimestampReservation(nil, func() error { return v.mem.Reserve(int64(retained + scratch)) }); err != nil {
 			if v.lease != nil {
 				v.lease.Refund(retained + scratch)
 			}
@@ -255,7 +254,7 @@ func (v *orderedTSVecScan) collectTimestampWindow(ctx context.Context) error {
 			// Keep selection metadata proportional to one output window, not scan size.
 			charge := roundUpSlab(uint64(target)*192 + 128)
 			if v.lease != nil {
-				if err := v.lease.Charge(charge); err != nil {
+				if err := v.retryTimestampReservation(nil, func() error { return v.lease.Charge(charge) }); err != nil {
 					return err
 				}
 			} else {
@@ -322,7 +321,7 @@ func setTimestampOutputRow(batch *vectorized.RecordBatch, destination int, bc *b
 func (v *orderedTSVecScan) materializeTimestampWindow(ctx context.Context, count int) (result *vectorized.RecordBatch, err error) {
 	owner := &leaseChargeOwner{lease: v.lease}
 	bytes := orderedBatchCapBytes(v.schema, count)
-	if err = chargeTimestampOutput(owner, bytes); err != nil {
+	if err = v.retryTimestampReservation(nil, func() error { return chargeTimestampOutput(owner, bytes) }); err != nil {
 		if count > 1 && errors.Is(err, protector.ErrQueryResourceExhausted) {
 			return nil, errIndexWindowTooLarge
 		}
@@ -358,30 +357,23 @@ func (v *orderedTSVecScan) materializeTimestampWindow(ctx context.Context, count
 		}
 		visited[source] = true
 		loaded := selected.cursor.held
-		if selected.cursor.headOnly && source == v.payloadHead {
-			loaded = v.payload
-		} else if selected.cursor.headOnly {
-			v.releaseTimestampPayload()
-			var bs blockScanResult
-			bs.p = source.p
-			bs.bm = source.bm
-			bs.qo = v.ts.qo
-			bs.qo.elementFilter = source.elementFilter
-			loaded, err = loadHeldBlock(ctx, &bs, v.sm.indexSchema.Load().(indexSchema), v.tmpBlock, v.lease, v.mem, &v.budgetEngaged, true)
+		cached := false
+		if selected.cursor.headOnly {
+			loaded, cached, err = v.timestampPayload(ctx, source)
 			if err != nil {
 				if count > 1 && (errors.Is(err, protector.ErrQueryResourceExhausted) || errors.Is(err, vectorized.ErrMemoryBudgetExceeded)) {
 					return nil, errIndexWindowTooLarge
 				}
 				return nil, err
 			}
-			if loaded.bc != nil {
-				v.payloadHead, v.payload = source, loaded
-			}
 		}
 		if loaded.bc == nil {
 			return nil, errors.New("stream timestamp head lost its projected block")
 		}
 		err = func() error {
+			if selected.cursor.headOnly && !cached {
+				defer releaseHeldBlock(loaded, v.lease, v.mem)
+			}
 			for destination, pick := range v.window.rows[:count] {
 				if pick.cursor.held.bc != source {
 					continue
@@ -395,7 +387,7 @@ func (v *orderedTSVecScan) materializeTimestampWindow(ctx context.Context, count
 				if maxBytes > 0 && payloadBytes > maxBytes && count > 1 {
 					return errIndexWindowTooLarge
 				}
-				if chargeErr := chargeTimestampOutput(owner, bytes+rowBytes); chargeErr != nil {
+				if chargeErr := v.retryTimestampReservation(source, func() error { return chargeTimestampOutput(owner, bytes+rowBytes) }); chargeErr != nil {
 					if selected.cursor.headOnly && count > 1 && errors.Is(chargeErr, protector.ErrQueryResourceExhausted) {
 						return errIndexWindowTooLarge
 					}

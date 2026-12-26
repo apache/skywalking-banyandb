@@ -64,3 +64,43 @@ func TestTimestampPayloadDecoderBoundedAcrossWindows(t *testing.T) {
 	source.Release()
 	require.Zero(t, decoderOwner.tagValuesDecoder.BackingCap(), "released payload must not survive in the cursor pool")
 }
+
+func TestTimestampPayloadCacheBoundsAcrossSeries(t *testing.T) {
+	fixture := buildOrderedBenchFixture(t, orderedBenchFixtureSpec{
+		name: "benchmark", segments: 1, partsPerSeg: 6, seriesCount: 4, seriesPerPBM: 4,
+		blocksPerSeries: 1, rowsPerBlock: 5000, payloadBytes: 64, isolatedMemParts: true,
+	})
+	fixture.s.vectorized.BatchSize = 256
+	ctx, _, _, release := admitCappedBudgetLease(t, 8<<20)
+	defer release()
+	request := budgetQuery(fixture.tr, fixture.entities, &index.OrderBy{Sort: modelv1.Sort_SORT_ASC})
+	request.MaxElementSize = fixture.totalRows
+	source, err := fixture.s.queryVectorized(ctx, request)
+	require.NoError(t, err)
+	defer source.Release()
+	scan, ok := source.(*orderedTSVecScan)
+	require.True(t, ok)
+	count, peakEntries := 0, 0
+	for {
+		batch, pullErr := source.NextBatch(ctx)
+		require.NoError(t, pullErr)
+		if batch == nil {
+			break
+		}
+		count += batch.Len
+		batch.ReleaseOwners()
+		cache := &scan.payloadCache
+		peakEntries = max(peakEntries, cache.size)
+		require.LessOrEqual(t, cache.size, len(cache.entries))
+		require.LessOrEqual(t, cache.bytes, uint64(timestampPayloadCacheBytes))
+		for i := 0; i < cache.size; i++ {
+			entry := cache.entries[i]
+			require.LessOrEqual(t, uint64(entry.held.bc.tagValuesDecoder.BackingCap()), 2*entry.head.bm.uncompressedSizeBytes)
+		}
+	}
+	require.Equal(t, fixture.totalRows, count)
+	require.Equal(t, len(scan.payloadCache.entries), peakEntries, "fixture must exercise the entry cap")
+	source.Release()
+	require.Zero(t, scan.payloadCache.size)
+	require.Zero(t, scan.payloadCache.bytes)
+}

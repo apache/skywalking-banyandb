@@ -195,12 +195,13 @@ func (h *orderedPendingBlockHeap) Pop() any {
 // in timestamp order, and within each overlapping part group primary blocks and
 // block headers are decoded lazily via a two-level watermark only when their
 // [min, max] timestamp boundary can precede the active heap top. Merge heads retain
-// ordering columns; one admitted payload block materializes bounded row windows.
+// ordering columns; a bounded admitted payload cache materializes row windows.
 type orderedTSVecScan struct {
 	sm                   *stream
 	window               *timestampRowWindow
 	payloadHead          *blockCursor
 	payload              heldCursor
+	payloadCache         timestampPayloadCache
 	schema               *vectorized.BatchSchema
 	tr                   *index.RangeOpts
 	ts                   *blockScanner
@@ -364,7 +365,7 @@ func (v *orderedTSVecScan) adjustMetaCharge(ctx context.Context, targetBytes uin
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := v.lease.Charge(want - v.metaCharged); err != nil {
+		if err := v.retryTimestampReservation(nil, func() error { return v.lease.Charge(want - v.metaCharged) }); err != nil {
 			return err
 		}
 		v.metaCharged = want
