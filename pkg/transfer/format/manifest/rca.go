@@ -53,27 +53,50 @@ func (m *Manifest) RCABlock() (*RCA, error) {
 	return block, nil
 }
 
-// AddSource adds the entry of a source to the rca block and refuses to replace one.
+// The keys of the rca block that this version reads.
+const (
+	rcaSources = "sources"
+	rcaVersion = "version"
+)
+
+// AddSource adds the entry of a source to the rca block and refuses to replace one. Whatever else
+// the block holds, beside its sources and in the entries of other sources, is written back as it
+// was read: another collector or a later version may have put it there.
 func (m *Manifest) AddSource(name string, entry any) error {
-	block, err := m.RCABlock()
-	if err != nil {
-		return err
+	var block map[string]json.RawMessage
+	if len(m.RCA) != 0 {
+		if err := json.Unmarshal(m.RCA, &block); err != nil {
+			return fmt.Errorf("decode the rca block of the manifest: %w", err)
+		}
 	}
-	if _, exists := block.Sources[name]; exists {
+	var sources map[string]json.RawMessage
+	if raw, found := block[rcaSources]; found {
+		if err := json.Unmarshal(raw, &sources); err != nil {
+			return fmt.Errorf("decode the sources of the rca block: %w", err)
+		}
+	}
+	if _, exists := sources[name]; exists {
 		return fmt.Errorf("the manifest already describes a %s collection", name)
 	}
 	raw, err := json.Marshal(entry)
 	if err != nil {
 		return fmt.Errorf("encode the %s entry: %w", name, err)
 	}
-	if block.Version == 0 {
-		block.Version = RCAVersion
+	// A block or sources that were absent or null are nil maps here, so both are built anew.
+	out := make(map[string]any, len(block)+2)
+	for key, value := range block {
+		out[key] = value
 	}
-	if block.Sources == nil {
-		block.Sources = map[string]json.RawMessage{}
+	if _, found := out[rcaVersion]; !found {
+		out[rcaVersion] = RCAVersion
 	}
-	block.Sources[name] = raw
-	encoded, err := json.Marshal(block)
+	merged := make(map[string]json.RawMessage, len(sources)+1)
+	for key, value := range sources {
+		merged[key] = value
+	}
+	merged[name] = raw
+	out[rcaSources] = merged
+	encoded, err := json.Marshal(out)
 	if err != nil {
 		return fmt.Errorf("encode the rca block: %w", err)
 	}

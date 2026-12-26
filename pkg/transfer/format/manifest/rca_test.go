@@ -159,3 +159,62 @@ func TestNativeLog_HasGaps(t *testing.T) {
 	require.True(t, (&NativeLog{ResultCoverage: CoverageComplete, ProducerCoverage: quietLevel}).HasGaps())
 	require.True(t, (&NativeLog{}).HasGaps(), "an entry that says nothing proves nothing")
 }
+
+// What another collector or a later version put into the block, beside the sources and inside
+// them, comes back from AddSource as it went in.
+func TestAddSource_KeepsWhatItDoesNotKnowOfTheBlock(t *testing.T) {
+	const before = `{"version":3,"sources":{"fodc_metrics":{"samples":18446744073709551615}},` +
+		`"reviewedBy":{"tool":"later","count":18446744073709551615}}`
+	m := &Manifest{RCA: json.RawMessage(before)}
+	require.NoError(t, m.AddSource(NativeLogSource, map[string]int{"version": 1}))
+
+	var got map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(m.RCA, &got))
+	require.Len(t, got, 3)
+	require.Equal(t, "3", string(got["version"]), "the version of the block is not this collector's to change")
+	require.Equal(t, `{"tool":"later","count":18446744073709551615}`, string(got["reviewedBy"]))
+	block, err := m.RCABlock()
+	require.NoError(t, err)
+	require.Len(t, block.Sources, 2)
+	require.Equal(t, `{"samples":18446744073709551615}`, string(block.Sources["fodc_metrics"]))
+	require.JSONEq(t, `{"version":1}`, string(block.Sources[NativeLogSource]))
+}
+
+// A block that holds nothing yet, however that is written, gets this version and the one entry.
+func TestAddSource_BlockThatHoldsNothing(t *testing.T) {
+	for name, before := range map[string]string{"absent": "", "null": "null", "empty": "{}", "null sources": `{"sources":null}`} {
+		t.Run(name, func(t *testing.T) {
+			m := &Manifest{RCA: json.RawMessage(before)}
+			require.NoError(t, m.AddSource(NativeLogSource, map[string]int{"version": 1}))
+			block, err := m.RCABlock()
+			require.NoError(t, err)
+			require.Equal(t, RCAVersion, block.Version)
+			require.Len(t, block.Sources, 1)
+		})
+	}
+}
+
+// A block that cannot be read is left as it is: writing over it would destroy evidence.
+func TestAddSource_BlockItCannotRead(t *testing.T) {
+	for name, tc := range map[string]struct{ before, says string }{
+		"the block is not an object":    {`[1]`, "decode the rca block of the manifest"},
+		"the sources are not an object": {`{"version":1,"sources":[1]}`, "decode the sources of the rca block"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &Manifest{RCA: json.RawMessage(tc.before)}
+			require.ErrorContains(t, m.AddSource(NativeLogSource, map[string]int{"version": 1}), tc.says)
+			require.Equal(t, tc.before, string(m.RCA))
+		})
+	}
+}
+
+// A manifest of an ordinary export has no block, and a block that is not an object is an error.
+func TestRCABlock_WithoutABlockAndWithOneItCannotRead(t *testing.T) {
+	block, err := (&Manifest{}).RCABlock()
+	require.NoError(t, err)
+	require.Zero(t, block.Version)
+	require.Empty(t, block.Sources)
+
+	_, err = (&Manifest{RCA: json.RawMessage(`[1]`)}).RCABlock()
+	require.ErrorContains(t, err, "decode the rca block of the manifest")
+}

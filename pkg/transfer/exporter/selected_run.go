@@ -117,6 +117,13 @@ func collectNativeLogs(ctx context.Context, env Env, c NativeLogCollection, boun
 		return nil, err
 	}
 	defer unlock()
+	// No export writes this directory while it is collected into: the directory is new, so only a
+	// run that starts in the moment after it was created could.
+	unlockFolder, err := lockFolder(env.Log, c.Output)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockFolder()
 	return r.do(ctx)
 }
 
@@ -155,9 +162,11 @@ type collection struct {
 }
 
 func (r *collection) do(ctx context.Context) (*manifest.NativeLog, error) {
-	if info, err := os.Stat(resume.LockPath(r.path)); err == nil {
-		if err = r.files.Take(uint64(info.Size())); err != nil {
-			return nil, exitcode.Exit(exitcode.ExitRuntime, "%w", err)
+	for _, lock := range []string{resume.LockPath(r.path), filepath.Join(r.c.Output, folderLockName)} {
+		if info, err := os.Stat(lock); err == nil {
+			if err = r.files.Take(uint64(info.Size())); err != nil {
+				return nil, exitcode.Exit(exitcode.ExitRuntime, "%w", err)
+			}
 		}
 	}
 	groups := SelectedGroups(r.env.Groups, r.opts.Selectors)
