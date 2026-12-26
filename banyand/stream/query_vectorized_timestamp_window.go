@@ -123,7 +123,7 @@ func (v *orderedTSVecScan) loadTimestampHead(ctx context.Context, bs *blockScanR
 	// Reserve decoded columns, metadata, and the temporary compressed read before
 	// allocating. The compressed buffer is released after the read.
 	retained := roundUpSlab(bs.bm.count*16 + blockMetadataBytes(&bs.bm) + 512)
-	scratch := bs.bm.timestamps.size
+	scratch := 2*max(bs.bm.timestamps.size, 1024) + 16*max(bs.bm.count, 1024)
 	if v.lease != nil {
 		if err := v.retryTimestampReservation(nil, func() error { return v.lease.Charge(retained + scratch) }); err != nil {
 			return heldCursor{}, err
@@ -321,7 +321,7 @@ func setTimestampOutputRow(batch *vectorized.RecordBatch, destination int, bc *b
 func (v *orderedTSVecScan) materializeTimestampWindow(ctx context.Context, count int) (result *vectorized.RecordBatch, err error) {
 	owner := &leaseChargeOwner{lease: v.lease}
 	bytes := orderedBatchCapBytes(v.schema, count)
-	if err = v.retryTimestampReservation(nil, func() error { return chargeTimestampOutput(owner, bytes) }); err != nil {
+	if err = chargeTimestampOutput(owner, bytes); err != nil {
 		if count > 1 && errors.Is(err, protector.ErrQueryResourceExhausted) {
 			return nil, errIndexWindowTooLarge
 		}
@@ -333,7 +333,9 @@ func (v *orderedTSVecScan) materializeTimestampWindow(ctx context.Context, count
 	}
 	defer func() {
 		if result == nil {
-			v.releaseTimestampPayload()
+			if !errors.Is(err, errIndexWindowTooLarge) {
+				v.releaseTimestampPayload()
+			}
 			batch.ReleaseOwners()
 		}
 	}()

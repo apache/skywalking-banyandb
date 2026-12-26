@@ -225,7 +225,6 @@ type orderedTSVecScan struct {
 	batchSize            int
 	nextBatchSize        int
 	asc                  bool
-	budgetEngaged        bool
 	closed               bool
 	rowBytesHint         uint64
 }

@@ -36,8 +36,9 @@ type timestampPayloadCache struct {
 }
 
 type timestampCachedPayload struct {
-	head *blockCursor
-	held heldCursor
+	head  *blockCursor
+	held  heldCursor
+	bytes uint64
 }
 
 func (v *orderedTSVecScan) evictTimestampPayload(exclude *blockCursor) bool {
@@ -53,7 +54,7 @@ func (v *orderedTSVecScan) evictTimestampPayload(exclude *blockCursor) bool {
 func (v *orderedTSVecScan) removeTimestampPayload(i int) {
 	cache := &v.payloadCache
 	entry := cache.entries[i]
-	cache.bytes -= entry.head.bm.uncompressedSizeBytes
+	cache.bytes -= entry.bytes
 	releaseHeldBlock(entry.held, v.lease, v.mem)
 	copy(cache.entries[i:], cache.entries[i+1:cache.size])
 	cache.size--
@@ -86,22 +87,26 @@ func (v *orderedTSVecScan) timestampPayload(ctx context.Context, source *blockCu
 			return entry.held, true, nil
 		}
 	}
-	size := source.bm.uncompressedSizeBytes
-	for cache.size > 0 && (cache.size == len(cache.entries) || cache.bytes+size > timestampPayloadCacheBytes) {
+	for cache.size == len(cache.entries) {
 		v.removeTimestampPayload(0)
 	}
-	bs := blockScanResult{p: source.p, bm: source.bm, qo: v.ts.qo}
-	bs.qo.elementFilter = source.elementFilter
 	var loaded heldCursor
 	err := v.retryTimestampReservation(nil, func() error {
 		var loadErr error
-		loaded, loadErr = loadHeldBlock(ctx, &bs, v.sm.indexSchema.Load().(indexSchema), v.tmpBlock, v.lease, v.mem, &v.budgetEngaged, true)
+		loaded, loadErr = v.loadOwnedTimestampPayload(ctx, source)
 		return loadErr
 	})
-	if err != nil || loaded.bc == nil || size > timestampPayloadCacheBytes {
+	if err != nil || loaded.bc == nil {
 		return loaded, false, err
 	}
-	cache.entries[cache.size] = timestampCachedPayload{head: source, held: loaded}
+	size := v.timestampPayloadActualBound(source, loaded.bc)
+	if size > timestampPayloadCacheBytes {
+		return loaded, false, err
+	}
+	for cache.size > 0 && cache.bytes+size > timestampPayloadCacheBytes {
+		v.removeTimestampPayload(0)
+	}
+	cache.entries[cache.size] = timestampCachedPayload{head: source, held: loaded, bytes: size}
 	cache.size++
 	cache.bytes += size
 	v.payloadHead, v.payload = source, loaded

@@ -68,7 +68,7 @@ func TestTimestampPayloadDecoderBoundedAcrossWindows(t *testing.T) {
 func TestTimestampPayloadCacheBoundsAcrossSeries(t *testing.T) {
 	fixture := buildOrderedBenchFixture(t, orderedBenchFixtureSpec{
 		name: "benchmark", segments: 1, partsPerSeg: 6, seriesCount: 4, seriesPerPBM: 4,
-		blocksPerSeries: 1, rowsPerBlock: 5000, payloadBytes: 64, isolatedMemParts: true,
+		blocksPerSeries: 1, rowsPerBlock: 5000, payloadBytes: 16, isolatedMemParts: true,
 	})
 	fixture.s.vectorized.BatchSize = 256
 	ctx, _, _, release := admitCappedBudgetLease(t, 8<<20)

@@ -552,7 +552,6 @@ func (s *stream) queryVectorized(ctx context.Context, sqo model.StreamQueryOptio
 			active:    orderedTSCursorHeap{asc: asc},
 			batchSize: batchSize,
 			asc:       asc,
-			tmpBlock:  generateBlock(),
 		}
 		segmentsNeedRelease = false
 		return scan, nil

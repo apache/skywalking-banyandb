@@ -351,7 +351,7 @@ func decodeDefaultTagValues(dst [][]byte, decoder *encoding.BytesBlockDecoder, b
 	case encoding.EncodeTypeDictionary:
 		dict := generateDictionary()
 		defer releaseDictionary(dict)
-		dst, err = dict.Decode(dst[:0], bb.Buf[1:], count)
+		dst, err = dict.DecodeWithLimit(dst[:0], bb.Buf[1:], count, decoder.MaxBytes())
 	case encoding.EncodeTypePlain:
 		dst, err = decoder.Decode(dst[:0], bb.Buf[1:], count)
 	default:
