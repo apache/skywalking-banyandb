@@ -39,22 +39,23 @@ func wrapGroupExpressions(ctx context.Context, source vectorized.PullOperator, p
 		return nil, err
 	}
 	defer tracker.Release(bytes)
-	projection := &ExpressionPlan{Outputs: append([]ExpressionOutput(nil), keys.Outputs...)}
-	appendInput := func(definition vectorized.ColumnDef) {
-		for _, output := range projection.Outputs {
-			if output.Column.Role == definition.Role && output.Column.TagFamily == definition.TagFamily && output.Column.Name == definition.Name {
-				return
-			}
-		}
-		if definition.Role == vectorized.RoleField || definition.Role == vectorized.RoleTag {
-			projection.Outputs = append(projection.Outputs, ExpressionOutput{Expr: &Expression{Op: "column", Source: definition}, Column: definition})
-		}
-	}
+	projection := &ExpressionPlan{Functions: keys.Functions, Outputs: append([]ExpressionOutput(nil), keys.Outputs...)}
 	for _, definition := range plan.GroupBy {
-		appendInput(definition)
+		appendGroupInput(projection, definition)
 	}
 	for _, call := range plan.Calls {
-		appendInput(call.Source)
+		appendGroupInput(projection, call.Source)
 	}
 	return wrapExpressions(ctx, source, projection, &groupExpressionMetrics, len(keys.Outputs))
+}
+
+func appendGroupInput(projection *ExpressionPlan, definition vectorized.ColumnDef) {
+	for _, output := range projection.Outputs {
+		if output.Column.Role == definition.Role && output.Column.TagFamily == definition.TagFamily && output.Column.Name == definition.Name {
+			return
+		}
+	}
+	if definition.Role == vectorized.RoleField || definition.Role == vectorized.RoleTag {
+		projection.Outputs = append(projection.Outputs, ExpressionOutput{Expr: &Expression{Op: "column", Source: definition}, Column: definition})
+	}
 }

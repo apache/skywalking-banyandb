@@ -140,7 +140,7 @@ func (m *MeasureTemplate) compileAggregateGroups(
 	return nil
 }
 
-func (m *MeasureTemplate) bindAggregate(bound *BoundQuery) (*ql.AggregatePlan, error) {
+func (m *MeasureTemplate) bindAggregate(bound *BoundQuery, functions *ql.FunctionRegistry) (*ql.AggregatePlan, error) {
 	if m.aggregate == nil {
 		return nil, nil
 	}
@@ -151,14 +151,27 @@ func (m *MeasureTemplate) bindAggregate(bound *BoundQuery) (*ql.AggregatePlan, e
 		TimeBucketIndex: m.aggregate.TimeBucketIndex,
 	}
 	types := make([]ql.ExpressionType, len(m.groups))
+	if err := m.bindGroupKeys(bound, functions, plan, types); err != nil {
+		return nil, err
+	}
+	if err := m.bindAggregateInputs(bound, plan, functions); err != nil {
+		return nil, err
+	}
+	if err := m.bindGroupOutputs(plan, types); err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+func (m *MeasureTemplate) bindGroupKeys(bound *BoundQuery, functions *ql.FunctionRegistry, plan *ql.AggregatePlan, types []ql.ExpressionType) error {
 	for index, group := range m.groups {
 		expression, err := group.expression.bind(bound)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		resolved, err := ql.ResolveExpression(expression)
+		resolved, err := ql.ResolveExpressionWithRegistry(expression, functions)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		types[index] = resolved.Type
 		if !group.computed {
@@ -166,29 +179,30 @@ func (m *MeasureTemplate) bindAggregate(bound *BoundQuery) (*ql.AggregatePlan, e
 		}
 		definition, err := groupExpressionOutputColumn(group.column.Name, resolved.Type)
 		if err != nil {
-			return nil, fmt.Errorf("GROUP BY expression: %w", err)
+			return fmt.Errorf("GROUP BY expression: %w", err)
 		}
 		if !scalarAggregateType(definition.Type) {
-			return nil, fmt.Errorf("GROUP BY expression requires a scalar type")
+			return fmt.Errorf("GROUP BY expression requires a scalar type")
 		}
 		// Synthetic keys are internal fields even when their values are timestamps.
 		definition.Role, definition.TagFamily = vectorized.RoleField, ""
 		plan.GroupBy[index] = definition
 		if plan.GroupExpressions == nil {
-			plan.GroupExpressions = &ql.ExpressionPlan{}
+			plan.GroupExpressions = &ql.ExpressionPlan{Functions: functions}
 		}
 		plan.GroupExpressions.Outputs = append(plan.GroupExpressions.Outputs, ql.ExpressionOutput{Expr: resolved, Column: definition})
 	}
-	if err := m.bindAggregateInputs(bound, plan); err != nil {
-		return nil, err
-	}
+	return nil
+}
+
+func (m *MeasureTemplate) bindGroupOutputs(plan *ql.AggregatePlan, types []ql.ExpressionType) error {
 	seen := make(map[measureColumnKey]bool, len(plan.Outputs))
 	for index, output := range plan.Outputs {
 		if output.IsGroup {
 			if m.groups[output.Index].computed {
 				definition, err := expressionOutputColumn(output.Column.Name, types[output.Index])
 				if err != nil {
-					return nil, err
+					return err
 				}
 				output.Column = definition
 			}
@@ -197,11 +211,11 @@ func (m *MeasureTemplate) bindAggregate(bound *BoundQuery) (*ql.AggregatePlan, e
 		}
 		key := columnIdentity(output.Column)
 		if seen[key] {
-			return nil, fmt.Errorf("duplicate output name %q in container %q", key.name, key.family)
+			return fmt.Errorf("duplicate output name %q in container %q", key.name, key.family)
 		}
 		seen[key] = true
 	}
-	return plan, nil
+	return nil
 }
 
 func aggregateGroupOutput(group measureExpressionOutput, name string) (vectorized.ColumnDef, bool, error) {
@@ -212,7 +226,7 @@ func aggregateGroupOutput(group measureExpressionOutput, name string) (vectorize
 		}
 		return group.column, true, nil
 	}
-	if expressionHasParameters(group.expression) {
+	if requiresGroupBinding(group.expression) {
 		return vectorized.ColumnDef{Name: name, Role: vectorized.RoleField}, false, nil
 	}
 	expression, err := group.expression.bind(nil)
@@ -227,12 +241,12 @@ func aggregateGroupOutput(group measureExpressionOutput, name string) (vectorize
 	return definition, true, err
 }
 
-func expressionHasParameters(expression *measureExpression) bool {
-	if expression.parameter {
+func requiresGroupBinding(expression *measureExpression) bool {
+	if expression.parameter || expression.value.Op == "call" {
 		return true
 	}
 	for _, child := range expression.args {
-		if expressionHasParameters(child) {
+		if requiresGroupBinding(child) {
 			return true
 		}
 	}

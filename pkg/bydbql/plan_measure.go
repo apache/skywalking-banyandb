@@ -107,22 +107,57 @@ func (t *Transformer) compileMeasure(
 	if err := checkExcludeSpanTarget(grammar); err != nil {
 		return nil, invalidMeasure(err)
 	}
-	selectStmt := grammar.Select
-	extended := requiresMeasurePlan(selectStmt)
-	if err := validateGrammarCounts(grammar); err != nil {
-		if extended {
-			return nil, invalidMeasure(err)
-		}
-		return nil, err
-	}
+	stmt := grammar.Select
 	run := &transformRun{Transformer: t}
-	groups, name := selectStmt.From.In.Groups, selectStmt.From.ResourceName
-	if err := run.validateGroupOrResourceName(groups, name); err != nil {
-		if extended {
-			return nil, invalidMeasure(err)
-		}
+	template := &MeasureTemplate{statement: statement, extended: requiresMeasurePlan(stmt)}
+	if err := template.compile(ctx, run, captured); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return template, nil
+}
+
+func (m *MeasureTemplate) compile(ctx context.Context, run *transformRun, captured map[MeasureSource]*databasev1.Measure) error {
+	stmt := m.statement.template.Select
+	if err := validateMeasureSource(run, m.statement.template); err != nil {
+		if m.extended {
+			return invalidMeasure(err)
+		}
+		return err
+	}
+	snapshots, err := run.measureSnapshots(ctx, stmt.From, captured)
+	if err != nil {
+		return err
+	}
+	if !m.extended && stmt.Where != nil {
+		m.extended = legacyWhereNeedsSchemaFilter(stmt.Where.Expr, snapshots)
+	}
+	if !m.extended {
+		m.extended = measureOrderNeedsTyped(stmt, snapshots)
+	}
+	if !m.extended {
+		return m.compileLegacy(run, snapshots)
+	}
+	if err = m.compileTyped(snapshots, run.functions); err != nil {
+		return invalidMeasure(err)
+	}
+	return nil
+}
+
+func validateMeasureSource(run *transformRun, grammar *Grammar) error {
+	if err := validateGrammarCounts(grammar); err != nil {
+		return err
+	}
+	from := grammar.Select.From
+	return run.validateGroupOrResourceName(from.In.Groups, from.ResourceName)
+}
+
+func (t *Transformer) measureSnapshots(
+	ctx context.Context, from *GrammarFromClause, captured map[MeasureSource]*databasev1.Measure,
+) (map[string]*databasev1.Measure, error) {
+	groups, name := from.In.Groups, from.ResourceName
 	snapshots := make(map[string]*databasev1.Measure, len(groups))
 	for _, group := range groups {
 		// Repeated requested groups retain their output semantics but share one
@@ -148,49 +183,20 @@ func (t *Transformer) compileMeasure(
 		}
 		snapshots[group] = proto.Clone(schema).(*databasev1.Measure)
 	}
-	if !extended && selectStmt.Where != nil {
-		extended = legacyWhereNeedsSchemaFilter(selectStmt.Where.Expr, snapshots)
-	}
-	if !extended {
-		extended = measureOrderNeedsTyped(selectStmt, snapshots)
-	}
-
-	template := &MeasureTemplate{statement: statement, extended: extended}
-	if template.extended {
-		if compileErr := template.compileTyped(snapshots); compileErr != nil {
-			return nil, invalidMeasure(compileErr)
-		}
-	} else {
-		if err := template.compileLegacy(run, snapshots); err != nil {
-			return nil, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return template, nil
+	return snapshots, nil
 }
 
-func (m *MeasureTemplate) compileTyped(schemas map[string]*databasev1.Measure) error {
+func (m *MeasureTemplate) compileTyped(schemas map[string]*databasev1.Measure, functions *ql.FunctionRegistry) error {
 	stmt := m.statement.template.Select
 	columns, err := resolveMeasureColumns(stmt.From.In.Groups, schemas)
 	if err != nil {
 		return err
 	}
+	columns.functions = functions
 	for _, group := range stmt.From.In.Groups {
 		columns.intervals = append(columns.intervals, schemas[group].GetInterval())
 	}
-	switch {
-	case stmt.Having != nil || stmt.GroupBy != nil:
-		err = m.compileAggregate(columns)
-	case measureAggregateCount(stmt) > 0:
-		err = m.compileAggregate(columns)
-	case hasMeasureExpressions(stmt.Projection):
-		err = m.compileExpressions(columns)
-	default:
-		err = m.compileRaw(columns)
-	}
-	if err != nil {
+	if err = m.compileProjection(stmt, columns); err != nil {
 		return err
 	}
 	if err = m.compileSort(columns); err != nil {
@@ -201,10 +207,27 @@ func (m *MeasureTemplate) compileTyped(schemas map[string]*databasev1.Measure) e
 			return err
 		}
 	}
-	if m.aggregate != nil || m.expressions != nil || m.filter != nil || len(m.ordering) > 0 {
+	if m.needsNativeEntities() {
 		m.compileNativeEntities(schemas, columns)
 	}
 	return nil
+}
+
+func (m *MeasureTemplate) needsNativeEntities() bool {
+	return m.aggregate != nil || m.expressions != nil || m.filter != nil || len(m.ordering) > 0
+}
+
+func (m *MeasureTemplate) compileProjection(stmt *GrammarSelectStatement, columns *measureColumns) error {
+	switch {
+	case stmt.Having != nil || stmt.GroupBy != nil:
+		return m.compileAggregate(columns)
+	case measureAggregateCount(stmt) > 0:
+		return m.compileAggregate(columns)
+	case hasMeasureExpressions(stmt.Projection):
+		return m.compileExpressions(columns)
+	default:
+		return m.compileRaw(columns)
+	}
 }
 
 func (m *MeasureTemplate) compileLegacy(run *transformRun, schemas map[string]*databasev1.Measure) error {
@@ -250,10 +273,24 @@ func baseMeasureRequest(stmt *GrammarSelectStatement) *measurev1.QueryRequest {
 
 // Bind instantiates a template with fresh parameter values and a single execution clock.
 func (m *MeasureTemplate) Bind(bound *BoundQuery, now time.Time) (*MeasureExecution, error) {
+	return m.bind(bound, now, nil)
+}
+
+// BindMeasure instantiates a template with the same function registry used to compile it.
+// Only the execution retains the registry, so a cached template owns no function implementations.
+func (t *Transformer) BindMeasure(template *MeasureTemplate, bound *BoundQuery, now time.Time) (*MeasureExecution, error) {
+	return template.bind(bound, now, t.functions)
+}
+
+func (m *MeasureTemplate) accepts(bound *BoundQuery) bool {
 	if m == nil || bound == nil || bound.stmt == nil || len(bound.values) != len(m.statement.specs) {
-		return nil, invalidMeasure(errors.New("bound query does not belong to this measure template"))
+		return false
 	}
-	if bound.stmt != m.statement && (bound.stmt.query != m.statement.query || !slices.Equal(bound.stmt.specs, m.statement.specs)) {
+	return bound.stmt == m.statement || bound.stmt.query == m.statement.query && slices.Equal(bound.stmt.specs, m.statement.specs)
+}
+
+func (m *MeasureTemplate) bind(bound *BoundQuery, now time.Time, functions *ql.FunctionRegistry) (*MeasureExecution, error) {
+	if !m.accepts(bound) {
 		return nil, invalidMeasure(errors.New("bound query does not belong to this measure template"))
 	}
 	run := &transformRun{bound: bound.values}
@@ -268,31 +305,12 @@ func (m *MeasureTemplate) Bind(bound *BoundQuery, now time.Time) (*MeasureExecut
 	}
 	request.TimeRange = legacyRange
 	if !m.extended {
-		request.Criteria, err = run.convertSelectCriteria(stmt.Where, m.legacyTags)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.Limit != nil {
-			request.Limit = uint32(run.resolveCount(stmt.Limit.Value, stmt.Limit.Param, stmt.Limit.ParamIndex))
-		}
-		if stmt.Offset != nil {
-			request.Offset = uint32(run.resolveCount(stmt.Offset.Value, stmt.Offset.Param, stmt.Offset.ParamIndex))
-		}
-		if stmt.Projection.TopN != nil {
-			top := stmt.Projection.TopN
-			request.Top.Number = int32(run.resolveCount(top.N, top.NParam, top.NParamIndex))
-		}
-		// Scalar pagination applies to the completed count, never to shard input.
-		if bindLegacyScalarCountPage(stmt, request) {
-			return &MeasureExecution{Request: request, Plan: &ql.RawPlan{Empty: true}}, nil
-		}
-		return &MeasureExecution{Request: request}, nil
+		return m.bindLegacy(run, request)
 	}
-	plan, err := m.bindLocalOperators(bound)
+	plan, err := m.bindLocalOperators(bound, functions)
 	if err != nil {
 		return nil, invalidMeasure(err)
 	}
-
 	if stmt.Limit != nil {
 		limit := uint32(run.resolveCount(stmt.Limit.Value, stmt.Limit.Param, stmt.Limit.ParamIndex))
 		plan.Limit = &limit
@@ -301,6 +319,35 @@ func (m *MeasureTemplate) Bind(bound *BoundQuery, now time.Time) (*MeasureExecut
 	if stmt.Offset != nil {
 		plan.Offset = uint32(run.resolveCount(stmt.Offset.Value, stmt.Offset.Param, stmt.Offset.ParamIndex))
 	}
+	return m.bindScan(bound, now, request, plan)
+}
+
+func (m *MeasureTemplate) bindLegacy(run *transformRun, request *measurev1.QueryRequest) (*MeasureExecution, error) {
+	stmt := m.statement.template.Select
+	var err error
+	request.Criteria, err = run.convertSelectCriteria(stmt.Where, m.legacyTags)
+	if err != nil {
+		return nil, err
+	}
+	if stmt.Limit != nil {
+		request.Limit = uint32(run.resolveCount(stmt.Limit.Value, stmt.Limit.Param, stmt.Limit.ParamIndex))
+	}
+	if stmt.Offset != nil {
+		request.Offset = uint32(run.resolveCount(stmt.Offset.Value, stmt.Offset.Param, stmt.Offset.ParamIndex))
+	}
+	if stmt.Projection.TopN != nil {
+		top := stmt.Projection.TopN
+		request.Top.Number = int32(run.resolveCount(top.N, top.NParam, top.NParamIndex))
+	}
+	// Scalar pagination applies to the completed count, never to shard input.
+	if bindLegacyScalarCountPage(stmt, request) {
+		return &MeasureExecution{Request: request, Plan: &ql.RawPlan{Empty: true}}, nil
+	}
+	return &MeasureExecution{Request: request}, nil
+}
+
+func (m *MeasureTemplate) bindScan(bound *BoundQuery, now time.Time, request *measurev1.QueryRequest, plan *ql.RawPlan) (*MeasureExecution, error) {
+	legacyRange := request.TimeRange
 	ranges, err := m.bindWhere(bound, now, request, plan)
 	if err != nil {
 		return nil, invalidMeasure(err)
@@ -458,19 +505,20 @@ func bindLegacyScalarCountPage(stmt *GrammarSelectStatement, request *measurev1.
 	return false
 }
 
-func (m *MeasureTemplate) bindLocalOperators(bound *BoundQuery) (*ql.RawPlan, error) {
+func (m *MeasureTemplate) bindLocalOperators(bound *BoundQuery, functions *ql.FunctionRegistry) (*ql.RawPlan, error) {
 	var err error
 	plan := &ql.RawPlan{
-		Slots: slices.Clone(m.slots), Distinct: m.statement.template.Select.Distinct, Ordered: m.statement.template.Select.OrderBy != nil,
+		Functions: functions,
+		Slots:     slices.Clone(m.slots), Distinct: m.statement.template.Select.Distinct, Ordered: m.statement.template.Select.OrderBy != nil,
 	}
 
 	if m.aggregate != nil {
-		plan.Aggregate, err = m.bindAggregate(bound)
+		plan.Aggregate, err = m.bindAggregate(bound, functions)
 		if err != nil {
 			return nil, err
 		}
 	}
-	plan.Expressions, err = m.bindExpressions(bound, plan.Aggregate)
+	plan.Expressions, err = m.bindExpressions(bound, plan.Aggregate, functions)
 	if err != nil {
 		return nil, err
 	}
@@ -479,7 +527,7 @@ func (m *MeasureTemplate) bindLocalOperators(bound *BoundQuery) (*ql.RawPlan, er
 			return nil, err
 		}
 	}
-	plan.Having, err = m.bindHaving(bound, plan.Aggregate)
+	plan.Having, err = m.bindHaving(bound, plan.Aggregate, functions)
 	if err != nil {
 		return nil, err
 	}

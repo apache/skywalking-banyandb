@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -38,90 +39,141 @@ func (s *expressionBenchSource) NextBatch(context.Context) (*vectorized.RecordBa
 func (s *expressionBenchSource) Close() error { return nil }
 
 type expressionBenchFixture struct {
+	functions  *FunctionRegistry
 	expression *Expression
 	batch      *vectorized.RecordBatch
 	kind       string
+	scalars    uint64
 	resultType ExpressionType
 }
 
 var expressionBenchSink vectorized.Column
 
-// BenchmarkExpressions compares compiled typed kernels with an independent,
-// allocation-free row AST interpreter. Setup, complete value checks, and structural
-// checks are outside the clock. Both paths reuse their value buffers and construct
-// the same typed result descriptors and null bitmaps on every batch. Constants can
-// remain scalars in the compiled path; the interpreter materializes row results.
+// BenchmarkExpressions compares compiled typed kernels with an independent
+// row AST interpreter. Setup, complete value checks, and structural checks are
+// outside the clock. Both paths reuse result buffers and construct typed result
+// descriptors and null bitmaps on every batch. The compiled path can retain
+// constants as scalars. The interpreter materializes row results.
 func BenchmarkExpressions(b *testing.B) {
 	for _, size := range []int{1, 1024, 65536} {
 		for _, kind := range []string{
 			"constant", "arithmetic", "arithmetic_selected", "parameter_selected_nulls",
 			"coalesce_nulls", "case_hits0", "case_hits50", "case_hits100", "nested_selected_nulls",
 		} {
-			fixture := makeExpressionBenchFixture(size, kind)
-			name := fmt.Sprintf("rows=%d/%s", size, kind)
-			b.Run(name+"/vector", func(b *testing.B) {
-				ctx := vectorized.WithQueryMemoryTracker(b.Context(), 256<<20)
-				source := &expressionBenchSource{batch: fixture.batch}
-				operator, err := WrapExpressions(ctx, source, &ExpressionPlan{Outputs: []ExpressionOutput{{
-					Expr: fixture.expression, Column: vectorized.ColumnDef{Name: "result", Role: vectorized.RoleField},
-				}}})
-				if err != nil {
-					b.Fatal(err)
-				}
-				if err = operator.Init(ctx); err != nil {
-					b.Fatal(err)
-				}
-				defer func() {
-					if closeErr := operator.Close(); closeErr != nil {
-						b.Fatal(closeErr)
-					}
-					if vectorized.QueryMemoryTracker(ctx, 0).Used() != 0 {
-						b.Fatal("expression reservation leaked")
-					}
-				}()
-				batch, err := operator.NextBatch(ctx)
-				if err != nil {
-					b.Fatal(err)
-				}
-				validateExpressionBench(b, fixture, batch.Columns[0])
-				stats, _ := ExpressionStatistics(operator)
-				if kind == "constant" && stats.FullColumnAllocations != 0 {
-					b.Fatal("constant allocated a full vector")
-				}
-				if kind == "case_hits100" && stats.LaterArmRows != 0 {
-					b.Fatal("unreachable arm executed")
-				}
-				runtime.GC()
-				b.ReportAllocs()
-				b.ResetTimer()
-				for iteration := 0; iteration < b.N; iteration++ {
-					batch, err = operator.NextBatch(ctx)
-					if err != nil {
-						b.Fatal(err)
-					}
-					expressionBenchSink = batch.Columns[0]
-				}
-				b.StopTimer()
-				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*fixture.batch.ActiveLen()), "ns/active-row")
-				b.ReportMetric(float64(fixture.batch.ActiveLen()), "active-rows/op")
-				b.ReportMetric(float64(stats.LaterArmRows), "later-arm-rows/op")
-			})
-			b.Run(name+"/scalar", func(b *testing.B) {
-				result := newExpressionBenchResult(fixture.resultType, size)
-				column := runExpressionBenchScalar(fixture, result)
-				validateExpressionBench(b, fixture, column)
-				runtime.GC()
-				b.ReportAllocs()
-				b.ResetTimer()
-				for iteration := 0; iteration < b.N; iteration++ {
-					expressionBenchSink = runExpressionBenchScalar(fixture, result)
-				}
-				b.StopTimer()
-				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*fixture.batch.ActiveLen()), "ns/active-row")
-				b.ReportMetric(float64(fixture.batch.ActiveLen()), "active-rows/op")
-			})
+			benchmarkExpressionFixture(b, makeExpressionBenchFixture(size, kind))
+		}
+		for _, fixture := range expressionCallBenchFixtures(b, size) {
+			benchmarkExpressionFixture(b, fixture)
 		}
 	}
+}
+
+func benchmarkExpressionFixture(b *testing.B, fixture expressionBenchFixture) {
+	name := fmt.Sprintf("rows=%d/%s", fixture.batch.Len, fixture.kind)
+	b.Run(name+"/vector", func(b *testing.B) { benchmarkExpressionVector(b, fixture) })
+	b.Run(name+"/scalar", func(b *testing.B) {
+		result := newExpressionBenchResult(fixture.resultType, fixture.batch.Len)
+		column := runExpressionBenchScalar(fixture, result)
+		validateBenchColumn(b, fixture, column)
+		runtime.GC()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for iteration := 0; iteration < b.N; iteration++ {
+			expressionBenchSink = runExpressionBenchScalar(fixture, result)
+		}
+		b.StopTimer()
+		reportExpressionRows(b, fixture.batch.ActiveLen())
+	})
+}
+
+func reportExpressionRows(b *testing.B, rows int) {
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*rows), "ns/active-row")
+	b.ReportMetric(float64(rows), "active-rows/op")
+}
+
+func startExpressionBench(tb testing.TB, fixture expressionBenchFixture) (context.Context, vectorized.PullOperator, ExpressionStats) {
+	tb.Helper()
+	ctx := vectorized.WithQueryMemoryTracker(tb.Context(), 256<<20)
+	source := &expressionBenchSource{batch: fixture.batch}
+	operator, err := WrapExpressions(ctx, source, &ExpressionPlan{Functions: fixture.functions, Outputs: []ExpressionOutput{{
+		Expr: fixture.expression, Column: vectorized.ColumnDef{Name: "result", Role: vectorized.RoleField},
+	}}})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() {
+		if closeErr := operator.Close(); closeErr != nil {
+			tb.Error(closeErr)
+		}
+		if vectorized.QueryMemoryTracker(ctx, 0).Used() != 0 {
+			tb.Error("expression reservation leaked")
+		}
+	})
+	if err = operator.Init(ctx); err != nil {
+		tb.Fatal(err)
+	}
+	batch, err := operator.NextBatch(ctx)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if batch.Len != fixture.batch.Len || !slices.Equal(batch.Selection, fixture.batch.Selection) {
+		tb.Fatal("expression changed physical rows or selection")
+	}
+	validateBenchColumn(tb, fixture, batch.Columns[0])
+	stats, _ := ExpressionStatistics(operator)
+	validateBenchWork(tb, fixture, stats)
+	return ctx, operator, stats
+}
+
+func validateBenchWork(tb testing.TB, fixture expressionBenchFixture, stats ExpressionStats) {
+	tb.Helper()
+	switch fixture.kind {
+	case "constant", "call_constant_param", "call_constant_negative":
+		if stats.FullColumnAllocations != 0 {
+			tb.Fatal("constant allocated a full vector")
+		}
+	case "case_hits100":
+		if stats.LaterArmRows != 0 {
+			tb.Fatal("unreachable arm executed")
+		}
+	}
+	if fixture.functions != nil && stats.ScalarEvaluations != fixture.scalars {
+		tb.Fatalf("scalar evaluations: got %d want %d", stats.ScalarEvaluations, fixture.scalars)
+	}
+}
+
+func benchmarkExpressionVector(b *testing.B, fixture expressionBenchFixture) {
+	ctx, operator, warm := startExpressionBench(b, fixture)
+	runtime.GC()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for iteration := 0; iteration < b.N; iteration++ {
+		batch, err := operator.NextBatch(ctx)
+		if err != nil {
+			b.Fatal(err)
+		}
+		expressionBenchSink = batch.Columns[0]
+	}
+	b.StopTimer()
+	stats, _ := ExpressionStatistics(operator)
+	validateBenchWork(b, fixture, stats)
+	if stats.ScalarEvaluations != warm.ScalarEvaluations {
+		b.Fatal("repeated scalar evaluation after warmup")
+	}
+	reportExpressionRows(b, fixture.batch.ActiveLen())
+	b.ReportMetric(float64(stats.LaterArmRows-warm.LaterArmRows)/float64(b.N), "later-arm-rows/op")
+	b.ReportMetric(float64(vectorized.QueryMemoryTracker(ctx, 0).Peak()), "tracker-peak-B")
+	b.ReportMetric(float64(stats.ScalarEvaluations), "scalar-evals")
+	b.ReportMetric(float64(stats.ScalarEvaluations-warm.ScalarEvaluations)/float64(b.N), "scalar-evals/op")
+}
+
+func validateBenchColumn(tb testing.TB, fixture expressionBenchFixture, column vectorized.Column) {
+	tb.Helper()
+	if fixture.functions != nil {
+		validateCallBench(tb, fixture, column)
+		return
+	}
+	validateExpressionBench(tb, fixture, column)
 }
 
 func makeExpressionBenchFixture(size int, kind string) expressionBenchFixture {
@@ -252,6 +304,7 @@ type expressionBenchCell struct {
 	typ      ExpressionType
 }
 type expressionBenchResult struct {
+	text     []string
 	integers []int64
 	floating []float64
 	nulls    []bool
@@ -259,7 +312,16 @@ type expressionBenchResult struct {
 }
 
 func newExpressionBenchResult(typ ExpressionType, size int) *expressionBenchResult {
-	return &expressionBenchResult{integers: make([]int64, size), floating: make([]float64, size), nulls: make([]bool, size), typ: typ}
+	result := &expressionBenchResult{nulls: make([]bool, size), typ: typ}
+	switch typ {
+	case ExpressionString:
+		result.text = make([]string, size)
+	case ExpressionFloat:
+		result.floating = make([]float64, size)
+	default:
+		result.integers = make([]int64, size)
+	}
+	return result
 }
 
 func runExpressionBenchScalar(fixture expressionBenchFixture, result *expressionBenchResult) vectorized.Column {
@@ -271,16 +333,26 @@ func runExpressionBenchScalar(fixture expressionBenchFixture, result *expression
 		}
 		cell := evalExpressionBenchScalar(fixture.expression, fixture.batch, row)
 		result.nulls[row] = cell.null
-		if result.typ == ExpressionFloat {
+		switch result.typ {
+		case ExpressionString:
+			result.text[row] = cell.text
+		case ExpressionFloat:
 			result.floating[row] = cell.floating
-		} else {
+		default:
 			result.integers[row] = cell.integer
 		}
 	}
+	return result.output()
+}
+
+func (result *expressionBenchResult) output() vectorized.Column {
 	var column vectorized.Column
-	if result.typ == ExpressionFloat {
+	switch result.typ {
+	case ExpressionString:
+		column = vectorized.NewColumnFromSlice(vectorized.ColumnTypeString, result.text)
+	case ExpressionFloat:
 		column = vectorized.NewColumnFromSlice(vectorized.ColumnTypeFloat64, result.floating)
-	} else {
+	default:
 		column = vectorized.NewColumnFromSlice(vectorized.ColumnTypeInt64, result.integers)
 	}
 	for row, null := range result.nulls {
@@ -296,22 +368,52 @@ func evalExpressionBenchScalar(expr *Expression, batch *vectorized.RecordBatch, 
 	case "literal":
 		return expressionBenchCell{integer: expr.Literal.Int64, floating: expr.Literal.Float64, text: expr.Literal.String, null: expr.Literal.Null, typ: expr.Type}
 	case "column":
-		value := batch.Columns[0].(*vectorized.TypedColumn[int64])
-		return expressionBenchCell{integer: value.Data()[row], null: value.IsNull(row), typ: ExpressionInt}
+		return expressionBenchColumn(batch.Columns[0], row)
 	case "cast":
-		cell := evalExpressionBenchScalar(expr.Args[0], batch, row)
-		if cell.null {
-			return expressionBenchCell{null: true, typ: expr.Type}
+		return expressionBenchCast(expr, batch, row)
+	case "call":
+		return evalBenchCall(expr, batch, row)
+	case "negate":
+		value := evalExpressionBenchScalar(expr.Args[0], batch, row)
+		value.integer = -value.integer
+		return value
+	case "case", "coalesce":
+		return expressionBenchConditional(expr, batch, row)
+	default:
+		return evalExpressionBenchBinary(expr, batch, row)
+	}
+}
+
+func expressionBenchColumn(column vectorized.Column, row int) expressionBenchCell {
+	switch value := column.(type) {
+	case *vectorized.TypedColumn[int64]:
+		return expressionBenchCell{integer: value.Data()[row], null: value.IsNull(row), typ: ExpressionInt}
+	case *vectorized.TypedColumn[float64]:
+		return expressionBenchCell{floating: value.Data()[row], null: value.IsNull(row), typ: ExpressionFloat}
+	case *vectorized.TypedColumn[string]:
+		return expressionBenchCell{text: value.Data()[row], null: value.IsNull(row), typ: ExpressionString}
+	default:
+		panic("unsupported reference column")
+	}
+}
+
+func expressionBenchCast(expr *Expression, batch *vectorized.RecordBatch, row int) expressionBenchCell {
+	cell := evalExpressionBenchScalar(expr.Args[0], batch, row)
+	if cell.null {
+		return expressionBenchCell{null: true, typ: expr.Type}
+	}
+	if cell.typ == ExpressionString {
+		value, err := strconv.ParseFloat(cell.text, 64)
+		if err != nil {
+			panic(err)
 		}
-		if cell.typ == ExpressionString {
-			value, err := strconv.ParseFloat(cell.text, 64)
-			if err != nil {
-				panic(err)
-			}
-			return expressionBenchCell{floating: value, typ: ExpressionFloat}
-		}
-		return expressionBenchCell{floating: float64(cell.integer), typ: ExpressionFloat}
-	case "coalesce":
+		return expressionBenchCell{floating: value, typ: ExpressionFloat}
+	}
+	return expressionBenchCell{floating: float64(cell.integer), typ: ExpressionFloat}
+}
+
+func expressionBenchConditional(expr *Expression, batch *vectorized.RecordBatch, row int) expressionBenchCell {
+	if expr.Op == "coalesce" {
 		for _, arg := range expr.Args {
 			cell := evalExpressionBenchScalar(arg, batch, row)
 			if !cell.null {
@@ -319,17 +421,14 @@ func evalExpressionBenchScalar(expr *Expression, batch *vectorized.RecordBatch, 
 			}
 		}
 		return expressionBenchCell{null: true}
-	case "case":
-		for index := 0; index < len(expr.Args)-1; index += 2 {
-			condition := evalExpressionBenchScalar(expr.Args[index], batch, row)
-			if !condition.null && condition.boolean {
-				return evalExpressionBenchScalar(expr.Args[index+1], batch, row)
-			}
-		}
-		return evalExpressionBenchScalar(expr.Args[len(expr.Args)-1], batch, row)
-	default:
-		return evalExpressionBenchBinary(expr, batch, row)
 	}
+	for index := 0; index < len(expr.Args)-1; index += 2 {
+		condition := evalExpressionBenchScalar(expr.Args[index], batch, row)
+		if !condition.null && condition.boolean {
+			return evalExpressionBenchScalar(expr.Args[index+1], batch, row)
+		}
+	}
+	return evalExpressionBenchScalar(expr.Args[len(expr.Args)-1], batch, row)
 }
 
 func evalExpressionBenchBinary(expr *Expression, batch *vectorized.RecordBatch, row int) expressionBenchCell {

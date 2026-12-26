@@ -29,6 +29,7 @@ import (
 // GrammarExpression is a typed scalar expression before schema and parameter resolution.
 type GrammarExpression struct {
 	Op             string
+	Function       ql.FunctionID
 	Args           []*GrammarExpression
 	Identifier     *GrammarIdentifierPath
 	TypeSpec       *string
@@ -272,26 +273,7 @@ func (p *expressionParser) prefix() (*GrammarExpression, error) {
 		return &GrammarExpression{Op: "column", Identifier: identifier}, err
 	}
 	if p.take("+") || p.take("-") || p.take("NOT") {
-		op := strings.ToLower(token.text)
-		if op == "-" && p.pos < len(p.tokens) && p.tokens[p.pos].text == "9223372036854775808" {
-			p.pos++
-			return &GrammarExpression{Op: "literal", Type: ql.ExpressionInt, Literal: ql.ExpressionScalar{Int64: math.MinInt64}}, nil
-		}
-		precedence := 6
-		if op == "not" {
-			precedence = 3
-		}
-		value, err := p.parse(precedence)
-		if err != nil {
-			return nil, err
-		}
-		if op == "+" {
-			op = "positive"
-		}
-		if op == "-" {
-			op = "negate"
-		}
-		return &GrammarExpression{Op: op, Args: []*GrammarExpression{value}}, nil
+		return p.unaryPrefix(strings.ToLower(token.text))
 	}
 	if p.take("(") {
 		value, err := p.parse(0)
@@ -303,7 +285,32 @@ func (p *expressionParser) prefix() (*GrammarExpression, error) {
 	if value, handled, err := p.functionPrefix(); handled {
 		return value, err
 	}
+	return p.primary(token)
+}
 
+func (p *expressionParser) unaryPrefix(op string) (*GrammarExpression, error) {
+	if op == "-" && p.pos < len(p.tokens) && p.tokens[p.pos].text == "9223372036854775808" {
+		p.pos++
+		return &GrammarExpression{Op: "literal", Type: ql.ExpressionInt, Literal: ql.ExpressionScalar{Int64: math.MinInt64}}, nil
+	}
+	precedence := 6
+	if op == "not" {
+		precedence = 3
+	}
+	value, err := p.parse(precedence)
+	if err != nil {
+		return nil, err
+	}
+	if op == "+" {
+		op = "positive"
+	}
+	if op == "-" {
+		op = "negate"
+	}
+	return &GrammarExpression{Op: op, Args: []*GrammarExpression{value}}, nil
+}
+
+func (p *expressionParser) primary(token expressionToken) (*GrammarExpression, error) {
 	if p.take("CAST") {
 		return p.cast()
 	}
@@ -313,6 +320,13 @@ func (p *expressionParser) prefix() (*GrammarExpression, error) {
 	if p.take("COALESCE") {
 		return p.coalesce()
 	}
+	if token.kind == "ident" && p.pos+1 < len(p.tokens) && p.tokens[p.pos+1].text == "(" {
+		return p.call(token.text)
+	}
+	return p.literalOrColumn(token)
+}
+
+func (p *expressionParser) literalOrColumn(token expressionToken) (*GrammarExpression, error) {
 	p.pos++
 	switch {
 	case token.text == "?":
@@ -324,12 +338,7 @@ func (p *expressionParser) prefix() (*GrammarExpression, error) {
 	case token.kind == "number":
 		return parseExpressionNumber(token.text)
 	case token.kind == "string":
-		value, err := expressionUnquote(token.text)
-		if p.pos+1 < len(p.tokens) && p.tokens[p.pos].text == "::" &&
-			(strings.EqualFold(p.tokens[p.pos+1].text, "TAG") || strings.EqualFold(p.tokens[p.pos+1].text, "FIELD")) {
-			return &GrammarExpression{Op: "column", Identifier: &GrammarIdentifierPath{QuotedIdent: &value}}, err
-		}
-		return &GrammarExpression{Op: "literal", Type: ql.ExpressionString, Literal: ql.ExpressionScalar{String: value}}, err
+		return p.quotedValue(token.text)
 	case token.kind == "ident" || token.kind == "quoted":
 		p.pos--
 		identifier, err := p.identifier()
@@ -337,6 +346,15 @@ func (p *expressionParser) prefix() (*GrammarExpression, error) {
 	default:
 		return nil, fmt.Errorf("unexpected SELECT expression token %q", token.text)
 	}
+}
+
+func (p *expressionParser) quotedValue(text string) (*GrammarExpression, error) {
+	value, err := expressionUnquote(text)
+	if p.pos+1 < len(p.tokens) && p.tokens[p.pos].text == "::" &&
+		(strings.EqualFold(p.tokens[p.pos+1].text, "TAG") || strings.EqualFold(p.tokens[p.pos+1].text, "FIELD")) {
+		return &GrammarExpression{Op: "column", Identifier: &GrammarIdentifierPath{QuotedIdent: &value}}, err
+	}
+	return &GrammarExpression{Op: "literal", Type: ql.ExpressionString, Literal: ql.ExpressionScalar{String: value}}, err
 }
 
 func (p *expressionParser) functionPrefix() (*GrammarExpression, bool, error) {

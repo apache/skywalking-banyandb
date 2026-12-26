@@ -299,7 +299,7 @@ func (b *bydbQLService) planQuery(ctx context.Context, statement *bydbql.Prepare
 		result, transformErr := b.transformer.TransformBound(ctx, bound)
 		return result, nil, transformErr
 	}
-	execution, err := template.Bind(bound, ql.ExecutionNow())
+	execution, err := b.transformer.BindMeasure(template, bound, ql.ExecutionNow())
 	if err != nil {
 		return nil, nil, err
 	}

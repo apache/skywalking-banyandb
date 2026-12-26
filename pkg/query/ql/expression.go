@@ -53,19 +53,20 @@ type ExpressionScalar struct {
 }
 
 // Expression is an immutable, schema-resolved expression recipe.
-// Op is literal, column, cast, case, simple_case, coalesce, +, -, *, /, %,
+// Op is call, literal, column, cast, case, simple_case, coalesce, +, -, *, /, %,
 // negate, positive, =, !=, <, <=, >, >=, and, or, not, is_null, is_not_null,
 // in, not_in, contains or not_contains. Cast Type names the target. CASE arguments are condition/value
 // pairs followed by ELSE; simple_case prepends the comparison value. IN and
 // NOT IN accept compact literal STRING arrays in RHS arguments; their elements
 // are membership values, while the left operand remains scalar.
 type Expression struct {
-	Op      string
-	Args    []*Expression
-	Source  vectorized.ColumnDef
-	Literal ExpressionScalar
-	Type    ExpressionType
-	Scale   uint8
+	Function FunctionID
+	Op       string
+	Args     []*Expression
+	Source   vectorized.ColumnDef
+	Literal  ExpressionScalar
+	Type     ExpressionType
+	Scale    uint8
 }
 
 // ExpressionOutput pairs an expression with its existing response column identity.
@@ -76,5 +77,6 @@ type ExpressionOutput struct {
 
 // ExpressionPlan projects typed expressions while retaining native row metadata.
 type ExpressionPlan struct {
-	Outputs []ExpressionOutput
+	Functions *FunctionRegistry
+	Outputs   []ExpressionOutput
 }

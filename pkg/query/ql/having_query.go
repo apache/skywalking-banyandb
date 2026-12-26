@@ -31,7 +31,7 @@ func wrapHavingQuery(ctx context.Context, source vectorized.PullOperator, plan *
 		return nil, expressionError("HAVING requires explicit visible outputs")
 	}
 	ctx = vectorized.WithQueryMemoryTracker(ctx, 256<<20)
-	filtered, err := wrapPredicateFilter(ctx, source, plan.Having.Predicate, &havingMetrics)
+	filtered, err := wrapPredicateFilter(ctx, source, plan.Having.Predicate, &havingMetrics, plan.Functions)
 	if err != nil {
 		return nil, err
 	}

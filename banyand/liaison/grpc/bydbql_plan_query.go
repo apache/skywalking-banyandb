@@ -50,59 +50,73 @@ func (b *bydbQLService) planQueryWithCache(ctx context.Context, statement *bydbq
 	}
 	var now time.Time
 	captured := false
-	for attempt := 0; attempt < 2; attempt++ {
-		handle, outcome, err := b.planCache.acquire(ctx, statement.QueryText(), statement)
+	for attempt := 0; ; attempt++ {
+		handle, outcome, err := b.planCache.acquireForBinding(ctx, statement, attempt)
 		if err != nil {
 			return nil, nil, nil, outcome, err
 		}
 		if handle == nil {
-			handle, outcome, err = b.planCache.uncached(ctx, statement)
-			if err != nil {
-				return nil, nil, nil, outcome, err
-			}
-		}
-		if hook := bydbQLPlanCacheHooks().AfterAcquire; hook != nil {
-			hook(ctx, statement.QueryText())
-		}
-		if err = ctx.Err(); err != nil {
-			handle.Release()
-			return nil, nil, nil, outcome, err
-		}
-		if outcome != "bypass" && !handle.valid() {
-			handle.Release()
 			continue
 		}
 		if !captured {
 			now = ql.ExecutionNow()
 			captured = true
 		}
-		started := time.Now()
-		execution, bindErr := handle.template.Bind(bound, now)
-		b.planCache.observeDuration("instantiate", started)
+		execution, bindErr := handle.bindMeasure(bound, now, outcome)
 		if bindErr != nil {
-			handle.Release()
 			return nil, nil, nil, outcome, bindErr
 		}
-		if outcome != "bypass" && !handle.valid() {
-			handle.Release()
-			continue
+		if execution != nil {
+			result := &bydbql.TransformResult{Type: bydbql.QueryTypeMeasure, QueryRequest: execution.Request}
+			return result, execution.Plan, handle, outcome, nil
 		}
-		return &bydbql.TransformResult{Type: bydbql.QueryTypeMeasure, QueryRequest: execution.Request}, execution.Plan, handle, outcome, nil
 	}
+}
+
+// A nil handle with no error asks the caller to retry with a fresh schema snapshot.
+func (c *compiledPlanCache) acquireForBinding(
+	ctx context.Context, statement *bydbql.PreparedStatement, attempt int,
+) (*compiledPlanHandle, string, error) {
 	// Continuous schema movement cannot pin cache lookup state or trigger retries forever.
-	handle, outcome, err := b.planCache.uncached(ctx, statement)
-	if err != nil {
-		return nil, nil, nil, outcome, err
+	if attempt >= 2 {
+		return c.uncached(ctx, statement)
 	}
-	if !captured {
-		now = ql.ExecutionNow()
-	}
-	started := time.Now()
-	execution, err := handle.template.Bind(bound, now)
-	b.planCache.observeDuration("instantiate", started)
+	handle, outcome, err := c.acquire(ctx, statement.QueryText(), statement)
 	if err != nil {
+		return nil, outcome, err
+	}
+	if handle == nil {
+		handle, outcome, err = c.uncached(ctx, statement)
+		if err != nil {
+			return nil, outcome, err
+		}
+	}
+	if hook := bydbQLPlanCacheHooks().AfterAcquire; hook != nil {
+		hook(ctx, statement.QueryText())
+	}
+	if err = ctx.Err(); err != nil {
 		handle.Release()
-		return nil, nil, nil, outcome, err
+		return nil, outcome, err
 	}
-	return &bydbql.TransformResult{Type: bydbql.QueryTypeMeasure, QueryRequest: execution.Request}, execution.Plan, handle, outcome, nil
+	if outcome != "bypass" && !handle.valid() {
+		handle.Release()
+		return nil, outcome, nil
+	}
+	return handle, outcome, nil
+}
+
+// A stale binding releases the handle and asks the caller to retry with the original clock.
+func (h *compiledPlanHandle) bindMeasure(bound *bydbql.BoundQuery, now time.Time, outcome string) (*bydbql.MeasureExecution, error) {
+	started := time.Now()
+	execution, err := h.cache.transformer.BindMeasure(h.template, bound, now)
+	h.cache.observeDuration("instantiate", started)
+	if err != nil {
+		h.Release()
+		return nil, err
+	}
+	if outcome != "bypass" && !h.valid() {
+		h.Release()
+		return nil, nil
+	}
+	return execution, nil
 }

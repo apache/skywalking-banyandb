@@ -365,7 +365,7 @@ func (m *MeasureTemplate) bindSort(bound *BoundQuery, plan *ql.RawPlan) (*ql.Sor
 		if err != nil {
 			return nil, err
 		}
-		expression, err = ql.ResolveExpression(expression)
+		expression, err = ql.ResolveExpressionWithRegistry(expression, plan.Functions)
 		if err != nil {
 			return nil, fmt.Errorf("ORDER BY: %w", err)
 		}
