@@ -337,7 +337,7 @@ func (m *ConnManager[C]) Execute(node string, fn func(C) error) error {
 	}
 	c, ok := m.GetClient(node)
 	if !ok {
-		m.releaseHalfOpenProbe(node)
+		m.ReleaseHalfOpenProbe(node)
 		return fmt.Errorf("%w for node %s", ErrClientNotFound, node)
 	}
 	if callbackErr := fn(c); callbackErr != nil {
