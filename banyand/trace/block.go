@@ -351,14 +351,26 @@ func mustReadSpanBlockFrom(decoder *encoding.BytesBlockDecoder, spans [][]byte, 
 	defer releaseSpanIDBytes(spanIDBytes)
 	var err error
 	var tail []byte
+	// A span ID is kept twice, as decoded bytes and as a string, so the IDs may take half of a bounded allowance.
+	allowance := decoder.MaxBytes()
+	if allowance > 0 {
+		decoder.SetMaxBytes(max(allowance/2, 1))
+	}
 	*spanIDBytes, tail, err = decoder.DecodeWithTail((*spanIDBytes)[:0], bb.Buf, uint64(count))
+	if allowance > 0 {
+		decoder.SetMaxBytes(allowance)
+	}
 	if err != nil {
 		logger.Panicf("cannot decode spanIDs: %v", err)
 	}
 	spanIDs = resizeSpanIDs(spanIDs, count)
+	var idBytesTotal int
 	for i, idBytes := range *spanIDBytes {
 		spanIDs[i] = string(idBytes)
+		idBytesTotal += len(idBytes)
 	}
+	// A bounded decoder has one allowance for the whole block, and a span ID is kept twice.
+	debitDecoderAllowance(decoder, 2*idBytesTotal)
 
 	spans = resizeSpans(spans, count)
 	if excludeSpan {
@@ -369,8 +381,21 @@ func mustReadSpanBlockFrom(decoder *encoding.BytesBlockDecoder, spans [][]byte, 
 	if err != nil {
 		logger.Panicf("cannot decode spans: %v", err)
 	}
+	var spanBytesTotal int
+	for _, span := range spans {
+		spanBytesTotal += len(span)
+	}
+	debitDecoderAllowance(decoder, spanBytesTotal)
 
 	return spans, spanIDs
+}
+
+// debitDecoderAllowance takes bytes that the caller keeps from the allowance of a bounded decoder. A decoder without a bound
+// stays unbounded.
+func debitDecoderAllowance(decoder *encoding.BytesBlockDecoder, bytes int) {
+	if limit := decoder.MaxBytes(); limit > 0 {
+		decoder.SetMaxBytes(max(limit-bytes, 1))
+	}
 }
 
 func mustSeqReadSpansFrom(decoder *encoding.BytesBlockDecoder, spans [][]byte, spanIDs []string, sm *dataBlock, count int, reader *seqReader) ([][]byte, []string) {

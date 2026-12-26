@@ -148,6 +148,15 @@ func (d *Dictionary) DecodeWithLimit(dst [][]byte, src []byte, itemsCount uint64
 	return dst, nil
 }
 
+// DecodedBytes returns the payload bytes of the unique values of the last decode.
+func (d *Dictionary) DecodedBytes() int {
+	var n int
+	for _, v := range d.values {
+		n += len(v)
+	}
+	return n
+}
+
 func (d *Dictionary) decodeBytesBlockWithTail(src []byte, itemsCount uint64, limit int) ([][]byte, []byte, error) {
 	u64List := generateBoundedUint64List()
 	defer ReleaseUint64List(u64List)

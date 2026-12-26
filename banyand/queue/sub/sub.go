@@ -336,7 +336,8 @@ func (s *server) marshalResponse(
 func rawBodyAllowed(topic bus.Topic) bool {
 	return (data.IsInternalMeasureQueryTopic(topic) && data.MeasureWireModeRaw()) ||
 		(topic == data.TopicTraceQuery && data.TraceWireModeRaw()) ||
-		(topic == data.TopicStreamQuery && data.StreamWireModeRaw())
+		(topic == data.TopicStreamQuery && data.StreamWireModeRaw()) ||
+		topic == data.TopicTraceSpanQuery
 }
 
 func (s *server) Subscribe(topic bus.Topic, listener bus.MessageListener) error {
