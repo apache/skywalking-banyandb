@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path"
 	"strings"
@@ -113,13 +114,25 @@ func NewFS(p string, cfg *config.FsConfig) (remote.FS, error) {
 
 func buildClient(cfg *config.FsConfig) (*azblob.Client, error) {
 	azureCfg := cfg.Azure
+	var options *azblob.ClientOptions
+	if azureCfg.Transport != nil {
+		options = &azblob.ClientOptions{}
+		options.Transport = &http.Client{Transport: azureCfg.Transport}
+	}
 	endpoint := azureCfg.AzureEndpoint
 	if connStr := os.Getenv("AZURE_STORAGE_CONNECTION_STRING"); connStr != "" {
-		return azblob.NewClientFromConnectionString(connStr, nil)
+		return azblob.NewClientFromConnectionString(connStr, options)
+	}
+
+	if endpoint == "" && azureCfg.AzureAccountName != "" {
+		endpoint = fmt.Sprintf("https://%s.blob.core.windows.net/", azureCfg.AzureAccountName)
 	}
 
 	// Prefer SAS token if supplied
 	if azureCfg.AzureSASToken != "" {
+		if endpoint == "" {
+			return nil, errors.New("missing Azure account name or endpoint for SAS authentication")
+		}
 		// Ensure the token starts without leading "?"
 		sas := strings.TrimPrefix(azureCfg.AzureSASToken, "?")
 		var serviceURL string
@@ -128,14 +141,10 @@ func buildClient(cfg *config.FsConfig) (*azblob.Client, error) {
 		} else {
 			serviceURL = endpoint + "?" + sas
 		}
-		return azblob.NewClientWithNoCredential(serviceURL, nil)
+		return azblob.NewClientWithNoCredential(serviceURL, options)
 	}
 
 	if azureCfg.AzureAccountName != "" && azureCfg.AzureAccountKey != "" {
-		endpoint := azureCfg.AzureEndpoint
-		if endpoint == "" {
-			endpoint = fmt.Sprintf("https://%s.blob.core.windows.net/", azureCfg.AzureAccountName)
-		}
 		cred, err := azblob.NewSharedKeyCredential(
 			azureCfg.AzureAccountName,
 			azureCfg.AzureAccountKey,
@@ -143,7 +152,7 @@ func buildClient(cfg *config.FsConfig) (*azblob.Client, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid shared key credential: %w", err)
 		}
-		return azblob.NewClientWithSharedKeyCredential(endpoint, cred, nil)
+		return azblob.NewClientWithSharedKeyCredential(endpoint, cred, options)
 	}
 
 	return nil, errors.New("no Azure credentials found: set AZURE_STORAGE_CONNECTION_STRING, sas_token, or account_name+account_key")

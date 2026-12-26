@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -43,6 +44,11 @@ import (
 
 // NewRestoreCommand creates a new restore command.
 func NewRestoreCommand() *cobra.Command {
+	return NewRestoreCommandWithAzureTransport(nil)
+}
+
+// NewRestoreCommandWithAzureTransport creates a restore command with an optional Azure HTTP transport.
+func NewRestoreCommandWithAzureTransport(transport http.RoundTripper) *cobra.Command {
 	logging := logger.Logging{}
 	rootCmd := &cobra.Command{
 		DisableAutoGenTag: true,
@@ -57,12 +63,12 @@ func NewRestoreCommand() *cobra.Command {
 		},
 	}
 	logger.RegisterFlags(rootCmd.PersistentFlags(), &logging)
-	rootCmd.AddCommand(newRunCommand())
+	rootCmd.AddCommand(newRunCommand(transport))
 	rootCmd.AddCommand(NewTimeDirCommand())
 	return rootCmd
 }
 
-func newRunCommand() *cobra.Command {
+func newRunCommand(transport http.RoundTripper) *cobra.Command {
 	var (
 		source       string
 		streamRoot   string
@@ -75,6 +81,7 @@ func newRunCommand() *cobra.Command {
 	// Initialize nested structs to avoid nil pointer during flag binding
 	fsConfig.S3 = &remoteconfig.S3Config{}
 	fsConfig.Azure = &remoteconfig.AzureConfig{}
+	fsConfig.Azure.Transport = transport
 	fsConfig.GCP = &remoteconfig.GCPConfig{}
 
 	cmd := &cobra.Command{

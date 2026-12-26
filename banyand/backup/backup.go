@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -79,12 +80,18 @@ type backupOptions struct {
 
 // NewBackupCommand creates a new backup command.
 func NewBackupCommand() *cobra.Command {
+	return NewBackupCommandWithAzureTransport(nil)
+}
+
+// NewBackupCommandWithAzureTransport creates a backup command with an optional Azure HTTP transport.
+func NewBackupCommandWithAzureTransport(transport http.RoundTripper) *cobra.Command {
 	var backupOpts backupOptions
 	// Initialize nested config structs to avoid nil dereference when
 	// binding cobra flags below. This fixes a panic observed in tests when
 	// accessing fields of FsConfig.S3/Azure before they were allocated.
 	backupOpts.fsConfig.S3 = &remoteconfig.S3Config{}
 	backupOpts.fsConfig.Azure = &remoteconfig.AzureConfig{}
+	backupOpts.fsConfig.Azure.Transport = transport
 	backupOpts.fsConfig.GCP = &remoteconfig.GCPConfig{}
 	logging := logger.Logging{}
 	cmd := &cobra.Command{
