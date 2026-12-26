@@ -305,6 +305,8 @@ message StreamHeader {
   // Resolved public result limit after API/language defaults, excluding offset.
   // Zero means an explicitly empty result, never unlimited.
   uint64 effective_limit = 5;
+  // The shared-fragmentation amendment also requires effective_control_bytes.
+  // Allocate its field number against the implementation revision.
 }
 
 // StreamProgress reports cumulative delivery, not a percentage of scan work.
@@ -499,6 +501,11 @@ element, not a set of independently deduplicated fragments. Apply global
 offset/limit after the selected dedup policy, finish the current retained element
 before starting the next, and count it once after delivery completes. Progress
 and fragment boundaries never reset the query-wide or timestamp-window state.
+Progress may interleave with unfinished element fragments after the header;
+rows_sent advances only on the final fragment, while bytes_sent includes each
+successfully sent data fragment. See the [stream integration contract](shared-fragmentation.md#stream-integration-contract)
+for the native prefix/Scan dispatch, separate execution diagnostics, control caps,
+HTTP batch splitting and required boundary tests.
 
 The implementation in [#14297](https://github.com/apache/skywalking/issues/14297)
 must adopt the same framing module and flags across native Scan, standalone and
@@ -646,7 +653,8 @@ memory still fails with `RESOURCE_EXHAUSTED`; frame size alone does not reject
 large metadata.
 
 `bytes_sent` and trailer `bytes` sum those successfully sent serialized chunk
-responses only; exclude headers, progress, trailers, and transport framing. Count
+responses and data-record fragment responses only; exclude headers, progress,
+execution diagnostics, trailers (including their fragments), and transport framing. Count
 rows once after their final fragment or direct delivery succeeds, and count each
 physical data frame after Send succeeds (this is server delivery accounting,
 not a client acknowledgement). Progress counts are monotonic. Distinct nodes are

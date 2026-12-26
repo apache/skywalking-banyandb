@@ -1,6 +1,6 @@
 # Shared streaming fragmentation and frame limits
 
-Status: proposed 0.13.0 contract, not implemented or measured. Updated 2026-12-25.
+Status: proposed 0.13.0 contract, not implemented or measured. Updated 2026-12-26.
 This revision applies to trace, stream and measure streaming, including native
 data-node traffic, public gRPC, BydbQL, HTTP and bydbctl. It supersedes the soft
 byte targets and oversized-row exceptions in [public query protobuf](public-query-protobuf.md)
@@ -115,6 +115,77 @@ with trace completion counted at TraceComplete). Frame/encoded-byte counters cou
 each physical frame separately. Partial bytes delivered before failure remain
 incomplete.
 
+## Stream integration contract
+
+These decisions resolve the [stream contributor's boundary questions](https://github.com/apache/skywalking-banyandb/pull/1588#issuecomment-8087512845).
+They are proposed follow-up requirements for #14399 and #14297, not additional
+acceptance requirements for public stream API PR #1578.
+
+### Native ordering prefix and Scan dispatch
+
+An oversized native stream element uses a canonical typed record with its
+optional order key (including type and missing/null state), timestamp and element
+ID before projected tags. Preserve the query comparator and its tie-breaking
+rules. The hidden order key is retained for native merging and removed during
+incremental public transcoding. Public bytes remain a valid `stream.v1.Element`,
+with element ID and timestamp before tag families; native bytes have a distinct
+record kind and must never be interpreted as public Element protobuf.
+
+Do not slice the current one-row columnar stream frame as the oversized-element
+encoding: its order-key column follows tags. Reading an 8 MiB tag merely to find
+the heap key would defeat incremental merging. Small direct columnar batches
+remain supported. Their decoder and the canonical native-record decoder expose
+the same ordered-element interface to the merge operator. Keys/IDs may span
+fragments and require separately admitted exact comparison/dedup state; there
+is no promise of constant memory for an arbitrarily large sort key.
+
+Add a shared RecordFragment alternative at the ScanResponse envelope level,
+dispatched before the model's raw/protobuf codec selection. A response contains
+either a legacy direct body, a fragment, or a control event, never competing
+payloads. Keep existing field numbers; allocate new fields and record kinds in
+the shared schema change. Both raw-enabled and raw-disabled streaming paths,
+including `trace=true`, must understand this alternative. A codec flag must not
+select an oversized whole-record fallback. Unary behavior is unchanged.
+
+### Execution-trace metadata and completion
+
+For stream queries with `trace=true`, data-node execution diagnostics use a
+separate trailing Scan control record, with their own record kind. They are not
+appended to the final data chunk or held together with the final Element.
+Diagnostics that exceed the control ceiling are fragmented using the shared
+module. After the last element finishes, send diagnostics, then the Scan terminal
+marker; mark the scan done only after all of these arrive successfully. An EOF
+partway through diagnostics is a failed stream, not successful completion.
+
+At the public hop, preserve the logical trailer's existing diagnostics meaning;
+a large trailer uses its control record kind and fragments. Native diagnostics
+must not be counted as result rows or data bytes. Their collection/merging is
+also budgeted: fragmenting their transport does not permit an unbounded in-memory
+execution-trace object. This concerns query execution diagnostics, not records
+from the trace data model.
+
+### Progress between element fragments
+
+After the logical header completes, an unfragmented StreamProgress may appear
+between fragments of an unfinished element when progress is due. It does not
+start another element, change byte offsets, close the current record or advance
+pagination/dedup state. The next data fragment resumes the same record_id and
+expected offset. Native heartbeat events have the same nonterminating behavior.
+Progress uses reserved control credit and obeys the effective control ceiling.
+A bounded output scheduler must be able to send it while the producer is waiting
+for later payload bytes; blocked network writes still obey backpressure and
+cancellation and cannot guarantee periodic delivery.
+
+For example, after two fragments of element A, rows_sent is unchanged while
+bytes_sent includes those two successfully sent encoded data messages, including
+their wrappers. Only A's successful final fragment increments rows_sent. Physical
+data-frame counters increment per successful Send. Headers, progress, execution
+diagnostics and trailers are excluded from data-byte/frame counts whether direct
+or fragmented. HTTP adapters preserve upstream statistics rather than replacing
+them with JSON event counts; HTTP wire-byte measurements are reported separately.
+No progress is emitted before a fragmented header completes or after terminal
+control delivery starts.
+
 ## Shared configuration and effective ceilings
 
 Add these server flags, with identical meaning for trace, stream and measure:
@@ -156,9 +227,17 @@ allowance from the actual allocations/overlap and reserve it before copying.
 Under pressure, shrink the next fragment or wait with cancellation and the
 existing stall policy. Do not emit empty fragments, busy-loop, or exceed a hard
 cap. Fail cleanly if a required admitted decoding/operator unit cannot fit.
-Report configured/effective data and control ceilings in logical headers; actual
-frames can be smaller as credit changes. Reserve a control path so a full data
-queue does not deadlock completion or cancellation.
+Report configured/effective data and control ceilings in logical headers. Add
+an explicit `effective_control_bytes` field to the shared StreamHeader;
+`effective_options.max_chunk_bytes` remains the advertised data ceiling. BydbQL's
+header must expose the same effective values. Allocate distinct record kinds for
+native controls, model.v1.StreamHeader, bydbql.v1.StreamQueryHeader and their
+terminal controls so decoders do not guess a protobuf type from payload bytes.
+These advertised ceilings bound the stream; actual frames can be smaller as
+credit changes. A fragmented header itself obeys the control ceiling. Clients
+must configure a bootstrap receive cap compatible with server configuration:
+a header cannot negotiate acceptance of its own first message. Reserve a control
+path so a full data queue does not deadlock completion or cancellation.
 
 Native and public effective caps need not match. Forward or re-fragment input
 incrementally without rebuilding the whole record. Native-to-public typed
@@ -179,8 +258,16 @@ Do not silently retry a partially delivered query with different sizes.
 Enforce the HTTP event ceiling on actual JSON output, not protobuf size. For a
 fragment's bytes field, budget base64 length as 4 * ceil(n / 3), plus the exact
 JSON envelope/newline. Direct events may also expand through string escaping.
-If a direct logical event would exceed the HTTP ceiling, emit shared fragments
-instead. The gateway must request an appropriate upstream ceiling or incrementally
+For a direct multi-row batch whose JSON would exceed the HTTP ceiling, first
+split at logical row boundaries into smaller direct events, preserving order and
+row identity. Only an individual row that cannot fit as a direct JSON event uses
+RecordFragment, carrying canonical protobuf bytes in base64. An oversized control
+event similarly uses its typed control fragments. Native-only order keys must
+not leak into public fragment bytes. Already fragmented records may be
+re-fragmented without reconstructing a whole row. Use bounded length calculation
+and incremental field sources to choose direct versus fragmented encoding before
+emitting an event; never emit half a JSON event and then change its encoding.
+The gateway must request an appropriate upstream ceiling or incrementally
 re-fragment/transcode, charging input/output overlap. Never first build a whole
 oversized JSON object to decide that it needs splitting.
 
@@ -240,6 +327,36 @@ heap/RSS and retained capacity across growing values, with decoding/operator
 state reported separately. The [trace benchmark plan](trace-span-benchmark.md)
 adds these cases to its existing pipeline tests; each model owns equivalent
 integration fixtures.
+
+### Stream boundary acceptance cases (not yet run)
+
+- Use ASC/DESC index ordering with a hidden, non-projected sort key and an 8 MiB
+  tag. Hold tag bytes after the native prefix behind a barrier; establish the
+  ordered source head without reading them, then forward the first permitted
+  fragment before releasing the remaining tag. Cover missing/null keys, equal
+  keys, duplicate IDs and an identity/key that itself crosses frame boundaries.
+  Check exact public Element reconstruction with no hidden key leakage.
+- Exercise raw enabled/disabled and `trace=true` through native Scan, liaison
+  and standalone/public adapters. Each must obey the same hard cap and must not
+  reassemble the oversized element to select a codec.
+- Finish with a near-cap element and oversized execution diagnostics. Require
+  separate diagnostic control fragments before the terminal marker, with every
+  enclosing message below its cap. Interrupt diagnostics and require failure;
+  verify cleanup and separate memory admission for diagnostic construction.
+- Pause element A after two fragments beyond progress_interval_ms. Require a
+  progress event before releasing the payload barrier, unchanged rows_sent,
+  increased data bytes and the correct offset when A resumes. Repeat with slow
+  consumers, cancellation and low credit; exclude all control fragments from
+  data counters and forbid element B overtaking unfinished A.
+- Use a fragmented native/public/BydbQL header, a small request data cap and a
+  larger control allowance. Verify advertised effective caps and typed control
+  dispatch, no data/progress before header completion, and clean failure on an
+  interrupted header. Reject configurations too small for fixed control framing.
+- Use multi-element batches that fit protobuf but exceed the HTTP event cap
+  through JSON escaping. Require smaller direct events first. Then use a single
+  oversized element and require canonical-protobuf/base64 fragments. Check every
+  actual JSON event including delimiter, exact reconstruction, unequal upstream
+  and HTTP caps, unchanged upstream counters, and bounded gateway memory.
 
 Use real gRPC calls to distinguish message fragmentation from HTTP/2 framing:
 with a 1 MiB receive limit and transport compression disabled, one unsplit 8 MiB
