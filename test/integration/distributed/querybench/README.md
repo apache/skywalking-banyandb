@@ -135,6 +135,18 @@ The cases `ql_by_id`, `ql_window_100` and `ql_full` send the same queries as Byd
 
 The report is `trace-stream-compare.json` with the raw samples and `trace-stream-compare.md` with the paired ratios. The run fails on a wrong result. It only reports the latency and throughput gates, because the result depends on the host. [Trace StreamQuery benchmark](../../../../docs/design/0.13.0/streaming-api/trace-benchmark.md) has the published results.
 
+### Streamed against unary stream queries
+
+`DQB_ENGINE=stream DQB_STREAM_COMPARE=1` runs `TestStreamStreamCompare` with the same isolated processes, repeated runs, alternating mode order and resource reporting:
+
+```sh
+DQB_ENGINE=stream DQB_STREAM_COMPARE=1 DQB_CARDINALITIES=1000,10000,100000 DQB_STREAM_REPEATS=5 ./run-docker.sh --cpus 4 --memory 6g
+```
+
+The fixture has unique element IDs and timestamps one millisecond apart. Writes use batches of 256 elements. Every response is checked against an independently generated count and ordered checksum, including projected tags and public element IDs. The cases are `window_100`, `full`, and `dedup_window` (a 20 ms timestamp window). Unique IDs make the windowed streaming result comparable to unary exact deduplication; duplicate-window behavior is covered separately by the logical stream unit tests.
+
+Reports are `stream-stream-compare.json` and `stream-stream-compare.md`. They include first-data and completion latency samples, CPU, allocations and peak RSS by process. `full_memory` runs before other queries. This comparison does not establish the 10-million-element memory gate or bounded index-key traversal; neither claim follows from passing the small cases. The cases currently use the native service, not BydbQL.
+
 ### The large streamed trace scan
 
 `DQB_STREAM_LARGE=1` runs `TestTraceStreamLarge`, the memory gate of the streamed trace query, with the servers, limits and data shape of the comparison and 10,000,000 spans:
