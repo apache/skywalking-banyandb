@@ -375,12 +375,13 @@ func (it *mergeStreamIter) Close() error {
 }
 
 type mergeStreamScan struct {
-	openErr error
-	schema  *vectorized.BatchSchema
-	iter    *mergeStreamIter
-	hidden  string
-	proj    []model.TagProjection
-	opened  bool
+	openErr       error
+	schema        *vectorized.BatchSchema
+	iter          *mergeStreamIter
+	hidden        string
+	proj          []model.TagProjection
+	opened        bool
+	openedNoDedup bool
 }
 
 func (s *mergeStreamScan) ExecuteVectorized(context.Context) ([]*vectorized.RecordBatch, *vectorized.BatchSchema, error) {
@@ -393,6 +394,11 @@ func (s *mergeStreamScan) OpenVectorized(context.Context) (executor.BatchIterato
 		return nil, nil, s.openErr
 	}
 	return s.iter, s.schema, nil
+}
+
+func (s *mergeStreamScan) OpenVectorizedNoDedup(ctx context.Context) (executor.BatchIterator, *vectorized.BatchSchema, error) {
+	s.openedNoDedup = true
+	return s.OpenVectorized(ctx)
 }
 
 func (s *mergeStreamScan) ProjectionTags() []model.TagProjection { return s.proj }
@@ -1613,6 +1619,10 @@ func (s *hookBatchScan) ExecuteVectorized(context.Context) ([]*vectorized.Record
 
 func (s *hookBatchScan) OpenVectorized(context.Context) (executor.BatchIterator, *vectorized.BatchSchema, error) {
 	return s.iter, s.schema, nil
+}
+
+func (s *hookBatchScan) OpenVectorizedNoDedup(ctx context.Context) (executor.BatchIterator, *vectorized.BatchSchema, error) {
+	return s.OpenVectorized(ctx)
 }
 
 func (s *hookBatchScan) ProjectionTags() []model.TagProjection { return s.proj }

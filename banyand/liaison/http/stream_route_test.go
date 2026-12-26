@@ -35,6 +35,7 @@ import (
 	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/banyand/liaison/pkg/auth"
 	"github.com/apache/skywalking-banyandb/pkg/test"
@@ -130,6 +131,51 @@ func (s *measureEventStream) Send(event *tracev1.StreamQueryResponse) error {
 	return s.stream.Send(out)
 }
 
+// scriptedStreamServer replays the trace script as stream events, one element per trace.
+type scriptedStreamServer struct {
+	streamv1.UnimplementedStreamServiceServer
+	trace *scriptedTraceServer
+}
+
+func (s *scriptedStreamServer) StreamQuery(_ *streamv1.StreamQueryRequest, stream streamv1.StreamService_StreamQueryServer) error {
+	return s.trace.StreamQuery(nil, &streamEventStream{ServerStream: stream, stream: stream})
+}
+
+type streamEventStream struct {
+	grpc.ServerStream
+	stream streamv1.StreamService_StreamQueryServer
+}
+
+func (s *streamEventStream) Send(event *tracev1.StreamQueryResponse) error {
+	out := &streamv1.StreamQueryResponse{}
+	switch e := event.GetEvent().(type) {
+	case *tracev1.StreamQueryResponse_Header:
+		out.Event = &streamv1.StreamQueryResponse_Header{Header: e.Header}
+	case *tracev1.StreamQueryResponse_Chunk:
+		elements := make([]*streamv1.Element, 0, len(e.Chunk.GetTraces()))
+		for _, tr := range e.Chunk.GetTraces() {
+			var payload []byte
+			if spans := tr.GetSpans(); len(spans) > 0 {
+				payload = spans[0].GetSpan()
+			}
+			elements = append(elements, &streamv1.Element{
+				ElementId: tr.GetTraceId(),
+				TagFamilies: []*modelv1.TagFamily{{
+					Name: "f",
+					Tags: []*modelv1.Tag{{
+						Key:   "b",
+						Value: &modelv1.TagValue{Value: &modelv1.TagValue_BinaryData{BinaryData: payload}},
+					}},
+				}},
+			})
+		}
+		out.Event = &streamv1.StreamQueryResponse_Chunk{Chunk: &streamv1.ElementChunk{Elements: elements}}
+	case *tracev1.StreamQueryResponse_Trailer:
+		out.Event = &streamv1.StreamQueryResponse_Trailer{Trailer: e.Trailer}
+	}
+	return s.stream.Send(out)
+}
+
 // streamRoute is a streaming route of the gateway. payloads returns the payload size of every span in a chunk.
 type streamRoute struct {
 	payloads func(t *testing.T, chunk json.RawMessage) []int
@@ -140,12 +186,37 @@ type streamRoute struct {
 }
 
 var streamQueryRoutes = []streamRoute{
+	{name: "stream", path: "/api/v1/stream/data/stream", body: `{"query":{"groups":["g"],"name":"s"}}`, chunk: "chunk", payloads: streamPayloads},
 	{name: "trace", path: "/api/v1/trace/data/stream", body: `{"query":{"groups":["g"],"name":"t"}}`, chunk: "chunk", payloads: tracePayloads},
 	{
 		name: "bydbql", path: "/api/v1/bydbql/query/stream", body: `{"query":{"query":"SELECT () FROM TRACE t IN g"}}`,
 		chunk: "traceChunk", payloads: tracePayloads,
 	},
 	{name: "measure", path: "/api/v1/measure/data/stream", body: `{"query":{"groups":["g"],"name":"m"}}`, chunk: "chunk", payloads: measurePayloads},
+}
+
+func streamPayloads(t *testing.T, raw json.RawMessage) []int {
+	var chunk struct {
+		Elements []struct {
+			TagFamilies []struct {
+				Tags []struct {
+					Value struct {
+						BinaryData []byte `json:"binaryData"`
+					} `json:"value"`
+				} `json:"tags"`
+			} `json:"tagFamilies"`
+		} `json:"elements"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &chunk))
+	var sizes []int
+	for _, elem := range chunk.Elements {
+		for _, family := range elem.TagFamilies {
+			for _, tag := range family.Tags {
+				sizes = append(sizes, len(tag.Value.BinaryData))
+			}
+		}
+	}
+	return sizes
 }
 
 func tracePayloads(t *testing.T, raw json.RawMessage) []int {
@@ -210,6 +281,7 @@ func startGateway(t *testing.T, script func(tracev1.TraceService_StreamQueryServ
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	grpcServer := grpc.NewServer()
+	streamv1.RegisterStreamServiceServer(grpcServer, &scriptedStreamServer{trace: backend})
 	tracev1.RegisterTraceServiceServer(grpcServer, backend)
 	bydbqlv1.RegisterBydbQLServiceServer(grpcServer, &scriptedBydbQLServer{trace: backend})
 	measurev1.RegisterMeasureServiceServer(grpcServer, &scriptedMeasureServer{trace: backend})

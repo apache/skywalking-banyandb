@@ -217,6 +217,23 @@ func (c *compiledPostingFilter) candidates(ctx context.Context, segment *memoryS
 	return nil, fmt.Errorf("posting filter kind %d: %w", c.filter.kind, ErrInvalidQuery)
 }
 
+// clearSegment drops any memoized leaf bitmaps for segment so a streaming
+// cursor does not retain intermediate filter postings after building a
+// segment's narrowed candidate set.
+func (c *compiledPostingFilter) clearSegment(segment *memorySegment) {
+	if c == nil || segment == nil {
+		return
+	}
+	if c.filter != nil && (c.filter.kind == filterTerms || c.filter.kind == filterRange) {
+		c.filter.mu.Lock()
+		delete(c.filter.memo, segment)
+		c.filter.mu.Unlock()
+	}
+	for _, child := range c.children {
+		child.clearSegment(segment)
+	}
+}
+
 // narrowByFilter intersects the candidates of one segment with the filter, at posting level and without decoding a
 // document. The candidates are never modified.
 func narrowByFilter(

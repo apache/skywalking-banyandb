@@ -35,7 +35,12 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
-const nativeSeriesField = "_series_id"
+const (
+	nativeSeriesField = "_series_id"
+	// TimestampSortField selects the native _timestamp sort field for
+	// timestamp-ordered filtered cursors.
+	TimestampSortField = "_timestamp"
+)
 
 // SearcherOptions supplies the mandatory native budgets for dictionary
 // expansion and candidate materialization. A zero MaxTerms is rejected by
@@ -274,7 +279,11 @@ func (s *Searcher) Iterator(
 	scope := s.scope(fieldKey)
 	request := native.SortCursorRequest{
 		Selection: native.TermSetRequest{Scope: scope}, SortField: fieldKey.Marshal(),
-		Desc: order == modelv1.Sort_SORT_DESC, PageSize: pageSize,
+		IndexedSortValues: fieldKey.Analyzer == index.AnalyzerUnspecified || fieldKey.Analyzer == index.AnalyzerKeyword,
+		Desc:              order == modelv1.Sort_SORT_DESC, PageSize: pageSize,
+	}
+	if fieldKey.NumericSort {
+		request.SortValuePrefix = []byte{0x20}
 	}
 	if !termRange.IsEmpty() {
 		if !validRange(termRange) {
@@ -294,6 +303,85 @@ func (s *Searcher) Iterator(
 	return &cursorIterator{ctx: ctx, ownerCtx: s.ctx, cursor: cursor}, nil
 }
 
+// FilterExact converts one exact field value into a posting-level filter
+// matching MatchTerms semantics.
+func FilterExact(field index.Field) (*native.PostingFilter, error) {
+	term, err := exactTerm(field)
+	if err != nil {
+		return nil, err
+	}
+	if term == nil {
+		return native.MatchNone(), nil
+	}
+	return native.FilterTerms(native.TermSetRequest{
+		Field: field.Key.Marshal(),
+		Terms: [][]byte{term},
+		Mode:  native.MatchAnyTerm,
+	}), nil
+}
+
+// FilterMatch converts analyzed match expressions into a posting-level filter
+// matching Searcher.Match semantics.
+func FilterMatch(fieldKey index.FieldKey, matches []string, options *modelv1.Condition_MatchOption) (*native.PostingFilter, error) {
+	if len(matches) == 0 || fieldKey.Analyzer == index.AnalyzerUnspecified {
+		return native.MatchNone(), nil
+	}
+	analyzerName := fieldKey.Analyzer
+	mode := native.MatchAnyTerm
+	if options != nil {
+		if options.Analyzer != index.AnalyzerUnspecified {
+			analyzerName = options.Analyzer
+		}
+		if options.Operator == modelv1.Condition_MatchOption_OPERATOR_AND {
+			mode = native.MatchAllTerms
+		}
+	}
+	children := make([]*native.PostingFilter, 0, len(matches))
+	fieldName := fieldKey.Marshal()
+	for _, match := range matches {
+		analyzed, err := analyzeTerms(analyzerName, []byte(match))
+		if err != nil {
+			return nil, err
+		}
+		if len(analyzed) == 0 {
+			return native.MatchNone(), nil
+		}
+		terms := make([][]byte, len(analyzed))
+		for i, term := range analyzed {
+			terms[i] = term.Value
+		}
+		children = append(children, native.FilterTerms(native.TermSetRequest{
+			Field: fieldName,
+			Terms: terms,
+			Mode:  mode,
+		}))
+	}
+	if len(children) == 1 {
+		return children[0], nil
+	}
+	return native.AllOf(children...), nil
+}
+
+// FilterRange converts an encoded range predicate into a posting-level filter
+// matching Searcher.Range semantics.
+func FilterRange(fieldKey index.FieldKey, options index.RangeOpts, maxTerms uint64) (*native.PostingFilter, error) {
+	if options.IsEmpty() {
+		// An empty range matches Searcher.Range -> MatchField (full series/time scope).
+		return native.MatchAll(), nil
+	}
+	if !validRange(options) {
+		return native.MatchNone(), nil
+	}
+	if maxTerms == 0 {
+		maxTerms = DefaultMaxTerms
+	}
+	rangeRequest, err := nativeRange(fieldKey.Marshal(), options, native.QueryScope{}, maxTerms, 0)
+	if err != nil {
+		return nil, err
+	}
+	return native.FilterRanges(rangeRequest), nil
+}
+
 // Sort returns a page-backed native sort cursor. Series IDs are represented
 // as one bounded OR selection and the timestamp range is evaluated inside the
 // pinned native view.
@@ -302,6 +390,17 @@ func (s *Searcher) Iterator(
 func (s *Searcher) Sort(
 	ctx context.Context, seriesIDs []common.SeriesID, fieldKey index.FieldKey,
 	order modelv1.Sort, timeRange *timestamp.TimeRange, pageSize int,
+) (index.FieldIterator[*index.DocumentResult], error) {
+	return s.SortFiltered(ctx, seriesIDs, fieldKey, order, timeRange, pageSize, nil)
+}
+
+// SortFiltered returns a page-backed native sort cursor whose candidate set is
+// narrowed lazily per segment by filter before any document is decoded.
+//
+//nolint:contextcheck // the context is retained as the request lifetime.
+func (s *Searcher) SortFiltered(
+	ctx context.Context, seriesIDs []common.SeriesID, fieldKey index.FieldKey,
+	order modelv1.Sort, timeRange *timestamp.TimeRange, pageSize int, filter *native.PostingFilter,
 ) (index.FieldIterator[*index.DocumentResult], error) {
 	if s == nil || s.view == nil {
 		return nil, native.ErrViewClosed
@@ -326,8 +425,15 @@ func (s *Searcher) Sort(
 		}
 	}
 	request := native.SortCursorRequest{
-		Selection: native.TermSetRequest{Scope: native.QueryScope{TimeRange: scope.TimeRange}}, SortField: fieldKey.Marshal(),
-		Desc: order == modelv1.Sort_SORT_DESC, PageSize: pageSize,
+		Selection:         native.TermSetRequest{Scope: native.QueryScope{TimeRange: scope.TimeRange}},
+		Filter:            filter,
+		IndexedSortValues: fieldKey.Analyzer == index.AnalyzerUnspecified || fieldKey.Analyzer == index.AnalyzerKeyword,
+		SortField:         fieldKey.Marshal(),
+		Desc:              order == modelv1.Sort_SORT_DESC,
+		PageSize:          pageSize,
+	}
+	if fieldKey.NumericSort {
+		request.SortValuePrefix = []byte{0x20}
 	}
 	if len(seriesIDs) > 0 {
 		request.Selection.Scope.SeriesField = nativeSeriesField
@@ -355,10 +461,24 @@ type cursorIterator struct {
 }
 
 func (i *cursorIterator) Next() bool {
+	if i == nil {
+		return false
+	}
+	return i.NextContext(i.ctx)
+}
+
+// NextContext advances the cursor using ctx for cancellation and per-page
+// allocation accounting while still honoring the searcher's owner context.
+//
+//nolint:contextcheck // falls back to the iterator's request context when nil.
+func (i *cursorIterator) NextContext(ctx context.Context) bool {
 	if i == nil || i.err != nil {
 		return false
 	}
-	if err := i.ctx.Err(); err != nil {
+	if ctx == nil {
+		ctx = i.ctx
+	}
+	if err := ctx.Err(); err != nil {
 		i.err = err
 		return false
 	}
@@ -370,7 +490,7 @@ func (i *cursorIterator) Next() bool {
 		i.position++
 		return true
 	}
-	page, err := i.cursor.NextPage(i.ctx)
+	page, err := i.cursor.NextPage(ctx)
 	if err != nil {
 		i.err = err
 		return false
@@ -387,11 +507,30 @@ func (i *cursorIterator) Next() bool {
 	i.position = 1
 	return len(i.page) > 0
 }
+
+// RetainedBytes reports live index state held by the underlying cursor and its
+// buffered page so callers can charge and refund query budgets incrementally.
+func (i *cursorIterator) RetainedBytes() uint64 {
+	if i == nil || i.cursor == nil {
+		return 0
+	}
+	total := i.cursor.RetainedBytes()
+	for _, doc := range i.page {
+		if doc == nil {
+			continue
+		}
+		total += 96 + uint64(len(doc.EntityValues)+len(doc.SortedValue))
+	}
+	return total
+}
+
 func (i *cursorIterator) Val() *index.DocumentResult { return i.page[i.position-1] }
 func (i *cursorIterator) Close() error {
 	if i == nil {
 		return nil
 	}
+	i.page = nil
+	i.position = 0
 	if i.cursor == nil {
 		return i.err
 	}

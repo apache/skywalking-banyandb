@@ -89,6 +89,7 @@ type streamLargeSample struct {
 	Repeat          int                `json:"repeat"`
 	Traces          int                `json:"traces"`
 	Spans           int                `json:"spans"`
+	Elements        int                `json:"elements,omitempty"`
 	FirstSeconds    float64            `json:"first_seconds"`
 	ScanSeconds     float64            `json:"scan_seconds"`
 	PayloadBytes    uint64             `json:"payload_bytes"`
@@ -100,16 +101,18 @@ type streamLargeSample struct {
 
 // streamLargeReport is the machine-readable result of the large scan.
 type streamLargeReport struct {
-	GoVersion   string              `json:"go_version"`
-	Revision    string              `json:"revision"`
-	CPULimit    string              `json:"cpu_limit"`
-	MemoryLimit string              `json:"memory_limit"`
-	Engine      string              `json:"engine"`
-	Samples     []streamLargeSample `json:"samples"`
-	BaseNanos   int64               `json:"base_nanos"`
-	Spans       int                 `json:"spans"`
-	SpanBytes   int                 `json:"span_bytes"`
-	NodeBytes   int                 `json:"node_allowed_bytes"`
+	GoVersion     string              `json:"go_version"`
+	Revision      string              `json:"revision"`
+	CPULimit      string              `json:"cpu_limit"`
+	MemoryLimit   string              `json:"memory_limit"`
+	Engine        string              `json:"engine"`
+	Samples       []streamLargeSample `json:"samples"`
+	BaseNanos     int64               `json:"base_nanos"`
+	Spans         int                 `json:"spans"`
+	Elements      int                 `json:"elements,omitempty"`
+	DedupWindowNS uint64              `json:"dedup_window_ns,omitempty"`
+	SpanBytes     int                 `json:"span_bytes"`
+	NodeBytes     int                 `json:"node_allowed_bytes"`
 }
 
 // TestTraceStreamLarge is the memory gate of the streamed trace query: a full scan that a unary query cannot answer completes,
@@ -135,6 +138,10 @@ func runStreamLargeReport(t *testing.T, engine string, runOne func(t *testing.T,
 		Engine: engine, GoVersion: runtime.Version(), Revision: os.Getenv("DQB_REVISION"), CPULimit: os.Getenv(envCPULimit), MemoryLimit: os.Getenv(envMemoryLimit),
 		BaseNanos: time.Now().Truncate(time.Minute).UnixNano(), NodeBytes: streamCompareNodeBytes, SpanBytes: getInt(envSpanBytes, 128),
 		Spans: getInt(envStreamLargeSpans, streamLargeSpans),
+	}
+	if engine == engineStream {
+		report.Elements = report.Spans
+		report.DedupWindowNS = uint64(streamLargeDedupWindow.Nanoseconds())
 	}
 	dir := getString(envReportDir, defaultReportDir)
 	for repeat := range getInt(envStreamRepeats, streamLargeRepeats) {
@@ -199,7 +206,7 @@ func (c *streamCompareCluster) largeSample(ctx context.Context, t *testing.T, ap
 	sample := streamLargeSample{
 		API: api, Repeat: repeat, GrowthMiB: make(map[string]float64), BaselineMiB: make(map[string]float64), CPUSeconds: make(map[string]float64),
 	}
-	heaps, err := c.startHeldWatch(ctx)
+	heaps, err := c.startHeldWatch(ctx, filepath.Join(getString(envReportDir, defaultReportDir), "heap", fmt.Sprintf("%s-%d", api, repeat)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,14 +280,15 @@ func (c *streamCompareCluster) writeSlices(ctx context.Context, count, rowsEach 
 	return nil
 }
 
-// streamQueryFrames are the functions under which a streamed trace or measure scan allocates: the query packages and processors, the
+// streamQueryFrames are the functions under which a streamed trace, measure or stream scan allocates: the query packages and processors, the
 // scan of a data node and its sink, the stream of the liaison, its senders and its receivers from the data nodes, and the
 // gRPC transport. The transport serves other calls too, and all of it is counted.
 var streamQueryFrames = regexp.MustCompile(`skywalking-banyandb/(pkg/query|banyand/query|banyand/dquery)[/.]|` +
+	`banyand/stream\.\(\*(streamVecScan|orderedTSVecScan|orderedIndexVecScan)\)|banyand/stream\.\(\*stream\)\.queryVectorized|` +
 	`banyand/trace\.\(\*queryResult\)\.loadTraceCursors|banyand/measure\.\(\*(decodePool|queryResult|windowScan)\)|` +
 	`banyand/queue/sub\.\(\*server\)\.Scan$|banyand/queue/sub\.\(\*scanSink\)|` +
 	`banyand/queue/pub\.\(\*nodeStream\)|banyand/queue/pub\.\(\*pub\)\.(Scatter|openScan)|` +
-	`banyand/liaison/grpc\.\(\*(traceService|measureService|bydbQLService)\)\.(StreamQuery|streamTraces|streamDataPoints)|` +
+	`banyand/liaison/grpc\.\(\*(traceService|measureService|streamService|bydbQLService)\)\.(StreamQuery|streamTraces|streamDataPoints|streamElements|relayElements)|` +
 	`banyand/liaison/grpc\.(newStreamSender|\(\*streamSender\)|\(\*resultStream)|` +
 	`google\.golang\.org/grpc/internal/transport\.|google\.golang\.org/grpc\.\(\*parser\)`)
 
@@ -290,24 +298,24 @@ type heapSplit struct {
 	query float64
 }
 
-func readHeap(ctx context.Context, addr string) (heapSplit, error) {
+func readHeap(ctx context.Context, addr string) (heapSplit, *profile.Profile, error) {
 	var split heapSplit
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/debug/pprof/heap", http.NoBody)
 	if err != nil {
-		return split, err
+		return split, nil, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return split, err
+		return split, nil, err
 	}
 	defer resp.Body.Close()
 	prof, err := profile.Parse(resp.Body)
 	if err != nil {
-		return split, err
+		return split, nil, err
 	}
 	index := slices.IndexFunc(prof.SampleType, func(t *profile.ValueType) bool { return t.Type == "inuse_space" })
 	if index < 0 {
-		return split, errors.New("the heap profile has no inuse_space")
+		return split, nil, errors.New("the heap profile has no inuse_space")
 	}
 	for _, sample := range prof.Sample {
 		value := float64(sample.Value[index])
@@ -320,29 +328,46 @@ func readHeap(ctx context.Context, addr string) (heapSplit, error) {
 			split.query += value
 		}
 	}
-	return split, nil
+	return split, prof, nil
+}
+
+// writeHeapProfile preserves evidence for diagnosing a failed memory gate.
+func writeHeapProfile(dir, name string, prof *profile.Profile) error {
+	f, err := os.Create(filepath.Join(dir, name+".pb.gz"))
+	if err != nil {
+		return err
+	}
+	writeErr := prof.Write(f)
+	return errors.Join(writeErr, f.Close())
 }
 
 // heldWatch takes a heap profile of every server every half second while the streamed scan runs. The memory that the scan holds
 // on a server is the larger of what its functions allocated and is still live, and how much the whole live heap grew over
 // the idle one, so what it leaves to other parts of the process counts as well.
 type heldWatch struct {
-	cancel  context.CancelFunc
-	idle    map[string]heapSplit
-	peak    map[string]heapSplit
-	samples map[string]int
-	errors  map[string]int
-	servers []*serverProcess
-	group   sync.WaitGroup
-	mu      sync.Mutex
+	profileDir string
+	cancel     context.CancelFunc
+	idle       map[string]heapSplit
+	peak       map[string]heapSplit
+	samples    map[string]int
+	errors     map[string]int
+	servers    []*serverProcess
+	group      sync.WaitGroup
+	mu         sync.Mutex
 }
 
-func (c *streamCompareCluster) startHeldWatch(ctx context.Context) (*heldWatch, error) {
-	w := &heldWatch{idle: make(map[string]heapSplit), peak: make(map[string]heapSplit), samples: make(map[string]int), errors: make(map[string]int)}
+func (c *streamCompareCluster) startHeldWatch(ctx context.Context, profileDir string) (*heldWatch, error) {
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		return nil, err
+	}
+	w := &heldWatch{profileDir: profileDir, idle: make(map[string]heapSplit), peak: make(map[string]heapSplit), samples: make(map[string]int), errors: make(map[string]int)}
 	for _, server := range c.servers {
-		idle, err := readHeap(ctx, server.pprof)
+		idle, prof, err := readHeap(ctx, server.pprof)
 		if err != nil {
 			return nil, fmt.Errorf("cannot read the idle heap of %s: %w", server.role, err)
+		}
+		if err = writeHeapProfile(profileDir, server.role+"-idle", prof); err != nil {
+			return nil, err
 		}
 		w.idle[server.role] = idle
 	}
@@ -373,7 +398,7 @@ const heldWatchInterval = 500 * time.Millisecond
 // read takes a heap profile of a server. Only one taken during the scan counts as a profile, and a read that failed, apart
 // from one that the end of the scan canceled, is an error.
 func (w *heldWatch) read(ctx context.Context, server *serverProcess, during bool) {
-	split, err := readHeap(ctx, server.pprof)
+	split, prof, err := readHeap(ctx, server.pprof)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err != nil {
@@ -383,6 +408,13 @@ func (w *heldWatch) read(ctx context.Context, server *serverProcess, during bool
 		return
 	}
 	peak := w.peak[server.role]
+	for name, increased := range map[string]bool{"live": split.live > peak.live, "query": split.query > peak.query} {
+		if increased {
+			if err = writeHeapProfile(w.profileDir, server.role+"-peak-"+name, prof); err != nil {
+				w.errors[server.role]++
+			}
+		}
+	}
 	w.peak[server.role] = heapSplit{live: max(peak.live, split.live), query: max(peak.query, split.query)}
 	if during {
 		w.samples[server.role]++
@@ -470,7 +502,7 @@ type streamLargeGate struct {
 
 // apis are the APIs that stream the engine.
 func (r *streamLargeReport) apis() []string {
-	if r.Engine == engineMeasure {
+	if r.Engine == engineMeasure || r.Engine == engineStream {
 		return []string{apiNative}
 	}
 	return []string{apiNative, apiBydbQL}
@@ -478,6 +510,9 @@ func (r *streamLargeReport) apis() []string {
 
 // unit is what the rows of the engine are called.
 func (r *streamLargeReport) unit() string {
+	if r.Engine == engineStream {
+		return "elements"
+	}
 	if r.Engine == engineMeasure {
 		return "data points"
 	}
@@ -510,6 +545,9 @@ func (r *streamLargeReport) gates() []streamLargeGate {
 		judge(api+": the unary full scan does not succeed", samples, func(s *streamLargeSample) string {
 			if s.UnarySucceeded {
 				return "succeeded"
+			}
+			if r.Engine == engineStream && !strings.HasPrefix(s.UnaryOutcome, "refused: ") {
+				return "did not establish a clean capacity refusal: " + s.UnaryOutcome
 			}
 			return ""
 		})
@@ -583,6 +621,12 @@ func (r *streamLargeReport) markdown() string {
 		fmt.Fprintf(&b, " of %d bytes", r.SpanBytes)
 	}
 	b.WriteString(".\n\n")
+	if r.Engine == engineStream {
+		b.WriteString("Timestamp-ordered elements use a fixed 20 ms deduplication window and unique IDs spaced 1 ms apart. " +
+			"Query-wide exact deduplication and index-key ordering are outside this memory gate. Native service only; no BydbQL claim. " +
+			"Each repetition starts fresh servers; the first data query is streaming, followed by unary on the same fixture. " +
+			"Only a clean resource refusal establishes the unary capacity limit; timeouts, crashes and OOM kills fail that gate.\n\n")
+	}
 	b.WriteString("| Gate | Result |\n| --- | --- |\n")
 	for _, gate := range r.gates() {
 		fmt.Fprintf(&b, "| %s | %s |\n", gate.name, gate.verdict)

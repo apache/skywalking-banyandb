@@ -92,3 +92,15 @@ func TestStreamCodec_ProtoFallback(t *testing.T) {
 		require.True(t, proto.Equal(orig, got.(*streamv1.QueryResponse)))
 	}
 }
+
+func TestInternalStreamTopicUsesStreamResponseContract(t *testing.T) {
+	require.True(t, IsStreamQueryTopic(TopicStreamQuery))
+	require.True(t, IsStreamQueryTopic(TopicInternalStreamQuery))
+	require.Equal(t, OperationQueryValue, OperationOf(TopicInternalStreamQuery))
+	require.IsType(t, &streamv1.StreamQueryRequest{}, TopicRequestMap[TopicInternalStreamQuery]())
+	require.Same(t, TopicResponseMap[TopicStreamQuery], TopicResponseMap[TopicInternalStreamQuery])
+	require.Equal(t, TopicInternalStreamQuery, TopicMap[TopicInternalStreamQuery.String()])
+	require.Equal(t, "g1", GroupFromMessageData(TopicInternalStreamQuery, &streamv1.StreamQueryRequest{
+		Query: &streamv1.QueryRequest{Groups: []string{"g1"}},
+	}))
+}

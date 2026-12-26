@@ -1067,18 +1067,9 @@ func (r *Reader) DocumentValuesContext(ctx context.Context, field string, number
 	}
 	r.docValueMu.Lock()
 	defer r.docValueMu.Unlock()
-	if r.docValueReaders == nil {
-		r.docValueReaders = make(map[string]*repairDocValueReader)
-	}
-	docValueReader := r.docValueReaders[field]
-	if docValueReader == nil {
-		fields := [repairSortFieldCount]string{field, "_nativeice_unused_1", "_nativeice_unused_2", "_nativeice_unused_3"}
-		pageReader, readerErr := newRepairSegmentPageReader(r.segments[0], fields)
-		if readerErr != nil {
-			return nil, readerErr
-		}
-		docValueReader = pageReader.sortReaders[0]
-		r.docValueReaders[field] = docValueReader
+	docValueReader, readerErr := r.documentValueReader(field)
+	if readerErr != nil {
+		return nil, readerErr
 	}
 	if docValueReader == nil {
 		return nil, nil
@@ -1099,6 +1090,46 @@ func (r *Reader) DocumentValuesContext(ctx context.Context, field string, number
 		result[valueIndex] = append([]byte(nil), value...)
 	}
 	return result, nil
+}
+
+// DocumentHasValuesContext probes sort-value presence without copying or decoding
+// individual values. Only reusable doc-value chunk buffers are admitted.
+func (r *Reader) DocumentHasValuesContext(ctx context.Context, field string, number uint64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if useErr := r.use(); useErr != nil {
+		return false, useErr
+	}
+	defer r.endUse()
+	if len(r.segments) != 1 || number >= r.segments[0].record.documentCount {
+		return false, fmt.Errorf("nativeice: document %d out of range", number)
+	}
+	r.docValueMu.Lock()
+	defer r.docValueMu.Unlock()
+	reader, err := r.documentValueReader(field)
+	if err != nil || reader == nil {
+		return false, err
+	}
+	return reader.hasValuesContext(ctx, number)
+}
+
+// documentValueReader requires docValueMu to be held.
+func (r *Reader) documentValueReader(field string) (*repairDocValueReader, error) {
+	if r.docValueReaders == nil {
+		r.docValueReaders = make(map[string]*repairDocValueReader)
+	}
+	docValueReader := r.docValueReaders[field]
+	if docValueReader == nil {
+		fields := [repairSortFieldCount]string{field, "_nativeice_unused_1", "_nativeice_unused_2", "_nativeice_unused_3"}
+		pageReader, readerErr := newRepairSegmentPageReader(r.segments[0], fields)
+		if readerErr != nil {
+			return nil, readerErr
+		}
+		docValueReader = pageReader.sortReaders[0]
+		r.docValueReaders[field] = docValueReader
+	}
+	return docValueReader, nil
 }
 
 // VisitFieldDocumentValues streams one segment's values in physical document

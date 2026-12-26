@@ -122,6 +122,7 @@ users:
 // #14014 contract and are reused here.
 const (
 	mStreamQuery    = "/banyandb.stream.v1.StreamService/Query"
+	mStreamStream   = "/banyandb.stream.v1.StreamService/StreamQuery"
 	mMeasureTopN    = "/banyandb.measure.v1.MeasureService/TopN"
 	mTraceQuery     = "/banyandb.trace.v1.TraceService/Query"
 	mTraceStream    = "/banyandb.trace.v1.TraceService/StreamQuery"
@@ -133,7 +134,7 @@ const (
 	mTraceWrite     = "/banyandb.trace.v1.TraceService/Write"
 )
 
-// dataMethodOracle is the fixed table of the eleven methods of issue #14016 and the streamed trace, measure and BydbQL queries, read off its ordered
+// dataMethodOracle is the fixed table of the eleven methods of issue #14016 and the streamed trace, measure, stream and BydbQL queries, read off its ordered
 // internal rounds C1-C8 and the design's API policy map. Nothing here is derived from
 // GlobalMethodPolicies(); it is the answer that table has to agree with.
 var dataMethodOracle = []struct {
@@ -142,6 +143,7 @@ var dataMethodOracle = []struct {
 	scope      liaisongrpc.ScopeFamily
 }{
 	{method: mStreamQuery, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopeRepeatedGroups},
+	{method: mStreamStream, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopeStreamedQuery},
 	{method: mMeasureQuery, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopeRepeatedGroups},
 	{method: mMeasureTopN, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopeRepeatedGroups},
 	{method: mTraceQuery, permission: auth.PermissionDataRead, scope: liaisongrpc.ScopeRepeatedGroups},

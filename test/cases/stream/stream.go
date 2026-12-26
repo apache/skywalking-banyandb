@@ -247,4 +247,13 @@ func RegisterTable(description string) bool {
 	}}, streamEntries...)...)
 }
 
+// RegisterStreamTable registers the streamed stream test table with the given description.
+func RegisterStreamTable(description string) bool {
+	return g.DescribeTable(description, append([]any{func(args helpers.Args) {
+		test.EventuallyConsistently(func(innerGm gm.Gomega) {
+			stream_test_data.VerifyStreamFn(innerGm, SharedContext, args)
+		}, flags.EventuallyTimeout).Should(gm.Succeed())
+	}}, streamEntries...)...)
+}
+
 var _ = RegisterTable("Scanning Streams")

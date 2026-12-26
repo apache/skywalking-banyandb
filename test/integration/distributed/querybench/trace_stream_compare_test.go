@@ -991,6 +991,9 @@ type reportLabels struct {
 }
 
 func (r *streamCompareReport) labels() reportLabels {
+	if r.Model == engineStream {
+		return reportLabels{model: engineStream, size: "Elements", rows: "Rows"}
+	}
 	if r.Model == engineMeasure {
 		return reportLabels{model: engineMeasure, size: "Data points", rows: "Rows"}
 	}

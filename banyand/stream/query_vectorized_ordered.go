@@ -18,6 +18,7 @@
 package stream
 
 import (
+	stdbytes "bytes"
 	"container/heap"
 	"context"
 	"errors"
@@ -33,9 +34,10 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/compress/zstd"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/index"
+	"github.com/apache/skywalking-banyandb/pkg/index/native"
+	"github.com/apache/skywalking-banyandb/pkg/index/nativeadapter"
 	"github.com/apache/skywalking-banyandb/pkg/index/posting"
 	"github.com/apache/skywalking-banyandb/pkg/index/posting/roaring"
-	itersort "github.com/apache/skywalking-banyandb/pkg/iter/sort"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 	logicalstream "github.com/apache/skywalking-banyandb/pkg/query/logical/stream"
@@ -192,9 +194,14 @@ func (h *orderedPendingBlockHeap) Pop() any {
 // full-scan sort breaker. Segments and disjoint part groups are visited strictly
 // in timestamp order, and within each overlapping part group primary blocks and
 // block headers are decoded lazily via a two-level watermark only when their
-// [min, max] timestamp boundary can precede the active heap top.
+// [min, max] timestamp boundary can precede the active heap top. Merge heads retain
+// ordering columns; a bounded admitted payload cache materializes row windows.
 type orderedTSVecScan struct {
 	sm                   *stream
+	window               *timestampRowWindow
+	payloadHead          *blockCursor
+	payload              heldCursor
+	payloadCache         timestampPayloadCache
 	schema               *vectorized.BatchSchema
 	tr                   *index.RangeOpts
 	ts                   *blockScanner
@@ -218,8 +225,8 @@ type orderedTSVecScan struct {
 	batchSize            int
 	nextBatchSize        int
 	asc                  bool
-	budgetEngaged        bool
 	closed               bool
+	rowBytesHint         uint64
 }
 
 func (v *orderedTSVecScan) Schema() *vectorized.BatchSchema { return v.schema }
@@ -286,48 +293,6 @@ func timestampOutputRowBytes(bc *blockCursor, schema *vectorized.BatchSchema, ro
 	return total
 }
 
-func (v *orderedTSVecScan) initOutputBatch(
-	ctx context.Context, batchTarget int, owner *leaseChargeOwner,
-) (*vectorized.RecordBatch, int, uint64, error) {
-	maxBytes := query.BatchBytes(ctx, query.ScanChunkRowBytes)
-	initCap := batchTarget
-	if maxBytes > 0 {
-		top := &v.active.cursors[0]
-		perRowSlot := orderedBatchCapBytes(v.schema, 1)
-		if ncols := uint64(len(v.schema.Columns)); perRowSlot > ncols*64 {
-			perRowSlot -= ncols * 64
-		}
-		estRowBytes := max(top.held.bc.bm.uncompressedSizeBytes/uint64(max(len(top.held.bc.timestamps), 1)), perRowSlot, 64)
-		if byteCap := int(maxBytes / estRowBytes); byteCap < initCap {
-			initCap = max(byteCap, 1)
-		}
-	}
-	if err := chargeTimestampOutput(owner, orderedBatchCapBytes(v.schema, initCap)); err != nil {
-		return nil, 0, 0, err
-	}
-	batch := vectorized.NewRecordBatch(v.schema, initCap)
-	if owner.bytes > 0 {
-		batch.Owners.Pin(owner)
-	}
-	return batch, initCap, maxBytes, nil
-}
-
-func (v *orderedTSVecScan) popTopCursorRow(batch *vectorized.RecordBatch) {
-	top := &v.active.cursors[0]
-	appendBlockCursorRow(batch, v.schema, top.held.bc, top.held.bc.idx)
-	if v.asc {
-		top.held.bc.idx++
-	} else {
-		top.held.bc.idx--
-	}
-	if top.held.bc.idx < 0 || top.held.bc.idx >= len(top.held.bc.timestamps) {
-		popped := heap.Pop(&v.active).(orderedHeldCursor)
-		releaseHeldBlock(popped.held, v.lease, v.mem)
-	} else {
-		heap.Fix(&v.active, 0)
-	}
-}
-
 func (v *orderedTSVecScan) outputBatchTarget() int {
 	if v.nextBatchSize > 0 {
 		return v.nextBatchSize
@@ -343,91 +308,6 @@ func (v *orderedTSVecScan) growOutputBatchTarget() {
 	if v.nextBatchSize > 0 && v.nextBatchSize < v.batchSize {
 		v.nextBatchSize = min(v.nextBatchSize*2, v.batchSize)
 	}
-}
-
-func (v *orderedTSVecScan) NextBatch(ctx context.Context) (result *vectorized.RecordBatch, err error) {
-	if v.closed {
-		return nil, nil
-	}
-	if v.failErr != nil {
-		return nil, v.failErr
-	}
-	batchTarget := v.outputBatchTarget()
-	var (
-		batch      *vectorized.RecordBatch
-		batchBytes uint64
-		maxBytes   uint64
-	)
-	owner := &leaseChargeOwner{lease: v.lease}
-	var outputBytes uint64
-	defer func() {
-		if batch != nil && result == nil {
-			batch.ReleaseOwners()
-		}
-	}()
-	for batch == nil || batch.Len < batchTarget {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			v.failErr = ctxErr
-			return nil, ctxErr
-		}
-		if len(v.active.cursors) == 0 && len(v.pendingBlocks.blocks) == 0 && v.pbmIdx >= len(v.pendingPBMs) {
-			// Emit whatever this disjoint part group or segment already produced
-			// before opening the next segment or part group, so consumers receive
-			// the first chunk without touching later storage input.
-			if batch != nil && batch.Len > 0 {
-				v.growOutputBatchTarget()
-				return batch, nil
-			}
-			ok, advErr := v.advancePartGroup(ctx)
-			if advErr != nil {
-				v.failErr = advErr
-				return nil, advErr
-			}
-			if !ok {
-				return nil, nil
-			}
-			continue
-		}
-		if batch != nil && batch.Len > 0 && maxBytes > 0 && batchBytes >= maxBytes {
-			v.growOutputBatchTarget()
-			return batch, nil
-		}
-		if admitErr := v.admitPending(ctx); admitErr != nil {
-			v.failErr = admitErr
-			return nil, admitErr
-		}
-		if len(v.active.cursors) == 0 {
-			continue
-		}
-		if batch == nil {
-			var initErr error
-			batch, batchTarget, maxBytes, initErr = v.initOutputBatch(ctx, batchTarget, owner)
-			if initErr != nil {
-				v.failErr = initErr
-				return nil, initErr
-			}
-			outputBytes = orderedBatchCapBytes(v.schema, batchTarget)
-		}
-		top := &v.active.cursors[0]
-		rowBytes := timestampOutputRowBytes(top.held.bc, v.schema, top.held.bc.idx)
-		if batch.Len > 0 && maxBytes > 0 && batchBytes+rowBytes > maxBytes {
-			v.growOutputBatchTarget()
-			return batch, nil
-		}
-		if chargeErr := chargeTimestampOutput(owner, outputBytes+rowBytes); chargeErr != nil {
-			v.failErr = chargeErr
-			return nil, chargeErr
-		}
-		outputBytes += rowBytes
-		batchBytes += rowBytes
-		v.popTopCursorRow(batch)
-		if maxBytes > 0 && batchBytes >= maxBytes {
-			v.growOutputBatchTarget()
-			return batch, nil
-		}
-	}
-	v.growOutputBatchTarget()
-	return batch, nil
 }
 
 func (v *orderedTSVecScan) advancePartGroup(ctx context.Context) (bool, error) {
@@ -484,7 +364,7 @@ func (v *orderedTSVecScan) adjustMetaCharge(ctx context.Context, targetBytes uin
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := v.lease.Charge(want - v.metaCharged); err != nil {
+		if err := v.retryTimestampReservation(nil, func() error { return v.lease.Charge(want - v.metaCharged) }); err != nil {
 			return err
 		}
 		v.metaCharged = want
@@ -681,7 +561,6 @@ func (v *orderedTSVecScan) expandNextPBM(ctx context.Context) error {
 // when their timestamp range can precede or tie the current watermark, leaving
 // later primary blocks and data blocks unread until needed.
 func (v *orderedTSVecScan) admitPending(ctx context.Context) error {
-	is := v.sm.indexSchema.Load().(indexSchema)
 	for {
 		for v.pbmIdx < len(v.pendingPBMs) {
 			hasActive := len(v.active.cursors) > 0
@@ -740,7 +619,7 @@ func (v *orderedTSVecScan) admitPending(ctx context.Context) error {
 			v.releasePendingBlockMeta(pb.metaBytes)
 			return quotaErr
 		}
-		held, err := loadHeldBlock(ctx, &bs, is, v.tmpBlock, v.lease, v.mem, &v.budgetEngaged, v.asc)
+		held, err := v.loadTimestampHead(ctx, &bs)
 		pb.p = nil
 		pb.bm.reset()
 		v.releasePendingBlockMeta(pb.metaBytes)
@@ -749,7 +628,7 @@ func (v *orderedTSVecScan) admitPending(ctx context.Context) error {
 		}
 		if held.bc != nil {
 			v.seq++
-			heap.Push(&v.active, orderedHeldCursor{held: held, seq: v.seq})
+			heap.Push(&v.active, orderedHeldCursor{held: held, seq: v.seq, headOnly: true})
 		}
 	}
 }
@@ -759,8 +638,13 @@ func (v *orderedTSVecScan) Release() {
 		return
 	}
 	v.closed = true
+	v.releaseTimestampPayload()
+	if v.window != nil {
+		v.window.release(v)
+		v.window = nil
+	}
 	for i := range v.active.cursors {
-		releaseHeldBlock(v.active.cursors[i].held, v.lease, v.mem)
+		releaseTimestampCursor(v.active.cursors[i], v)
 	}
 	v.active.cursors = nil
 	v.clearPendingMetadata()
@@ -784,8 +668,9 @@ func (v *orderedTSVecScan) Release() {
 }
 
 type orderedHeldCursor struct {
-	held heldCursor
-	seq  uint64
+	held     heldCursor
+	seq      uint64
+	headOnly bool
 }
 
 func (c orderedHeldCursor) curTS() int64 {
@@ -830,32 +715,48 @@ func (h *orderedTSCursorHeap) Pop() any {
 	return item
 }
 
-// orderedIndexVecScan streams index-ordered queries using elementIndex.Sort
-// cursors merged across tables. It pulls small windows of sorted hits and
-// decodes only the data blocks covering each byte-bounded sub-window, keeping
-// live staged and output memory charged on the query lease until released.
+// orderedIndexVecScan streams index-backed queries using elementIndex.SortFiltered
+// cursors merged with a lazy-advance heap. It pulls small windows of sorted hits
+// and decodes only the data blocks covering each byte-bounded sub-window, keeping
+// live index, staged, and output memory charged on the query lease until released.
+//
+// In timestampMode, segments are opened one at a time in timestamp order so later
+// segments are neither pinned nor searched until earlier segments drain.
 type orderedIndexVecScan struct {
-	sm             *stream
-	schema         *vectorized.BatchSchema
-	sortingIter    itersort.Iterator[*taggedDocResult]
-	tmpBlock       *block
-	mem            *vectorized.MemoryTracker
-	lease          query.BudgetLease
-	failErr        error
-	orderTagFamily string
-	orderTagName   string
-	segments       []storage.Segment[*tsTable, option]
-	tables         []orderedIndexTable
-	docIters       []*filteredIndexDocIter
-	pendingHits    []orderedIndexHit
-	hitsCharged    uint64
-	pendingOffset  int
-	batchSize      int
-	window         int
-	subWindow      int
-	asc            bool
-	budgetEngaged  bool
-	closed         bool
+	sm                *stream
+	schema            *vectorized.BatchSchema
+	tmpBlock          *block
+	mem               *vectorized.MemoryTracker
+	lease             query.BudgetLease
+	failErr           error
+	activeSegment     storage.Segment[*tsTable, option]
+	tr                *index.RangeOpts
+	pendingAdvance    *filteredIndexDocIter
+	orderTagFamily    string
+	orderTagName      string
+	segments          []storage.Segment[*tsTable, option]
+	remainingSegments []storage.Segment[*tsTable, option]
+	series            []*pbv1.Series
+	tables            []orderedIndexTable
+	docIters          []*filteredIndexDocIter
+	pendingHits       []orderedIndexHit
+	docHeap           lazyDocHeap
+	baseQO            queryOptions
+	hitsCharged       uint64
+	indexCharged      uint64
+	pendingOffset     int
+	batchSize         int
+	pageSize          int
+	window            int
+	subWindow         int
+	order             modelv1.Sort
+	asc               bool
+	ordered           bool
+	timestampMode     bool
+	segmentOpen       bool
+	heapPrimed        bool
+	budgetEngaged     bool
+	closed            bool
 }
 
 type orderedIndexTable struct {
@@ -880,10 +781,24 @@ type filteredIndexDocIter struct {
 	minTS    int64
 	maxTS    int64
 	tableIdx int
+	closed   bool
 }
 
-func (f *filteredIndexDocIter) Next() bool {
-	for f.iter.Next() {
+func (f *filteredIndexDocIter) nextContext(ctx context.Context) bool {
+	if f.closed {
+		return false
+	}
+	for {
+		var ok bool
+		if nc, hasCtx := f.iter.(interface{ NextContext(context.Context) bool }); hasCtx {
+			ok = nc.NextContext(ctx)
+		} else {
+			ok = f.iter.Next()
+		}
+		if !ok {
+			f.cur = nil
+			return false
+		}
 		doc := f.iter.Val()
 		if f.filter != nil && !f.filter.Contains(doc.DocID) {
 			continue
@@ -894,13 +809,69 @@ func (f *filteredIndexDocIter) Next() bool {
 		f.cur = &taggedDocResult{doc: doc, tableIdx: f.tableIdx}
 		return true
 	}
-	f.cur = nil
-	return false
+}
+
+func (f *filteredIndexDocIter) retainedBytes() uint64 {
+	if f == nil || f.closed {
+		return 0
+	}
+	if rb, ok := f.iter.(interface{ RetainedBytes() uint64 }); ok {
+		return rb.RetainedBytes()
+	}
+	return 0
 }
 
 func (f *filteredIndexDocIter) Val() *taggedDocResult { return f.cur }
 
-func (f *filteredIndexDocIter) Close() error { return f.iter.Close() }
+func (f *filteredIndexDocIter) Close() error {
+	if f == nil || f.closed {
+		return nil
+	}
+	f.closed = true
+	f.cur = nil
+	return f.iter.Close()
+}
+
+type lazyDocHeap struct {
+	iters         []*filteredIndexDocIter
+	asc           bool
+	timestampMode bool
+}
+
+func (h lazyDocHeap) Len() int { return len(h.iters) }
+
+func (h lazyDocHeap) Less(i, j int) bool {
+	if h.timestampMode {
+		a, b := h.iters[i].Val().doc.Timestamp, h.iters[j].Val().doc.Timestamp
+		if a != b {
+			if h.asc {
+				return a < b
+			}
+			return a > b
+		}
+		return h.iters[i].tableIdx < h.iters[j].tableIdx
+	}
+	cmp := stdbytes.Compare(h.iters[i].Val().SortedField(), h.iters[j].Val().SortedField())
+	if cmp != 0 {
+		if h.asc {
+			return cmp < 0
+		}
+		return cmp > 0
+	}
+	return h.iters[i].tableIdx < h.iters[j].tableIdx
+}
+
+func (h lazyDocHeap) Swap(i, j int) { h.iters[i], h.iters[j] = h.iters[j], h.iters[i] }
+
+func (h *lazyDocHeap) Push(x any) { h.iters = append(h.iters, x.(*filteredIndexDocIter)) }
+
+func (h *lazyDocHeap) Pop() any {
+	n := len(h.iters) - 1
+	it := h.iters[n]
+	h.iters[n] = nil
+	h.iters = h.iters[:n]
+	return it
+}
 
 type orderedIndexHit struct {
 	tableIdx int
@@ -918,6 +889,52 @@ type orderedIndexTableWindow struct {
 	hasRows       bool
 }
 
+func newTimestampFilteredVecScan(
+	s *stream,
+	segments []storage.Segment[*tsTable, option],
+	series []*pbv1.Series,
+	qo queryOptions,
+	tr *index.RangeOpts,
+	schema *vectorized.BatchSchema,
+	mem *vectorized.MemoryTracker,
+	lease query.BudgetLease,
+	batchSize int,
+	asc bool,
+	ordered bool,
+	orderTagFamily, orderTagName string,
+) *orderedIndexVecScan {
+	initWindow := max(min(firstIndexWindow, batchSize), 1)
+	if ordered && qo.MaxElementSize > 0 && qo.MaxElementSize < initWindow {
+		initWindow = qo.MaxElementSize
+	}
+	pageSize := initWindow
+	order := modelv1.Sort_SORT_ASC
+	if !asc {
+		order = modelv1.Sort_SORT_DESC
+	}
+	return &orderedIndexVecScan{
+		sm:                s,
+		schema:            schema,
+		remainingSegments: segments,
+		series:            series,
+		tr:                tr,
+		baseQO:            qo,
+		tmpBlock:          generateBlock(),
+		mem:               mem,
+		lease:             lease,
+		orderTagFamily:    orderTagFamily,
+		orderTagName:      orderTagName,
+		batchSize:         batchSize,
+		pageSize:          pageSize,
+		window:            initWindow,
+		subWindow:         initWindow,
+		order:             order,
+		asc:               asc,
+		ordered:           ordered,
+		timestampMode:     true,
+	}
+}
+
 func newOrderedIndexVecScan(
 	ctx context.Context,
 	s *stream,
@@ -930,17 +947,19 @@ func newOrderedIndexVecScan(
 	lease query.BudgetLease,
 	batchSize int,
 	asc bool,
+	useNativeFilter bool,
 	orderTagFamily, orderTagName string,
 ) (vecScanSource, error) {
-	pageSize := firstIndexWindow
-	if qo.MaxElementSize > 0 && qo.MaxElementSize < pageSize {
-		pageSize = qo.MaxElementSize
+	initWindow := max(min(firstIndexWindow, batchSize), 1)
+	if qo.MaxElementSize > 0 && qo.MaxElementSize < initWindow {
+		initWindow = qo.MaxElementSize
 	}
+	pageSize := initWindow
 	fieldKey := index.FieldKey{
 		IndexRuleID: qo.Order.Index.GetMetadata().GetId(),
 		Analyzer:    qo.Order.Index.GetAnalyzer(),
+		NumericSort: qo.schemaTagTypes[orderTagName] == pbv1.ValueTypeInt64 || qo.schemaTagTypes[orderTagName] == pbv1.ValueTypeInt64Arr,
 	}
-	initWindow := max(min(pageSize, batchSize), 1)
 	scan := &orderedIndexVecScan{
 		sm:             s,
 		schema:         schema,
@@ -951,9 +970,12 @@ func newOrderedIndexVecScan(
 		orderTagFamily: orderTagFamily,
 		orderTagName:   orderTagName,
 		batchSize:      batchSize,
+		pageSize:       pageSize,
 		window:         initWindow,
 		subWindow:      initWindow,
 		asc:            asc,
+		ordered:        true,
+		segmentOpen:    true,
 	}
 	succeeded := false
 	defer func() {
@@ -964,7 +986,6 @@ func newOrderedIndexVecScan(
 		}
 	}()
 
-	var iters []itersort.Iterator[*taggedDocResult]
 	for _, segment := range segments {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -981,14 +1002,34 @@ func newOrderedIndexVecScan(
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
 			}
-			filter, filterTS, searchErr := search(ctx, segQO, segQO.sortedSids, tab, tr)
-			if searchErr != nil {
-				return nil, searchErr
+			var (
+				filter        posting.List
+				postingFilter *native.PostingFilter
+				minTS         = segQO.minTimestamp
+				maxTS         = segQO.maxTimestamp
+			)
+			if segQO.InvertedFilter != nil && segQO.InvertedFilter != logicalstream.ENode {
+				if useNativeFilter {
+					// Build a fresh PostingFilter per table because its leaf memo
+					// is scoped to one native ReadView.
+					var buildErr error
+					postingFilter, _, _, buildErr = logicalstream.BuildPostingFilter(segQO.InvertedFilter, nativeadapter.DefaultMaxTerms)
+					if buildErr != nil {
+						return nil, buildErr
+					}
+				} else {
+					var filterTS posting.List
+					var searchErr error
+					filter, filterTS, searchErr = search(ctx, segQO, segQO.sortedSids, tab, tr)
+					if searchErr != nil {
+						return nil, searchErr
+					}
+					if filter != nil && filter.IsEmpty() {
+						continue
+					}
+					minTS, maxTS = updateTimeRange(filterTS, segQO.minTimestamp, segQO.maxTimestamp)
+				}
 			}
-			if filter != nil && filter.IsEmpty() {
-				continue
-			}
-			minTS, maxTS := updateTimeRange(filterTS, segQO.minTimestamp, segQO.maxTimestamp)
 			snp := tab.currentSnapshot()
 			if snp == nil {
 				continue
@@ -1008,22 +1049,20 @@ func newOrderedIndexVecScan(
 				parts: parts,
 				qo:    tabQO,
 			})
-			sortIter, sortErr := tab.Index().Sort(ctx, segQO.sortedSids, fieldKey, qo.Order.Sort, qo.TimeRange, pageSize)
+			sortIter, sortErr := tab.Index().SortFiltered(ctx, segQO.sortedSids, fieldKey, qo.Order.Sort, qo.TimeRange, pageSize, postingFilter)
 			if sortErr != nil {
 				return nil, sortErr
 			}
-			wrapped := &filteredIndexDocIter{
+			scan.docIters = append(scan.docIters, &filteredIndexDocIter{
 				iter:     sortIter,
 				filter:   filter,
 				minTS:    minTS,
 				maxTS:    maxTS,
 				tableIdx: tabIdx,
-			}
-			scan.docIters = append(scan.docIters, wrapped)
-			iters = append(iters, wrapped)
+			})
 		}
 	}
-	if len(iters) == 0 {
+	if len(scan.docIters) == 0 {
 		// Release pinned resources; caller still releases segments if we return emptyVecScan.
 		for i := range segments {
 			segments[i].DecRef()
@@ -1033,14 +1072,107 @@ func newOrderedIndexVecScan(
 		succeeded = true
 		return emptyVecScan{schema: schema}, nil
 	}
-	scan.sortingIter = itersort.NewItemIter(iters, !asc)
 	succeeded = true
 	return scan, nil
 }
 
 func (v *orderedIndexVecScan) Schema() *vectorized.BatchSchema { return v.schema }
 
-func (v *orderedIndexVecScan) Ordered() bool { return true }
+func (v *orderedIndexVecScan) Ordered() bool { return v.ordered }
+
+func (v *orderedIndexVecScan) closeActiveSegment() {
+	_ = v.closeIterError()
+	for i := range v.tables {
+		if v.tables[i].snp != nil {
+			v.tables[i].snp.decRef()
+			v.tables[i].snp = nil
+		}
+	}
+	v.tables = nil
+	if v.activeSegment != nil {
+		v.activeSegment.DecRef()
+		v.activeSegment = nil
+	}
+}
+
+func (v *orderedIndexVecScan) advanceTimestampSegment(ctx context.Context) (bool, error) {
+	v.closeActiveSegment()
+	fieldKey := index.FieldKey{
+		TagName:   nativeadapter.TimestampSortField,
+		TimeRange: v.tr,
+	}
+	for len(v.remainingSegments) > 0 {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		var seg storage.Segment[*tsTable, option]
+		if v.asc {
+			seg = v.remainingSegments[len(v.remainingSegments)-1]
+			v.remainingSegments = v.remainingSegments[:len(v.remainingSegments)-1]
+		} else {
+			seg = v.remainingSegments[0]
+			v.remainingSegments = v.remainingSegments[1:]
+		}
+		v.activeSegment = seg
+		segQO, err := searchSeries(ctx, v.baseQO, seg, v.series)
+		if err != nil {
+			v.closeActiveSegment()
+			return false, err
+		}
+		if len(segQO.sortedSids) == 0 {
+			v.closeActiveSegment()
+			continue
+		}
+		tabs, _ := seg.Tables()
+		for _, tab := range tabs {
+			if err := ctx.Err(); err != nil {
+				v.closeActiveSegment()
+				return false, err
+			}
+			snp := tab.currentSnapshot()
+			if snp == nil {
+				continue
+			}
+			parts, size := snp.getParts(nil, segQO.minTimestamp, segQO.maxTimestamp)
+			if size == 0 {
+				snp.decRef()
+				continue
+			}
+			// Build a fresh PostingFilter per table so its leaf memo stays scoped
+			// to one native ReadView.
+			postingFilter, _, _, buildErr := logicalstream.BuildPostingFilter(segQO.InvertedFilter, nativeadapter.DefaultMaxTerms)
+			if buildErr != nil {
+				snp.decRef()
+				v.closeActiveSegment()
+				return false, buildErr
+			}
+			tabIdx := len(v.tables)
+			v.tables = append(v.tables, orderedIndexTable{
+				snp:   snp,
+				parts: parts,
+				qo:    segQO,
+			})
+			sortIter, sortErr := tab.Index().SortFiltered(ctx, segQO.sortedSids, fieldKey, v.order, nil, v.pageSize, postingFilter)
+			if sortErr != nil {
+				v.closeActiveSegment()
+				return false, sortErr
+			}
+			v.docIters = append(v.docIters, &filteredIndexDocIter{
+				iter:     sortIter,
+				minTS:    segQO.minTimestamp,
+				maxTS:    segQO.maxTimestamp,
+				tableIdx: tabIdx,
+			})
+		}
+		if len(v.docIters) == 0 {
+			v.closeActiveSegment()
+			continue
+		}
+		v.segmentOpen = true
+		return true, nil
+	}
+	return false, nil
+}
 
 func (v *orderedIndexVecScan) NextBatch(ctx context.Context) (*vectorized.RecordBatch, error) {
 	if v.closed {
@@ -1055,8 +1187,18 @@ func (v *orderedIndexVecScan) NextBatch(ctx context.Context) (*vectorized.Record
 			return nil, ctxErr
 		}
 		if v.pendingOffset >= len(v.pendingHits) {
-			if v.sortingIter == nil {
-				return nil, nil
+			if !v.segmentOpen {
+				if !v.timestampMode {
+					return nil, nil
+				}
+				ok, err := v.advanceTimestampSegment(ctx)
+				if err != nil {
+					v.failErr = err
+					return nil, err
+				}
+				if !ok {
+					return nil, nil
+				}
 			}
 			if err := v.pullHits(ctx); err != nil {
 				v.failErr = err
@@ -1066,6 +1208,10 @@ func (v *orderedIndexVecScan) NextBatch(ctx context.Context) (*vectorized.Record
 				if err := v.closeIterError(); err != nil {
 					v.failErr = err
 					return nil, err
+				}
+				if v.timestampMode {
+					v.closeActiveSegment()
+					continue
 				}
 				return nil, nil
 			}
@@ -1090,7 +1236,7 @@ func (v *orderedIndexVecScan) NextBatch(ctx context.Context) (*vectorized.Record
 			if v.pendingOffset >= len(v.pendingHits) {
 				v.pendingHits = v.pendingHits[:0]
 				v.pendingOffset = 0
-				v.refundHitsExcess(0)
+				refundSlabExcess(v.lease, &v.hitsCharged, 0)
 				if !shrank && v.window < min(firstIndexWindow, v.batchSize) {
 					v.window = min(v.window*2, min(firstIndexWindow, v.batchSize))
 				}
@@ -1106,66 +1252,154 @@ func (v *orderedIndexVecScan) NextBatch(ctx context.Context) (*vectorized.Record
 	}
 }
 
-func (v *orderedIndexVecScan) adjustHitsCharge(ctx context.Context, targetBytes uint64) error {
-	if v.lease == nil {
+func adjustSlabCharge(ctx context.Context, lease query.BudgetLease, charged *uint64, targetBytes uint64) error {
+	if lease == nil {
 		return nil
 	}
 	want := roundUpSlab(targetBytes)
-	if want > v.hitsCharged {
+	if want > *charged {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := v.lease.Charge(want - v.hitsCharged); err != nil {
+		if err := lease.Charge(want - *charged); err != nil {
 			return err
 		}
-		v.hitsCharged = want
+		*charged = want
 		return nil
 	}
-	if want < v.hitsCharged {
-		v.lease.Refund(v.hitsCharged - want)
-		v.hitsCharged = want
+	if want < *charged {
+		lease.Refund(*charged - want)
+		*charged = want
 	}
 	return nil
 }
 
-func (v *orderedIndexVecScan) refundHitsExcess(targetBytes uint64) {
-	if v.lease == nil {
+func refundSlabExcess(lease query.BudgetLease, charged *uint64, targetBytes uint64) {
+	if lease == nil {
 		return
 	}
 	want := roundUpSlab(targetBytes)
-	if want < v.hitsCharged {
-		v.lease.Refund(v.hitsCharged - want)
-		v.hitsCharged = want
+	if want < *charged {
+		lease.Refund(*charged - want)
+		*charged = want
 	}
+}
+
+// retainedIndexBytes reports the total live index state held by active cursors.
+func (v *orderedIndexVecScan) retainedIndexBytes() uint64 {
+	var total uint64
+	for _, it := range v.docIters {
+		if it != nil {
+			total += it.retainedBytes()
+		}
+	}
+	return total
+}
+
+// withIndexPullScope attaches a per-pull AllocationScope backed by v.mem when
+// no outer scope is present. Native index ReserveAllocation accounts cumulative
+// transient scratch per posting/doc visit (so it belongs on the soft query
+// memory tracker like measure dispatch), while live retained index state is
+// charged to v.lease via adjustSlabCharge.
+func (v *orderedIndexVecScan) withIndexPullScope(ctx context.Context) (context.Context, func()) {
+	if v.mem == nil {
+		return ctx, func() {}
+	}
+	if _, hasScope := query.AllocationScopeFromContext(ctx); hasScope {
+		return ctx, func() {}
+	}
+	scoped, scope := query.WithAllocationScope(ctx, v.mem.Reserve, v.mem.Release)
+	return scoped, func() { _ = scope.Close() }
 }
 
 func (v *orderedIndexVecScan) pullHits(ctx context.Context) error {
 	v.pendingHits = v.pendingHits[:0]
 	v.pendingOffset = 0
-	for len(v.pendingHits) < v.window && v.sortingIter.Next() {
-		if len(v.pendingHits)%orderedBlockCheckInterval == 0 {
-			if err := ctx.Err(); err != nil {
-				v.pendingHits = v.pendingHits[:0]
-				v.refundHitsExcess(0)
-				return err
+	pullCtx, endScope := v.withIndexPullScope(ctx)
+	var pullErr error
+	func() {
+		defer endScope()
+		if !v.heapPrimed {
+			v.heapPrimed = true
+			v.docHeap = lazyDocHeap{asc: v.asc, timestampMode: v.timestampMode}
+			for i, it := range v.docIters {
+				if it == nil {
+					continue
+				}
+				if it.nextContext(pullCtx) {
+					heap.Push(&v.docHeap, it)
+					continue
+				}
+				closeErr := it.Close()
+				v.docIters[i] = nil
+				if closeErr != nil {
+					pullErr = closeErr
+					return
+				}
 			}
 		}
-		item := v.sortingIter.Val()
-		doc := item.doc
-		nextBytes := uint64(len(v.pendingHits)+1) * orderedIndexHitBytes
-		if err := v.adjustHitsCharge(ctx, nextBytes); err != nil {
-			v.pendingHits = v.pendingHits[:0]
-			v.refundHitsExcess(0)
-			return err
+		for len(v.pendingHits) < v.window {
+			if len(v.pendingHits)%orderedBlockCheckInterval == 0 {
+				if err := ctx.Err(); err != nil {
+					pullErr = err
+					return
+				}
+			}
+			// Advance the previous heap winner lazily so filling the window or
+			// hitting LIMIT never pulls the next page from the winning table.
+			if v.pendingAdvance != nil {
+				adv := v.pendingAdvance
+				v.pendingAdvance = nil
+				if adv.nextContext(pullCtx) {
+					heap.Push(&v.docHeap, adv)
+				} else {
+					closeErr := adv.Close()
+					for i, it := range v.docIters {
+						if it == adv {
+							v.docIters[i] = nil
+							break
+						}
+					}
+					if closeErr != nil {
+						pullErr = closeErr
+						return
+					}
+				}
+			}
+			if v.docHeap.Len() == 0 {
+				break
+			}
+			top := heap.Pop(&v.docHeap).(*filteredIndexDocIter)
+			item := top.Val()
+			doc := item.doc
+			nextBytes := uint64(len(v.pendingHits)+1) * orderedIndexHitBytes
+			if err := adjustSlabCharge(ctx, v.lease, &v.hitsCharged, nextBytes); err != nil {
+				// Keep top for cleanup on Release; do not leak it.
+				v.pendingAdvance = top
+				pullErr = err
+				return
+			}
+			v.pendingHits = append(v.pendingHits, orderedIndexHit{
+				tableIdx: item.tableIdx,
+				seriesID: doc.SeriesID,
+				ts:       doc.Timestamp,
+				docID:    doc.DocID,
+			})
+			v.pendingAdvance = top
 		}
-		v.pendingHits = append(v.pendingHits, orderedIndexHit{
-			tableIdx: item.tableIdx,
-			seriesID: doc.SeriesID,
-			ts:       doc.Timestamp,
-			docID:    doc.DocID,
-		})
+	}()
+	if pullErr != nil {
+		v.pendingHits = v.pendingHits[:0]
+		refundSlabExcess(v.lease, &v.hitsCharged, 0)
+		refundSlabExcess(v.lease, &v.indexCharged, v.retainedIndexBytes())
+		return pullErr
 	}
-	v.refundHitsExcess(uint64(len(v.pendingHits)) * orderedIndexHitBytes)
+	refundSlabExcess(v.lease, &v.hitsCharged, uint64(len(v.pendingHits))*orderedIndexHitBytes)
+	if err := adjustSlabCharge(ctx, v.lease, &v.indexCharged, v.retainedIndexBytes()); err != nil {
+		v.pendingHits = v.pendingHits[:0]
+		refundSlabExcess(v.lease, &v.hitsCharged, 0)
+		return err
+	}
 	return nil
 }
 
@@ -1271,7 +1505,15 @@ func (v *orderedIndexVecScan) stageIndexTable(
 		}
 		held, loadErr := loadHeldBlock(ctx, &bs, is, v.tmpBlock, v.lease, v.mem, &v.budgetEngaged, true)
 		if loadErr != nil {
-			iterErr = loadErr
+			isBudget := errors.Is(loadErr, protector.ErrQueryResourceExhausted) ||
+				errors.Is(loadErr, ErrQueryMemoryBudgetExceeded) ||
+				errors.Is(loadErr, vectorized.ErrMemoryBudgetExceeded)
+			blockFits := v.lease == nil || v.lease.Limit() == 0 || bs.bm.uncompressedSizeBytes <= v.lease.Limit()
+			if len(st.hits) > 1 && isBudget && blockFits {
+				iterErr = errIndexWindowTooLarge
+			} else {
+				iterErr = loadErr
+			}
 			break
 		}
 		if held.bc == nil {
@@ -1463,12 +1705,19 @@ func (v *orderedIndexVecScan) materializeSubWindow(
 }
 
 func (v *orderedIndexVecScan) closeIterError() error {
-	if v.sortingIter == nil {
-		return nil
+	var err error
+	for i, it := range v.docIters {
+		if it != nil {
+			err = errors.Join(err, it.Close())
+			v.docIters[i] = nil
+		}
 	}
-	err := v.sortingIter.Close()
-	v.sortingIter = nil
 	v.docIters = nil
+	v.docHeap.iters = nil
+	v.pendingAdvance = nil
+	v.heapPrimed = false
+	v.segmentOpen = false
+	refundSlabExcess(v.lease, &v.indexCharged, 0)
 	return err
 }
 
@@ -1477,25 +1726,14 @@ func (v *orderedIndexVecScan) Release() {
 		return
 	}
 	v.closed = true
-	if v.sortingIter != nil {
-		_ = v.sortingIter.Close()
-		v.sortingIter = nil
-	} else {
-		for _, it := range v.docIters {
-			_ = it.Close()
-		}
-	}
-	v.docIters = nil
+	v.closeActiveSegment()
 	v.pendingHits = nil
 	v.pendingOffset = 0
-	v.refundHitsExcess(0)
-	for i := range v.tables {
-		if v.tables[i].snp != nil {
-			v.tables[i].snp.decRef()
-			v.tables[i].snp = nil
-		}
+	refundSlabExcess(v.lease, &v.hitsCharged, 0)
+	for i := range v.remainingSegments {
+		v.remainingSegments[i].DecRef()
 	}
-	v.tables = nil
+	v.remainingSegments = nil
 	if v.tmpBlock != nil {
 		releaseBlock(v.tmpBlock)
 		v.tmpBlock = nil

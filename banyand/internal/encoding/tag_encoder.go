@@ -41,7 +41,8 @@ func generateInt64Slice(length int) *[]int64 {
 		s := make([]int64, length)
 		return &s
 	}
-	if cap(*v) < length {
+	// A decoder must not borrow uncharged scratch from a much larger block.
+	if cap(*v) < length || cap(*v) > max(length, 1024) {
 		*v = make([]int64, length)
 	} else {
 		*v = (*v)[:length]
@@ -60,7 +61,8 @@ func generateFloat64Slice(length int) *[]float64 {
 		s := make([]float64, length)
 		return &s
 	}
-	if cap(*v) < length {
+	// A decoder must not borrow uncharged scratch from a much larger block.
+	if cap(*v) < length || cap(*v) > max(length, 1024) {
 		*v = make([]float64, length)
 	} else {
 		*v = (*v)[:length]
@@ -82,7 +84,8 @@ func generateDictionary() *encoding.Dictionary {
 }
 
 func releaseDictionary(d *encoding.Dictionary) {
-	d.Reset()
+	// Dictionary values borrow payload bytes that must not remain rooted by the pool.
+	d.ResetBounded(0)
 	dictionaryPool.Put(d)
 }
 
@@ -348,7 +351,7 @@ func decodeDefaultTagValues(dst [][]byte, decoder *encoding.BytesBlockDecoder, b
 	case encoding.EncodeTypeDictionary:
 		dict := generateDictionary()
 		defer releaseDictionary(dict)
-		dst, err = dict.Decode(dst[:0], bb.Buf[1:], count)
+		dst, err = dict.DecodeWithLimit(dst[:0], bb.Buf[1:], count, decoder.MaxBytes())
 	case encoding.EncodeTypePlain:
 		dst, err = decoder.Decode(dst[:0], bb.Buf[1:], count)
 	default:
