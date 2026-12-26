@@ -448,7 +448,7 @@ zstd level-1 is applied to: the whole `meta.bin`, each ~128 KiB primary block in
 
 ### 7.5 Two encoding footguns (do not be misled)
 
-- **`ENCODING_METHOD_GORILLA` is a schema hint, not Gorilla XOR.** The `FieldSpec.encoding_method = GORILLA` enum is set in schemas, but the columnar engine encodes fields with the delta/dictionary scheme above. The actual Gorilla XOR encoder (`pkg/encoding/xor.go`) and the `SeriesEncoder`/`SeriesDecoder` interfaces are **dead code** — no engine wires them in. Do not document them as live primitives.
+- **`ENCODING_METHOD_GORILLA` is a schema hint, not Gorilla XOR.** The `FieldSpec.encoding_method = GORILLA` enum is set in schemas, but the columnar engine encodes fields with the delta/dictionary scheme above. No Gorilla XOR encoder exists in `pkg/encoding`, and the `SeriesEncoder`/`SeriesDecoder` interfaces are **dead code** — no engine wires them in. Do not document them as live primitives.
 - **Per-field `compression_method = ZSTD` is not a per-field setting.** zstd is applied generically (§7.4), driven by size thresholds, not by the schema enum.
 
 ---
