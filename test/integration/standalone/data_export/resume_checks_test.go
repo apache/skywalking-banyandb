@@ -38,6 +38,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/transfer/config"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exporter"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/format/manifest"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/resume"
 )
 
@@ -166,6 +167,7 @@ var _ = ginkgo.Describe("Export lock and resume checks on a standalone process",
 		gomega.Eventually(firstDone, flags.EventuallyTimeout).Should(gomega.Receive(&first))
 		gomega.Expect(first.ExitCode()).To(gomega.Equal(exitcode.ExitRuntime), first.Log)
 		gomega.Expect(lockFile).NotTo(gomega.BeAnExistingFile(), "an interrupted export removes its lock file")
+		gomega.Expect(resume.LockPath(filepath.Join(out, manifest.FileName))).NotTo(gomega.BeAnExistingFile())
 
 		resumed := transfertest.RunExport(context.Background(), grpcAddr, second, nil)
 		gomega.Expect(resumed.Err).NotTo(gomega.HaveOccurred(), resumed.Log)
