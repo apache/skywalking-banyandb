@@ -1903,7 +1903,9 @@ locks, which need the lock manager and exclude other hosts only when the mount d
 local (`nolock`, `local_lock`); where the file system has no file locks at all, every run fails
 with exit `1`, `cannot be locked` naming the error (`no locks available`). The export takes
 it for its whole run, fresh or resumed, before it checks the output directory, so the checks and
-the cleanup never race another export of the same directory.
+the cleanup never race another export of the same directory. Since 0.13.0 an export then locks its
+output directory the same way, with `manifest.json.lock`, wherever the progress file is; where the
+file system has no locks it warns about this one and goes on.
 
 **Writing a progress file.** One persister goroutine per run owns the file; workers send it events
 and never write it themselves. Every write of it is atomic: write a temporary file with a unique
