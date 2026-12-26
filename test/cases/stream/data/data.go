@@ -26,7 +26,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -262,21 +261,16 @@ func loadDataWithSpec(stream streamv1.StreamService_WriteClient, md *commonv1.Me
 	}
 }
 
+// readQL returns the BydbQL statement of args, with its stages, and the parameters of the statement.
+func readQL(innerGm gm.Gomega, args helpers.Args) (string, []*modelv1.TagValue) {
+	statement, params, err := helpers.ReadQL(qlFS, args)
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	return statement, params
+}
+
 // verifyQLWithRequest verifies that the QL file produces an equivalent QueryRequest to the YAML.
 func verifyQLWithRequest(innerGm gm.Gomega, args helpers.Args, yamlQuery *streamv1.QueryRequest, conn *grpclib.ClientConn) {
-	qlContent, err := qlFS.ReadFile("input/" + args.Input + ".ql")
-	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-	qlQueryStr, qlParams, err := helpers.ExtractQL(string(qlContent))
-	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-
-	// Auto-inject stages clause if args.Stages is not empty
-	if len(args.Stages) > 0 {
-		stageClause := " ON " + strings.Join(args.Stages, ", ") + " STAGES"
-		// Use regex to find and replace IN clause with groups
-		// Pattern: IN followed by groups (with or without parentheses)
-		re := regexp.MustCompile(`(?i)\s+IN\s+(\([^)]+\)|[a-zA-Z0-9_-]+(?:\s*,\s*[a-zA-Z0-9_-]+)*)`)
-		qlQueryStr = re.ReplaceAllString(qlQueryStr, " IN $1"+stageClause)
-	}
+	qlQueryStr, qlParams := readQL(innerGm, args)
 
 	// generate mock metadata repo
 	ctrl := gomock.NewController(g.GinkgoT())

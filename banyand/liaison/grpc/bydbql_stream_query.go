@@ -21,6 +21,7 @@ import (
 	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/pkg/bydbql"
 )
@@ -48,6 +49,11 @@ var bydbQLMeasureStreamEvents = bydbQLStreamEvents(bydbqlv1.StreamQueryResultTyp
 		return &bydbqlv1.StreamQueryResponse{Event: &bydbqlv1.StreamQueryResponse_MeasureChunk{MeasureChunk: &measurev1.DataPointChunk{DataPoints: points}}}
 	})
 
+var bydbQLStreamStreamEvents = bydbQLStreamEvents(bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_STREAM,
+	func(elements []*streamv1.Element) *bydbqlv1.StreamQueryResponse {
+		return &bydbqlv1.StreamQueryResponse{Event: &bydbqlv1.StreamQueryResponse_StreamChunk{StreamChunk: &streamv1.ElementChunk{Elements: elements}}}
+	})
+
 var bydbQLTraceStreamEvents = bydbQLStreamEvents(bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_TRACE,
 	func(traces []*tracev1.Trace) *bydbqlv1.StreamQueryResponse {
 		return &bydbqlv1.StreamQueryResponse{Event: &bydbqlv1.StreamQueryResponse_TraceChunk{TraceChunk: &tracev1.TraceChunk{Traces: traces}}}
@@ -69,6 +75,12 @@ func (b *bydbQLService) StreamQuery(request *bydbqlv1.StreamQueryRequest, stream
 		return err
 	}
 	switch result.Type {
+	case bydbql.QueryTypeStream:
+		streamCall := newStreamCall(call.start, request.GetOptions(), bydbQLStreamStreamEvents, stream.Send)
+		if result.Empty {
+			streamCall.window = func() (uint32, uint32) { return 0, 0 }
+		}
+		return b.streamSvc.streamQuery(ctx, result.QueryRequest.(*streamv1.QueryRequest), streamCall)
 	case bydbql.QueryTypeTrace:
 		traceCall := newStreamCall(call.start, request.GetOptions(), bydbQLTraceStreamEvents, stream.Send)
 		if result.Empty {

@@ -39,6 +39,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
@@ -135,9 +136,13 @@ func runStreamModelLarge(t *testing.T, dir, api string, repeat int, report *stre
 	}
 	t.Logf("%s/%d: wrote %d elements in %s", api, repeat, report.Spans, time.Since(written).Round(time.Second))
 	full := streamLargeCase(base, report.Spans)
+	var queryClient streamv1.StreamServiceClient = client
+	if api == apiBydbQL {
+		queryClient = bydbqlStreamClient{client: bydbqlv1.NewBydbQLServiceClient(cluster.conn)}
+	}
 	sample := cluster.largeSample(ctx, t, api, repeat,
-		func() (streamCompareCall, error) { return callStreamModel(ctx, client, &full, modeStreaming) },
-		func() (streamCompareCall, error) { return callStreamModel(ctx, client, &full, modeUnary) })
+		func() (streamCompareCall, error) { return callStreamModel(ctx, queryClient, &full, modeStreaming) },
+		func() (streamCompareCall, error) { return callStreamModel(ctx, queryClient, &full, modeUnary) })
 	sample.Elements = sample.Spans
 	return sample
 }
@@ -279,7 +284,7 @@ func TestStreamLargeModelHelpers(t *testing.T) {
 		require.Len(t, row.GetTagFamilies()[0].GetTags(), 5, "include mandatory entity tags even though only three tags are projected")
 	}
 	report := &streamLargeReport{Engine: engineStream, Spans: streamLargeSpans, NodeBytes: streamCompareNodeBytes}
-	require.Equal(t, []string{apiNative}, report.apis())
+	require.Equal(t, []string{apiNative, apiBydbQL}, report.apis())
 	require.Equal(t, "elements", report.unit())
 	require.Contains(t, report.markdown(), "20 ms")
 	for _, outcome := range []string{"refused: per-query memory limit", "refused: gRPC message limit", "failed: timeout", "server exited: liaison"} {
