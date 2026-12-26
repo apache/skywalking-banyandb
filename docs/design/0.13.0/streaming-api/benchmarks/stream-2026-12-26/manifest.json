@@ -67,7 +67,9 @@
       "DQB_STREAM_LARGE_SPANS": "10000000",
       "DQB_STREAM_REPEATS": "3"
     },
-    "completed_repetitions": 1,
-    "status": "First repetition meets correctness, heap, RSS and clean unary refusal requirements; remaining two repetitions are running."
+    "completed_repetitions": 3,
+    "status": "Pass: all three 10M scans are correct, every server meets heap and RSS limits, and unary is cleanly refused with no OOM kills.",
+    "elapsed_seconds": 9134.85,
+    "revision_note": "The benchmark binary remains frozen at the recorded revision. Later upstream merges only add data-export locking and remove unused XOR encoding code; neither changes the measured streaming path."
   }
 }

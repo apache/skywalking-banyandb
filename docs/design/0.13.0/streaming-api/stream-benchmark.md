@@ -123,7 +123,7 @@ source-level tradeoff is separate from public RPC performance. A bounded eight-e
 cache reduces the same test to approximately 95 ms, while keeping the tight 4 MiB
 regression correct through eviction.
 
-## Large rerun status
+## Windowed cache capacity failure
 
 The bounded-cache one-million-row diagnostic returned every expected row in 13.6 seconds.
 Query-attributed heap peaked at 55.0/50.7 MiB on the data nodes and 19.9 MiB on the liaison;
@@ -137,7 +137,7 @@ data node, including 14.8 MiB of copied tag-value slices.
 
 Artifacts: [windowed large run](benchmarks/stream-2026-12-26/large-window-before-cap.md)
 and [raw sample](benchmarks/stream-2026-12-26/large-window-before-cap.json.gz).
-The large memory gate is not yet passing.
+This revision did not pass the large memory gate.
 
 ## Decoded-capacity correction
 
@@ -159,13 +159,27 @@ LIMIT and large-body tests pass without changing their budgets. The sixteen-part
 The corrected one-million-row diagnostic returned every expected row in 35.0 seconds.
 Query-attributed heap peaked at 33.8/35.4 MiB on the data nodes and 14.6 MiB on the liaison;
 server RSS growth stayed below 60 MiB. Unary refused cleanly at the per-query memory limit.
-This is a smaller diagnostic, not a passing formal gate. Three fresh ten-million-row
-repetitions use this same frozen binary. The first completed repetition returned all
-ten million rows correctly in 667.7 seconds. Query heap was 59.4/53.9 MiB on the data
-nodes and 17.6 MiB on the liaison; server RSS growth stayed below 146 MiB. Unary
-refused cleanly at the per-query limit, with no OOM kills. The remaining two repetitions
-are running; the formal three-repetition gate is still pending. See the
-[current large report](benchmarks/stream-2026-12-26/large-after-fix.md) and
+This smaller diagnostic is separate from the formal gate below.
+
+## Final 10M results
+
+All three fresh-server repetitions passed the complete gate using the same frozen binary
+as the renewed comparison. Each returned all ten million expected rows in order, with
+matching projected values. Peak query heap stayed below 64 MiB on every server and RSS
+growth stayed below 384 MiB. Unary was cleanly refused at the per-query memory limit in
+all three repetitions, with no timeouts, crashes or OOM kills.
+
+| Repetition | Correct rows | First data, seconds | Completion, seconds | Data-node heap, MiB | Liaison heap, MiB | Largest server RSS growth, MiB |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| 1 | 10,000,000 | 0.37 | 667.7 | 59.4 / 53.9 | 17.6 | 146.0 |
+| 2 | 10,000,000 | 0.34 | 644.5 | 59.3 / 55.0 | 18.7 | 162.4 |
+| 3 | 10,000,000 | 0.51 | 665.0 | 55.5 / 52.2 | 17.6 | 131.9 |
+
+The complete test took 2 hours 32 minutes, including three fresh ingestion phases of
+39m38s, 37m42s and 37m34s. Query timings above exclude ingestion. Heap/RSS sampling runs
+during these scans, so completion times belong to the instrumented memory workload.
+
+Artifacts: [final large report](benchmarks/stream-2026-12-26/large-after-fix.md) and
 [raw samples](benchmarks/stream-2026-12-26/large-after-fix.json.gz).
 
 The stricter ownership/accounting has a cost: the one-million-row diagnostic took 35.0
