@@ -105,9 +105,12 @@ func (m *ConnManager[C]) RecordSuccess(node string) {
 	cb.halfOpenProbeInFlight = false // Clear probe token
 }
 
-// releaseHalfOpenProbe clears the in-flight probe flag without changing breaker state
-// when a half-open probe ends without a transient or internal failure.
-func (m *ConnManager[C]) releaseHalfOpenProbe(node string) {
+// ReleaseHalfOpenProbe clears the in-flight probe flag without changing breaker state
+// when a half-open probe ends without a transient or internal failure. A caller that
+// claims a request with IsRequestAllowed and then gives up before it can record a
+// success or a failure, such as when its own context is canceled, must call it so the
+// next request can probe the node.
+func (m *ConnManager[C]) ReleaseHalfOpenProbe(node string) {
 	m.cbMu.Lock()
 	defer m.cbMu.Unlock()
 	if cb, exists := m.cbStates[node]; exists && cb.state == StateHalfOpen {
@@ -122,7 +125,7 @@ func (m *ConnManager[C]) releaseHalfOpenProbe(node string) {
 func (m *ConnManager[C]) RecordFailure(node string, err error) {
 	// Only record failure if the error is transient or internal
 	if !IsTransientError(err) && !IsInternalError(err) {
-		m.releaseHalfOpenProbe(node)
+		m.ReleaseHalfOpenProbe(node)
 		return
 	}
 	m.cbMu.Lock()

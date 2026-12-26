@@ -34,6 +34,7 @@ Release Notes.
 - Fix measure queries failing with `query memory pool exhausted` when a time-ordered merge just fits the query's memory, or has many blocks. The scan now slices such a merge when that saves enough memory, and opens one slice at a time.
 - Stop one silent FODC agent from holding up every metrics request on the proxy for up to 5 minutes: `/metrics` and `/metrics-windows` now wait for their agents for at most 80% of `--http-write-timeout`, whatever the window.
 - Upgrade `hono` to 4.13.28 in MCP to address GHSA-fchq-xxfc-3c5m.
+- Release the circuit breaker's half-open probe when a batch write ends without a recorded success or failure, such as when its writer cancels the stream or the stream cannot be opened. The batch publisher kept the probe, so a healthy node whose breaker had cooled down after a brief overload rejected every later write from that liaison as `circuit breaker open` until restart.
 
 ### Features
 

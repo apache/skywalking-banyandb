@@ -157,138 +157,158 @@ func (bp *batchPublisher) Publish(ctx context.Context, topic bus.Topic, messages
 			err = multierr.Append(err, fmt.Errorf("circuit breaker open for node %s", node))
 			continue
 		}
-
-		sendData := func() (success bool) {
-			if stream, ok := bp.streams[node]; ok {
-				defer func() {
-					if !success {
-						delete(bp.streams, node)
-					}
-				}()
-				select {
-				case <-ctx.Done():
-					return false
-				case <-stream.client.Context().Done():
-					return false
-				default:
-				}
-				// Stamp sender identity on the first frame of each stream.
-				if !stream.firstFrameSent {
-					r.SenderNode = bp.pub.selfNode
-					r.SenderRole = bp.pub.selfRole
-					r.SenderTier = bp.pub.selfTier
-				} else {
-					r.SenderNode = ""
-					r.SenderRole = ""
-					r.SenderTier = ""
-				}
-				errSend := bp.retrySend(ctx, stream.client, r, node)
-				if errSend != nil {
-					err = multierr.Append(err, fmt.Errorf("failed to send message to node %s: %w", node, errSend))
-					// Record failure for circuit breaker (only for transient/internal errors)
-					bp.pub.connMgr.RecordFailure(node, errSend)
-					return false
-				}
-				if !stream.firstFrameSent {
-					ws := bp.streams[node]
-					ws.firstFrameSent = true
-					ws.firstFrameAt = time.Now()
-					bp.streams[node] = ws
-				}
-				// Record success for circuit breaker
-				bp.pub.connMgr.RecordSuccess(node)
-				return true
-			}
-			return false
-		}
-		if sendData() {
-			continue
-		}
-
-		select {
-		case <-ctx.Done():
+		stop, errPublish := bp.publishOne(ctx, topic, m, r, node)
+		if stop {
 			return nil, ctx.Err()
-		default:
 		}
-		if bp.failedNodes != nil {
-			if ce := bp.failedNodes[node]; ce != nil {
-				err = multierr.Append(err, ce)
-			}
-			continue
-		}
-		var nodeClient *client
-		// nolint: contextcheck
-		if func() bool {
-			var clientOK bool
-			nodeClient, clientOK = bp.pub.connMgr.GetClient(node)
-			if !clientOK {
-				err = multierr.Append(err, fmt.Errorf("failed to get client for node %s", node))
-				return true
-			}
-			succeed, ce := bp.pub.checkWritable(ctx, node, topic)
-			if succeed {
-				return false
-			}
-			if bp.failedNodes == nil {
-				bp.failedNodes = make(map[string]*common.Error)
-			}
-			bp.failedNodes[node] = ce
-			err = multierr.Append(err, ce)
-			return true
-		}() {
-			continue
-		}
-
-		streamCtx, cancel := context.WithCancel(ctx)
-		// this assignment is for getting around the go vet lint
-		deferFn := cancel
-		stream, errCreateStream := nodeClient.client.Send(streamCtx)
-		if errCreateStream != nil {
-			// Release the stream context when Send fails because no response listener will own it.
-			cancel()
-			err = multierr.Append(err, fmt.Errorf("failed to get stream for node %s: %w", node, errCreateStream))
-			continue
-		}
-		streamBatchStart := time.Now()
-		batchGroup := m.Group()
-		streamTiming := &batchTiming{}
-		bp.streams[node] = writeStream{
-			client:     stream,
-			ctxDoneCh:  streamCtx.Done(),
-			cancel:     cancel,
-			batchStart: streamBatchStart,
-			group:      batchGroup,
-			timing:     streamTiming,
-		}
-		var batchOp string
-		var batchInfo nodeInfo
-		if bp.topic != nil {
-			batchOp = apidata.OperationOf(*bp.topic)
-		}
-		if bp.pub != nil {
-			batchInfo = bp.pub.getNodeInfo(node)
-		}
-		if bp.hasMetrics() {
-			bp.pub.metrics.totalBatchStarted.Inc(1, batchOp, batchGroup, node, batchInfo.role, batchInfo.tier)
-		}
-		if bp.hasMigrationMetrics() {
-			bp.pub.migrationMetrics.totalBatchStarted.Inc(1, batchOp, batchGroup, node, batchInfo.role, batchInfo.tier)
-		}
-		// Buffer the one terminal result so cancellation cannot drop it before Close collects it.
-		bp.f.events = append(bp.f.events, make(chan batchEvent, 1))
-		_ = sendData()
-		nodeName := node
-		recvStream := stream
-		recvDeferFn := deferFn
-		recvBC := bp.f.events[len(bp.f.events)-1]
-		recvBatchStart := streamBatchStart
-		recvGroup := batchGroup
-		recvTiming := streamTiming
-		run.Go(ctx, "batch-stream-recv", bp.pub.log, func(runCtx context.Context) {
-			bp.listenBatchResponse(runCtx, recvStream, recvDeferFn, recvBC, nodeName, recvBatchStart, recvGroup, recvTiming)
-		})
+		err = multierr.Append(err, errPublish)
 	}
 	return nil, err
+}
+
+// publishOne sends a message that the node's circuit breaker has allowed, opening the node's stream for this batch
+// if it has none. An allowed request may hold the breaker's single half-open probe, and a probe that is never given
+// back keeps a healthy node rejected until a restart, so publishOne releases it unless it records a success or a
+// failure for the node. stop reports that the caller's context was done before the message could be sent.
+func (bp *batchPublisher) publishOne(ctx context.Context, topic bus.Topic, m bus.Message, r *clusterv1.SendRequest, node string) (stop bool, err error) {
+	outcomeRecorded := false
+	defer func() {
+		if !outcomeRecorded {
+			bp.pub.connMgr.ReleaseHalfOpenProbe(node)
+		}
+	}()
+	sent, recorded, err := bp.sendOnStream(ctx, node, r)
+	outcomeRecorded = recorded
+	if sent {
+		return false, nil
+	}
+
+	select {
+	case <-ctx.Done():
+		return true, err
+	default:
+	}
+	if bp.failedNodes != nil {
+		if ce := bp.failedNodes[node]; ce != nil {
+			err = multierr.Append(err, ce)
+		}
+		return false, err
+	}
+	nodeClient, errClient := bp.writableClient(ctx, node, topic)
+	if errClient != nil {
+		return false, multierr.Append(err, errClient)
+	}
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	stream, errCreateStream := nodeClient.client.Send(streamCtx)
+	if errCreateStream != nil {
+		// Release the stream context when Send fails because no response listener will own it.
+		cancel()
+		return false, multierr.Append(err, fmt.Errorf("failed to get stream for node %s: %w", node, errCreateStream))
+	}
+	ws := writeStream{
+		client:     stream,
+		ctxDoneCh:  streamCtx.Done(),
+		cancel:     cancel,
+		batchStart: time.Now(),
+		group:      m.Group(),
+		timing:     &batchTiming{},
+	}
+	events := bp.startStream(node, ws)
+	_, recorded, errSend := bp.sendOnStream(ctx, node, r)
+	outcomeRecorded = outcomeRecorded || recorded
+	err = multierr.Append(err, errSend)
+	run.Go(ctx, "batch-stream-recv", bp.pub.log, func(runCtx context.Context) {
+		bp.listenBatchResponse(runCtx, ws.client, ws.cancel, events, node, ws.batchStart, ws.group, ws.timing)
+	})
+	return false, err
+}
+
+// sendOnStream sends r on the node's open stream of this batch, if it has one, and records the result with the
+// node's circuit breaker. A stream that cannot take r is dropped from the batch. recorded reports whether a success
+// or a failure was recorded; a canceled caller or stream records neither.
+func (bp *batchPublisher) sendOnStream(ctx context.Context, node string, r *clusterv1.SendRequest) (sent, recorded bool, err error) {
+	stream, ok := bp.streams[node]
+	if !ok {
+		return false, false, nil
+	}
+	defer func() {
+		if !sent {
+			delete(bp.streams, node)
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return false, false, nil
+	case <-stream.client.Context().Done():
+		return false, false, nil
+	default:
+	}
+	// Stamp sender identity on the first frame of each stream.
+	if !stream.firstFrameSent {
+		r.SenderNode = bp.pub.selfNode
+		r.SenderRole = bp.pub.selfRole
+		r.SenderTier = bp.pub.selfTier
+	} else {
+		r.SenderNode = ""
+		r.SenderRole = ""
+		r.SenderTier = ""
+	}
+	if errSend := bp.retrySend(ctx, stream.client, r, node); errSend != nil {
+		// Record failure for circuit breaker (only for transient/internal errors)
+		bp.pub.connMgr.RecordFailure(node, errSend)
+		return false, true, fmt.Errorf("failed to send message to node %s: %w", node, errSend)
+	}
+	if !stream.firstFrameSent {
+		stream.firstFrameSent = true
+		stream.firstFrameAt = time.Now()
+		bp.streams[node] = stream
+	}
+	// Record success for circuit breaker
+	bp.pub.connMgr.RecordSuccess(node)
+	return true, true, nil
+}
+
+// writableClient returns the node's client if the node accepts writes on topic. A node that does not is kept in
+// failedNodes, so the rest of the batch does not try it again.
+func (bp *batchPublisher) writableClient(ctx context.Context, node string, topic bus.Topic) (*client, error) {
+	nodeClient, ok := bp.pub.connMgr.GetClient(node)
+	if !ok {
+		return nil, fmt.Errorf("failed to get client for node %s", node)
+	}
+	succeed, ce := bp.pub.checkWritable(ctx, node, topic)
+	if succeed {
+		return nodeClient, nil
+	}
+	if bp.failedNodes == nil {
+		bp.failedNodes = make(map[string]*common.Error)
+	}
+	bp.failedNodes[node] = ce
+	return nil, ce
+}
+
+// startStream registers the node's new stream for this batch, counts the batch as started, and returns the channel
+// the stream's terminal result is collected from.
+func (bp *batchPublisher) startStream(node string, ws writeStream) chan batchEvent {
+	bp.streams[node] = ws
+	var batchOp string
+	var batchInfo nodeInfo
+	if bp.topic != nil {
+		batchOp = apidata.OperationOf(*bp.topic)
+	}
+	if bp.pub != nil {
+		batchInfo = bp.pub.getNodeInfo(node)
+	}
+	if bp.hasMetrics() {
+		bp.pub.metrics.totalBatchStarted.Inc(1, batchOp, ws.group, node, batchInfo.role, batchInfo.tier)
+	}
+	if bp.hasMigrationMetrics() {
+		bp.pub.migrationMetrics.totalBatchStarted.Inc(1, batchOp, ws.group, node, batchInfo.role, batchInfo.tier)
+	}
+	// Buffer the one terminal result so cancellation cannot drop it before Close collects it.
+	events := make(chan batchEvent, 1)
+	bp.f.events = append(bp.f.events, events)
+	return events
 }
 
 func (bp *batchPublisher) hasMetrics() bool {

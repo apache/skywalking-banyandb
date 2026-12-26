@@ -922,15 +922,32 @@ func TestOrderedQueriesShareThePool(t *testing.T) {
 	budget := protector.NewQueryBudget(limitedMemory{limit: 64 << 20})
 	const queries = 32
 	var group sync.WaitGroup
+	workersCtx, cancelWorkers := context.WithTimeout(t.Context(), 2*time.Minute)
+	// Stop and join readers before the fixture is removed, including when an assertion fails.
+	defer func() {
+		cancelWorkers()
+		group.Wait()
+	}()
 	errs := make(chan error, queries)
 	for range queries {
 		group.Go(func() {
 			for {
-				ctx, release, err := budget.AdmitStreamContext(query.WithIncrementalResults(context.Background()))
+				select {
+				case <-workersCtx.Done():
+					errs <- workersCtx.Err()
+					return
+				case <-time.After(time.Millisecond):
+				}
+				// Match public streaming: each attempt has its own progress clock and retains the idle timeout.
+				scanCtx, _ := query.WithScanClock(query.WithIncrementalResults(workersCtx))
+				ctx, release, err := budget.AdmitStreamContext(scanCtx)
 				if err != nil {
-					// The pool is full. A client tries again.
-					time.Sleep(time.Millisecond)
-					continue
+					if errors.Is(err, protector.ErrQueryResourceExhausted) {
+						// The pool is full. A client tries again until the worker deadline.
+						continue
+					}
+					errs <- err
+					return
 				}
 				traces, err := countOrdered(ctx, fixture, timeRange)
 				lease, _ := query.BudgetLeaseFromContext(ctx)
