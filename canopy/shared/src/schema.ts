@@ -46,6 +46,7 @@ export enum CompressMethod {
   ZSTD = 'COMPRESSION_METHOD_ZSTD',
 }
 
+/** @deprecated Encoding is selected automatically. Retained for existing schema compatibility. */
 export enum EncodingMethod {
   UNSPECIFIED = 'ENCODING_METHOD_UNSPECIFIED',
   GORILLA = 'ENCODING_METHOD_GORILLA',
@@ -145,6 +146,7 @@ export interface FieldSpec {
   readonly name: string;
   readonly fieldType: FieldType;
   readonly compressionMethod?: CompressMethod;
+  /** @deprecated Ignored by the engine. Retained for existing schema compatibility. */
   readonly encodingMethod?: EncodingMethod;
 }
 

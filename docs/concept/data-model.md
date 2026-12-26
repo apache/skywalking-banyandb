@@ -79,11 +79,9 @@ tag_families:
 fields:
   - name: total
     field_type: FIELD_TYPE_INT
-    encoding_method: ENCODING_METHOD_GORILLA
     compression_method: COMPRESSION_METHOD_ZSTD
   - name: value
     field_type: FIELD_TYPE_INT
-    encoding_method: ENCODING_METHOD_GORILLA
     compression_method: COMPRESSION_METHOD_ZSTD
 entity:
   tag_names:
@@ -123,12 +121,11 @@ functions to them.
 - **DATA_BINARY** : Raw binary
 - **FLOAT** : 64 bits double-precision floating-point number
 
-`Measure` declares the following encoding/compression options on each field:
+`Measure` retains `encoding_method` and its enum values for compatibility with existing schemas. The field is deprecated and ignored; omit it from new schemas. The engine selects encoding automatically.
 
-- **GORILLA** (`encoding_method`) : a lossless encoding hint for numerical sequences with similar values.
-- **ZSTD** (`compression_method`) : Zstandard, a real-time compression algorithm with high compression ratios.
+`Measure` declares **ZSTD** (`compression_method`): Zstandard, a real-time compression algorithm with high compression ratios.
 
-> **How values are actually encoded on disk.** These two enums are schema-level *hints*; the columnar storage engine selects the concrete encoding from the value type and data shape, not from the enum. Numeric (`INT`/`FLOAT`) field columns are delta / delta-of-delta / const encoded with zigzag-varint (floats are first converted to a decimal-int mantissa + exponent); non-numeric columns use dictionary or plain encoding. ZSTD is applied generically by a size threshold (whole index blocks and byte payloads ≥ 128 bytes), not per field. See [Storage & File Format](storage-and-format.md#7-encoding--compression-primitives-shared) for the exact scheme.
+> **How values are actually encoded on disk.** The columnar storage engine selects the concrete encoding from the value type and data shape. Numeric (`INT`/`FLOAT`) field columns are delta / delta-of-delta / const encoded with zigzag-varint (floats are first converted to a decimal-int mantissa + exponent); non-numeric columns use dictionary or plain encoding. ZSTD is applied generically by a size threshold (whole index blocks and byte payloads ≥ 128 bytes), not per field. See [Storage & File Format](storage-and-format.md#7-encoding--compression-primitives-shared) for the exact scheme.
 
 Another option named `interval` indicates the time range between two adjacent data points in a time series and implies that all data points belonging to the same time series are distributed based on a fixed interval. A better practice for naming a measure is to append the interval literal to the tail, for example, `service_cpm_minute`.
 
