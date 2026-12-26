@@ -323,6 +323,9 @@ func (v *orderedTSVecScan) materializeTimestampWindow(ctx context.Context, count
 	owner := &leaseChargeOwner{lease: v.lease}
 	bytes := orderedBatchCapBytes(v.schema, count)
 	if err = chargeTimestampOutput(owner, bytes); err != nil {
+		if count > 1 && errors.Is(err, protector.ErrQueryResourceExhausted) {
+			return nil, errIndexWindowTooLarge
+		}
 		return nil, err
 	}
 	batch := newTimestampOutput(v.schema, count)
