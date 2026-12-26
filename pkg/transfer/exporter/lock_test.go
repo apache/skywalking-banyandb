@@ -20,22 +20,136 @@ package exporter
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	transferv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/transfer/v1"
+	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/format/manifest"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/resume"
 )
+
+// folderPath is what an export locks for its output directory.
+func folderPath(opts testOptions) string { return filepath.Join(opts.Output, manifest.FileName) }
 
 // requireNoLockFile checks the run that ended left no lock file.
 func requireNoLockFile(t *testing.T, opts testOptions, when string) {
 	t.Helper()
-	if _, err := os.Stat(resume.LockPath(ProgressPath(opts.Export))); !os.IsNotExist(err) {
-		t.Fatalf("the lock file is removed %s: %v", when, err)
+	for _, path := range []string{ProgressPath(opts.Export), folderPath(opts)} {
+		if _, err := os.Stat(resume.LockPath(path)); !os.IsNotExist(err) {
+			t.Fatalf("the lock file of %s is removed %s: %v", path, when, err)
+		}
+	}
+}
+
+// Whoever writes the output directory keeps an export out of it, wherever its progress file is.
+func TestRunExport_AnotherWriterOfTheOutputDirectoryExits1(t *testing.T) {
+	f := exportFake()
+	opts, _ := exportOptions(t, f)
+	opts.Checkpoint = filepath.Join(t.TempDir(), "progress.json")
+	unlock, err := resume.Lock(folderPath(opts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireExit(t, runExport(t, f, opts), exitcode.ExitUsage, "another bydbctl is using "+folderPath(opts))
+	if len(f.plans) != 0 || len(f.schema.calls()) != 0 {
+		t.Fatalf("nothing is asked of the cluster: plans %v, schema %v", f.plans, f.schema.calls())
+	}
+	if _, err = os.Stat(resume.LockPath(opts.Checkpoint)); !os.IsNotExist(err) {
+		t.Fatalf("a refused export releases the progress file: %v", err)
+	}
+	if err = unlock(); err != nil {
+		t.Fatal(err)
+	}
+	if err = runExport(t, f, opts); err != nil {
+		t.Fatal(err)
+	}
+	requireNoLockFile(t, opts, "with the export done")
+}
+
+func TestRunExport_KeepsOtherWritersOutOfTheOutputDirectory(t *testing.T) {
+	f := exportFake()
+	opts, log := exportOptions(t, f)
+	opts.Checkpoint = filepath.Join(t.TempDir(), "progress.json")
+	saved := writeProgress
+	defer func() { writeProgress = saved }()
+	var mu sync.Mutex
+	var tries []error
+	writeProgress = func(path string, v any) error {
+		unlock, err := resume.Lock(folderPath(opts))
+		if err == nil {
+			_ = unlock()
+		}
+		mu.Lock()
+		tries = append(tries, err)
+		mu.Unlock()
+		return saved(path, v)
+	}
+	if err := runExport(t, f, opts); err != nil {
+		t.Fatalf("%v\n%s", err, log)
+	}
+	if len(tries) == 0 {
+		t.Fatal("nobody tried to lock the directory")
+	}
+	for _, err := range tries {
+		if !errors.Is(err, resume.ErrLocked) {
+			t.Fatalf("the directory is locked while the export runs: %v", err)
+		}
+	}
+}
+
+// A file system without locks is no reason to refuse an export with its progress file elsewhere.
+func TestRunExport_GoesOnWhenTheFileSystemHasNoLocks(t *testing.T) {
+	saved := lockWith
+	defer func() { lockWith = saved }()
+	lockWith = func(path string, _ io.Writer) (func() error, error) {
+		return nil, fmt.Errorf("%s cannot be locked: %w", path, fs.ErrLockUnsupported)
+	}
+	f := exportFake()
+	opts, log := exportOptions(t, f)
+	opts.Checkpoint = filepath.Join(t.TempDir(), "progress.json")
+	if err := runExport(t, f, opts); err != nil {
+		t.Fatalf("%v\n%s", err, log)
+	}
+	if want := "WARN " + folderPath(opts) + " cannot be locked"; !strings.Contains(log.String(), want) {
+		t.Fatalf("log lacks %q:\n%s", want, log)
+	}
+}
+
+// Any other failure may hide a holder.
+func TestRunExport_AnUnusableLockFileOfTheOutputDirectoryExits1(t *testing.T) {
+	f := exportFake()
+	opts, _ := exportOptions(t, f)
+	opts.Checkpoint = filepath.Join(t.TempDir(), "progress.json")
+	if err := os.MkdirAll(resume.LockPath(folderPath(opts)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	requireExit(t, runExport(t, f, opts), exitcode.ExitUsage, folderPath(opts)+" cannot be locked")
+}
+
+func TestRunExport_AStaleLockFileDoesNotFillTheOutputDirectory(t *testing.T) {
+	f := exportFake()
+	opts, log := exportOptions(t, f)
+	if err := os.MkdirAll(opts.Output, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(resume.LockPath(folderPath(opts)), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runExport(t, f, opts); err != nil {
+		t.Fatalf("%v\n%s", err, log)
+	}
+	if strings.Contains(log.String(), "removing") {
+		t.Fatalf("a lock file is no leftover of an export:\n%s", log)
 	}
 }
 
