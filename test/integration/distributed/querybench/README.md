@@ -167,6 +167,8 @@ The first data query is the streaming scan, measured against the idle heap and R
 
 The reports are `stream-stream-large.json` and `stream-stream-large.md`. Fewer than three repetitions or a smaller `DQB_STREAM_LARGE_SPANS` value cannot pass the gate. This is a native timestamp-window memory gate; it does **not** establish bounded memory for query-wide exact deduplication, index-key ordering, BydbQL or shared fragmentation. The separate comparison benchmarks measure small windows and indexed cases.
 
+The large-scan harness saves idle and peak heap profiles under `heap/<api>-<repeat>/`, with separate peaks for total live heap and query-attributed heap. Use `go tool pprof -top -inuse_space <profile.pb.gz>` to investigate a failed gate. A failed stream records the rows and chunks received before its error; those partial results never count as a successful or correct scan.
+
 ### The large streamed trace scan
 
 `DQB_STREAM_LARGE=1` runs `TestTraceStreamLarge`, the memory gate of the streamed trace query, with the servers, limits and data shape of the comparison and 10,000,000 spans:
