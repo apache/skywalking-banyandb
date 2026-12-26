@@ -432,16 +432,14 @@ export function ResourceDetailPage({
             {' '}Fields
           </div>
           <SpecTable
-            head={['Field', 'Type', 'Encoding · Compression']}
+            head={['Field', 'Type', 'Compression']}
             rows={(resource as MeasureSchema).fields?.map((field) => {
               const typeLabel = FIELD_TYPE_LABEL[field.fieldType] ?? field.fieldType;
-              const enc = stripPrefix(field.encodingMethod);
               const comp = stripPrefix(field.compressionMethod);
-              const encComp = [enc, comp].filter(Boolean).join(' · ') || <span className="dim">—</span>;
               return [
                 <span key="name" className="mono">{field.name}</span>,
                 <span key="type" className="type-pill">{typeLabel}</span>,
-                <span key="enc" className="mono dim">{encComp}</span>,
+                <span key="compression" className="mono dim">{comp || <span className="dim">—</span>}</span>,
               ];
             }) ?? []}
           />

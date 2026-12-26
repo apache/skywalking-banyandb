@@ -3629,7 +3629,7 @@ FieldSpec is the specification of field
 | ----- | ---- | ----- | ----------- |
 | name | [string](#string) |  | name is the identity of a field |
 | field_type | [FieldType](#banyandb-database-v1-FieldType) |  | field_type denotes the type of field value |
-| encoding_method | [EncodingMethod](#banyandb-database-v1-EncodingMethod) |  | encoding_method indicates how to encode data during writing |
+| encoding_method | [EncodingMethod](#banyandb-database-v1-EncodingMethod) |  | **Deprecated.** Deprecated: ignored by the storage engine, which selects encoding automatically. Retained for compatibility with existing schemas; new schemas should omit this field. |
 | compression_method | [CompressionMethod](#banyandb-database-v1-CompressionMethod) |  | compression_method indicates how to compress data during writing |
 
 
@@ -3886,7 +3886,8 @@ TraceTagSpec defines the specification of a tag in a trace.
 <a name="banyandb-database-v1-EncodingMethod"></a>
 
 ### EncodingMethod
-
+Deprecated: encoding is selected automatically by the storage engine.
+Retained to read existing schemas; callers should omit FieldSpec.encoding_method.
 
 | Name | Number | Description |
 | ---- | ------ | ----------- |

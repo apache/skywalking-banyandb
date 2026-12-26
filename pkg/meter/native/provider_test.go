@@ -16,11 +16,17 @@
 package native
 
 import (
+	"context"
 	"testing"
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 
+	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	"github.com/apache/skywalking-banyandb/api/validate"
+	"github.com/apache/skywalking-banyandb/banyand/metadata"
+	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/meter"
 )
@@ -57,4 +63,38 @@ func TestScopeLabelTagsAlignWithValues(t *testing.T) {
 		}
 		require.Equal(t, scope.GetLabels(), actual)
 	}
+}
+
+func TestGeneratedNativeMeasureOmitsEncodingMethod(t *testing.T) {
+	registry := &captureMeasureRegistry{}
+	p := &provider{metadata: captureMeasureRepo{registry: registry}}
+	name, err := p.createMeasure(t.Context(), "requests", "service")
+	require.NoError(t, err)
+	require.Equal(t, "requests", name)
+	require.NotNil(t, registry.measure)
+	require.NoError(t, registry.measure.Validate())
+	require.NoError(t, validate.Measure(registry.measure))
+	encoded, marshalErr := protojson.Marshal(registry.measure)
+	require.NoError(t, marshalErr)
+	require.NotContains(t, string(encoded), "encodingMethod")
+	require.Equal(t, "COMPRESSION_METHOD_ZSTD", registry.measure.Fields[0].GetCompressionMethod().String())
+}
+
+type captureMeasureRepo struct {
+	metadata.Repo
+	registry *captureMeasureRegistry
+}
+
+func (r captureMeasureRepo) MeasureRegistry() schema.Measure {
+	return r.registry
+}
+
+type captureMeasureRegistry struct {
+	schema.Measure
+	measure *databasev1.Measure
+}
+
+func (r *captureMeasureRegistry) CreateMeasure(_ context.Context, measure *databasev1.Measure) (int64, error) {
+	r.measure = measure
+	return 1, nil
 }

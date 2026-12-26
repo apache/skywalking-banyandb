@@ -25,7 +25,7 @@ These are the things you will assume wrong on first contact. Pin them in any har
 - **Query `Limit` defaults to 100.** A query against 1000 written rows returns 100 silently. Always set `Limit` explicitly when the test cares about totals; a parity check that "passes" by comparing 100 vs 100 truncations is meaningless.
 - **Write timestamps must be millisecond-aligned.** The validator rejects sub-millisecond precision with `STATUS_INVALID_TIMESTAMP`. `time.Now()` has nanosecond precision and will be rejected — `time.Now().Truncate(time.Millisecond)` first.
 - **Default root paths point at `/tmp`, not at any subdirectory.** `--measure-root-path` (and `--stream-root-path`, `--property-root-path`, `--trace-root-path`, `--schema-server-root-path`) all default to `/tmp`. The quick-start docker-compose mounts `/tmp/banyanDB` and ignores it; the binary still writes to `/tmp/measure/...`. For any harness that needs persistence, override every root path to your bind-mounted dir.
-- **`FieldSpec` requires both `EncodingMethod` and `CompressionMethod`.** Creating a measure programmatically without setting these returns `compression method is unspecified`. Use `EncodingMethod_ENCODING_METHOD_GORILLA` + `CompressionMethod_COMPRESSION_METHOD_ZSTD` as a safe default for numeric fields.
+- **Set `FieldSpec.CompressionMethod` to `CompressionMethod_COMPRESSION_METHOD_ZSTD`.** Omitting compression returns `compression method is unspecified`. Omit the deprecated `EncodingMethod` on new fields; the engine selects encoding automatically. Preserve existing encoding values when updating old schemas, whose field definitions remain immutable.
 
 ## Fixture strategy
 

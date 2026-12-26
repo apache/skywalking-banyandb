@@ -38,11 +38,9 @@ measure:
     - entity_id
   fields:
   - compressionMethod: COMPRESSION_METHOD_ZSTD
-    encodingMethod: ENCODING_METHOD_GORILLA
     fieldType: FIELD_TYPE_INT
     name: value
   - compressionMethod: COMPRESSION_METHOD_ZSTD
-    encodingMethod: ENCODING_METHOD_GORILLA
     fieldType: FIELD_TYPE_INT
     name: total
   interval: 1m

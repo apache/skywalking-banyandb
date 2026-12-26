@@ -4,6 +4,10 @@ Release Notes.
 
 ## 0.13.0
 
+### API Changes
+
+- Deprecate `FieldSpec.encoding_method` and `EncodingMethod`: the storage engine selects encoding automatically. New schemas omit the setting; existing schema names, enum values, and field flags remain readable.
+
 ### Bug Fixes
 
 - Restore the measure grammar coverage audit with rejection cases for trace-only, duplicate, and malformed WITH options.

@@ -129,3 +129,52 @@ describe('MeasureForm — edit mode immutable fields', () => {
     expect(nameInput).toHaveValue('mymeasure');
   });
 });
+
+describe('MeasureForm — deprecated encoding compatibility', () => {
+  it('omits encoding from new fields and does not offer an encoding selector', async () => {
+    vi.mocked(apiDataSource.createMeasure).mockResolvedValue({} as never);
+    const { container } = render(<MeasureForm mode="create" groupName={GROUP} onClose={vi.fn()} />, { wrapper: makeWrapper() });
+    setValue(screen.getByPlaceholderText('service_cpm_minute'), 'mymeasure');
+    setValue(screen.getByPlaceholderText('tag_name'), 'mytag');
+    fireEvent.click(screen.getByRole('button', { name: 'mytag' }));
+    fireEvent.click(screen.getByRole('button', { name: /Add field/ }));
+    setValue(screen.getByPlaceholderText('field_name'), 'value');
+    expect(container.querySelector('option[value^="ENCODING_METHOD_"]')).toBeNull();
+    submitForm(container);
+    await waitFor(() => expect(apiDataSource.createMeasure).toHaveBeenCalled());
+    const request = vi.mocked(apiDataSource.createMeasure).mock.lastCall![0];
+    expect(request.measure.fields[0]).not.toHaveProperty('encodingMethod');
+  });
+
+  it.each(['ENCODING_METHOD_GORILLA', 'ENCODING_METHOD_UNSPECIFIED', undefined])(
+    'preserves existing encoding %s when editing without adding it to new fields', async (encodingMethod) => {
+      vi.mocked(apiDataSource.updateMeasure).mockClear();
+      vi.mocked(apiDataSource.getResource).mockResolvedValue({
+        metadata: { name: 'mymeasure', group: GROUP },
+        tagFamilies: [{ name: 'default', tags: [{ name: 'mytag', type: 'TAG_TYPE_STRING' }] }],
+        fields: [{ name: 'old_value', fieldType: 'FIELD_TYPE_INT', compressionMethod: 'COMPRESSION_METHOD_ZSTD',
+          ...(encodingMethod !== undefined ? { encodingMethod } : {}) }],
+        entity: { tagNames: ['mytag'] },
+        interval: '1m',
+      } as never);
+      vi.mocked(apiDataSource.updateMeasure).mockResolvedValue({} as never);
+      const { container } = render(
+        <MeasureForm mode="edit" groupName={GROUP} initialName="mymeasure" onClose={vi.fn()} />,
+        { wrapper: makeWrapper() },
+      );
+      await screen.findByDisplayValue('old_value');
+      expect(container.querySelector('option[value^="ENCODING_METHOD_"]')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: /Add field/ }));
+      setValue(screen.getAllByPlaceholderText('field_name')[1], 'new_value');
+      submitForm(container);
+      await waitFor(() => expect(apiDataSource.updateMeasure).toHaveBeenCalled());
+      const request = vi.mocked(apiDataSource.updateMeasure).mock.lastCall![2];
+      if (encodingMethod !== undefined) {
+        expect(request.measure.fields[0]).toHaveProperty('encodingMethod', encodingMethod);
+      } else {
+        expect(request.measure.fields[0]).not.toHaveProperty('encodingMethod');
+      }
+      expect(request.measure.fields[1]).not.toHaveProperty('encodingMethod');
+    },
+  );
+});

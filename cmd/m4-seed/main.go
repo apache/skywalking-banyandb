@@ -173,19 +173,19 @@ func main() {
 			Fields: []*databasev1.FieldSpec{
 				{
 					Name: "request_count", FieldType: databasev1.FieldType_FIELD_TYPE_INT,
-					EncodingMethod: databasev1.EncodingMethod_ENCODING_METHOD_GORILLA, CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
+					CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
 				},
 				{
 					Name: "cpu_usage", FieldType: databasev1.FieldType_FIELD_TYPE_FLOAT,
-					EncodingMethod: databasev1.EncodingMethod_ENCODING_METHOD_GORILLA, CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
+					CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
 				},
 				{
 					Name: "memory_usage", FieldType: databasev1.FieldType_FIELD_TYPE_FLOAT,
-					EncodingMethod: databasev1.EncodingMethod_ENCODING_METHOD_GORILLA, CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
+					CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
 				},
 				{
 					Name: "latency_ms", FieldType: databasev1.FieldType_FIELD_TYPE_FLOAT,
-					EncodingMethod: databasev1.EncodingMethod_ENCODING_METHOD_GORILLA, CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
+					CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
 				},
 			},
 			Interval: "30s",
@@ -215,11 +215,11 @@ func main() {
 			Fields: []*databasev1.FieldSpec{
 				{
 					Name: "total", FieldType: databasev1.FieldType_FIELD_TYPE_INT,
-					EncodingMethod: databasev1.EncodingMethod_ENCODING_METHOD_GORILLA, CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
+					CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
 				},
 				{
 					Name: "value", FieldType: databasev1.FieldType_FIELD_TYPE_INT,
-					EncodingMethod: databasev1.EncodingMethod_ENCODING_METHOD_GORILLA, CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
+					CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
 				},
 			},
 			Interval: "1m",
