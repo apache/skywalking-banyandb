@@ -48,6 +48,7 @@ When an operator designates a lifecycle stage (e.g., `cold`) with S3 storage, th
 7. **Zero-Staging HTTP Range-GET Query Path**: Data nodes never download multi-gigabyte segment archives. Columnar slices (`timestamps.bin`, `fv.bin`) stream on demand via an L1 RAM / L2 NVMe block cache (`FileCache`).
 8. **Cross-Replica Compactor & Delayed GC**: Out-of-band maintenance worker merges parts across replica namespaces using native merge algorithms, publishing consolidated manifests with a 1-hour delayed deletion queue protecting active readers.
 9. **Encapsulated Dual Upload Strategy & Shared Driver Reuse**: Reuses existing `pkg/fs/remote/aws` (`s3FS`) and `config.S3Config`, adding `Endpoint` and `UsePathStyle` for MinIO/Ceph compatibility. Encapsulates the dual upload strategy (single PUT for < 16 MB vs chunked Multipart Upload for ≥ 16 MB) completely inside `s3FS.Upload()` via AWS SDK v2 `manager.Uploader`. High-level callers (`backup` and `lifecycle`) stay completely decoupled from Multipart Upload state and `upload_id` tokens, calling `fs.Upload(ctx, path, reader)` uniformly. Extends `remote.FS` with targeted optional sub-interfaces (`StatFS`, `RangeReaderFS`, `IncompleteUploadCleaner`), omitting granular `MultipartFS` from public caller interfaces.
+10. **Native Cruise Self-Logging**: Each S3 subsystem emits low-volume operational summaries (`Info`) and actionable state alerts (`Warn`/`Error`) through `pkg/logger` under a dedicated child module. Existing native self-logging (`banyand/observability/logging`) stores these lines in the `_monitoring_log` stream group with no schema changes and no new CLI flags.
 
 ### Unified Storage Hierarchy & Side Residence Mapping
 
@@ -688,6 +689,31 @@ Subsystem 7 eliminates external metadata dependencies during catastrophic failur
 
 ---
 
+## Operational Self-Logging (Cruise Mode)
+
+### 1. Native Log Integration & Scope
+All seven S3 subsystems emit structured operational logs through `pkg/logger` under dedicated child modules (for example, `lifecycle.cloud-offload`). BanyanDB already routes every `pkg/logger` event into the `_monitoring_log` stream group when an operator enables `--logging-native-enabled`. The native log sink serializes custom key-value fields into the `data.fields` binary tag, so new S3 fields need no schema migration. Standalone, data, liaison, and lifecycle roles already run this native log pipeline. When Subsystem 5 runs as a separate compactor process, it attaches a `logging.NewProducer` unit that mirrors the lifecycle agent.
+
+### 2. Cruise Policy & Buffer Bounds
+Cruise mode is the default `Info` level for S3 subsystems. Each subsystem emits one summary record per coarse unit of work, such as one offloaded segment or one committed shard compaction. It never emits per-file or per-block lines at `Info` level. That limit keeps normal traffic inside the 8 MiB and 8,192-event native log buffer and satisfies Principle 4. Warning and error records fire only on state transitions or sustained degradation, never on every request. Each cruise summary carries an `op_id` correlation field so future detail tools can group related records.
+
+### 3. Per-Subsystem Cruise Log Matrix
+
+| Subsystem | Logger Module | Level | Event | Structured Fields |
+| :--- | :--- | :--- | :--- | :--- |
+| **Sub 1 (Schema, Index & Probe)** | `cloud.index`, `cloud.probe` | `Info`, `Error` | Index rebuild or sync failure, preflight probe pass or failure | `op_id`, `group`, `provider`, `target`, `duration`, `err` |
+| **Sub 2 (Cloud Offload Agent)** | `lifecycle.cloud-offload` | `Info`, `Warn`, `Error` | Segment offload summary, disk watermark transition, quota/throttle/low-speed/SLA alert | `op_id`, `group`, `catalog`, `segment`, `shards`, `parts_in`, `parts_out`, `files`, `bytes`, `duration`, `pruned` |
+| **Sub 3 (Crash Recovery & Orphan Cleanup)** | `lifecycle.cloud-recovery` | `Info`, `Warn`, `Error` | Interrupted session recovery result, scheduled Multipart Upload cleanup summary | `op_id`, `group`, `segment`, `mode`, `aborted`, `failed`, `duration` |
+| **Sub 4 (Query Engine & Cache)** | `storage.cloud-query` | `Warn`, `Error` | Corrupt cache block eviction and self-heal, sustained cache eviction pressure | `op_id`, `group`, `segment`, `part_id`, `cache_tier`, `err` |
+| **Sub 5 (Cross-Replica Compactor)** | `compactor.cloud` | `Info`, `Warn`, `Error` | Shard compaction commit summary, delayed garbage collection batch retirement | `op_id`, `group`, `segment`, `shard_id`, `parts_in`, `parts_out`, `bytes`, `retired`, `duration` |
+| **Sub 6 (Remote Storage Driver)** | `remote.s3` | `Warn`, `Error` | Non-retryable quota or `507` rejection, rate-limit alert (silent on normal requests) | `target`, `operation`, `status_code`, `err` |
+| **Sub 7 (Schema Mirror & Disaster Recovery)** | `cloud.schema-mirror`, `bydbctl.restore` | `Info`, `Error` | Schema revision mirror commit, Disaster Recovery catalog restore summary | `op_id`, `group`, `revision`, `resources`, `duration`, `err` |
+
+### 4. Operator Control
+Operators adjust console and `_monitoring_log` levels per module through the existing `--logging-modules` / `--logging-levels` and `--logging-native-modules` / `--logging-native-levels` flags. S3 subsystems add zero new logging flags.
+
+---
+
 ## Existing Core Behavior vs. New S3 Work Matrix
 
 | Subsystem / Area | **Existing BanyanDB Core (Untouched)** | **New S3 Cloud Work (To Implement)** |
@@ -700,6 +726,7 @@ Subsystem 7 eliminates external metadata dependencies during catastrophic failur
 | **Remote Driver (`pkg/fs/remote/aws`)** | Basic `s3FS` with single `PutObject`, AWS default config. | Encapsulated dual-strategy `s3FS.Upload()` (`manager.Uploader`), `StatFS` (`s3.HeadObject`), `RangeReaderFS` (`s3.GetObjectInput{Range}`), `IncompleteUploadCleaner` (`ListMultipartUploads` + `AbortMultipartUpload`), `Endpoint` & `UsePathStyle` config for MinIO/Ceph. |
 | **Backup Subsystem (`banyand/backup`)** | Snapshot exporter using `remote.FS.Upload()`, 5 GiB S3 cap. | Transparently inherits encapsulated multipart upload (zero 5 GiB cap), custom S3 endpoints, and `Stat()` archive verification. |
 | **Disaster Recovery (`banyand/metadata`, `bydbctl`)** | Manual cluster re-creation, node-local metadata. | Automated remote schema mirroring (`schemas/rev-<rev>.json` + CAS `latest.json`), `bydbctl restore from-remote` zero-state bootstrap from S3. |
+| **Self-Logging (`banyand/observability/logging`, `pkg/logger`)** | Native log sink into `_monitoring_log`, per-module level flags, `lifecycle` native log producer. | Dedicated S3 child modules, cruise `Info` summaries with `op_id`, `logging.NewProducer` for standalone Subsystem 5 compactor. |
 
 ---
 
