@@ -63,8 +63,8 @@ The command checks `--output` as in step 2 before it connects to anything, so a 
 contacting the cluster; then it:
 
 1. connects to the liaisons, lists the groups and validates the selectors;
-2. takes the [lock](#progress-file-lock) of the progress file (`<progress file>.lock`; another `bydbctl` holding it is exit `1`,
-   `another bydbctl is using <file>`) and keeps it for the whole run; checks that `--output` does not exist or is empty (anything else is exit `1`,
+2. takes the [locks](#progress-file-lock) of the progress file (`<progress file>.lock`) and of the output directory
+   (`<output>/manifest.json.lock`; another `bydbctl` holding one of them is exit `1`, `another bydbctl is using <file>`) and keeps them for the whole run; checks that `--output` does not exist or is empty (anything else is exit `1`,
    naming what the directory holds), unless it holds the progress file of an interrupted export, which is then
    [resumed](#resume), or only what an export killed before its first progress write left (`schema/` and temporary files of a
    progress file kept in the output directory, the default one or a `--checkpoint` there), which is removed first; it creates the directory of the progress file (`--checkpoint`) and checks
@@ -272,6 +272,9 @@ only when the mount passes locks to the server (not with `nolock` or `local_lock
 run is exit `1`: put the progress file on a local disk with `--checkpoint`. A lock file that cannot be locked for another reason
 than a holder (a read-only file system, an I/O error, no locks available) is exit `1` with `progress file <file> cannot be locked:
 <cause>`, not `another bydbctl is using`.
+
+An export also locks its output directory, with `<output>/manifest.json.lock`, so that no other export writes there even when the
+progress file is elsewhere. On a file system without file locks it prints a `WARN` for this one and goes on.
 
 A lock file that is not a regular file (a symlink) is never followed: the run fails with `... <file>.lock is not a regular
 file (...); remove it if no bydbctl uses <file>`.
