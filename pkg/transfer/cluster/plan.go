@@ -28,10 +28,12 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	transferv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/transfer/v1"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
 )
 
@@ -71,6 +73,12 @@ func Unsupported(err error) error {
 // frame after it breaks the protocol; a stream that ends without the
 // summary is an error too: without it the coverage is unknown.
 func CollectPlanFrames(stream transferv1.ExportService_PlanClient) (*PlanResult, error) {
+	return CollectPlanFramesWithin(stream, nil)
+}
+
+// CollectPlanFramesWithin is CollectPlanFrames that takes the encoded size of every frame from
+// size before it keeps the frame, so that a plan split over many frames is bounded like one frame.
+func CollectPlanFramesWithin(stream transferv1.ExportService_PlanClient, size *allowance.Allowance) (*PlanResult, error) {
 	result := &PlanResult{}
 	sawSummary := false
 	for {
@@ -80,6 +88,9 @@ func CollectPlanFrames(stream transferv1.ExportService_PlanClient) (*PlanResult,
 		}
 		if recvErr != nil {
 			return nil, fmt.Errorf("plan stream: %w", Unsupported(recvErr))
+		}
+		if err := size.Take(uint64(proto.Size(frame))); err != nil {
+			return nil, fmt.Errorf("plan stream: %w", err)
 		}
 		if sawSummary {
 			return nil, exitcode.Exit(exitcode.ExitRuntime, "plan stream: unexpected %T frame after the summary frame", frame.GetFrame())

@@ -18,6 +18,7 @@
 package csv
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 
@@ -92,6 +93,10 @@ func produceStreamCSV(run *unitRun, unit *transferv1.SegmentUnit, segDir string)
 	if err != nil {
 		return status.Errorf(codes.FailedPrecondition, "stream group %s cannot be exported as CSV: %v", group, err)
 	}
+	match, err := run.settings.matcherFor(streams)
+	if err != nil {
+		return err
+	}
 	resources := make(map[string]*streamResource, len(streams))
 	revisions := make(map[string]int64, len(streams))
 	for _, s := range streams {
@@ -112,18 +117,22 @@ func produceStreamCSV(run *unitRun, unit *transferv1.SegmentUnit, segDir string)
 	for i, shard := range unit.GetShardIds() {
 		fw := run.newWriter(layout, shardPrefix(unit, shard), shard, uint32(i), false, revisions)
 		shardDir := filepath.Join(segDir, nativefmt.ShardDir(shard))
-		if err = writeStreamShard(run, fw, shardDir, resolver, layout, fixed, resources); err != nil {
+		if err = writeStreamShard(run, fw, shardDir, resolver, layout, fixed, resources, match); err != nil {
 			return err
 		}
 		if err = fw.close(); err != nil {
 			return snapshot.ReadError("finish "+shardDir, err)
 		}
+		if run.stopped() {
+			return nil
+		}
 	}
 	return nil
 }
 
+// writeStreamShard writes the rows of one shard that match selects, until a limit stops the unit.
 func writeStreamShard(run *unitRun, fw *fileWriter, shardDir string, resolver *dump.IndexResolver, layout *csvfmt.Layout,
-	fixed map[csvfmt.ColumnKind]int, resources map[string]*streamResource,
+	fixed map[csvfmt.ColumnKind]int, resources map[string]*streamResource, match *matcher,
 ) error {
 	partIDs, err := snapshot.SessionPartIDs(shardDir)
 	if err != nil {
@@ -138,15 +147,38 @@ func writeStreamShard(run *unitRun, fw *fileWriter, shardDir string, resolver *d
 		}
 		part.SetIndexResolver(resolver)
 		part.SetReuseBuffers(true)
+		if match != nil {
+			part.SetTimeRange(match.begin, match.end)
+		}
 		it := part.Iterator()
 		for it.Next() {
+			// A row that does not match sends nothing, so only this notices that the client is gone.
+			if match != nil && run.ctx.Err() != nil {
+				_ = it.Close()
+				_ = part.Close()
+				return snapshot.ReadError("read "+shardDir, run.ctx.Err())
+			}
 			row := it.Row()
+			// The time first: a row outside the range counts nowhere, readable or not.
+			if !match.inRange(row.Timestamp) {
+				continue
+			}
 			subject, entityValues, ok := subjectOf(run, &series, "stream", row.EntityValues)
 			if !ok {
+				run.undecidable++
+				continue
+			}
+			tuple, matched, decidable := match.match(row.EntityValues, subject, entityValues)
+			if !decidable {
+				run.undecidable++
+				run.dropRow("stream " + subject + " rows whose entity does not fit the schema")
+			}
+			if !matched {
 				continue
 			}
 			res, known := resources[subject]
 			if !known {
+				run.undecidable++
 				run.dropRow("stream " + subject + " is not in the schema registry")
 				continue
 			}
@@ -158,7 +190,13 @@ func writeStreamShard(run *unitRun, fw *fileWriter, shardDir string, resolver *d
 			if err = fw.writeRow(subject, cells); err != nil {
 				_ = it.Close()
 				_ = part.Close()
+				if errors.Is(err, csvfmt.ErrRowRefused) {
+					return nil
+				}
 				return snapshot.ReadError("write "+subject+" row", err)
+			}
+			if tuple >= 0 {
+				run.tupleRows[tuple]++
 			}
 		}
 		err = it.Err()

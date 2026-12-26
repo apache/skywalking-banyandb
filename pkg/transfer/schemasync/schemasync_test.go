@@ -20,6 +20,7 @@ package schemasync
 import (
 	"bytes"
 	"context"
+	"errors"
 	"hash/crc32"
 	"maps"
 	"net"
@@ -41,6 +42,7 @@ import (
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 )
 
 // fakeRegistry answers the schema registries' List calls from in-memory resources and
@@ -301,7 +303,7 @@ func TestWriteKind_ErrorRemovesThePartialFile(t *testing.T) {
 		&databasev1.Stream{Metadata: md("g", "ok", 1)},
 		&databasev1.Stream{Metadata: md("g", "bad\xff", 1)}, // invalid UTF-8 fails protojson
 	}
-	if _, err := writeKind(dir, KindStream, msgs); err == nil || !strings.Contains(err.Error(), "encode schema/stream.jsonl") {
+	if _, err := writeKind(dir, KindStream, msgs, nil); err == nil || !strings.Contains(err.Error(), "encode schema/stream.jsonl") {
 		t.Fatalf("want an encode error, got %v", err)
 	}
 	entries, err := os.ReadDir(dir)
@@ -312,7 +314,7 @@ func TestWriteKind_ErrorRemovesThePartialFile(t *testing.T) {
 		t.Fatalf("a failed write leaves %v behind", entries)
 	}
 	// The kind can be written again once the cause is gone.
-	f, err := writeKind(dir, KindStream, msgs[:1])
+	f, err := writeKind(dir, KindStream, msgs[:1], nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -500,5 +502,60 @@ func TestRestrict_SplitsOffTheAddedResources(t *testing.T) {
 	}
 	if want := []string{"indexRule g/r: recorded revision 2, now revision 20", "stream g/gone: removed"}; !reflect.DeepEqual(DiffFingerprints(recorded, known), want) {
 		t.Fatalf("what is left to compare: %v", DiffFingerprints(recorded, known))
+	}
+}
+
+// The limits are the sizes of an export without limits: exactly them fit, one byte less does not.
+func TestExportWithin_StopsAtTheLimits(t *testing.T) {
+	r, groups := registry()
+	conn := serve(t, r)
+	free, err := Export(context.Background(), conn, groups, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk, inMemory uint64
+	for _, f := range free.Files {
+		onDisk += f.Bytes
+	}
+	count := func(m proto.Message) { inMemory += uint64(proto.Size(m)) }
+	for _, g := range groups {
+		count(g)
+		if err = ListGroup(context.Background(), conn, g, func(_ string, m proto.Message) error { count(m); return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		what         string
+		memory, disk uint64
+	}{
+		{name: "exactly enough", memory: inMemory, disk: onDisk},
+		{name: "one byte of memory short", memory: inMemory - 1, disk: onDisk, what: "metadata"},
+		{name: "one byte of disk short", memory: inMemory, disk: onDisk - 1, what: "files"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			disk := allowance.New("files", tc.disk)
+			_, exportErr := ExportWithin(context.Background(), conn, groups, dir, allowance.New("metadata", tc.memory), disk)
+			var exceeded *allowance.ExceededError
+			if errors.As(exportErr, &exceeded) != (tc.what != "") || exceeded != nil && exceeded.What != tc.what {
+				t.Fatalf("want %q exceeded, got %v", tc.what, exportErr)
+			}
+			if tc.what == "" && exportErr != nil {
+				t.Fatal(exportErr)
+			}
+			var written uint64
+			for _, kind := range Kinds {
+				if info, statErr := os.Stat(filepath.Join(dir, Dir, kind+".jsonl")); statErr == nil {
+					written += uint64(info.Size())
+				}
+			}
+			if written > tc.disk || tc.what == "metadata" && written != 0 {
+				t.Fatalf("%d bytes on disk with a limit of %d", written, tc.disk)
+			}
+			if disk.Used() > tc.disk {
+				t.Fatalf("%d bytes taken of %d", disk.Used(), tc.disk)
+			}
+		})
 	}
 }

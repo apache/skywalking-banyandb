@@ -466,3 +466,58 @@ func TestStreamDecodeSelfContained(t *testing.T) {
 	require.NoError(t, it.Err())
 	assert.Equal(t, "test-value", savedTag.GetStr().GetValue(), "DecodeTagValue must be self-contained across Next()")
 }
+
+// Each series has one block: a holds 100 and 200, b 300 and 400, c 150 and 350.
+func TestStreamIteratorTimeRange(t *testing.T) {
+	tmpPath, defFn := test.Space(require.New(t))
+	defer defFn()
+
+	fileSystem := fs.NewLocalFileSystem()
+	var rows []storagestream.DumpRow
+	for i, r := range []struct {
+		entity string
+		ts     int64
+	}{{"a", 100}, {"a", 200}, {"b", 300}, {"b", 400}, {"c", 150}, {"c", 350}} {
+		rows = append(rows, storagestream.DumpRow{
+			Entity: r.entity, Timestamp: r.ts, ElementID: uint64(i + 1),
+			Tags: []storagestream.DumpTag{{Family: "meta", Name: "name", Value: r.entity}},
+		})
+	}
+	partPath, _, cleanup := storagestream.BuildPartForDump(tmpPath, fileSystem, 1, rows)
+	defer cleanup()
+	p, err := OpenPart(1, filepath.Dir(partPath), fileSystem)
+	require.NoError(t, err)
+	defer p.Close()
+	require.Equal(t, uint64(3), p.partMetadata.BlocksCount)
+
+	read := func() []int64 {
+		it := p.Iterator()
+		defer it.Close()
+		got := []int64{}
+		for it.Next() {
+			got = append(got, it.Row().Timestamp)
+		}
+		require.NoError(t, it.Err())
+		return got
+	}
+	require.ElementsMatch(t, []int64{100, 200, 300, 400, 150, 350}, read(), "every block without a range")
+	for _, tc := range []struct {
+		name       string
+		want       []int64
+		begin, end int64
+	}{
+		{name: "everything", begin: 100, end: 401, want: []int64{100, 200, 300, 400, 150, 350}},
+		{name: "the last row of a block is at the begin", begin: 200, end: 201, want: []int64{100, 200, 150, 350}},
+		{name: "just after the last row of a block", begin: 201, end: 202, want: []int64{150, 350}},
+		{name: "the first row of a block is at the end", begin: 250, end: 300, want: []int64{150, 350}},
+		{name: "just after the first row of a block", begin: 250, end: 301, want: []int64{300, 400, 150, 350}},
+		{name: "between the rows of a block", begin: 160, end: 170, want: []int64{100, 200, 150, 350}},
+		{name: "before the part", begin: 1, end: 100, want: []int64{}},
+		{name: "after the part", begin: 401, end: 500, want: []int64{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p.SetTimeRange(tc.begin, tc.end)
+			require.ElementsMatch(t, tc.want, read())
+		})
+	}
+}

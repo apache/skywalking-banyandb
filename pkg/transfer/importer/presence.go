@@ -626,7 +626,7 @@ func (w segmentFilter) accepts(suffix string) (bool, error) {
 	if w.interval.GetNum() == 0 {
 		return true, nil
 	}
-	start, err := parseSegmentSuffix(suffix, w.interval.GetUnit(), w.loc)
+	start, err := transfer.ParseSegmentSuffix(suffix, w.interval.GetUnit(), w.loc)
 	if err != nil {
 		return false, err
 	}

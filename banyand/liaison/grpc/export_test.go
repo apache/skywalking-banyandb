@@ -41,6 +41,7 @@ import (
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	transferv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/transfer/v1"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
@@ -1853,6 +1854,106 @@ func TestExportRelay_ForwardsFramesUnchangedAndHalfClose(t *testing.T) {
 	}
 	if received, _ = nodeA.snapshot(); len(received) != 0 {
 		t.Fatalf("only the target node may get the stream, %s got %v", testNodeA, received)
+	}
+}
+
+// exportNodeFunc is a data node whose Export is the function itself.
+type exportNodeFunc struct {
+	transferv1.UnimplementedExportServiceServer
+	export func(transferv1.ExportService_ExportServer) error
+}
+
+func (f exportNodeFunc) Export(stream transferv1.ExportService_ExportServer) error {
+	return f.export(stream)
+}
+
+func selectionInit(target string) *transferv1.ExportRequest {
+	req := exportInit(target)
+	init := req.GetInit()
+	init.Compress = transferv1.Compress_COMPRESS_NONE
+	init.Selection = &transferv1.Selection{
+		Begin: 1000, End: 2000, Group: "g1", Stream: "log",
+		Tuples: []*transferv1.EntityTuple{
+			{Values: []*modelv1.TagValue{strTag("data-0"), strTag("error")}},
+			{Values: []*modelv1.TagValue{strTag("data-0"), strTag("warn")}},
+		},
+	}
+	init.MaxRows, init.MaxTotalBytes = proto.Uint64(7), proto.Uint64(1024)
+	return req
+}
+
+// The client relies on ready to confirm its selection and limits, and on unit_finished to say
+// what they left out: the liaison must pass both on as the node sent them.
+func TestExportRelay_ForwardsSelectionLimitsAndResult(t *testing.T) {
+	init := selectionInit(testNodeA)
+	ready := &transferv1.ExportResponse{Frame: &transferv1.ExportResponse_Ready{Ready: &transferv1.Ready{
+		Selection: init.GetInit().GetSelection(), MaxRows: proto.Uint64(7), MaxTotalBytes: proto.Uint64(1024),
+	}}}
+	finished := &transferv1.ExportResponse{Frame: &transferv1.ExportResponse_UnitFinished{UnitFinished: &transferv1.UnitFinished{
+		Selection: &transferv1.SelectionResult{
+			TupleRows: []uint64{7, 0}, Rows: 7, Bytes: 1000, StoppedBy: transferv1.Limit_LIMIT_ROWS, UndecidableRows: 3,
+		},
+	}}}
+	received := make(chan *transferv1.ExportRequest, 1)
+	node := exportNodeFunc{export: func(stream transferv1.ExportService_ExportServer) error {
+		req, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		received <- req
+		if err = stream.Send(ready); err != nil {
+			return err
+		}
+		return stream.Send(finished)
+	}}
+	client := newExportRelay(t, map[string]transferv1.ExportServiceServer{testNodeA: node}, fanOutExtras{})
+	got, err := runExport(t, client, init)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertExportFrames(t, got, []*transferv1.ExportResponse{ready, finished})
+	assertExportFrames(t, []*transferv1.ExportRequest{<-received}, []*transferv1.ExportRequest{init})
+}
+
+func TestExportRelay_RefusesMalformedSelectionAndLimits(t *testing.T) {
+	for _, tc := range []struct {
+		change func(*transferv1.ExportRequest_Init)
+		name   string
+		want   codes.Code
+	}{
+		{name: "as built", change: func(*transferv1.ExportRequest_Init) {}, want: codes.OK},
+		// The liaison checks the number of tuples only; that they differ is for the node to check.
+		{name: "64 tuples", want: codes.OK, change: func(init *transferv1.ExportRequest_Init) {
+			init.Selection.Tuples = slices.Repeat(init.Selection.Tuples[:1], 64)
+		}},
+		{name: "65 tuples", want: codes.InvalidArgument, change: func(init *transferv1.ExportRequest_Init) {
+			init.Selection.Tuples = slices.Repeat(init.Selection.Tuples[:1], 65)
+		}},
+		{name: "no tuple", want: codes.InvalidArgument, change: func(init *transferv1.ExportRequest_Init) { init.Selection.Tuples = nil }},
+		{name: "a tuple without values", want: codes.InvalidArgument, change: func(init *transferv1.ExportRequest_Init) {
+			init.Selection.Tuples[1].Values = nil
+		}},
+		{name: "no group", want: codes.InvalidArgument, change: func(init *transferv1.ExportRequest_Init) { init.Selection.Group = "" }},
+		{name: "no stream", want: codes.InvalidArgument, change: func(init *transferv1.ExportRequest_Init) { init.Selection.Stream = "" }},
+		{name: "a row limit of zero", want: codes.InvalidArgument, change: func(init *transferv1.ExportRequest_Init) { init.MaxRows = proto.Uint64(0) }},
+		{name: "a byte limit of zero", want: codes.InvalidArgument, change: func(init *transferv1.ExportRequest_Init) {
+			init.MaxTotalBytes = proto.Uint64(0)
+		}},
+		{name: "no limits", want: codes.OK, change: func(init *transferv1.ExportRequest_Init) { init.MaxRows, init.MaxTotalBytes = nil, nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := newFakeExportNode()
+			client := newExportRelay(t, map[string]transferv1.ExportServiceServer{testNodeA: node}, fanOutExtras{})
+			req := selectionInit(testNodeA)
+			tc.change(req.GetInit())
+			_, err := runExport(t, client, req)
+			if got := status.Code(err); got != tc.want {
+				t.Fatalf("got %s (%v), want %s", got, err, tc.want)
+			}
+			if received, _ := node.snapshot(); tc.want != codes.OK && len(received) != 0 {
+				t.Fatalf("a refused init reached the node: %v", received)
+			}
+		})
 	}
 }
 

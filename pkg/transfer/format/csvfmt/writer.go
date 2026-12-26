@@ -34,6 +34,9 @@ const SinkWriteSize = 256 << 10
 
 var errWriterClosed = errors.New("csv writer is closed")
 
+// ErrRowRefused is what WriteRow returns for a row that WriterOptions.Admit refused.
+var ErrRowRefused = errors.New("csv row refused by the limit of the writer")
+
 // Sink receives the files produced by a Writer.
 type Sink interface {
 	// StartFile announces a new file; seq starts at 1 and has no gaps.
@@ -49,6 +52,11 @@ type Sink interface {
 // WriterOptions configures a Writer.
 type WriterOptions struct {
 	Layout *Layout
+	// Admit, when set, is asked before each row with the bytes the row adds to the output: its
+	// encoded length and, when the row opens a file, the lines that start the file. With Gzip
+	// these are the bytes before compression. On false WriteRow returns ErrRowRefused with
+	// nothing written, not even the header, and the writer can still be closed as usual.
+	Admit func(size uint64) bool
 	// PathPrefix is e.g. "stream/sw_record/seg-20260907/shard-0"; the writer appends
 	// "-%05d.csv" or "-%05d.csv.gz".
 	PathPrefix string
@@ -93,7 +101,7 @@ func NewWriter(sink Sink, opts WriterOptions) *Writer {
 // WriteRow writes one row. cells must come from Layout.NewRow; cells[0] is overwritten
 // with resource. Rows are never split across files: the file rolls after a row once its
 // on-disk bytes reach MaxFileSize, and a row whose encoded length alone reaches
-// MaxFileSize is written to a file of its own.
+// MaxFileSize is written to a file of its own. A row Admit refuses is not written.
 func (w *Writer) WriteRow(resource string, cells []string) error {
 	if w.closed {
 		return errWriterClosed
@@ -115,6 +123,9 @@ func (w *Writer) WriteRow(resource string, cells []string) error {
 	// An oversized row gets a file of its own. Its encoded length is checked because with
 	// gzip most of it may still sit in the deflate buffer after it is written.
 	oversized := w.opts.MaxFileSize > 0 && uint64(len(row)) >= w.opts.MaxFileSize
+	if err = w.admit(row, !w.open || oversized && w.fileCount > 0); err != nil {
+		return err
+	}
 	if oversized && w.fileCount > 0 {
 		if err = w.finishFile(); err != nil {
 			return w.fail(err)
@@ -137,6 +148,25 @@ func (w *Writer) WriteRow(resource string, cells []string) error {
 		if err = w.finishFile(); err != nil {
 			return w.fail(err)
 		}
+	}
+	return nil
+}
+
+// admit asks Admit about row, which opens a file when newFile is set.
+func (w *Writer) admit(row []byte, newFile bool) error {
+	if w.opts.Admit == nil {
+		return nil
+	}
+	size := uint64(len(row))
+	if newFile {
+		prelude, err := w.filePrelude()
+		if err != nil {
+			return w.fail(err)
+		}
+		size += uint64(len(prelude))
+	}
+	if !w.opts.Admit(size) {
+		return ErrRowRefused
 	}
 	return nil
 }
@@ -227,14 +257,23 @@ func (w *Writer) startFile() error {
 			w.gz.Reset(w.out)
 		}
 	}
+	prelude, err := w.filePrelude()
+	if err != nil {
+		return err
+	}
+	return w.writeFile(prelude)
+}
+
+// filePrelude returns the lines that start every file, encoded once.
+func (w *Writer) filePrelude() ([]byte, error) {
 	if w.prelude == nil {
 		prelude, err := encodePrelude(w.opts)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		w.prelude = prelude
 	}
-	return w.writeFile(w.prelude)
+	return w.prelude, nil
 }
 
 // encodePrelude encodes the lines that start every file: the optional #datatype line and

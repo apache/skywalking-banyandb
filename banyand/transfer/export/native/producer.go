@@ -117,6 +117,9 @@ func (p *Producer) Property(unit *transferv1.PropertyUnit, groupDir string) ([]s
 	return nil, 0, p.produce(plan)
 }
 
+// SelectionResult is always nil: a native export takes neither a selection nor limits.
+func (p *Producer) SelectionResult() *transferv1.SelectionResult { return nil }
+
 // planSegment lists what a segment unit produces.
 func planSegment(unit *transferv1.SegmentUnit, segDir string) (*unitPlan, error) {
 	prefix := fmt.Sprintf("%s/%s/%s%s", transfer.CatalogName(unit.GetCatalog()), artifactpath.EscapeComponent(unit.GetGroup()),
