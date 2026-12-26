@@ -92,13 +92,12 @@ this catches wrong words, not wrong capitalization; the reference
 `_example/segment-tail-sampler` uses `snake_case`, so a config copied from it is
 refused outright.
 
-**Zipkin `keepErrors` misses long error values.** OAP's `SpanForward` skips both
-the bare key and `key=value` when either the value or the joined string exceeds
-`Tag.TAG_LENGTH` (256 chars), so an `error` tag carrying a long exception message
-reaches `query` in neither form and `keepErrors` cannot see it — the loudest
-errors are the ones that go missing. Until OAP records the bare key before that
-length check, catch those with a `keepTagRules` entry on a short-valued tag, such
-as an `http.status_code` regex.
+**Zipkin `keepErrors` and long error values.** OAP leaves `key=value` out of
+`query` when it exceeds `Tag.TAG_LENGTH` (256 chars). Since 11.2.0 it still writes
+the bare key, so an `error` tag carrying a long exception message matches
+`keepErrors`. Earlier OAP releases leave the bare key out as well, so `keepErrors`
+cannot see those errors. With them, catch such errors with a `keepTagRules` entry
+on a short-valued tag, such as an `http.status_code` regex.
 
 **Per-schema inputs.** The two mains differ only in this mapping:
 
