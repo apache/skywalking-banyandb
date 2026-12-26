@@ -115,11 +115,12 @@ type sortCursorSegment struct {
 	timeExact bool
 }
 
-// SortCursor retains only active per-segment candidate bitmaps and one
-// page-sized frontier per call. When MaxCandidates is unset, segments are
-// activated lazily in sort order and retired as soon as exhausted so retained
-// index state stays bounded across large tables. The caller keeps the ReadView
-// pinned until Close and must not use the view concurrently with its own Close.
+// SortCursor traverses exact indexed sort values with bounded posting readers,
+// dictionary cursors and one equal-key run per active segment. Raw-only sort
+// values retain the compatibility candidate-bitmap and page-frontier path.
+// Equal-key runs (including missing values) require memory proportional to their
+// width. The caller keeps the ReadView pinned until Close and must not close
+// the view concurrently with cursor operations.
 //
 //nolint:govet // cursor state is grouped by pinned view and continuation.
 type SortCursor struct {
@@ -392,8 +393,9 @@ func (c *SortCursor) pageCtx(ctx context.Context) context.Context {
 	return ctx
 }
 
-// RetainedBytes reports the approximate live index state held by the cursor
-// (active segment candidate bitmaps plus cursor continuation state).
+// RetainedBytes reports query-owned reader buffers, equal-key runs and cursor
+// continuation state, or candidate bitmaps on the compatibility path. Shared
+// pinned-index caches and the returned page are accounted by their owners.
 func (c *SortCursor) RetainedBytes() uint64 {
 	if c == nil || c.closed {
 		return 0

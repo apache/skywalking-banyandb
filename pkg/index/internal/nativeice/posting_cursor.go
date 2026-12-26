@@ -129,10 +129,7 @@ func (c *TermPostingCursor) Reset(ctx context.Context, field string, term []byte
 		return corruptError("invalid posting length")
 	}
 	c.start, c.length = position, length
-	if err = c.readHeader(ctx); err != nil {
-		return err
-	}
-	return nil
+	return c.readHeader(ctx)
 }
 
 // RetainedBytes reports the cursor and its fixed-capacity buffers.

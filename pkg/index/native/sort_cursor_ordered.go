@@ -206,6 +206,12 @@ func (s *orderedSortSource) offer(ctx context.Context, number uint64, term []byt
 		return nil
 	}
 	c := s.owner.cursor
+	if missing {
+		present, presenceErr := s.segment.segment.handle.reader.DocumentHasValuesContext(ctx, c.sortField, number)
+		if presenceErr != nil || present {
+			return presenceErr
+		}
+	}
 	matches, err := s.membership.matches(ctx, &c.request, c.patterns, c.filter, number)
 	if err != nil || !matches {
 		return err

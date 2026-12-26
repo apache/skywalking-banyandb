@@ -27,6 +27,7 @@ import (
 
 	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/index/internal/nativeice"
+	"github.com/apache/skywalking-banyandb/pkg/query"
 )
 
 func TestIndexedSortCursorBoundedFirstPage(t *testing.T) {
@@ -192,5 +193,49 @@ func TestIndexedSortCursorNumericPrefixAndPredicateParity(t *testing.T) {
 			got := drainCursor(t, view, request, 100)
 			requireSameSortedHits(t, want, got, fmt.Sprintf("filter=%d desc=%v", i, desc))
 		}
+	}
+}
+
+func TestIndexedSortCursorFullDrainFixedBudget(t *testing.T) {
+	const rows = 100000
+	owner, _, _ := seedIncrementalSortOwner(t, 1, rows, false)
+	view, err := owner.Acquire(context.Background())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, view.Close()) }()
+	for _, descending := range []bool{false, true} {
+		t.Run(fmt.Sprintf("descending=%v", descending), func(t *testing.T) {
+			cursor, openErr := view.NewSortCursor(context.Background(), SortCursorRequest{
+				SortField: "score", IndexedSortValues: true, Desc: descending, PageSize: 64,
+			})
+			require.NoError(t, openErr)
+			defer func() { require.NoError(t, cursor.Close()) }()
+			total := 0
+			for {
+				var charged int64
+				ctx, scope := query.WithAllocationScope(context.Background(), func(size int64) error {
+					if charged+size > 2<<20 {
+						return fmt.Errorf("fixed pull budget exceeded: %d", charged+size)
+					}
+					charged += size
+					return nil
+				}, func(size int64) { charged -= size })
+				page, pageErr := cursor.NextPage(ctx)
+				require.NoError(t, scope.Close())
+				require.Zero(t, charged)
+				require.NoError(t, pageErr, "after %d rows", total)
+				for _, hit := range page {
+					ordinal := total
+					if descending {
+						ordinal = rows - 1 - total
+					}
+					require.Equal(t, convert.Uint64ToBytes(uint64(ordinal+1)), hit.Identifier)
+					total++
+				}
+				if len(page) == 0 {
+					break
+				}
+			}
+			require.Equal(t, rows, total)
+		})
 	}
 }
