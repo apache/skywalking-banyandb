@@ -462,6 +462,9 @@ func (bc *blockCursor) reset() {
 		tff[i].reset()
 	}
 	bc.tagFamilies = tff[:0]
+	// Decoded tags belong to one admitted block. Keeping the decoder backing in
+	// the cursor pool both appends old payload on reuse and outlives its charge.
+	bc.tagValuesDecoder.ResetBounded(0)
 }
 
 func (bc *blockCursor) init(p *part, bm *blockMetadata, opts queryOptions) {
