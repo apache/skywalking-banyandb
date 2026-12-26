@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -2115,5 +2116,59 @@ func TestResume_ShowsLocalTimeAndKeepsUTCInTheManifest(t *testing.T) {
 	}
 	if want := "last updated " + state.UpdatedAt.Local().Format(time.RFC3339); !strings.Contains(log.String(), want) {
 		t.Fatalf("the resume summary lacks %q:\n%s", want, log)
+	}
+}
+
+// Evidence added to the directory of an interrupted export is still in the manifest the resume writes.
+func TestResume_KeepsTheRCAEntriesOfTheManifest(t *testing.T) {
+	const entry = `{"version":1,"sources":{"fodc_metrics":{"version":1,"unknown":["kept"]}}}`
+	for name, setup := range map[string]func(*testing.T) (*fakeLiaison, testOptions){"units left": interruptAfterOne, "every unit done": allDoneProgress} {
+		t.Run(name, func(t *testing.T) {
+			f, opts := setup(t)
+			path := filepath.Join(opts.Output, manifest.FileName)
+			if err := os.WriteFile(path, []byte(`{"artifactVersion":1,"format":"csv","compress":"none","units":[],"rca":`+entry+`}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if log, err := resumeRun(t, f, opts); err != nil {
+				t.Fatalf("%v\n%s", err, log)
+			}
+			m, err := manifest.Read(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(m.Units) == 0 {
+				t.Fatal("the manifest is the one of the export")
+			}
+			body, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				RCA json.RawMessage `json:"rca"`
+			}
+			if err = json.Unmarshal(body, &got); err != nil {
+				t.Fatal(err)
+			}
+			require.JSONEq(t, entry, string(got.RCA))
+		})
+	}
+}
+
+func TestResume_DoesNotReplaceAManifestItCannotRead(t *testing.T) {
+	f, opts := interruptAfterOne(t)
+	path := filepath.Join(opts.Output, manifest.FileName)
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := resumeRun(t, f, opts)
+	requireExit(t, err, exitcode.ExitRuntime, "parse manifest "+path)
+	if body, readErr := os.ReadFile(path); readErr != nil || string(body) != "{" {
+		t.Fatalf("the file stays as it was: %q %v", body, readErr)
+	}
+	if err = os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if log, resumeErr := resumeRun(t, f, opts); resumeErr != nil {
+		t.Fatalf("%v\n%s", resumeErr, log)
 	}
 }
