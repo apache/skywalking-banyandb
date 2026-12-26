@@ -113,9 +113,12 @@ enum FieldType {
   FIELD_TYPE_FLOAT = 4;
 }
 
+// Deprecated: encoding is selected automatically by the storage engine.
+// Retained to read existing schemas; callers should omit FieldSpec.encoding_method.
 enum EncodingMethod {
+  option deprecated = true;
   ENCODING_METHOD_UNSPECIFIED = 0;
-  ENCODING_METHOD_GORILLA = 1;
+  ENCODING_METHOD_GORILLA = 1 [deprecated = true];
 }
 
 enum CompressionMethod {
@@ -133,8 +136,12 @@ message FieldSpec {
   }];
   // field_type denotes the type of field value
   FieldType field_type = 2 [(validate.rules).enum.defined_only = true];
-  // encoding_method indicates how to encode data during writing
-  EncodingMethod encoding_method = 3 [(validate.rules).enum.defined_only = true];
+  // Deprecated: ignored by the storage engine, which selects encoding automatically.
+  // Retained for compatibility with existing schemas; new schemas should omit this field.
+  EncodingMethod encoding_method = 3 [
+    deprecated = true,
+    (validate.rules).enum.defined_only = true
+  ];
   // compression_method indicates how to compress data during writing
   CompressionMethod compression_method = 4 [(validate.rules).enum.defined_only = true];
 }
