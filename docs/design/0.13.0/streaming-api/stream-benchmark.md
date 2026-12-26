@@ -126,8 +126,16 @@ regression correct through eviction.
 The bounded-cache one-million-row diagnostic returned every expected row in 13.6 seconds.
 Query-attributed heap peaked at 55.0/50.7 MiB on the data nodes and 19.9 MiB on the liaison;
 server RSS growth stayed below 101 MiB. This smaller diagnostic does not satisfy the
-formal ten-million-row gate. Three fresh ten-million-row repetitions are running; their
-final results are not yet available.
+formal ten-million-row gate. The first ten-million-row repetition then returned every expected row in 558.2 seconds,
+but its data-node query heap peaked at 67.9/68.2 MiB and failed the 64 MiB gate.
+RSS growth stayed below 145 MiB, and unary was refused cleanly. The remaining repetitions
+were stopped for diagnosis. The cache limit counted stored block sizes rather than all
+decoded backing; the saved profile attributes 47.3 MiB to payload block loading on one
+data node, including 14.8 MiB of copied tag-value slices.
+
+Artifacts: [windowed large run](benchmarks/stream-2026-12-26/large-window-before-cap.md)
+and [raw sample](benchmarks/stream-2026-12-26/large-window-before-cap.json.gz).
+The large memory gate is not yet passing.
 
 ## Scope and limits
 

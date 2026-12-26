@@ -32,7 +32,7 @@
     "completed_repetitions": 1,
     "status": "Streaming hit the per-query memory limit; remaining repetitions were stopped for diagnosis."
   },
-  "large_after_fix": {
+  "large_window_before_cap": {
     "revision": "0ff6bfdd77fba54866a4c5afd7ddb99bd7b46993",
     "binary_sha256": "add68427ed81b81bc2f9a6f5a42ff92a7747390493884808358ceb88568a16b8",
     "test": "TestStreamStreamLarge",
@@ -42,6 +42,7 @@
       "DQB_STREAM_LARGE_SPANS": "10000000",
       "DQB_STREAM_REPEATS": "3"
     },
-    "status": "Running; no final gate result yet."
+    "status": "First repetition returned all 10M rows correctly but exceeded 64 MiB query heap; remaining repetitions stopped.",
+    "completed_repetitions": 1
   }
 }
