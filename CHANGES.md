@@ -35,6 +35,7 @@ Release Notes.
 - Stop one silent FODC agent from holding up every metrics request on the proxy for up to 5 minutes: `/metrics` and `/metrics-windows` now wait for their agents for at most 80% of `--http-write-timeout`, whatever the window.
 - Upgrade `hono` to 4.13.28 in MCP to address GHSA-fchq-xxfc-3c5m.
 - Release the circuit breaker's half-open probe when a batch write ends without a recorded success or failure, such as when its writer cancels the stream or the stream cannot be opened. The batch publisher kept the probe, so a healthy node whose breaker had cooled down after a brief overload rejected every later write from that liaison as `circuit breaker open` until restart.
+- Make closing a sequential file writer or reader twice a no-op. A second `Close` put the same pooled buffer back again, so two later writers could share one buffer and write each other's bytes, a likely cause of the empty part files in the part-quarantine incident. Part of [apache/skywalking#14382](https://github.com/apache/skywalking/issues/14382).
 
 ### Features
 
