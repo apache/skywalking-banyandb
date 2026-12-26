@@ -27,6 +27,6 @@ func TestAddSource_RefusesAnEntryItCannotEncode(t *testing.T) {
 	m := &Manifest{}
 	err := m.AddSource("native_log", make(chan int))
 	require.ErrorContains(t, err, "encode the native_log entry")
-	require.Empty(t, m.RCA.Sources, "nothing is kept of it")
+	require.Empty(t, m.RCA, "nothing is kept of it")
 	require.NoError(t, m.AddSource("native_log", map[string]int{"version": 1}), "the name is still free")
 }

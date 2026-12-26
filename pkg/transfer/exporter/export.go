@@ -38,6 +38,7 @@ import (
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	transferv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/transfer/v1"
+	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/run"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
@@ -80,8 +81,8 @@ type Env struct {
 }
 
 // CheckOutputDir accepts an output directory that does not exist or is empty, or one that
-// holds the progress file at progressPath (ProgressPath): that export is resumed. The lock file
-// of the progress file does not count. It also accepts what an export killed before its first
+// holds the progress file at progressPath (ProgressPath): that export is resumed. The lock files
+// of the progress file and of the directory do not count. It also accepts what an export killed before its first
 // progress write leaves when the progress file belongs in the directory (leftover), which the
 // export removes (cleanLeftover) once it holds the lock. Anything else is refused, naming what the
 // directory holds: a fresh export must not mix with leftovers. A progress file in a subdirectory
@@ -114,7 +115,7 @@ func CheckOutputDir(dir, progressPath string) error {
 	isLeftover := true
 	for _, e := range entries {
 		name := e.Name()
-		if inDir && name == filepath.Base(resume.LockPath(progressPath)) {
+		if name == folderLockName || inDir && name == filepath.Base(resume.LockPath(progressPath)) {
 			continue
 		}
 		names = append(names, name)
@@ -175,9 +176,8 @@ func subdirOf(dir, sub string) bool {
 }
 
 // cleanLeftover removes what CheckOutputDir accepts as left by an export killed before its first
-// progress write (leftover), naming it first. It runs under the lock, before a fresh export
-// writes anything. The lock is that of the progress file, not of the output directory: an export
-// into the same directory with another --checkpoint is not kept out by it.
+// progress write (leftover), naming it first. It runs under the locks, before a fresh export
+// writes anything.
 func cleanLeftover(w io.Writer, dir, progressPath string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -185,7 +185,7 @@ func cleanLeftover(w io.Writer, dir, progressPath string) error {
 	}
 	var names []string
 	for _, e := range entries {
-		if e.Name() != filepath.Base(resume.LockPath(progressPath)) {
+		if e.Name() != folderLockName && e.Name() != filepath.Base(resume.LockPath(progressPath)) {
 			names = append(names, e.Name())
 		}
 	}
@@ -203,13 +203,36 @@ func cleanLeftover(w io.Writer, dir, progressPath string) error {
 	return nil
 }
 
+// folderLockName is the lock file of an export directory.
+var folderLockName = resume.LockPath(manifest.FileName)
+
+// lockWith takes a lock; tests make it fail.
+var lockWith = resume.LockWith
+
+// lockFolder takes the lock of the output directory dir, creating the directory. A file system
+// without locks is only warned about: --checkpoint is there to export into one.
+func lockFolder(log io.Writer, dir string) (func(), error) {
+	unlock, err := lockWith(filepath.Join(dir, manifest.FileName), log)
+	if errors.Is(err, fs.ErrLockUnsupported) {
+		folderNotLocked(log, err)
+		return func() {}, nil
+	}
+	if err != nil {
+		return nil, exitcode.Exit(exitcode.ExitUsage, "%w", err)
+	}
+	return func() { _ = unlock() }, nil
+}
+
 // lockProgress takes the lock of the progress file at path for the whole run, on success,
 // failure and interrupt alike, a stale lock taken over with a warning on log; another bydbctl
 // holding it exits exitcode.ExitUsage.
 func lockProgress(log io.Writer, path string) (func(), error) {
 	unlock, err := resume.LockWith(path, log)
-	if err != nil {
+	if errors.Is(err, resume.ErrLocked) {
 		return nil, exitcode.Exit(exitcode.ExitUsage, "%w", err)
+	}
+	if err != nil {
+		return nil, exitcode.Exit(exitcode.ExitUsage, "progress file %w", err)
 	}
 	return func() { _ = unlock() }, nil
 }
@@ -312,8 +335,8 @@ func RunExport(ctx context.Context, env Env, opts config.Export) error {
 	return runSession(ctx, created.runCtx, env, prog, opts, created.track, sessionRun{schema: schema, sessID: sess.ID, plan: created.plan, jobs: jobs, m: m, start: start})
 }
 
-// prepareExport makes the checks of an export before the cluster is touched and takes the lock of
-// the progress file at path, which the caller releases with unlock: the output directory, the
+// prepareExport makes the checks of an export before the cluster is touched and takes the locks of
+// the progress file at path and of the output directory, which the caller releases with unlock: the output directory, the
 // selectors of a fresh export, the progress file a previous run left. It reports whether that
 // progress file is there, so that the export is resumed (resuming); otherwise the output
 // directory is left empty and exists. A refusal is a usage error (exit 1).
@@ -332,12 +355,21 @@ func prepareExport(env Env, opts config.Export, path string) (unlock func(), res
 			return nil, false, exitcode.Exit(exitcode.ExitUsage, "%w", err)
 		}
 	}
-	// Under the lock no other bydbctl writes the progress file: the checks below and the cleanup
-	// of leftovers cannot race one. Taking the lock also creates the directory of the progress
-	// file, so an unusable --checkpoint is refused before the cluster is touched.
-	release, err := lockProgress(env.Log, path)
+	// Under the locks no other bydbctl writes the output directory or the progress file: the checks
+	// below and the cleanup of leftovers cannot race one. The lock of the progress file comes first and
+	// creates its directory, so an unusable --checkpoint is refused before anything else is created.
+	unlockProgress, err := lockProgress(env.Log, path)
 	if err != nil {
 		return nil, false, err
+	}
+	unlockFolder, err := lockFolder(env.Log, opts.Output)
+	if err != nil {
+		unlockProgress()
+		return nil, false, err
+	}
+	release := func() {
+		unlockFolder()
+		unlockProgress()
 	}
 	defer func() {
 		if err != nil {
@@ -856,7 +888,16 @@ func writeManifest(env Env, opts config.Export, plan *cluster.PlanResult, jobs [
 	for _, w := range m.Warnings {
 		warnManifest(env.Log, w)
 	}
-	if err := manifest.Write(filepath.Join(opts.Output, manifest.FileName), m); err != nil {
+	path := filepath.Join(opts.Output, manifest.FileName)
+	// Evidence may have been added to the directory since an earlier run of this export.
+	existing, err := manifest.Read(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if existing != nil {
+		m.RCA = existing.RCA
+	}
+	if err = manifest.Write(path, m); err != nil {
 		return nil, fmt.Errorf("write manifest: %w", err)
 	}
 	elapsed := map[string]time.Duration{}

@@ -26,6 +26,7 @@ import (
 	iofs "io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/shirou/gopsutil/v3/disk"
@@ -109,9 +110,10 @@ func lockOpenedFile(file *os.File, name string, preserve bool, lock func(*os.Fil
 	if held, err := lock(file); err != nil {
 		_ = file.Close()
 		return nil, &FileSystemError{
-			Code:    lockError,
-			Message: fmt.Sprintf("Cannot lock file, file name: %s, error message: %s", name, err),
-			held:    held,
+			Code:        lockError,
+			Message:     fmt.Sprintf("Cannot lock file, file name: %s, error message: %s", name, err),
+			held:        held,
+			unsupported: errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.ENOLCK),
 		}
 	}
 	if preserve {

@@ -103,11 +103,13 @@ func TestAddSource_LeavesOtherEntriesAlone(t *testing.T) {
 
 	m, err = Read(path)
 	require.NoError(t, err)
-	require.Equal(t, RCAVersion, m.RCA.Version)
-	require.Len(t, m.RCA.Sources, 2)
-	require.JSONEq(t, foreign, string(m.RCA.Sources["fodc_metrics"]))
-	require.Contains(t, string(m.RCA.Sources["fodc_metrics"]), "18446744073709551615")
-	require.JSONEq(t, designExample, string(m.RCA.Sources[NativeLogSource]))
+	block, err := m.RCABlock()
+	require.NoError(t, err)
+	require.Equal(t, RCAVersion, block.Version)
+	require.Len(t, block.Sources, 2)
+	require.JSONEq(t, foreign, string(block.Sources["fodc_metrics"]))
+	require.Contains(t, string(block.Sources["fodc_metrics"]), "18446744073709551615")
+	require.JSONEq(t, designExample, string(block.Sources[NativeLogSource]))
 
 	require.ErrorContains(t, m.AddSource(NativeLogSource, exampleNativeLog()), "already describes a native_log collection")
 }

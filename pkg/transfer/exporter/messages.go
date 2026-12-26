@@ -38,6 +38,10 @@ func warnf(w io.Writer, format string, a ...any) {
 	fmt.Fprintf(w, "WARN "+format+"\n", a...)
 }
 
+func folderNotLocked(w io.Writer, err error) {
+	warnf(w, "%v; make sure no other export writes to this directory", err)
+}
+
 func removingLeftovers(w io.Writer, dir, names string) {
 	fmt.Fprintf(w, "removing from %s what an export that stopped before it recorded its session left: %s\n", dir, names)
 }

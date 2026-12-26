@@ -33,6 +33,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/apache/skywalking-banyandb/pkg/fs"
 )
 
 // readLockFile decodes the holder a lock file names.
@@ -185,9 +187,11 @@ func TestLock_AFailureOtherThanAHolderIsNotErrLocked(t *testing.T) {
 	require.NoError(t, os.WriteFile(LockPath(path), body, 0o600))
 	prev := openLock
 	defer func() { openLock = prev }()
-	openLock = func(string) (lockFile, error) { return nil, errors.New("read-only file system") }
+	openLock = func(string) (lockFile, error) {
+		return nil, fmt.Errorf("read-only file system: %w", fs.ErrLockUnsupported)
+	}
 	_, err = Lock(path)
-	require.Error(t, err)
+	require.ErrorIs(t, err, fs.ErrLockUnsupported)
 	assert.NotErrorIs(t, err, ErrLocked)
 	assert.Contains(t, err.Error(), "cannot be locked")
 	assert.Contains(t, err.Error(), "read-only file system")

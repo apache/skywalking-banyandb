@@ -32,30 +32,52 @@ const (
 // NativeLogSource is the name of the entry of native logs.
 const NativeLogSource = "native_log"
 
-// RCA describes evidence that was collected for an incident: one entry per kind of source, each
-// written by its own collector. An entry is kept as it is, so that a collector leaves the others
-// alone, the ones it does not know included.
+// RCA is the rca block of a manifest. It describes evidence that was collected for an incident:
+// one entry per kind of source, each written by its own collector. An entry is kept as it is, so
+// that a collector leaves the others alone, the ones it does not know included.
 type RCA struct {
 	Sources map[string]json.RawMessage `json:"sources"`
 	Version int                        `json:"version"`
 }
 
-// AddSource adds the entry of a source and refuses to replace one.
-func (m *Manifest) AddSource(name string, entry any) error {
-	if m.RCA == nil {
-		m.RCA = &RCA{Version: RCAVersion}
+// RCABlock decodes the rca block of the manifest. A manifest without one gives an empty block,
+// whose version is zero.
+func (m *Manifest) RCABlock() (*RCA, error) {
+	block := &RCA{}
+	if len(m.RCA) == 0 {
+		return block, nil
 	}
-	if _, exists := m.RCA.Sources[name]; exists {
+	if err := json.Unmarshal(m.RCA, block); err != nil {
+		return nil, fmt.Errorf("decode the rca block of the manifest: %w", err)
+	}
+	return block, nil
+}
+
+// AddSource adds the entry of a source to the rca block and refuses to replace one.
+func (m *Manifest) AddSource(name string, entry any) error {
+	block, err := m.RCABlock()
+	if err != nil {
+		return err
+	}
+	if _, exists := block.Sources[name]; exists {
 		return fmt.Errorf("the manifest already describes a %s collection", name)
 	}
 	raw, err := json.Marshal(entry)
 	if err != nil {
 		return fmt.Errorf("encode the %s entry: %w", name, err)
 	}
-	if m.RCA.Sources == nil {
-		m.RCA.Sources = map[string]json.RawMessage{}
+	if block.Version == 0 {
+		block.Version = RCAVersion
 	}
-	m.RCA.Sources[name] = raw
+	if block.Sources == nil {
+		block.Sources = map[string]json.RawMessage{}
+	}
+	block.Sources[name] = raw
+	encoded, err := json.Marshal(block)
+	if err != nil {
+		return fmt.Errorf("encode the rca block: %w", err)
+	}
+	m.RCA = encoded
 	return nil
 }
 

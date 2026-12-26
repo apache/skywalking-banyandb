@@ -53,18 +53,20 @@ const (
 
 // Manifest is the content of manifest.json.
 type Manifest struct {
-	Format     string  `json:"format"`
-	Compress   string  `json:"compress"`
-	ExportedAt string  `json:"exportedAt"`
-	Source     Source  `json:"source"`
-	Groups     []Group `json:"groups"`
-	Units      []Unit  `json:"units"`
-	// RCA describes evidence collected for an incident; nil in an ordinary export.
-	RCA             *RCA     `json:"rca,omitempty"`
-	SchemaFiles     []File   `json:"schemaFiles"`
-	Warnings        []string `json:"warnings"`
-	ArtifactVersion int      `json:"artifactVersion"`
-	SchemaOnly      bool     `json:"schemaOnly,omitempty"`
+	Format      string   `json:"format"`
+	Compress    string   `json:"compress"`
+	ExportedAt  string   `json:"exportedAt"`
+	Source      Source   `json:"source"`
+	Groups      []Group  `json:"groups"`
+	Units       []Unit   `json:"units"`
+	SchemaFiles []File   `json:"schemaFiles"`
+	Warnings    []string `json:"warnings"`
+
+	// RCA is the evidence of `bydbctl rca collect`, kept as it is.
+	RCA json.RawMessage `json:"rca,omitempty"`
+
+	ArtifactVersion int  `json:"artifactVersion"`
+	SchemaOnly      bool `json:"schemaOnly,omitempty"`
 }
 
 // Source describes the exported cluster.
