@@ -139,3 +139,35 @@ func assertEmptyQueryAndSharedIntact(t *testing.T, list, timestamps posting.List
 	require.True(t, timestamps.IsEmpty(), "timestamps must be empty")
 	require.True(t, postingroaring.DummyPostingList.IsEmpty(), "DummyPostingList must remain empty")
 }
+
+func TestSearcherSortAnalyzedRawValueCompatibility(t *testing.T) {
+	owner, err := native.NewOwner(native.OwnerOptions{Lease: testLease{}})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+	adapter := &Adapter{Owner: owner}
+	key := index.FieldKey{IndexRuleID: 19, SeriesID: 1, Analyzer: index.AnalyzerSimple}
+	require.NoError(t, adapter.Batch(context.Background(), index.Batch{Documents: []index.Document{
+		{DocID: 1, Fields: []index.Field{index.NewStringField(key, "zebra alpha")}},
+		{DocID: 2, Fields: []index.Field{index.NewStringField(key, "beta zebra")}},
+		{DocID: 3, Fields: []index.Field{index.NewStringField(key, "alpha beta")}},
+	}}))
+	searcher, err := adapter.NewSearcher(context.Background(), SearcherOptions{MaxTerms: 32})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, searcher.Close()) }()
+	for _, order := range []modelv1.Sort{modelv1.Sort_SORT_ASC, modelv1.Sort_SORT_DESC} {
+		t.Run(order.String(), func(t *testing.T) {
+			iterator, sortErr := searcher.Sort(context.Background(), nil, key, order, nil, 2)
+			require.NoError(t, sortErr)
+			var ids []uint64
+			for iterator.Next() {
+				ids = append(ids, iterator.Val().DocID)
+			}
+			require.NoError(t, iterator.Close())
+			want := []uint64{3, 2, 1}
+			if order == modelv1.Sort_SORT_DESC {
+				want = []uint64{1, 2, 3}
+			}
+			require.Equal(t, want, ids)
+		})
+	}
+}

@@ -279,7 +279,11 @@ func (s *Searcher) Iterator(
 	scope := s.scope(fieldKey)
 	request := native.SortCursorRequest{
 		Selection: native.TermSetRequest{Scope: scope}, SortField: fieldKey.Marshal(),
-		Desc: order == modelv1.Sort_SORT_DESC, PageSize: pageSize,
+		IndexedSortValues: fieldKey.Analyzer == index.AnalyzerUnspecified || fieldKey.Analyzer == index.AnalyzerKeyword,
+		Desc:              order == modelv1.Sort_SORT_DESC, PageSize: pageSize,
+	}
+	if fieldKey.NumericSort {
+		request.SortValuePrefix = []byte{0x20}
 	}
 	if !termRange.IsEmpty() {
 		if !validRange(termRange) {
@@ -421,11 +425,15 @@ func (s *Searcher) SortFiltered(
 		}
 	}
 	request := native.SortCursorRequest{
-		Selection: native.TermSetRequest{Scope: native.QueryScope{TimeRange: scope.TimeRange}},
-		Filter:    filter,
-		SortField: fieldKey.Marshal(),
-		Desc:      order == modelv1.Sort_SORT_DESC,
-		PageSize:  pageSize,
+		Selection:         native.TermSetRequest{Scope: native.QueryScope{TimeRange: scope.TimeRange}},
+		Filter:            filter,
+		IndexedSortValues: fieldKey.Analyzer == index.AnalyzerUnspecified || fieldKey.Analyzer == index.AnalyzerKeyword,
+		SortField:         fieldKey.Marshal(),
+		Desc:              order == modelv1.Sort_SORT_DESC,
+		PageSize:          pageSize,
+	}
+	if fieldKey.NumericSort {
+		request.SortValuePrefix = []byte{0x20}
 	}
 	if len(seriesIDs) > 0 {
 		request.Selection.Scope.SeriesField = nativeSeriesField

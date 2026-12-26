@@ -1075,6 +1075,7 @@ func newOrderedIndexVecScan(
 	fieldKey := index.FieldKey{
 		IndexRuleID: qo.Order.Index.GetMetadata().GetId(),
 		Analyzer:    qo.Order.Index.GetAnalyzer(),
+		NumericSort: qo.schemaTagTypes[orderTagName] == pbv1.ValueTypeInt64 || qo.schemaTagTypes[orderTagName] == pbv1.ValueTypeInt64Arr,
 	}
 	scan := &orderedIndexVecScan{
 		sm:             s,

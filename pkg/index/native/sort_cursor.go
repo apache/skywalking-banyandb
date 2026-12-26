@@ -74,6 +74,11 @@ type SortKey struct {
 type SortCursorRequest struct {
 	Selection TermSetRequest
 	Range     *RangeRequest
+	// IndexedSortValues guarantees that every sort doc value is also an exact indexed term.
+	// It enables incremental dictionary traversal; raw/analyzed-only sort values retain the compatibility scan.
+	IndexedSortValues bool
+	// SortValuePrefix restricts ordered terms to the exact sort-value encoding, excluding numeric trie approximations.
+	SortValuePrefix []byte
 	// Filter narrows candidates at posting level per segment before decoding
 	// any document, avoiding upfront cross-segment matching-ID materialization.
 	Filter    *PostingFilter
@@ -131,6 +136,7 @@ type SortCursor struct {
 	afterTimestamp int64
 	segments       []sortCursorSegment
 	segIndexByID   map[uint64]int
+	ordered        *orderedSortCursor
 	lazy           bool
 	closed         bool
 }
@@ -282,7 +288,37 @@ func (v *ReadView) NewSortCursor(ctx context.Context, request SortCursorRequest)
 		cursor.segIndexByID[seg.segmentID] = len(cursor.segments)
 		cursor.segments = append(cursor.segments, seg)
 	}
+	if err := cursor.enableOrdered(ctx, hasMaxCandidates); err != nil {
+		return nil, err
+	}
 	return cursor, nil
+}
+
+func (c *SortCursor) enableOrdered(ctx context.Context, hasMaxCandidates bool) error {
+	if hasMaxCandidates || (!c.request.IndexedSortValues && c.sortField != timestampField) {
+		return nil
+	}
+	// Older or raw native segments may carry sort-only values with no ordered dictionary.
+	for _, seg := range c.segments {
+		_, frequency, err := seg.segment.handle.reader.FieldStats(c.sortField)
+		if err != nil {
+			return err
+		}
+		if frequency == 0 {
+			names, nameErr := seg.segment.handle.fieldNames()
+			if nameErr != nil {
+				return nameErr
+			}
+			if _, present := names[c.sortField]; present {
+				return nil
+			}
+		}
+	}
+	if err := query.ReserveAllocation(ctx, uint64(len(c.segments))*8+64); err != nil {
+		return err
+	}
+	c.ordered = newOrderedSortCursor(c)
+	return nil
 }
 
 // loadSegment evaluates postings, filter, and time narrowing for one segment
@@ -362,6 +398,9 @@ func (c *SortCursor) RetainedBytes() uint64 {
 	if c == nil || c.closed {
 		return 0
 	}
+	if c.ordered != nil {
+		return c.ordered.retainedBytes()
+	}
 	var total uint64
 	for i := range c.segments {
 		seg := &c.segments[i]
@@ -391,6 +430,9 @@ func (c *SortCursor) NextPage(ctx context.Context) ([]SortedHit, error) {
 		return nil, err
 	}
 	pageCtx := c.pageCtx(ctx)
+	if c.ordered != nil {
+		return c.ordered.nextPage(pageCtx)
+	}
 	if err := query.ReserveAllocation(pageCtx, uint64(c.pageSize)*128); err != nil {
 		return nil, err
 	}
@@ -674,6 +716,10 @@ func (c *SortCursor) Close() error {
 		return nil
 	}
 	c.closed = true
+	if c.ordered != nil {
+		_ = c.ordered.close()
+		c.ordered = nil
+	}
 	c.segments = nil
 	c.segIndexByID = nil
 	c.filter = nil

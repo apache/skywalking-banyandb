@@ -160,7 +160,7 @@ func elementTraceID(el *streamv1.Element) string {
 	return ""
 }
 
-type standaloneSegmentBarrier struct {
+type standalonePostingBarrier struct {
 	gate    chan struct{}
 	restore func()
 	entered atomic.Int32
@@ -168,21 +168,23 @@ type standaloneSegmentBarrier struct {
 	closed  atomic.Bool
 }
 
-func (b *standaloneSegmentBarrier) release() {
+func (b *standalonePostingBarrier) release() {
 	if b.closed.CompareAndSwap(false, true) {
 		close(b.gate)
 	}
 }
 
-func (b *standaloneSegmentBarrier) cleanup() {
+func (b *standalonePostingBarrier) cleanup() {
 	b.release()
 	b.restore()
 }
 
-func installStandaloneSegmentBarrier() *standaloneSegmentBarrier {
-	b := &standaloneSegmentBarrier{gate: make(chan struct{})}
-	b.restore = native.SetSortSegmentHookForTest(func(ctx context.Context, segOrder int, _ uint64, _ uint64) error {
-		if segOrder >= 1 {
+func installStandalonePostingBarrier() *standalonePostingBarrier {
+	b := &standalonePostingBarrier{gate: make(chan struct{})}
+	b.restore = native.SetSortReadHookForTest(func(ctx context.Context, _ uint64, ordinal uint64) error {
+		// Each initial 256-match page needs 512 alternating matching/nonmatching
+		// timestamp terms. Block further runs within that same native segment.
+		if ordinal >= 512 {
 			b.entered.Add(1)
 			select {
 			case <-b.gate:
@@ -272,7 +274,7 @@ var _ = ginkgo.Describe("Incremental secondary-index filtering in standalone Str
 		}
 	})
 
-	ginkgo.It("delivers client data chunks before releasing later index segments in the same table", func() {
+	ginkgo.It("delivers client data chunks before releasing later posting runs in the same table", func() {
 		wantDescIDs := make([]string, len(wantAscIDs))
 		for i := range wantAscIDs {
 			wantDescIDs[i] = wantAscIDs[len(wantAscIDs)-1-i]
@@ -286,9 +288,11 @@ var _ = ginkgo.Describe("Incremental secondary-index filtering in standalone Str
 			{name: "asc", sort: modelv1.Sort_SORT_ASC, wantIDs: wantAscIDs},
 			{name: "desc", sort: modelv1.Sort_SORT_DESC, wantIDs: wantDescIDs},
 		} {
-			barrier := installStandaloneSegmentBarrier()
+			barrier := installStandalonePostingBarrier()
+			defer barrier.cleanup()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
 			client := streamv1.NewStreamServiceClient(casesstream.SharedContext.Connection)
 			stream, err := client.StreamQuery(ctx, &streamv1.StreamQueryRequest{
 				Query:   buildQuery(tc.sort, uint32(len(tc.wantIDs)+100)),
@@ -306,7 +310,7 @@ var _ = ginkgo.Describe("Incremental secondary-index filtering in standalone Str
 			gomega.Expect(err).NotTo(gomega.HaveOccurred(), tc.name)
 			gomega.Expect(firstChunkEv.GetChunk()).NotTo(gomega.BeNil(), tc.name)
 			gomega.Expect(firstChunkEv.GetChunk().GetElements()).NotTo(gomega.BeEmpty(), tc.name)
-			gomega.Expect(barrier.loaded.Load()).To(gomega.BeZero(), "%s: later same-table index segments must not load before first client chunk", tc.name)
+			gomega.Expect(barrier.loaded.Load()).To(gomega.BeZero(), "%s: later same-table posting runs must not load before first client chunk", tc.name)
 
 			var gotIDs []string
 			for _, el := range firstChunkEv.GetChunk().GetElements() {
@@ -335,16 +339,16 @@ var _ = ginkgo.Describe("Incremental secondary-index filtering in standalone Str
 			barrier.cleanup()
 
 			gomega.Expect(completion).To(gomega.Equal(modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED), tc.name)
-			gomega.Expect(barrier.loaded.Load()).To(gomega.BeNumerically(">", 0), "%s: remaining segments in the same table must cross the barrier", tc.name)
+			gomega.Expect(barrier.loaded.Load()).To(gomega.BeNumerically(">", 0), "%s: remaining posting runs in the same table must cross the barrier", tc.name)
 			gomega.Expect(gotIDs).To(gomega.Equal(tc.wantIDs), tc.name)
 		}
 	})
 
 	ginkgo.It("stops same-table index work on LIMIT and client cancellation", func() {
 		// LIMIT: receives 32 elements and LIMIT_REACHED trailer while later
-		// same-table segments stay permanently blocked behind the barrier.
+		// same-segment posting runs stay permanently blocked behind the barrier.
 		func() {
-			barrier := installStandaloneSegmentBarrier()
+			barrier := installStandalonePostingBarrier()
 			defer barrier.cleanup()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -361,14 +365,14 @@ var _ = ginkgo.Describe("Incremental secondary-index filtering in standalone Str
 			}
 			gomega.Expect(limitIDs).To(gomega.Equal(wantAscIDs[:32]))
 			gomega.Expect(res.Trailer.GetCompletion()).To(gomega.Equal(modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED))
-			gomega.Expect(barrier.entered.Load()).To(gomega.BeZero(), "LIMIT must stop before reaching blocked same-table index segments")
-			gomega.Expect(barrier.loaded.Load()).To(gomega.BeZero(), "LIMIT must not load blocked same-table index segments")
+			gomega.Expect(barrier.entered.Load()).To(gomega.BeZero(), "LIMIT must stop before reaching blocked same-table posting runs")
+			gomega.Expect(barrier.loaded.Load()).To(gomega.BeZero(), "LIMIT must not load blocked same-table posting runs")
 		}()
 
 		// Client cancellation: cancel after the first chunk while later
-		// same-table segments stay blocked behind the barrier.
+		// same-segment posting runs stay blocked behind the barrier.
 		func() {
-			barrier := installStandaloneSegmentBarrier()
+			barrier := installStandalonePostingBarrier()
 			defer barrier.cleanup()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -397,11 +401,11 @@ var _ = ginkgo.Describe("Incremental secondary-index filtering in standalone Str
 					break
 				}
 			}
-			// Even if the server buffered segment 0's chunks into the HTTP/2 send
-			// window and parked at segment 1 before cancel arrived, cancel must
-			// abort before loading any blocked segment or advancing further.
-			gomega.Expect(barrier.loaded.Load()).To(gomega.BeZero(), "client cancellation must stop before loading blocked same-table index segments")
-			gomega.Expect(barrier.entered.Load()).To(gomega.BeNumerically("<=", 1), "client cancellation must not advance past the first blocked segment")
+			// Even if the server buffered the first page's chunks into the HTTP/2 send
+			// window and parked at the next posting run before cancel arrived, cancel must
+			// abort before loading any blocked posting run or advancing further.
+			gomega.Expect(barrier.loaded.Load()).To(gomega.BeZero(), "client cancellation must stop before loading blocked same-table posting runs")
+			gomega.Expect(barrier.entered.Load()).To(gomega.BeNumerically("<=", 1), "client cancellation must not advance past the first blocked posting run")
 		}()
 	})
 })

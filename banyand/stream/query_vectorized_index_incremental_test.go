@@ -70,6 +70,13 @@ func buildSingleTableMultiNativeSegStream(
 	t *testing.T, nativeSegs, rowsPerSeg int,
 ) (*stream, timestamp.TimeRange, [][]*modelv1.TagValue, index.Filter, *databasev1.IndexRule, []int64) {
 	t.Helper()
+	return buildSingleTableMultiNativeSegStreamWithScores(t, nativeSegs, rowsPerSeg, func(ordinal int) int64 { return int64(ordinal * 10) })
+}
+
+func buildSingleTableMultiNativeSegStreamWithScores(
+	t *testing.T, nativeSegs, rowsPerSeg int, scoreForOrdinal func(int) int64,
+) (*stream, timestamp.TimeRange, [][]*modelv1.TagValue, index.Filter, *databasev1.IndexRule, []int64) {
+	t.Helper()
 	require.NoError(t, logger.Init(logger.Logging{Env: "dev", Level: flags.LogLevel}))
 	base := time.Now().Add(-2 * time.Hour).Truncate(time.Hour)
 	db := openDatabaseWithTTLDays(t, t.TempDir(), 7)
@@ -152,7 +159,7 @@ func buildSingleTableMultiNativeSegStream(
 				status = "ok"
 				wantMatchTS = append(wantMatchTS, ts)
 			}
-			score := int64(ordinal * 10)
+			score := scoreForOrdinal(ordinal)
 			elemID := convert.HashStr(fmt.Sprintf("inc-%d", ordinal))
 			elems.seriesIDs = append(elems.seriesIDs, series.ID)
 			elems.timestamps = append(elems.timestamps, ts)

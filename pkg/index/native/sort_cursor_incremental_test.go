@@ -105,7 +105,7 @@ func TestSortCursorFilteredLazySegmentsAndBarrier(t *testing.T) {
 
 			// NewSortCursor must stay lazy and load zero segments upfront.
 			require.Empty(t, loads)
-			require.Zero(t, cursor.RetainedBytes())
+			require.Less(t, cursor.RetainedBytes(), uint64(4096), "unopened cursor holds only segment descriptors")
 
 			// First page must return from segment 0 while segments 1..3 stay blocked behind gate.
 			page1, pageErr := cursor.NextPage(context.Background())
@@ -123,7 +123,7 @@ func TestSortCursorFilteredLazySegmentsAndBarrier(t *testing.T) {
 				all = append(all, p...)
 			}
 			require.Equal(t, []int{0}, loads, "all 4 pages of segment 0 must finish without touching segment 1")
-			require.True(t, cursor.segments[0].exhausted, "exhausted segment 0 must be retired immediately")
+			require.Empty(t, cursor.ordered.sources[0].run[cursor.ordered.sources[0].position:], "the final returned run must release its rows")
 			require.Nil(t, cursor.segments[0].candidates)
 
 			canceledCtx, cancel := context.WithCancel(context.Background())
