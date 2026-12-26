@@ -184,7 +184,7 @@ func (p *pub) failover(ctx context.Context, node string, ce *common.Error, topic
 		_, _ = p.checkWritable(ctx, node, topic)
 		return
 	}
-	p.connMgr.FailoverNode(node)
+	p.connMgr.FailoverNode(node) //nolint:contextcheck // Node health checks use the manager's lifetime context, independent of the failed request.
 }
 
 // checkWritable health-checks the topic's service on node n. A node is writable when the check
