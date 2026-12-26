@@ -38,6 +38,7 @@ import (
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
+	"github.com/apache/skywalking-banyandb/pkg/query/ql"
 )
 
 var defaultBeginTime = time.Unix(0, 0)
@@ -102,6 +103,15 @@ const defaultPropertyLimit = 100
 type Transformer struct {
 	schemaRegistry metadata.Repo
 	schemaSource   SchemaSource
+	functions      *ql.FunctionRegistry
+}
+
+// WithFunctionRegistry returns a copy using functions for measure compilation and binding.
+// A nil registry selects the built-in functions.
+func (t *Transformer) WithFunctionRegistry(functions *ql.FunctionRegistry) *Transformer {
+	copyTransformer := *t
+	copyTransformer.functions = functions
+	return &copyTransformer
 }
 
 // NewTransformer creates a new Transformer with the given schema registry.

@@ -32,7 +32,11 @@ func wrapExpressionQuery(ctx context.Context, source vectorized.PullOperator, pl
 	if err != nil {
 		return nil, err
 	}
-	projected, err := WrapExpressions(ctx, filtered, plan.Expressions)
+	projection := *plan.Expressions
+	if plan.Functions != nil {
+		projection.Functions = plan.Functions
+	}
+	projected, err := WrapExpressions(ctx, filtered, &projection)
 	if err != nil {
 		return nil, err
 	}

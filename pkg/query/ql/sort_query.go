@@ -32,6 +32,7 @@ func wrapSortQuery(ctx context.Context, source vectorized.PullOperator, plan *Ra
 		return nil, err
 	}
 	ordering := *plan.Sort
+	ordering.functions = plan.Functions
 	ordering.Limit, ordering.Offset = plan.Limit, plan.Offset
 	return WrapSort(ctx, completed, &ordering)
 }

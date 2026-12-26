@@ -37,11 +37,12 @@ type SortKey struct {
 // Outputs must be explicit; an empty non-nil slice selects only row metadata.
 // FullSort selects the reference full-sort path even when Limit is finite.
 type SortPlan struct {
-	Limit    *uint32
-	Keys     []SortKey
-	Outputs  []Slot
-	Offset   uint32
-	FullSort bool
+	functions *FunctionRegistry
+	Limit     *uint32
+	Keys      []SortKey
+	Outputs   []Slot
+	Offset    uint32
+	FullSort  bool
 }
 
 type sortBoundKey struct {
@@ -100,9 +101,26 @@ func WrapSort(ctx context.Context, source vectorized.PullOperator, plan *SortPla
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	if source == nil || source.OutputSchema() == nil || plan == nil || plan.Outputs == nil || len(plan.Keys) == 0 {
+	if !validSortInput(source, plan) {
 		return nil, fmt.Errorf("sort requires a source schema, keys and explicit outputs")
 	}
+	o := newSortOperator(ctx, source, plan)
+	defer func() {
+		if err != nil {
+			o.release()
+		}
+	}()
+	if err = o.prepareSort(plan); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+func validSortInput(source vectorized.PullOperator, plan *SortPlan) bool {
+	return source != nil && source.OutputSchema() != nil && plan != nil && plan.Outputs != nil && len(plan.Keys) > 0
+}
+
+func newSortOperator(ctx context.Context, source vectorized.PullOperator, plan *SortPlan) *sortOperator {
 	o := &sortOperator{source: source, tracker: vectorized.QueryMemoryTracker(ctx, 256<<20), offset: uint64(plan.Offset)}
 	o.stats.FullSort = plan.FullSort || sortFullSort(ctx) || plan.Limit == nil
 	if plan.Limit != nil {
@@ -112,25 +130,51 @@ func WrapSort(ctx context.Context, source vectorized.PullOperator, plan *SortPla
 		o.stats.K = o.k
 		o.empty = o.limit == 0
 	}
-	defer func() {
-		if err != nil {
-			o.release()
-		}
-	}()
-	schema := source.OutputSchema()
+	return o
+}
+
+func (o *sortOperator) prepareSort(plan *SortPlan) error {
+	schema := o.source.OutputSchema()
 	bytes, boundErr := rawDescriptorBound(len(plan.Outputs)+len(plan.Keys), len(schema.Columns), 0)
 	if boundErr != nil {
-		return nil, boundErr
+		return boundErr
 	}
-	if err = o.reserve(bytes); err != nil {
-		return nil, err
+	if err := o.reserve(bytes); err != nil {
+		return err
 	}
 	o.descriptor = bytes
+	if err := o.buildSortSchema(plan, schema); err != nil {
+		return err
+	}
+	o.kernel = &expressionOperator{functions: plan.functions, source: o.source, tracker: o.tracker}
+	o.kernel.metrics = &operatorMetrics{expressionWork: o.recordKeyWork, reserve: o.recordReserve, release: o.recordRelease}
+	for _, key := range plan.Keys {
+		cloneBytes, cloneErr := expressionCloneBound(key.Expr, 0)
+		if cloneErr != nil {
+			return cloneErr
+		}
+		if err := o.kernel.reserve(cloneBytes); err != nil {
+			return err
+		}
+		resolved, resolveErr := ResolveExpressionWithRegistry(key.Expr, plan.functions)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		bound, keyErr := o.bindKey(resolved, key)
+		if keyErr != nil {
+			return keyErr
+		}
+		o.keys = append(o.keys, bound)
+	}
+	return nil
+}
+
+func (o *sortOperator) buildSortSchema(plan *SortPlan, schema *vectorized.BatchSchema) error {
 	defs := make([]vectorized.ColumnDef, 0, len(plan.Outputs)+len(schema.Columns))
 	for _, slot := range plan.Outputs {
 		index := sourceIndex(schema, slot.Source)
 		if index < 0 {
-			return nil, fmt.Errorf("sort output column %q in family %q is absent", slot.Source.Name, slot.Source.TagFamily)
+			return fmt.Errorf("sort output column %q in family %q is absent", slot.Source.Name, slot.Source.TagFamily)
 		}
 		definition := slot.Output
 		definition.Type = schema.Columns[index].Type
@@ -154,27 +198,7 @@ func WrapSort(ctx context.Context, source vectorized.PullOperator, plan *SortPla
 	// Each live candidate owns two exact-length cell slices and its descriptor.
 	// 128 bytes per cell conservatively includes allocator and uncommon boxed-array headers.
 	o.rowDescriptor = 128 + int64(len(plan.Keys)+len(o.indices))*128
-	o.kernel = &expressionOperator{source: source, tracker: o.tracker}
-	o.kernel.metrics = &operatorMetrics{expressionWork: o.recordKeyWork, reserve: o.recordReserve, release: o.recordRelease}
-	for _, key := range plan.Keys {
-		cloneBytes, cloneErr := expressionCloneBound(key.Expr, 0)
-		if cloneErr != nil {
-			return nil, cloneErr
-		}
-		if err = o.kernel.reserve(cloneBytes); err != nil {
-			return nil, err
-		}
-		resolved, resolveErr := ResolveExpression(key.Expr)
-		if resolveErr != nil {
-			return nil, resolveErr
-		}
-		bound, keyErr := o.bindKey(resolved, key)
-		if keyErr != nil {
-			return nil, keyErr
-		}
-		o.keys = append(o.keys, bound)
-	}
-	return o, nil
+	return nil
 }
 
 func (o *sortOperator) Init(ctx context.Context) error {

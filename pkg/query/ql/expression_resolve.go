@@ -35,6 +35,11 @@ func expressionError(format string, args ...any) error {
 // ResolveExpression validates and deep-copies an expression, assigning every node a type.
 // It never evaluates values: invalid casts in an unreachable branch remain unreachable.
 func ResolveExpression(expression *Expression) (*Expression, error) {
+	return ResolveExpressionWithRegistry(expression, nil)
+}
+
+// ResolveExpressionWithRegistry resolves a private copy with the supplied catalog.
+func ResolveExpressionWithRegistry(expression *Expression, functions *FunctionRegistry) (*Expression, error) {
 	if expression == nil {
 		return nil, expressionError("expression is required")
 	}
@@ -44,13 +49,13 @@ func ResolveExpression(expression *Expression) (*Expression, error) {
 	resolved.Literal.Strings = slices.Clone(expression.Literal.Strings)
 	resolved.Args = make([]*Expression, len(expression.Args))
 	for index, arg := range expression.Args {
-		child, err := ResolveExpression(arg)
+		child, err := ResolveExpressionWithRegistry(arg, functions)
 		if err != nil {
 			return nil, err
 		}
 		resolved.Args[index] = child
 	}
-	if err := resolveExpressionType(&resolved); err != nil {
+	if err := resolveExpressionType(&resolved, functions); err != nil {
 		return nil, err
 	}
 	return &resolved, nil
@@ -59,7 +64,12 @@ func ResolveExpression(expression *Expression) (*Expression, error) {
 // ResolvePredicate validates and deep-copies a boolean expression.
 // Untyped NULL becomes BOOLEAN NULL without evaluating its value.
 func ResolvePredicate(expression *Expression) (*Expression, error) {
-	resolved, err := ResolveExpression(expression)
+	return ResolvePredicateWithRegistry(expression, nil)
+}
+
+// ResolvePredicateWithRegistry applies the BOOLEAN predicate rules using the supplied catalog.
+func ResolvePredicateWithRegistry(expression *Expression, functions *FunctionRegistry) (*Expression, error) {
+	resolved, err := ResolveExpressionWithRegistry(expression, functions)
 	if err != nil {
 		return nil, err
 	}
@@ -73,61 +83,72 @@ func ResolvePredicate(expression *Expression) (*Expression, error) {
 	}
 }
 
-func resolveExpressionType(expression *Expression) error {
+func resolveExpressionType(expression *Expression, functions *FunctionRegistry) error {
 	switch expression.Op {
+	case "call":
+		return functions.resolveCall(expression)
 	case "literal":
 		return resolveExpressionLiteral(expression)
 	case "column":
-		expression.Scale = expression.Source.Scale
-		if expression.Source.Type == vectorized.ColumnTypeDecimal && expression.Scale > 18 {
-			return expressionError("decimal scale must be between 0 and 18")
-		}
-		if expression.Type != ExpressionTimestamp {
-			expression.Type = expressionColumnType(expression.Source)
-		}
-		if expression.Type == ExpressionNull {
-			return expressionError("source column has no logical type")
-		}
+		return resolveExpressionColumn(expression)
 	case "+", "-", "*", "/", "%":
-		if len(expression.Args) != 2 {
-			return expressionError("%s requires two arguments", expression.Op)
-		}
-		typ, err := commonExpressionType(expression.Args)
-		if err != nil || (typ != ExpressionInt && typ != ExpressionFloat && typ != ExpressionNull) {
-			return expressionError("%s requires numeric arguments", expression.Op)
-		}
-		if typ == ExpressionNull {
-			typ = ExpressionInt
-		}
-		expression.Type = typ
-		coerceExpressionArgs(expression.Args, typ)
+		return resolveExpressionArithmetic(expression)
 	case "cast":
-		if len(expression.Args) != 1 || !expressionCastAllowed(expression.Args[0].Type, expression.Type) {
-			return expressionError("unsupported cast")
-		}
+		return resolveExpressionCast(expression)
 	case "time_bucket":
 		return resolveExpressionTimeBucket(expression)
 	case "negate", "positive":
 		return resolveExpressionSign(expression)
+	default:
+		return resolveExpressionLogical(expression)
+	}
+}
+
+func resolveExpressionCast(expression *Expression) error {
+	if len(expression.Args) != 1 || !expressionCastAllowed(expression.Args[0].Type, expression.Type) {
+		return expressionError("unsupported cast")
+	}
+	return nil
+}
+
+func resolveExpressionColumn(expression *Expression) error {
+	expression.Scale = expression.Source.Scale
+	if expression.Source.Type == vectorized.ColumnTypeDecimal && expression.Scale > 18 {
+		return expressionError("decimal scale must be between 0 and 18")
+	}
+	if expression.Type != ExpressionTimestamp {
+		expression.Type = expressionColumnType(expression.Source)
+	}
+	if expression.Type == ExpressionNull {
+		return expressionError("source column has no logical type")
+	}
+	return nil
+}
+
+func resolveExpressionArithmetic(expression *Expression) error {
+	if len(expression.Args) != 2 {
+		return expressionError("%s requires two arguments", expression.Op)
+	}
+	typ, err := commonExpressionType(expression.Args)
+	if err != nil || (typ != ExpressionInt && typ != ExpressionFloat && typ != ExpressionNull) {
+		return expressionError("%s requires numeric arguments", expression.Op)
+	}
+	if typ == ExpressionNull {
+		typ = ExpressionInt
+	}
+	expression.Type = typ
+	coerceExpressionArgs(expression.Args, typ)
+	return nil
+}
+
+func resolveExpressionLogical(expression *Expression) error {
+	switch expression.Op {
 	case "=", "!=", "<", "<=", ">", ">=", "in", "not_in":
 		return resolveExpressionComparison(expression)
 	case "contains", "not_contains":
 		return resolveExpressionContains(expression)
 	case "and", "or", "not":
-		count := 2
-		if expression.Op == "not" {
-			count = 1
-		}
-		if len(expression.Args) != count {
-			return expressionError("%s requires %d arguments", expression.Op, count)
-		}
-		for _, arg := range expression.Args {
-			if arg.Type != ExpressionBool && arg.Type != ExpressionNull {
-				return expressionError("%s requires BOOLEAN arguments", expression.Op)
-			}
-		}
-		coerceExpressionArgs(expression.Args, ExpressionBool)
-		expression.Type = ExpressionBool
+		return resolveExpressionBoolean(expression)
 	case "is_null", "is_not_null":
 		return resolveExpressionNullTest(expression)
 	case "case", "simple_case", "coalesce":
@@ -135,6 +156,23 @@ func resolveExpressionType(expression *Expression) error {
 	default:
 		return expressionError("unknown operator %q", expression.Op)
 	}
+}
+
+func resolveExpressionBoolean(expression *Expression) error {
+	count := 2
+	if expression.Op == "not" {
+		count = 1
+	}
+	if len(expression.Args) != count {
+		return expressionError("%s requires %d arguments", expression.Op, count)
+	}
+	for _, arg := range expression.Args {
+		if arg.Type != ExpressionBool && arg.Type != ExpressionNull {
+			return expressionError("%s requires BOOLEAN arguments", expression.Op)
+		}
+	}
+	coerceExpressionArgs(expression.Args, ExpressionBool)
+	expression.Type = ExpressionBool
 	return nil
 }
 
