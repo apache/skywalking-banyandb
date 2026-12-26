@@ -21,7 +21,9 @@ import (
 	"errors"
 	"fmt"
 	iofs "io/fs"
+	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -85,6 +87,18 @@ func TestCreateLockFileOtherFailureIsNotErrLockHeld(t *testing.T) {
 	for _, code := range []int{lockError, otherError} {
 		if errors.Is(&FileSystemError{Code: code, Message: "test"}, ErrLockHeld) {
 			t.Fatalf("code %d without a held lock must not match ErrLockHeld", code)
+		}
+	}
+}
+
+func TestCreateLockFileWithoutLocksIsErrLockUnsupported(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+	for cause, want := range map[error]bool{
+		syscall.ENOLCK: true, syscall.ENOTSUP: true, syscall.ENOSYS: true, syscall.EACCES: false, syscall.EIO: false,
+	} {
+		_, err := createLockFile(path, 0o600, nil, func(*os.File) (bool, error) { return false, cause })
+		if err == nil || errors.Is(err, ErrLockUnsupported) != want {
+			t.Fatalf("%v: want %v, got %v", cause, want, err)
 		}
 	}
 }
