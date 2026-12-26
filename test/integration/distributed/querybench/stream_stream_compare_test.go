@@ -119,12 +119,16 @@ func streamCompareElement(base time.Time, i int) *streamv1.Element {
 func streamCompareExpected(base time.Time, count int) streamElementChecksum {
 	var expected streamElementChecksum
 	for i := range count {
-		row := streamCompareElement(base, i)
-		row.ElementId = hex.EncodeToString(convert.Uint64ToBytes(convert.HashStr(compareStreamGroup + "|" + compareStreamName + "|" + row.ElementId)))
-		row.TagFamilies[0].Tags = row.TagFamilies[0].Tags[:3] // Only projected tags contribute.
-		expected.add(row, true)
+		expected.add(streamCompareExpectedRow(base, i), true)
 	}
 	return expected
+}
+
+func streamCompareExpectedRow(base time.Time, i int) *streamv1.Element {
+	row := streamCompareElement(base, i)
+	row.ElementId = hex.EncodeToString(convert.Uint64ToBytes(convert.HashStr(compareStreamGroup + "|" + compareStreamName + "|" + row.ElementId)))
+	row.TagFamilies[0].Tags = row.TagFamilies[0].Tags[:3] // Only projected tags contribute.
+	return row
 }
 
 func buildStreamModelCompareCases(base time.Time, total int) []streamModelCompareCase {
@@ -177,6 +181,28 @@ func buildStreamModelCompareCases(base time.Time, total int) []streamModelCompar
 	for i := range cases {
 		cases[i].want = streamCompareExpected(base, cases[i].wantCount)
 	}
+	for _, direction := range []modelv1.Sort{modelv1.Sort_SORT_ASC, modelv1.Sort_SORT_DESC} {
+		q := newQuery(fullLimit)
+		q.OrderBy = &modelv1.QueryOrder{IndexRuleName: "duration", Sort: direction}
+		q.Criteria = &modelv1.Criteria{Exp: &modelv1.Criteria_Condition{Condition: &modelv1.Condition{
+			Name: "service_id", Op: modelv1.Condition_BINARY_OP_EQ,
+			Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "svc-0"}}},
+		}}}
+		var expected streamElementChecksum
+		for step := range total {
+			i := step
+			if direction == modelv1.Sort_SORT_DESC {
+				i = total - step - 1
+			}
+			if i%4 == 0 {
+				expected.add(streamCompareExpectedRow(base, i), true)
+			}
+		}
+		cases = append(cases, streamModelCompareCase{
+			name: "index_filter_" + direction.String(), query: q, ordered: true,
+			want: expected, wantCount: expected.elements,
+		})
+	}
 	return cases
 }
 
@@ -207,12 +233,15 @@ func TestStreamCompareHelpers(t *testing.T) {
 	require.NotEqual(t, dupA.unorderedSum, dupB.unorderedSum)
 
 	cases := buildStreamModelCompareCases(base, len(rows))
-	require.Len(t, cases, 3)
+	require.Len(t, cases, 5)
 	require.Equal(t, "window_100", cases[0].name)
 	require.Equal(t, uint32(100), cases[0].query.GetLimit())
 	require.Equal(t, "full", cases[1].name)
 	require.Equal(t, uint32(200), cases[1].query.GetLimit())
 	require.Equal(t, "dedup_window", cases[2].name)
+	require.Equal(t, 50, cases[3].want.elements)
+	require.Equal(t, cases[3].want.unorderedSum, cases[4].want.unorderedSum)
+	require.NotEqual(t, cases[3].want.seqHash, cases[4].want.seqHash)
 	require.Equal(t, cases[1].want, cases[2].want)
 	require.Equal(t, 200, cases[2].want.elements)
 	require.NotEqual(t, rows[0].GetElementId(), rows[50].GetElementId())
@@ -332,6 +361,7 @@ func callStreamModel(ctx context.Context, client streamv1.StreamServiceClient, t
 		}
 	}
 	call.completion, call.match = time.Since(start), got == tc.want
+	call.got.spans = got.elements
 	return call, nil
 }
 

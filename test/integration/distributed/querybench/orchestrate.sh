@@ -117,12 +117,13 @@ if [[ "${DQB_STREAM_COMPARE:-0}" == "1" ]]; then
   exit 0
 fi
 
-# DQB_STREAM_LARGE=1: the memory gate of the streamed trace or measure query, a full scan that a unary query cannot answer.
+# DQB_STREAM_LARGE=1: the memory gate of the streamed trace, measure or stream query.
 if [[ "${DQB_STREAM_LARGE:-0}" == "1" ]]; then
-  LARGE_TEST=TestTraceStreamLarge
-  if [[ "${ENGINE}" == "measure" ]]; then
-    LARGE_TEST=TestMeasureStreamLarge
-  fi
+  case "${ENGINE}" in
+    measure) LARGE_TEST=TestMeasureStreamLarge ;;
+    stream)  LARGE_TEST=TestStreamStreamLarge ;;
+    *)       LARGE_TEST=TestTraceStreamLarge ;;
+  esac
   echo "[orchestrate] === large streamed scan: ${LARGE_TEST} ==="
   DQB_REPORT_DIR="${REPORT_DIR}" "${BINARY}" -test.run "^${LARGE_TEST}$" -test.v -test.timeout "${DQB_STREAM_TEST_TIMEOUT:-6h}"
   echo "[orchestrate] large scan done"

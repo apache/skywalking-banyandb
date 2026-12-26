@@ -89,6 +89,7 @@ type streamLargeSample struct {
 	Repeat          int                `json:"repeat"`
 	Traces          int                `json:"traces"`
 	Spans           int                `json:"spans"`
+	Elements        int                `json:"elements,omitempty"`
 	FirstSeconds    float64            `json:"first_seconds"`
 	ScanSeconds     float64            `json:"scan_seconds"`
 	PayloadBytes    uint64             `json:"payload_bytes"`
@@ -100,16 +101,18 @@ type streamLargeSample struct {
 
 // streamLargeReport is the machine-readable result of the large scan.
 type streamLargeReport struct {
-	GoVersion   string              `json:"go_version"`
-	Revision    string              `json:"revision"`
-	CPULimit    string              `json:"cpu_limit"`
-	MemoryLimit string              `json:"memory_limit"`
-	Engine      string              `json:"engine"`
-	Samples     []streamLargeSample `json:"samples"`
-	BaseNanos   int64               `json:"base_nanos"`
-	Spans       int                 `json:"spans"`
-	SpanBytes   int                 `json:"span_bytes"`
-	NodeBytes   int                 `json:"node_allowed_bytes"`
+	GoVersion     string              `json:"go_version"`
+	Revision      string              `json:"revision"`
+	CPULimit      string              `json:"cpu_limit"`
+	MemoryLimit   string              `json:"memory_limit"`
+	Engine        string              `json:"engine"`
+	Samples       []streamLargeSample `json:"samples"`
+	BaseNanos     int64               `json:"base_nanos"`
+	Spans         int                 `json:"spans"`
+	Elements      int                 `json:"elements,omitempty"`
+	DedupWindowNS uint64              `json:"dedup_window_ns,omitempty"`
+	SpanBytes     int                 `json:"span_bytes"`
+	NodeBytes     int                 `json:"node_allowed_bytes"`
 }
 
 // TestTraceStreamLarge is the memory gate of the streamed trace query: a full scan that a unary query cannot answer completes,
@@ -135,6 +138,10 @@ func runStreamLargeReport(t *testing.T, engine string, runOne func(t *testing.T,
 		Engine: engine, GoVersion: runtime.Version(), Revision: os.Getenv("DQB_REVISION"), CPULimit: os.Getenv(envCPULimit), MemoryLimit: os.Getenv(envMemoryLimit),
 		BaseNanos: time.Now().Truncate(time.Minute).UnixNano(), NodeBytes: streamCompareNodeBytes, SpanBytes: getInt(envSpanBytes, 128),
 		Spans: getInt(envStreamLargeSpans, streamLargeSpans),
+	}
+	if engine == engineStream {
+		report.Elements = report.Spans
+		report.DedupWindowNS = uint64(streamLargeDedupWindow.Nanoseconds())
 	}
 	dir := getString(envReportDir, defaultReportDir)
 	for repeat := range getInt(envStreamRepeats, streamLargeRepeats) {
@@ -273,14 +280,15 @@ func (c *streamCompareCluster) writeSlices(ctx context.Context, count, rowsEach 
 	return nil
 }
 
-// streamQueryFrames are the functions under which a streamed trace or measure scan allocates: the query packages and processors, the
+// streamQueryFrames are the functions under which a streamed trace, measure or stream scan allocates: the query packages and processors, the
 // scan of a data node and its sink, the stream of the liaison, its senders and its receivers from the data nodes, and the
 // gRPC transport. The transport serves other calls too, and all of it is counted.
 var streamQueryFrames = regexp.MustCompile(`skywalking-banyandb/(pkg/query|banyand/query|banyand/dquery)[/.]|` +
+	`banyand/stream\.\(\*(streamVecScan|orderedTSVecScan|orderedIndexVecScan)\)|banyand/stream\.\(\*stream\)\.queryVectorized|` +
 	`banyand/trace\.\(\*queryResult\)\.loadTraceCursors|banyand/measure\.\(\*(decodePool|queryResult|windowScan)\)|` +
 	`banyand/queue/sub\.\(\*server\)\.Scan$|banyand/queue/sub\.\(\*scanSink\)|` +
 	`banyand/queue/pub\.\(\*nodeStream\)|banyand/queue/pub\.\(\*pub\)\.(Scatter|openScan)|` +
-	`banyand/liaison/grpc\.\(\*(traceService|measureService|bydbQLService)\)\.(StreamQuery|streamTraces|streamDataPoints)|` +
+	`banyand/liaison/grpc\.\(\*(traceService|measureService|streamService|bydbQLService)\)\.(StreamQuery|streamTraces|streamDataPoints|streamElements|relayElements)|` +
 	`banyand/liaison/grpc\.(newStreamSender|\(\*streamSender\)|\(\*resultStream)|` +
 	`google\.golang\.org/grpc/internal/transport\.|google\.golang\.org/grpc\.\(\*parser\)`)
 
@@ -470,7 +478,7 @@ type streamLargeGate struct {
 
 // apis are the APIs that stream the engine.
 func (r *streamLargeReport) apis() []string {
-	if r.Engine == engineMeasure {
+	if r.Engine == engineMeasure || r.Engine == engineStream {
 		return []string{apiNative}
 	}
 	return []string{apiNative, apiBydbQL}
@@ -478,6 +486,9 @@ func (r *streamLargeReport) apis() []string {
 
 // unit is what the rows of the engine are called.
 func (r *streamLargeReport) unit() string {
+	if r.Engine == engineStream {
+		return "elements"
+	}
 	if r.Engine == engineMeasure {
 		return "data points"
 	}
@@ -510,6 +521,9 @@ func (r *streamLargeReport) gates() []streamLargeGate {
 		judge(api+": the unary full scan does not succeed", samples, func(s *streamLargeSample) string {
 			if s.UnarySucceeded {
 				return "succeeded"
+			}
+			if r.Engine == engineStream && !strings.HasPrefix(s.UnaryOutcome, "refused: ") {
+				return "did not establish a clean capacity refusal: " + s.UnaryOutcome
 			}
 			return ""
 		})
@@ -583,6 +597,12 @@ func (r *streamLargeReport) markdown() string {
 		fmt.Fprintf(&b, " of %d bytes", r.SpanBytes)
 	}
 	b.WriteString(".\n\n")
+	if r.Engine == engineStream {
+		b.WriteString("Timestamp-ordered elements use a fixed 20 ms deduplication window and unique IDs spaced 1 ms apart. " +
+			"Query-wide exact deduplication and index-key ordering are outside this memory gate. Native service only; no BydbQL claim. " +
+			"Each repetition starts fresh servers; the first data query is streaming, followed by unary on the same fixture. " +
+			"Only a clean resource refusal establishes the unary capacity limit; timeouts, crashes and OOM kills fail that gate.\n\n")
+	}
 	b.WriteString("| Gate | Result |\n| --- | --- |\n")
 	for _, gate := range r.gates() {
 		fmt.Fprintf(&b, "| %s | %s |\n", gate.name, gate.verdict)
