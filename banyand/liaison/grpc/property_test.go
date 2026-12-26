@@ -156,3 +156,42 @@ func TestPropertyQueryTagProjectionDoesNotCorruptAsyncRepair(t *testing.T) {
 		require.Equal(t, "unprojected", repairReq.Property.Tags[1].Key)
 	}
 }
+
+func TestPropertyDeleteReportsPropertiesThatStay(t *testing.T) {
+	const groupName, propName, pageSize = "test-group", "test-prop", 100
+	ctrl := gomock.NewController(t)
+	groupRegistry := schema.NewMockGroup(ctrl)
+	groupRegistry.EXPECT().GetGroup(gomock.Any(), groupName).Return(&commonv1.Group{
+		Metadata: &commonv1.Metadata{Name: groupName},
+		Catalog:  commonv1.Catalog_CATALOG_PROPERTY,
+	}, nil).AnyTimes()
+	schemaRegistry := metadata.NewMockRepo(ctrl)
+	schemaRegistry.EXPECT().GroupRegistry().Return(groupRegistry).AnyTimes()
+
+	sources := make([][]byte, 0, pageSize)
+	for i := range pageSize {
+		raw, err := protojson.Marshal(&propertyv1.Property{
+			Metadata: &commonv1.Metadata{Group: groupName, Name: propName, ModRevision: int64(i + 1)},
+			Id:       fmt.Sprintf("id-%d", i),
+		})
+		require.NoError(t, err)
+		sources = append(sources, raw)
+	}
+	pipeline := queue.NewMockClient(ctrl)
+	// The node answers every query with the same full page, whatever was deleted.
+	pipeline.EXPECT().Broadcast(defaultQueryTimeout, data.TopicPropertyQuery, gomock.Any()).Return([]bus.Future{
+		stubBusFuture{msg: bus.NewMessageWithNode(1, "node-1", &propertyv1.InternalQueryResponse{Sources: sources})},
+	}, nil).Times(2)
+	pipeline.EXPECT().Broadcast(defaultQueryTimeout, data.TopicPropertyDelete, gomock.Any()).Return([]bus.Future{
+		stubBusFuture{msg: bus.NewMessageWithNode(1, "node-1", &propertyv1.DeleteResponse{Deleted: true})},
+	}, nil).Times(1)
+	ps := &propertyServer{
+		discoveryService: &discoveryService{groupRepo: &groupRepo{inflight: make(map[string]*groupInflight)}},
+		metrics:          newBypassMetrics(),
+		schemaRegistry:   schemaRegistry,
+		pipeline:         pipeline,
+	}
+
+	_, err := ps.Delete(t.Context(), &propertyv1.DeleteRequest{Group: groupName, Name: propName})
+	require.ErrorContains(t, err, "100 properties of test-prop are still present after their deletion")
+}

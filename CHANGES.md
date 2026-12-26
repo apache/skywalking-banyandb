@@ -35,6 +35,7 @@ Release Notes.
 - Stop one silent FODC agent from holding up every metrics request on the proxy for up to 5 minutes: `/metrics` and `/metrics-windows` now wait for their agents for at most 80% of `--http-write-timeout`, whatever the window.
 - Upgrade `hono` to 4.13.28 in MCP to address GHSA-fchq-xxfc-3c5m.
 - Release the circuit breaker's half-open probe when a batch write ends without a recorded success or failure, such as when its writer cancels the stream or the stream cannot be opened. The batch publisher kept the probe, so a healthy node whose breaker had cooled down after a brief overload rejected every later write from that liaison as `circuit breaker open` until restart.
+- Fix `PropertyService.Delete` without an `id` deleting at most 100 properties of the name per shard while reporting `deleted: true`: it now deletes page by page until none is left, and reports `deleted: false` when there is nothing to delete. Fixes [apache/skywalking#14459](https://github.com/apache/skywalking/issues/14459).
 
 ### Features
 
