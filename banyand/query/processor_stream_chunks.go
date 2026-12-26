@@ -233,7 +233,7 @@ func (p *streamQueryProcessor) streamPlanChunksWithOptions(ctx context.Context, 
 	criteria, hasFilter := logical_stream.VecTagFilter(plan)
 	asFrame := streamVecEmitAsFrame(p.distributed, data.StreamWireModeRaw(), chunker.hold)
 	var window *rowWindow
-	var windowDedup *logical_stream.StreamWindowDedup
+	var windowDedup *logical_stream.WindowDedup
 	if asFrame {
 		// The liaison applies the global offset and limit, so a frame carries every row.
 		chunker.encode = func(batch *vectorized.RecordBatch) (any, error) {
@@ -298,7 +298,7 @@ func (p *streamQueryProcessor) streamMergeChunksWithWindow(ctx context.Context, 
 	var (
 		seen        map[uint64]struct{}
 		seenCharged uint64
-		windowDedup *logical_stream.StreamWindowDedup
+		windowDedup *logical_stream.WindowDedup
 	)
 	if !bypassDedupAndLimit {
 		if dedupWindow != nil {
@@ -1094,7 +1094,7 @@ func pumpStreamBatches(ctx context.Context, batches executor.BatchIterator,
 
 func pumpStreamBatchesWithWindow(ctx context.Context, batches executor.BatchIterator,
 	stage func(*vectorized.RecordBatch) (*vectorized.RecordBatch, error),
-	window *rowWindow, windowDedup *logical_stream.StreamWindowDedup, chunker *streamChunker,
+	window *rowWindow, windowDedup *logical_stream.WindowDedup, chunker *streamChunker,
 ) (int, error) {
 	count := 0
 	for !window.exhausted() {
@@ -1152,7 +1152,7 @@ func pumpStreamBatchesWithWindow(ctx context.Context, batches executor.BatchIter
 }
 
 func pumpWindowDedupBatch(ctx context.Context, dense *vectorized.RecordBatch,
-	window *rowWindow, windowDedup *logical_stream.StreamWindowDedup, chunker *streamChunker,
+	window *rowWindow, windowDedup *logical_stream.WindowDedup, chunker *streamChunker,
 ) (int, error) {
 	tsIdx := dense.Schema.TimestampIndex()
 	elemIdx := dense.Schema.ElementIDIndex()

@@ -511,3 +511,123 @@ func TestDistributedPlanExecuteStream_NegativeTimestampsEpochCrossing(t *testing
 		})
 	}
 }
+
+func TestStreamMergeTransfersProtoOwnershipBeforeEmit(t *testing.T) {
+	ctx := context.Background()
+	first, second := scatterElement(1, 1), scatterElement(2, 2)
+	row, err := protoRowFromElement(first, true, logical.TagSpec{})
+	require.NoError(t, err)
+	source := &streamNodeSource{head: row, elements: []*streamv1.Element{first, second}, elementsCharge: uint64(proto.Size(first) + proto.Size(second))}
+	merge := &streamStreamMerge{plan: newScatterTestPlan(), maxBatchRows: 1}
+	merge.charged.Store(source.elementsCharge)
+	merge.emit = func(result executor.StreamElementResult) error {
+		require.Same(t, first, result.Elements[0])
+		require.Nil(t, source.elements[0], "source must stop retaining the transferred row before its charge can be released")
+		require.Nil(t, source.head.element)
+		require.Same(t, second, source.elements[1])
+		return nil
+	}
+	require.NoError(t, merge.bufferElement(ctx, source))
+}
+
+func TestStreamMergeReservesBeforeMaterializing(t *testing.T) {
+	batch := buildNodeBatch(vstream.BuildStreamBatchSchema(nil, "", ""), []nodeRow{{ts: 1, elementID: 1}})
+	defer batch.ReleaseOwners()
+	plan := newScatterTestPlan()
+	built := false
+	plan.buildElement = func(*vectorized.RecordBatch, []model.TagProjection, int) (*streamv1.Element, error) {
+		built = true
+		return scatterElement(1, 1), nil
+	}
+	lease := &windowTestLease{limit: 1}
+	ctx := query.WithBudgetLease(context.Background(), lease)
+	merge := &streamStreamMerge{plan: plan, maxBatchRows: 1}
+	source := &streamNodeSource{head: frameRowFromBatch(batch, nil, 0, true)}
+	require.Error(t, merge.bufferElement(ctx, source))
+	require.False(t, built, "memory admission must precede building or cloning the protobuf row")
+	require.Zero(t, lease.Used())
+}
+
+func TestStreamMergeDropsProtoReferencesOnAdvance(t *testing.T) {
+	ctx := context.Background()
+	plan := newScatterTestPlan()
+	first, second := scatterElement(1, 1), scatterElement(2, 2)
+	source := &streamNodeSource{elements: []*streamv1.Element{first, second}, elementsCharge: uint64(proto.Size(first) + proto.Size(second))}
+	source.head, _ = protoRowFromElement(first, true, logical.TagSpec{})
+	merge := &streamStreamMerge{plan: plan}
+	merge.charged.Store(source.elementsCharge)
+	// This path also handles rows discarded by offset or deduplication.
+	require.NoError(t, merge.advance(ctx, source))
+	require.Nil(t, source.elements[0])
+	require.Same(t, second, source.head.element)
+	source.stream = &barrierNodeStream{name: "a", nextFn: func(context.Context, int) (bus.Message, error) {
+		require.Nil(t, source.head, "the last head must be released before waiting on the next node chunk")
+		require.Nil(t, source.elements)
+		return bus.Message{}, io.EOF
+	}}
+	require.NoError(t, merge.advance(ctx, source))
+	require.Zero(t, merge.charged.Load())
+}
+
+func TestStreamMergeMaterializationReservationLifecycle(t *testing.T) {
+	for _, failure := range []string{"build", "emit", "success"} {
+		t.Run(failure, func(t *testing.T) {
+			batch := buildNodeBatch(vstream.BuildStreamBatchSchema(nil, "", ""), []nodeRow{{ts: 1, elementID: 1}})
+			defer batch.ReleaseOwners()
+			lease := &windowTestLease{limit: 1 << 20}
+			ctx := query.WithBudgetLease(context.Background(), lease)
+			plan := newScatterTestPlan()
+			injected := errors.New("injected failure")
+			plan.buildElement = func(*vectorized.RecordBatch, []model.TagProjection, int) (*streamv1.Element, error) {
+				require.Positive(t, lease.Used(), "reserve before the first output allocation")
+				if failure == "build" {
+					return nil, injected
+				}
+				return scatterElement(1, 1), nil
+			}
+			merge := &streamStreamMerge{plan: plan, maxBatchRows: 1, emit: func(result executor.StreamElementResult) error {
+				require.Equal(t, lease.Used(), result.Charge.Size())
+				require.Greater(t, result.Charge.Size(), uint64(proto.Size(result.Elements[0])), "charge Go objects and clone overlap, not just wire bytes")
+				if failure == "emit" {
+					return injected
+				}
+				return nil
+			}}
+			err := merge.bufferElement(ctx, &streamNodeSource{head: frameRowFromBatch(batch, nil, 0, true)})
+			if failure == "success" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, injected)
+			}
+			require.Zero(t, lease.Used())
+		})
+	}
+}
+
+func TestStreamMergeRetainsChargeForBorrowedIndexKey(t *testing.T) {
+	key := make([]byte, 4096)
+	element := scatterElement(1, 1)
+	element.TagFamilies = []*modelv1.TagFamily{{Tags: []*modelv1.Tag{{Value: &modelv1.TagValue{
+		Value: &modelv1.TagValue_BinaryData{BinaryData: key},
+	}}}}}
+	plan := newScatterTestPlan()
+	plan.sortByTime = false
+	row, err := protoRowFromElement(element, false, logical.TagSpec{})
+	require.NoError(t, err)
+	size := uint64(proto.Size(element))
+	lease := &windowTestLease{limit: 1 << 20}
+	ctx := query.WithBudgetLease(context.Background(), lease)
+	require.NoError(t, query.Charge(ctx, size))
+	source := &streamNodeSource{head: row, elements: []*streamv1.Element{element}, elementsCharge: size, stream: &fakeNodeStream{name: "a"}}
+	merge := &streamStreamMerge{
+		plan: plan, sources: []*streamNodeSource{source}, maxBatchRows: 1,
+		emit: func(executor.StreamElementResult) error { return nil },
+	}
+	merge.charged.Store(size)
+	require.NoError(t, merge.bufferElement(ctx, source))
+	require.Nil(t, source.elements[0])
+	require.Equal(t, uint64(cap(key)), lease.Used(), "only the index key remains source-owned after emitting the row")
+	merge.close(ctx)
+	require.Nil(t, source.head)
+	require.Zero(t, lease.Used())
+}

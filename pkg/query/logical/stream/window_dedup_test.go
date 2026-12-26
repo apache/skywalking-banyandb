@@ -251,7 +251,7 @@ func TestStreamWindowDedup_OffsetLimitAndBudgetLifecycle(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, keep)
 		}
-		require.Equal(t, streamDedupU64EntryBytes, lease.Used())
+		require.Equal(t, windowStorageBytes(1, false), lease.Used())
 		d.Close(ctx)
 		require.Zero(t, lease.Used())
 
@@ -286,7 +286,9 @@ func TestStreamWindowDedup_OffsetLimitAndBudgetLifecycle(t *testing.T) {
 	})
 
 	t.Run("evicts expired uint64 entries before string upgrade under tight budget", func(t *testing.T) {
-		lease := &windowTestLease{limit: 2 * streamDedupU64EntryBytes} // 96 B: holds two uint64 or one hex/short string, not expired + upgraded
+		// Allows growing to two uint64 entries, but not retaining that storage
+		// alongside its string conversion. Expired entries must be dropped first.
+		lease := &windowTestLease{limit: windowStorageBytes(1, false) + windowStorageBytes(2, false)}
 		ctx := query.WithBudgetLease(context.Background(), lease)
 		d := NewStreamWindowDedup(10, false)
 		for i := range uint64(2) {
@@ -317,4 +319,110 @@ func TestStreamWindowDedup_OffsetLimitAndBudgetLifecycle(t *testing.T) {
 		_, err = desc.SeenString(context.Background(), "b", 20)
 		require.ErrorContains(t, err, "monotonic")
 	})
+}
+
+func TestStreamWindowDedup_ExpiredBurstDoesNotRetainUnchargedCapacity(t *testing.T) {
+	for _, strings := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strings=%v", strings), func(t *testing.T) {
+			lease := &windowTestLease{limit: 64 << 20}
+			ctx := query.WithBudgetLease(context.Background(), lease)
+			d := NewStreamWindowDedup(1, false)
+			defer d.Close(ctx)
+			for i := range 100000 {
+				var err error
+				if strings {
+					_, err = d.SeenString(ctx, fmt.Sprintf("id-%d", i), 0)
+				} else {
+					_, err = d.SeenUint64(ctx, uint64(i), 0)
+				}
+				require.NoError(t, err)
+			}
+			var err error
+			if strings {
+				_, err = d.SeenString(ctx, "after-expiry", 2)
+			} else {
+				_, err = d.SeenUint64(ctx, 100001, 2)
+			}
+			require.NoError(t, err)
+			retainedQueueBytes := uint64(cap(d.u64Queue))*16 + uint64(cap(d.strQueue))*24
+			require.GreaterOrEqual(t, lease.Used(), retainedQueueBytes, "retained queue storage must remain charged")
+			require.Less(t, lease.Used(), uint64(4096), "a completely expired burst must release its storage")
+		})
+	}
+}
+
+func TestStreamWindowDedup_PartialExpiryKeepsStorageCharged(t *testing.T) {
+	for _, stringIDs := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strings=%v", stringIDs), func(t *testing.T) {
+			lease := &windowTestLease{limit: 1 << 20}
+			ctx := query.WithBudgetLease(context.Background(), lease)
+			d := NewStreamWindowDedup(1, false)
+			defer d.Close(ctx)
+			for i := range 1024 {
+				ts := int64(0)
+				if i == 1023 {
+					ts = 1
+				}
+				var err error
+				if stringIDs {
+					_, err = d.SeenString(ctx, fmt.Sprintf("%04d", i), ts)
+				} else {
+					_, err = d.SeenUint64(ctx, uint64(i), ts)
+				}
+				require.NoError(t, err)
+			}
+			before := lease.Used()
+			var keep bool
+			var err error
+			if stringIDs {
+				keep, err = d.SeenString(ctx, "1023", 2)
+			} else {
+				keep, err = d.SeenUint64(ctx, 1023, 2)
+			}
+			require.NoError(t, err)
+			require.False(t, keep)
+			if stringIDs {
+				require.Equal(t, before-1023*4, lease.Used(), "only expired string payloads were released")
+			} else {
+				require.Equal(t, before, lease.Used(), "compaction retains both map and queue allocation")
+			}
+		})
+	}
+}
+
+func TestStreamWindowDedup_GrowthAndUpgradeReserveOverlap(t *testing.T) {
+	lease := &windowTestLease{limit: 1 << 20}
+	ctx := query.WithBudgetLease(context.Background(), lease)
+	d := NewStreamWindowDedup(100, false)
+	defer d.Close(ctx)
+	for i := range 4 {
+		_, err := d.SeenUint64(ctx, uint64(i), 0)
+		require.NoError(t, err)
+	}
+	retained := lease.Used()
+	lease.limit = retained + windowStorageBytes(8, false) - 1
+	_, err := d.SeenUint64(ctx, 4, 0)
+	require.Error(t, err)
+	require.Equal(t, 4, cap(d.u64Queue), "failed admission must not grow the queue")
+	require.Len(t, d.u64Seen, 4)
+	require.Equal(t, retained, lease.Used())
+
+	lease.limit = retained + windowStorageBytes(4, true) + 4*16 - 1
+	_, err = d.SeenString(ctx, hexElementID(0), 0)
+	require.Error(t, err)
+	require.False(t, d.useStrings, "failed upgrade must preserve its original representation")
+	require.Nil(t, d.strQueue)
+	require.Nil(t, d.strSeen)
+	require.Equal(t, retained, lease.Used())
+
+	lease.limit++
+	keep, err := d.SeenString(ctx, hexElementID(0), 0)
+	require.NoError(t, err)
+	require.False(t, keep)
+	require.Equal(t, lease.limit, lease.peak, "both representations must be charged during conversion")
+	require.Nil(t, d.u64Queue)
+	require.Nil(t, d.u64Seen)
+	require.Equal(t, lease.limit-retained, lease.Used())
+	d.Close(ctx)
+	require.Zero(t, lease.Used())
 }

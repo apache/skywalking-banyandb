@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -144,7 +145,7 @@ type streamStreamMerge struct {
 	plan          *distributedPlan
 	span          *query.Span
 	emit          func(executor.StreamElementResult) error
-	windowDedup   *StreamWindowDedup
+	windowDedup   *WindowDedup
 	exactDedup    *exactStreamDedup
 	pendingCharge *query.HeldCharge
 	sources       []*streamNodeSource
@@ -165,11 +166,13 @@ type streamNodeSource struct {
 	lastSortKey    []byte
 	batchCharge    uint64
 	elementsCharge uint64
+	sortKeyCharge  uint64
 	nodeIdx        int
 	active         int
 }
 
 func (s *streamNodeSource) releaseChunk(ctx context.Context, m *streamStreamMerge) {
+	s.head = nil
 	if s.batch != nil {
 		s.batch.ReleaseOwners()
 		s.batch = nil
@@ -315,7 +318,50 @@ func (m *streamStreamMerge) run(ctx context.Context) error {
 	return m.flush()
 }
 
+// nativeElementReservation includes the selected input values, protobuf wrappers,
+// pointer slices and the overlap while materialize detaches borrowed tag values.
+// The input batch remains separately charged until its owner is released.
+func nativeElementReservation(row *distributedRow) uint64 {
+	view := *row.frame
+	selection := [1]uint16{uint16(row.index)}
+	view.Selection = selection[:]
+	// Selection indices are uint16. A larger unselected batch must not wrap
+	// the physical index and underestimate a different row's payload.
+	if row.index > math.MaxUint16 {
+		view.Selection = nil
+	}
+	estimate := vectorized.EstimatedActiveBytes(&view)
+	wrappers := uint64(1 + len(row.projection))
+	for _, projection := range row.projection {
+		wrappers += uint64(len(projection.Names))
+	}
+	// 256 bytes per wrapper covers its Go struct, slice growth and allocation
+	// rounding; two copies cover the temporary row and its detached clone.
+	if estimate > math.MaxUint64/2 || wrappers > (math.MaxUint64-2*estimate)/512 {
+		return math.MaxUint64
+	}
+	return 2*estimate + wrappers*512
+}
+
 func (m *streamStreamMerge) bufferElement(ctx context.Context, top *streamNodeSource) error {
+	var elemCharge *query.HeldCharge
+	native := top.head.frame != nil
+	if native {
+		reservation := nativeElementReservation(top.head)
+		chargeErr := query.Charge(ctx, reservation)
+		if chargeErr != nil && len(m.pending) > 0 && ctx.Err() == nil {
+			if flushErr := m.flush(); flushErr != nil {
+				return flushErr
+			}
+			chargeErr = query.Charge(ctx, reservation)
+		}
+		if chargeErr != nil {
+			return chargeErr
+		}
+		elemCharge = query.HoldCharge(ctx, reservation)
+	}
+	// Until pending owns it, all error paths must release the reservation.
+	defer func() { elemCharge.Release() }()
 	element, matErr := m.plan.materialize(top.head)
 	if matErr != nil {
 		return fmt.Errorf("build element from stream frame: %w", matErr)
@@ -327,30 +373,30 @@ func (m *streamStreamMerge) bufferElement(ctx context.Context, top *streamNodeSo
 			return flushErr
 		}
 	}
-	var (
-		elemCharge *query.HeldCharge
-		chargeErr  error
-	)
-	if top.head.frame == nil {
-		elemCharge, chargeErr = m.holdFromSource(ctx, top, elemSize)
-	} else {
-		chargeErr = query.Charge(ctx, elemSize)
-		if chargeErr != nil && len(m.pending) > 0 && ctx.Err() == nil {
-			if flushErr := m.flush(); flushErr != nil {
-				return flushErr
+	if !native {
+		// Index keys can borrow the tag payload. Keep that payload charged while
+		// the source needs it for ordering, even after the row moves downstream.
+		if !m.plan.sortByTime {
+			keyBytes := uint64(cap(top.head.sortField))
+			if err := m.charge(ctx, nil, keyBytes); err != nil {
+				return err
 			}
-			chargeErr = query.Charge(ctx, elemSize)
+			top.sortKeyCharge = keyBytes
 		}
-		if chargeErr == nil {
-			elemCharge = query.HoldCharge(ctx, elemSize)
+		var chargeErr error
+		elemCharge, chargeErr = m.holdFromSource(ctx, top, elemSize)
+		if chargeErr != nil {
+			return chargeErr
 		}
-	}
-	if chargeErr != nil {
-		return chargeErr
+		// The source keeps only its ordering key. Retaining either pointer after
+		// the output charge is released would keep an uncharged protobuf row alive.
+		top.elements[top.active] = nil
+		top.head.element = nil
 	}
 	m.pending = append(m.pending, element)
 	m.pendingBytes += elemSize
 	m.pendingCharge = m.pendingCharge.Join(elemCharge)
+	elemCharge = nil
 	if len(m.pending) >= m.maxBatchRows || (batchCap > 0 && m.pendingBytes >= batchCap) {
 		return m.flush()
 	}
@@ -388,6 +434,9 @@ func (m *streamStreamMerge) advance(ctx context.Context, src *streamNodeSource) 
 		if src.head != nil && m.before(next.sortField, src.head.sortField) {
 			return fmt.Errorf("stream query on node %s: element %s is out of order", src.stream.Node(), next.elementID())
 		}
+		m.refund(ctx, src.sortKeyCharge)
+		src.sortKeyCharge = 0
+		src.elements[src.active] = nil
 		src.active++
 		src.head = next
 		return nil
@@ -398,13 +447,32 @@ func (m *streamStreamMerge) advance(ctx context.Context, src *streamNodeSource) 
 		return flushErr
 	}
 	if src.head != nil {
-		src.lastSortKey = append(src.lastSortKey[:0], src.head.sortField...)
+		if src.head.frame == nil {
+			if src.sortKeyCharge == 0 {
+				keyBytes := uint64(cap(src.head.sortField))
+				if err := m.charge(ctx, nil, keyBytes); err != nil {
+					return err
+				}
+				src.sortKeyCharge = keyBytes
+			}
+			src.lastSortKey = src.head.sortField
+		} else {
+			keyBytes := uint64(len(src.head.sortField))
+			if err := m.charge(ctx, nil, keyBytes); err != nil {
+				return err
+			}
+			src.sortKeyCharge = keyBytes
+			src.lastSortKey = bytes.Clone(src.head.sortField)
+		}
 	}
 	src.releaseChunk(ctx, m)
 
 	for {
 		msg, err := src.stream.Next(ctx)
 		if errors.Is(err, io.EOF) {
+			src.lastSortKey = nil
+			m.refund(ctx, src.sortKeyCharge)
+			src.sortKeyCharge = 0
 			src.head = nil
 			return nil
 		}
@@ -434,6 +502,9 @@ func (m *streamStreamMerge) advance(ctx context.Context, src *streamNodeSource) 
 			src.releaseChunk(ctx, m)
 			return fmt.Errorf("stream query on node %s: element %s is out of order", src.stream.Node(), errID)
 		}
+		src.lastSortKey = nil
+		m.refund(ctx, src.sortKeyCharge)
+		src.sortKeyCharge = 0
 		src.head = next
 		return nil
 	}
@@ -564,6 +635,9 @@ func (m *streamStreamMerge) close(ctx context.Context) {
 	m.releasePending()
 	for _, src := range m.sources {
 		src.releaseChunk(ctx, m)
+		src.lastSortKey = nil
+		m.refund(ctx, src.sortKeyCharge)
+		src.sortKeyCharge = 0
 		src.stream.Close()
 	}
 	m.windowDedup.Close(ctx)
