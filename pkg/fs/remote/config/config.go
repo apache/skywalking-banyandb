@@ -18,6 +18,8 @@
 // Package config provides the configuration for the file system.
 package config
 
+import "net/http"
+
 // FsConfig represents the configuration for the file system.
 type FsConfig struct {
 	Azure    *AzureConfig `json:"azure,omitempty"`
@@ -41,6 +43,8 @@ type S3Config struct {
 
 // AzureConfig represents the configuration for Azure.
 type AzureConfig struct {
+	// Transport is an optional HTTP transport for callers that need to route Azure requests.
+	Transport http.RoundTripper `json:"-" yaml:"-"`
 	// Azure configuration
 	// Azure Blob Storage configuration
 	AzureAccountName string `json:"account_name"`
