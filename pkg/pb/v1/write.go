@@ -141,7 +141,7 @@ func ParseTagValue(tagValue *modelv1.TagValue) (TagValue, error) {
 		}
 		return *fv, nil
 	case *modelv1.TagValue_IntArray:
-		var fv *TagValue
+		fv := &TagValue{}
 		for _, i := range x.IntArray.GetValue() {
 			fv = appendValue(fv, convert.Int64ToBytes(i))
 		}

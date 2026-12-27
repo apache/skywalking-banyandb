@@ -349,7 +349,7 @@ func (ps *propertyServer) replaceProperty(ctx context.Context, now time.Time, sh
 	haveSuccess := false
 	var lastestError error
 	for _, f := range futures {
-		_, err := f.Get()
+		err := waitPropertyWrite(f)
 		if err == nil {
 			haveSuccess = true
 		} else {
@@ -902,7 +902,24 @@ func (ps *propertyServer) queryProperties(
 	return res, groups, trace, nil
 }
 
+// waitPropertyWrite waits for a node's reply to a property write and returns the error the
+// node reported. The local pipeline of a standalone server delivers that error as the reply's
+// data, while the remote one returns it from Get.
+func waitPropertyWrite(f bus.Future) error {
+	m, err := f.Get()
+	if err != nil {
+		return err
+	}
+	if nodeErr, ok := m.Data().(*common.Error); ok {
+		return nodeErr
+	}
+	return nil
+}
+
 func (ps *propertyServer) remove(ids [][]byte) error {
+	if len(ids) == 0 {
+		return nil
+	}
 	ff, err := ps.pipeline.Broadcast(defaultQueryTimeout, data.TopicPropertyDelete, bus.NewMessage(bus.MessageID(time.Now().Unix()), &propertyv1.InternalDeleteRequest{
 		Ids: ids,
 	}))
@@ -910,7 +927,7 @@ func (ps *propertyServer) remove(ids [][]byte) error {
 		return err
 	}
 	for _, f := range ff {
-		if _, err := f.Get(); err != nil {
+		if err := waitPropertyWrite(f); err != nil {
 			return err
 		}
 	}
@@ -1076,7 +1093,7 @@ func (rq *repairQueue) processTask(ctx context.Context, t *repairTask) (err erro
 
 	// Wait for all futures to complete
 	for _, f := range futures {
-		if _, err := f.Get(); err != nil {
+		if err := waitPropertyWrite(f); err != nil {
 			result = multierr.Append(result, err)
 		}
 	}

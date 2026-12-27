@@ -89,6 +89,7 @@ var _ = g.Describe("Property application", func() {
 				Tags: []*databasev1.TagSpec{
 					{Name: "t1", Type: databasev1.TagType_TAG_TYPE_STRING},
 					{Name: "t2", Type: databasev1.TagType_TAG_TYPE_STRING},
+					{Name: "t3", Type: databasev1.TagType_TAG_TYPE_INT_ARRAY},
 				},
 			},
 		})
@@ -185,6 +186,20 @@ var _ = g.Describe("Property application", func() {
 			{Key: "t1", Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "v2"}}}},
 			{Key: "t2", Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "v22"}}}},
 		}))
+	})
+	g.It("keeps a property whose int array becomes empty", func() {
+		md := &commonv1.Metadata{Name: "p", Group: "g"}
+		intArray := func(values ...int64) []*modelv1.Tag {
+			return []*modelv1.Tag{{Key: "t3", Value: &modelv1.TagValue{Value: &modelv1.TagValue_IntArray{IntArray: &modelv1.IntArray{Value: values}}}}}
+		}
+		applyCreatedProperty(client, &propertyv1.ApplyRequest{Property: &propertyv1.Property{Metadata: md, Id: "1", Tags: intArray(1, 2)}}, 1)
+		resp, err := client.Apply(context.Background(), &propertyv1.ApplyRequest{Property: &propertyv1.Property{Metadata: md, Id: "1", Tags: intArray()}})
+		gm.Expect(err).NotTo(gm.HaveOccurred())
+		gm.Expect(resp.Created).To(gm.BeFalse())
+		got, err := client.Query(context.Background(), &propertyv1.QueryRequest{Groups: []string{"g"}, Name: "p", Ids: []string{"1"}})
+		gm.Expect(err).NotTo(gm.HaveOccurred())
+		gm.Expect(got.Properties).To(gm.HaveLen(1))
+		gm.Expect(got.Properties[0].Tags).To(gm.Equal(intArray()))
 	})
 	g.It("applies null tag", func() {
 		md := &commonv1.Metadata{
