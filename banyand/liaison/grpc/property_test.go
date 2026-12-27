@@ -159,19 +159,10 @@ func TestPropertyQueryTagProjectionDoesNotCorruptAsyncRepair(t *testing.T) {
 	}
 }
 
-func TestPropertyDeleteReportsPropertiesThatStay(t *testing.T) {
-	const groupName, propName, pageSize = "test-group", "test-prop", 100
-	ctrl := gomock.NewController(t)
-	groupRegistry := schema.NewMockGroup(ctrl)
-	groupRegistry.EXPECT().GetGroup(gomock.Any(), groupName).Return(&commonv1.Group{
-		Metadata: &commonv1.Metadata{Name: groupName},
-		Catalog:  commonv1.Catalog_CATALOG_PROPERTY,
-	}, nil).AnyTimes()
-	schemaRegistry := metadata.NewMockRepo(ctrl)
-	schemaRegistry.EXPECT().GroupRegistry().Return(groupRegistry).AnyTimes()
-
-	sources := make([][]byte, 0, pageSize)
-	for i := range pageSize {
+func TestPropertyDeleteStopsPaging(t *testing.T) {
+	const groupName, propName = "test-group", "test-prop"
+	sources := make([][]byte, 0, defaultPropertyQueryLimit)
+	for i := range defaultPropertyQueryLimit {
 		raw, err := protojson.Marshal(&propertyv1.Property{
 			Metadata: &commonv1.Metadata{Group: groupName, Name: propName, ModRevision: int64(i + 1)},
 			Id:       fmt.Sprintf("id-%d", i),
@@ -179,23 +170,61 @@ func TestPropertyDeleteReportsPropertiesThatStay(t *testing.T) {
 		require.NoError(t, err)
 		sources = append(sources, raw)
 	}
-	pipeline := queue.NewMockClient(ctrl)
-	// The node answers every query with the same full page, whatever was deleted.
-	pipeline.EXPECT().Broadcast(defaultQueryTimeout, data.TopicPropertyQuery, gomock.Any()).Return([]bus.Future{
-		stubBusFuture{msg: bus.NewMessageWithNode(1, "node-1", &propertyv1.InternalQueryResponse{Sources: sources})},
-	}, nil).Times(2)
-	pipeline.EXPECT().Broadcast(defaultQueryTimeout, data.TopicPropertyDelete, gomock.Any()).Return([]bus.Future{
-		stubBusFuture{msg: bus.NewMessageWithNode(1, "node-1", &propertyv1.DeleteResponse{Deleted: true})},
-	}, nil).Times(1)
-	ps := &propertyServer{
-		discoveryService: &discoveryService{groupRepo: &groupRepo{inflight: make(map[string]*groupInflight)}},
-		metrics:          newBypassMetrics(),
-		schemaRegistry:   schemaRegistry,
-		pipeline:         pipeline,
+	tests := []struct {
+		name           string
+		wantErr        string
+		queries        int
+		cancelOnDelete bool
+	}{
+		{
+			name:    "properties stay after their deletion",
+			queries: 2,
+			wantErr: "100 properties of test-prop are still present after their deletion",
+		},
+		{
+			name:           "request is canceled between two pages",
+			queries:        1,
+			cancelOnDelete: true,
+			wantErr:        context.Canceled.Error(),
+		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctrl := gomock.NewController(t)
+			groupRegistry := schema.NewMockGroup(ctrl)
+			groupRegistry.EXPECT().GetGroup(gomock.Any(), groupName).Return(&commonv1.Group{
+				Metadata: &commonv1.Metadata{Name: groupName},
+				Catalog:  commonv1.Catalog_CATALOG_PROPERTY,
+			}, nil).AnyTimes()
+			schemaRegistry := metadata.NewMockRepo(ctrl)
+			schemaRegistry.EXPECT().GroupRegistry().Return(groupRegistry).AnyTimes()
+			pipeline := queue.NewMockClient(ctrl)
+			// The node answers every query with the same full page, whatever was deleted.
+			pipeline.EXPECT().Broadcast(defaultQueryTimeout, data.TopicPropertyQuery, gomock.Any()).Return([]bus.Future{
+				stubBusFuture{msg: bus.NewMessageWithNode(1, "node-1", &propertyv1.InternalQueryResponse{Sources: sources})},
+			}, nil).Times(tt.queries)
+			pipeline.EXPECT().Broadcast(defaultQueryTimeout, data.TopicPropertyDelete, gomock.Any()).DoAndReturn(
+				func(time.Duration, bus.Topic, bus.Message) ([]bus.Future, error) {
+					if tt.cancelOnDelete {
+						cancel()
+					}
+					return []bus.Future{
+						stubBusFuture{msg: bus.NewMessageWithNode(1, "node-1", &propertyv1.DeleteResponse{Deleted: true})},
+					}, nil
+				}).Times(1)
+			ps := &propertyServer{
+				discoveryService: &discoveryService{groupRepo: &groupRepo{inflight: make(map[string]*groupInflight)}},
+				metrics:          newBypassMetrics(),
+				schemaRegistry:   schemaRegistry,
+				pipeline:         pipeline,
+			}
 
-	_, err := ps.Delete(t.Context(), &propertyv1.DeleteRequest{Group: groupName, Name: propName})
-	require.ErrorContains(t, err, "100 properties of test-prop are still present after their deletion")
+			_, err := ps.Delete(ctx, &propertyv1.DeleteRequest{Group: groupName, Name: propName})
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
 }
 
 func TestPropertyApplyKeepsPreviousRevisionWhenLocalWriteFails(t *testing.T) {

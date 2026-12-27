@@ -54,7 +54,12 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/query"
 )
 
-const defaultQueryTimeout = 10 * time.Second
+const (
+	defaultQueryTimeout = 10 * time.Second
+	// defaultPropertyQueryLimit is the limit of a property query that does not set one, and
+	// the page size Delete removes properties with.
+	defaultPropertyQueryLimit uint32 = 100
+)
 
 type propertyServer struct {
 	propertyv1.UnimplementedPropertyServiceServer
@@ -398,6 +403,7 @@ func (ps *propertyServer) Delete(ctx context.Context, req *propertyv1.DeleteRequ
 	qReq := &propertyv1.QueryRequest{
 		Groups: []string{g},
 		Name:   req.Name,
+		Limit:  defaultPropertyQueryLimit,
 	}
 	if len(req.Id) > 0 {
 		qReq.Ids = []string{req.Id}
@@ -410,8 +416,8 @@ func (ps *propertyServer) Delete(ctx context.Context, req *propertyv1.DeleteRequ
 }
 
 // deleteMatched deletes every live property req selects and reports whether there was any.
-// A query returns at most req.Limit live properties per shard, 100 when it is not set, so it
-// queries and deletes page by page until every node returns less than a full page.
+// A query returns at most req.Limit live properties per shard, so it queries and deletes page
+// by page until every node returns less than a full page. The caller must set req.Limit.
 func (ps *propertyServer) deleteMatched(ctx context.Context, req *propertyv1.QueryRequest) (bool, error) {
 	removed := make(map[string]struct{})
 	for {
@@ -506,7 +512,7 @@ func (ps *propertyServer) Query(ctx context.Context, req *propertyv1.QueryReques
 		}
 	}()
 	if req.Limit == 0 {
-		req.Limit = 100
+		req.Limit = defaultPropertyQueryLimit
 	}
 
 	nodeProperties, groups, trace, err := ps.queryProperties(ctx, req)
@@ -809,7 +815,7 @@ func (ps *propertyServer) queryProperties(
 ) (nodeProperties map[string][]*propertyWithMetadata, groups map[string]*commonv1.Group, trace *commonv1.Trace, err error) {
 	start := time.Now()
 	if req.Limit == 0 {
-		req.Limit = 100
+		req.Limit = defaultPropertyQueryLimit
 	}
 	var span *query.Span
 	if req.Trace {
