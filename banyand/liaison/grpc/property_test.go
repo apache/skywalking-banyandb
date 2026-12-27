@@ -29,8 +29,10 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
+	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	propertyv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/property/v1"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
@@ -155,4 +157,54 @@ func TestPropertyQueryTagProjectionDoesNotCorruptAsyncRepair(t *testing.T) {
 		require.Equal(t, "projected", repairReq.Property.Tags[0].Key)
 		require.Equal(t, "unprojected", repairReq.Property.Tags[1].Key)
 	}
+}
+
+func TestPropertyApplyKeepsPreviousRevisionWhenLocalWriteFails(t *testing.T) {
+	const groupName, propName = "test-group", "test-prop"
+	ctrl := gomock.NewController(t)
+	groupRegistry := schema.NewMockGroup(ctrl)
+	groupRegistry.EXPECT().GetGroup(gomock.Any(), groupName).Return(&commonv1.Group{
+		Metadata:     &commonv1.Metadata{Name: groupName},
+		Catalog:      commonv1.Catalog_CATALOG_PROPERTY,
+		ResourceOpts: &commonv1.ResourceOpts{ShardNum: 1},
+	}, nil).AnyTimes()
+	propertyRegistry := schema.NewMockProperty(ctrl)
+	propertyRegistry.EXPECT().GetProperty(gomock.Any(), gomock.Any()).Return(&databasev1.Property{
+		Metadata: &commonv1.Metadata{Group: groupName, Name: propName},
+		Tags:     []*databasev1.TagSpec{{Name: "t1", Type: databasev1.TagType_TAG_TYPE_STRING}},
+	}, nil)
+	schemaRegistry := metadata.NewMockRepo(ctrl)
+	schemaRegistry.EXPECT().GroupRegistry().Return(groupRegistry).AnyTimes()
+	schemaRegistry.EXPECT().PropertyRegistry().Return(propertyRegistry)
+
+	property := func(value string) *propertyv1.Property {
+		return &propertyv1.Property{
+			Metadata: &commonv1.Metadata{Group: groupName, Name: propName, ModRevision: 1},
+			Id:       "1",
+			Tags:     []*modelv1.Tag{{Key: "t1", Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: value}}}}},
+		}
+	}
+	previous, err := protojson.Marshal(property("old"))
+	require.NoError(t, err)
+	pipeline := queue.NewMockClient(ctrl)
+	pipeline.EXPECT().Broadcast(defaultQueryTimeout, data.TopicPropertyQuery, gomock.Any()).Return([]bus.Future{
+		stubBusFuture{msg: bus.NewMessage(1, &propertyv1.InternalQueryResponse{Sources: [][]byte{previous}})},
+	}, nil)
+	// The local pipeline delivers a listener's error as the data of the reply, not from Get.
+	pipeline.EXPECT().Publish(gomock.Any(), data.TopicPropertyUpdate, gomock.Any()).Return(
+		stubBusFuture{msg: bus.NewMessage(1, common.NewError("fail to update property: disk error"))}, nil)
+	pipeline.EXPECT().Broadcast(defaultQueryTimeout, data.TopicPropertyDelete, gomock.Any()).Return(nil, nil).Times(0)
+	ps := &propertyServer{
+		discoveryService: &discoveryService{groupRepo: &groupRepo{
+			resourceOpts: map[string]*commonv1.ResourceOpts{groupName: {ShardNum: 1}},
+			inflight:     make(map[string]*groupInflight),
+		}},
+		nodeRegistry:   fakePropertyNodes{nodes: []string{"local"}},
+		metrics:        newBypassMetrics(),
+		schemaRegistry: schemaRegistry,
+		pipeline:       pipeline,
+	}
+
+	_, err = ps.Apply(t.Context(), &propertyv1.ApplyRequest{Property: property("new")})
+	require.ErrorContains(t, err, "disk error")
 }
