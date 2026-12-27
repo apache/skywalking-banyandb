@@ -23,6 +23,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/apache/skywalking-banyandb/api/common"
@@ -142,4 +144,43 @@ func TestProbeServiceErrorBoundaries(t *testing.T) {
 			t.Fatalf("reply = %T (%v), want preserved probe error", reply.Data(), reply.Data())
 		}
 	})
+}
+
+func TestProbeServiceCruiseLogging(t *testing.T) {
+	sink := attachCloudLogSink(t)
+
+	svc := NewProbeService(queue.Local())
+	svc.probeFn = func(context.Context, string, string, *remoteconfig.FsConfig) error {
+		return nil
+	}
+	require.NoError(t, svc.PreRun(context.Background()))
+
+	svc.Rev(context.Background(), bus.NewMessage(bus.MessageID(1), &commonv1.CloudStorage{
+		Provider: "s3",
+		Target:   "banyandb-cold",
+	}))
+
+	svc.probeFn = func(context.Context, string, string, *remoteconfig.FsConfig) error {
+		return errors.New("AccessDenied")
+	}
+	svc.Rev(context.Background(), bus.NewMessage(bus.MessageID(2), &commonv1.CloudStorage{
+		Provider: "s3",
+		Target:   "banyandb-cold",
+	}))
+
+	records := sink.matching("CLOUD.PROBE")
+	require.Len(t, records, 2)
+
+	require.Equal(t, zerolog.InfoLevel, records[0].level)
+	require.NotEmpty(t, records[0].fields["op_id"])
+	require.Equal(t, "s3", records[0].fields["provider"])
+	require.Equal(t, "banyandb-cold", records[0].fields["target"])
+	require.Contains(t, records[0].fields, "duration")
+
+	require.Equal(t, zerolog.ErrorLevel, records[1].level)
+	require.NotEmpty(t, records[1].fields["op_id"])
+	require.Equal(t, "s3", records[1].fields["provider"])
+	require.Equal(t, "banyandb-cold", records[1].fields["target"])
+	require.Contains(t, records[1].fields, "duration")
+	require.Contains(t, records[1].fields, "error")
 }

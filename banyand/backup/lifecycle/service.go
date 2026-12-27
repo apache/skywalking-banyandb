@@ -32,6 +32,7 @@ import (
 
 	"github.com/benbjohnson/clock"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	grpc_validator "github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/validator"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/pkg/errors"
@@ -49,6 +50,7 @@ import (
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/banyand/backup/snapshot"
+	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
@@ -90,58 +92,61 @@ const (
 type lifecycleService struct {
 	databasev1.UnimplementedClusterStateServiceServer
 	databasev1.UnimplementedNodeQueryServiceServer
-	pm                  protector.Memory
-	omr                 observability.MetricsRegistry
-	metricsClient       queue.Client
-	cyclesTotal         meter.Counter
-	lastRunTimestamp    meter.Gauge
-	lastRunSuccess      meter.Gauge
-	metadata            metadata.Repo
-	l                   *logger.Logger
-	clusterStateMgr     *clusterStateManager
-	stopMetricsKeeper   func()
-	sch                 *timestamp.Scheduler
-	stopCh              chan struct{}
-	clientCloser        context.CancelFunc
-	runCancel           context.CancelFunc
-	currentNode         *databasev1.Node
-	tlsReloader         *pkgtls.Reloader
-	httpSrv             *http.Server
-	grpcServer          *grpclib.Server
-	gRPCAddr            string
-	schedule            string
-	emittedLastRunRole  string
-	emittedLastRunNode  string
-	emittedLastRunGroup string
-	lifecycleCertFile   string
-	lastRunTier         string
-	lastRunRole         string
-	lastRunNode         string
-	lifecycleHost       string
-	lifecycleHTTPAddr   string
-	streamRoot          string
-	traceRoot           string
-	progressFilePath    string
-	reportDir           string
-	emittedLastRunTier  string
-	cert                string
-	lastRunGroup        string
-	lifecycleKeyFile    string
-	lifecycleGRPCAddr   string
-	measureRoot         string
-	orphanPolicyStr     string
-	orphanArchiveSubdir string
-	orphanCfg           orphanConfig
-	localNodeMD         schema.Metadata
-	samplingHost        samplingHostConfig
-	maxExecutionTimes   int
-	chunkSize           run.Bytes
-	lifecycleGRPCPort   uint32
-	lifecycleHTTPPort   uint32
-	emittedLastRunSet   bool
-	enableTLS           bool
-	insecure            bool
-	lifecycleTLS        bool
+	pm                   protector.Memory
+	omr                  observability.MetricsRegistry
+	metricsClient        queue.Client
+	cyclesTotal          meter.Counter
+	lastRunTimestamp     meter.Gauge
+	lastRunSuccess       meter.Gauge
+	metadata             metadata.Repo
+	l                    *logger.Logger
+	clusterStateMgr      *clusterStateManager
+	stopMetricsKeeper    func()
+	sch                  *timestamp.Scheduler
+	stopCh               chan struct{}
+	clientCloser         context.CancelFunc
+	runCancel            context.CancelFunc
+	currentNode          *databasev1.Node
+	tlsReloader          *pkgtls.Reloader
+	httpSrv              *http.Server
+	grpcServer           *grpclib.Server
+	gRPCAddr             string
+	schedule             string
+	emittedLastRunRole   string
+	emittedLastRunNode   string
+	emittedLastRunGroup  string
+	lifecycleCertFile    string
+	lastRunTier          string
+	lastRunRole          string
+	lastRunNode          string
+	lifecycleHost        string
+	lifecycleHTTPAddr    string
+	streamRoot           string
+	traceRoot            string
+	progressFilePath     string
+	reportDir            string
+	emittedLastRunTier   string
+	cert                 string
+	lastRunGroup         string
+	lifecycleKeyFile     string
+	lifecycleGRPCAddr    string
+	measureRoot          string
+	orphanPolicyStr      string
+	orphanArchiveSubdir  string
+	cloudGroupsIndexPath string
+	lifecycleScratchDir  string
+	orphanCfg            orphanConfig
+	localNodeMD          schema.Metadata
+	samplingHost         samplingHostConfig
+	maxExecutionTimes    int
+	chunkSize            run.Bytes
+	lifecycleGRPCPort    uint32
+	lifecycleHTTPPort    uint32
+	emittedLastRunSet    bool
+	enableTLS            bool
+	insecure             bool
+	lifecycleTLS         bool
+	preUploadCompact     bool
 }
 
 // NewService creates a new lifecycle service. metricsRegistry replaces the
@@ -217,6 +222,11 @@ func (l *lifecycleService) FlagSet() *run.FlagSet {
 	flagS.StringVar(&l.samplingHost.TrustedDirectory, "trace-sampling-trusted-dir", "", "Trusted directory containing migration sampler plugins")
 	flagS.DurationVar(&l.samplingHost.Timeout, "trace-sampling-timeout", time.Second, "Maximum execution time for a migration sampling batch")
 
+	// Cloud offload routing & pre-upload compaction flags
+	flagS.StringVar(&l.cloudGroupsIndexPath, "cloud-groups-index-path", "", "Path to local cloud_groups_index.json")
+	flagS.BoolVar(&l.preUploadCompact, "lifecycle-pre-upload-compact", true, "Compact sealed shard parts before cloud upload")
+	flagS.StringVar(&l.lifecycleScratchDir, "lifecycle-scratch-dir", "", "Scratch directory for pre-upload part compaction")
+
 	// Lifecycle server flags
 	flagS.BoolVar(&l.lifecycleTLS, "lifecycle-tls", false, "connection uses TLS if true, else plain TCP")
 	flagS.StringVar(&l.lifecycleCertFile, "lifecycle-cert-file", "", "the TLS cert file")
@@ -277,6 +287,16 @@ func (l *lifecycleService) Validate() error {
 	}
 	if filepath.IsAbs(l.orphanArchiveSubdir) {
 		return fmt.Errorf("migration-orphan-archive-subdir must be a relative path (under each catalog's root), got %q", l.orphanArchiveSubdir)
+	}
+	if l.cloudGroupsIndexPath != "" {
+		if info, statErr := os.Stat(l.cloudGroupsIndexPath); statErr == nil && info.IsDir() {
+			return fmt.Errorf("cloud-groups-index-path must be a file path, got directory %q", l.cloudGroupsIndexPath)
+		}
+	}
+	if l.lifecycleScratchDir != "" {
+		if info, statErr := os.Stat(l.lifecycleScratchDir); statErr == nil && !info.IsDir() {
+			return fmt.Errorf("lifecycle-scratch-dir must be a directory, got file %q", l.lifecycleScratchDir)
+		}
 	}
 	// rootDir is resolved per-catalog (under each catalog's root path) via
 	// orphanConfigFor; here we only fix the policy.
@@ -626,6 +646,7 @@ func (l *lifecycleService) action(ctx context.Context) (err error) {
 		l.l.Error().Err(err).Msg("failed to get groups to process")
 		return err
 	}
+	_ = l.loadCloudGroupsIndex(ctx)
 
 	for index, group := range groups {
 		if pinned := recoveredGroups[group.Metadata.Name]; pinned != nil {
@@ -1181,6 +1202,28 @@ func getGroupNames(groups []*commonv1.Group) []string {
 	return names
 }
 
+func (l *lifecycleService) loadCloudGroupsIndex(ctx context.Context) *cloud.GroupsIndex {
+	if l.cloudGroupsIndexPath == "" {
+		return nil
+	}
+	var lister cloud.GroupLister
+	if l.metadata != nil {
+		lister = l.metadata.GroupRegistry()
+	}
+	opID := uuid.NewString()
+	start := time.Now()
+	idxLogger := logger.GetLogger("cloud", "index")
+	idx, rebuilt, err := cloud.LoadOrRebuildIndex(ctx, l.cloudGroupsIndexPath, lister)
+	if err != nil {
+		idxLogger.Error().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Dur("duration", time.Since(start)).Err(err).Msg("failed to load cloud groups index")
+		return nil
+	}
+	if rebuilt {
+		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).Dur("duration", time.Since(start)).Msg("rebuilt cloud groups index from metadata")
+	}
+	return idx
+}
+
 func (l *lifecycleService) getGroupsToProcess(ctx context.Context, progress *Progress) ([]*commonv1.Group, error) {
 	gg, err := l.metadata.GroupRegistry().ListGroup(ctx)
 	if err != nil {
@@ -1223,6 +1266,11 @@ func (l *lifecycleService) processStreamGroup(ctx context.Context, g *commonv1.G
 	tr := l.getRemovalSegmentsTimeRange(group)
 	if tr.Start.IsZero() && tr.End.IsZero() {
 		l.l.Info().Msgf("no removal segments time range for group %s, skipping stream migration", g.Metadata.Name)
+		progress.MarkGroupCompleted(g.Metadata.Name)
+		return
+	}
+	if group.CloudStorage != nil {
+		l.l.Info().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical stream migration for cloud storage stage")
 		progress.MarkGroupCompleted(g.Metadata.Name)
 		return
 	}
@@ -1348,6 +1396,12 @@ func (l *lifecycleService) processMeasureGroup(ctx context.Context, g *commonv1.
 		progress.Save(l.progressFilePath, l.l)
 		return
 	}
+	if group.CloudStorage != nil {
+		l.l.Info().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical measure migration for cloud storage stage")
+		progress.MarkGroupCompleted(g.Metadata.Name)
+		progress.Save(l.progressFilePath, l.l)
+		return
+	}
 
 	// Try file-based migration first
 	segmentSuffixes, err := l.processMeasureGroupFileBased(ctx, group, measureDir, tr, progress)
@@ -1455,6 +1509,12 @@ func (l *lifecycleService) processTraceGroup(ctx context.Context, g *commonv1.Gr
 	tr := l.getRemovalSegmentsTimeRange(group)
 	if tr.Start.IsZero() && tr.End.IsZero() {
 		l.l.Info().Msgf("no removal segments time range for group %s, skipping trace migration", g.Metadata.Name)
+		progress.MarkGroupCompleted(g.Metadata.Name)
+		progress.Save(l.progressFilePath, l.l)
+		return
+	}
+	if group.CloudStorage != nil {
+		l.l.Info().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical trace migration for cloud storage stage")
 		progress.MarkGroupCompleted(g.Metadata.Name)
 		progress.Save(l.progressFilePath, l.l)
 		return

@@ -247,6 +247,8 @@ type GroupConfig struct {
 	// names (e.g. "hot" -> "warm"), surfaced in the migration report's errors.
 	SourceStage       string
 	TargetStage       string
+	CloudStorage      *commonv1.CloudStorage
+	SelfNodeID        string
 	SamplingHost      samplingHostConfig
 	TargetShardNum    uint32
 	TargetReplicas    uint32
@@ -269,6 +271,13 @@ func cloneIntervalRule(ir *commonv1.IntervalRule) *commonv1.IntervalRule {
 		return nil
 	}
 	return proto.Clone(ir).(*commonv1.IntervalRule)
+}
+
+func cloneCloudStorage(cs *commonv1.CloudStorage) *commonv1.CloudStorage {
+	if cs == nil {
+		return nil
+	}
+	return proto.Clone(cs).(*commonv1.CloudStorage)
 }
 
 //nolint:contextcheck // health check goroutine uses context.Background()
@@ -305,6 +314,9 @@ func parseGroup(
 	var targetSegmentInterval *commonv1.IntervalRule
 	var sourceStage string
 	for i, st := range ro.Stages {
+		if st.CloudStorage != nil {
+			continue
+		}
 		selector, parseErr := pub.ParseLabelSelector(st.NodeSelector)
 		if parseErr != nil {
 			return nil, "", "", "", errors.WithMessagef(parseErr, "failed to parse node selector %s", st.NodeSelector)
@@ -339,6 +351,25 @@ func parseGroup(
 		targetSegmentInterval = cloneIntervalRule(nst.SegmentInterval)
 		l.Info().Msgf("no matching stage for group %s, defaulting to first stage %s segment interval: %d(%s), total ttl needs: %d(%s)",
 			g.Metadata.Name, nst.Name, segmentInterval.Num, segmentInterval.Unit.String(), ttlTime.Num, ttlTime.Unit.String())
+	}
+	selfHost := host.PodName()
+	senderNode, senderTier, resolvedOK := resolveSelfIdentity(selfGRPCAddr, selfHost, nodes)
+	if resolvedOK {
+		senderRole = lifecycleRoleName
+	}
+	if nst.CloudStorage != nil {
+		return &GroupConfig{
+			Group:                 g,
+			TargetShardNum:        nst.ShardNum,
+			TargetReplicas:        nst.Replicas,
+			AccumulatedTTL:        ttlTime,
+			SegmentInterval:       segmentInterval,
+			TargetSegmentInterval: targetSegmentInterval,
+			SourceStage:           sourceStage,
+			TargetStage:           nst.Name,
+			CloudStorage:          cloneCloudStorage(nst.CloudStorage),
+			SelfNodeID:            senderNode,
+		}, senderNode, senderRole, senderTier, nil
 	}
 	listCtx, cancelList := context.WithTimeout(context.Background(), 10*time.Second)
 	nodeSel, nsl, err := node.NewStageSelector(listCtx, nst.NodeSelector, metadata.GroupRegistry().ListGroup)
@@ -376,10 +407,7 @@ func parseGroup(
 	// sides (sender vs destination) and are not cross-joinable — see
 	// the struct comment in service.go and CHANGES.md for the
 	// asymmetry.
-	selfHost := host.PodName()
-	senderNode, senderTier, resolvedOK := resolveSelfIdentity(selfGRPCAddr, selfHost, nodes)
 	if resolvedOK {
-		senderRole = lifecycleRoleName
 		client.SetSelfNode(senderNode, senderRole, senderTier)
 		// Info log so operators can see which identity the agent
 		// stamped on the wire, and which co-located data pod the

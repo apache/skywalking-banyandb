@@ -136,3 +136,60 @@ func TestRebuildIndexErrors(t *testing.T) {
 	_, err = RebuildIndex(context.Background(), path, &stubGroupLister{err: errors.New("registry down")})
 	require.ErrorContains(t, err, "registry down")
 }
+
+func TestLoadOrRebuildIndex(t *testing.T) {
+	ctx := context.Background()
+	cloudGroup := makeTestGroup("sw_metric", commonv1.Catalog_CATALOG_MEASURE,
+		&commonv1.LifecycleStage{Name: "cold", CloudStorage: &commonv1.CloudStorage{Provider: "s3", Target: "b-cold"}},
+	)
+
+	t.Run("valid_file_skips_lister", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
+		require.NoError(t, WriteIndex(path, BuildIndex([]*commonv1.Group{cloudGroup}, time.Unix(100, 0))))
+
+		lister := &stubGroupLister{groups: []*commonv1.Group{cloudGroup}}
+		idx, rebuilt, err := LoadOrRebuildIndex(ctx, path, lister)
+		require.NoError(t, err)
+		require.False(t, rebuilt)
+		require.Zero(t, lister.calls)
+		require.Len(t, idx.Groups, 1)
+		require.Equal(t, "sw_metric", idx.Groups[0].Name)
+	})
+
+	t.Run("missing_file_rebuilds", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
+		lister := &stubGroupLister{groups: []*commonv1.Group{cloudGroup}}
+
+		idx, rebuilt, err := LoadOrRebuildIndex(ctx, path, lister)
+		require.NoError(t, err)
+		require.True(t, rebuilt)
+		require.Equal(t, 1, lister.calls)
+		require.Len(t, idx.Groups, 1)
+
+		onDisk, err := ReadIndex(path)
+		require.NoError(t, err)
+		require.Equal(t, idx.Groups, onDisk.Groups)
+	})
+
+	t.Run("corrupt_file_rebuilds", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
+		require.NoError(t, os.WriteFile(path, []byte("{corrupt"), 0o600))
+		lister := &stubGroupLister{groups: []*commonv1.Group{cloudGroup}}
+
+		idx, rebuilt, err := LoadOrRebuildIndex(ctx, path, lister)
+		require.NoError(t, err)
+		require.True(t, rebuilt)
+		require.Equal(t, 1, lister.calls)
+		require.Len(t, idx.Groups, 1)
+	})
+
+	t.Run("empty_path_and_rebuild_error", func(t *testing.T) {
+		_, _, err := LoadOrRebuildIndex(ctx, "", &stubGroupLister{})
+		require.ErrorContains(t, err, "path is empty")
+
+		path := filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
+		_, _, err = LoadOrRebuildIndex(ctx, path, &stubGroupLister{err: errors.New("registry down")})
+		require.ErrorContains(t, err, "load cloud groups index")
+		require.ErrorContains(t, err, "registry down")
+	})
+}

@@ -159,6 +159,22 @@ func RebuildIndex(ctx context.Context, path string, lister GroupLister) (*Groups
 	return idx, nil
 }
 
+// LoadOrRebuildIndex loads cloud_groups_index.json or rebuilds it from lister.
+func LoadOrRebuildIndex(ctx context.Context, path string, lister GroupLister) (*GroupsIndex, bool, error) {
+	if path == "" {
+		return nil, false, fmt.Errorf("cloud groups index path is empty")
+	}
+	idx, err := ReadIndex(path)
+	if err == nil {
+		return idx, false, nil
+	}
+	rebuilt, rebuildErr := RebuildIndex(ctx, path, lister)
+	if rebuildErr != nil {
+		return nil, false, fmt.Errorf("load cloud groups index (%w); rebuild failed: %w", err, rebuildErr)
+	}
+	return rebuilt, true, nil
+}
+
 func sortEntries(entries []GroupEntry) {
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].Name != entries[j].Name {

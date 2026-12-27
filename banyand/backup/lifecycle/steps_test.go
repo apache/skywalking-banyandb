@@ -25,6 +25,7 @@ import (
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
 // TestParseGroup_RejectsMissingIntervals verifies that parseGroup fails fast
@@ -190,4 +191,105 @@ func TestResolveSelfIdentity_GRPCAddrDisambiguates(t *testing.T) {
 	_, tier, ok = resolveSelfIdentity("", "127.0.0.1", nodes)
 	assert.True(t, ok)
 	assert.Equal(t, "warm", tier, "hostname-only matching is order-dependent — the flake this fix eliminates")
+}
+
+func TestParseGroup_CloudStageBypass(t *testing.T) {
+	l := logger.GetLogger("test")
+	nodes := []*databasev1.Node{
+		{Metadata: &commonv1.Metadata{Name: "data-hot-1"}, GrpcAddress: "127.0.0.1:17912", Labels: map[string]string{"type": "hot"}},
+		{Metadata: &commonv1.Metadata{Name: "data-warm-1"}, GrpcAddress: "127.0.0.1:27912", Labels: map[string]string{"type": "warm"}},
+	}
+
+	t.Run("hot_to_cloud_cold_bypasses_physical_routing", func(t *testing.T) {
+		coldStage := stage(stageCold, "", 1, 30)
+		coldStage.Close = true
+		coldStage.CloudStorage = &commonv1.CloudStorage{
+			Provider: "s3",
+			Target:   "archive-bucket",
+			Prefix:   "prod",
+		}
+		g := &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "sw_metric"},
+			Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        2,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages:          []*commonv1.LifecycleStage{coldStage},
+			},
+		}
+
+		gc, senderNode, senderRole, senderTier, err := parseGroup(g, "127.0.0.1:17912", map[string]string{"type": "hot"}, nodes, l, nil, nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, gc)
+		assert.Nil(t, gc.NodeSelector)
+		assert.Nil(t, gc.QueueClient)
+		assert.Equal(t, "hot", gc.SourceStage)
+		assert.Equal(t, stageCold, gc.TargetStage)
+		assert.Equal(t, "data-hot-1", gc.SelfNodeID)
+		assert.Equal(t, "data-hot-1", senderNode)
+		assert.Equal(t, lifecycleRoleName, senderRole)
+		assert.Equal(t, "hot", senderTier)
+		require.NotNil(t, gc.CloudStorage)
+		assert.Equal(t, "archive-bucket", gc.CloudStorage.Target)
+		assert.Equal(t, uint32(7), gc.AccumulatedTTL.Num)
+		gc.CloudStorage.Target = "mutated"
+		assert.Equal(t, "archive-bucket", coldStage.CloudStorage.Target, "CloudStorage must be cloned")
+		gc.Close()
+	})
+
+	t.Run("warm_to_cloud_cold_accumulates_ttl", func(t *testing.T) {
+		warmStage := stage(stageWarm, selectorWarm, 1, 14)
+		coldStage := stage(stageCold, "", 1, 30)
+		coldStage.Close = true
+		coldStage.CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "archive-bucket"}
+		g := &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "sw_stream"},
+			Catalog:  commonv1.Catalog_CATALOG_STREAM,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages:          []*commonv1.LifecycleStage{warmStage, coldStage},
+			},
+		}
+
+		gc, senderNode, _, senderTier, err := parseGroup(g, "127.0.0.1:27912", map[string]string{"type": "warm"}, nodes, l, nil, nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, gc)
+		assert.Equal(t, stageWarm, gc.SourceStage)
+		assert.Equal(t, stageCold, gc.TargetStage)
+		assert.Equal(t, "data-warm-1", gc.SelfNodeID)
+		assert.Equal(t, "data-warm-1", senderNode)
+		assert.Equal(t, "warm", senderTier)
+		assert.Equal(t, uint32(21), gc.AccumulatedTTL.Num)
+		require.NotNil(t, gc.CloudStorage)
+	})
+
+	t.Run("cloud_stage_with_empty_selector_never_matches_as_source", func(t *testing.T) {
+		cloudFirst := stage("cloud-a", "", 1, 10)
+		cloudFirst.Close = true
+		cloudFirst.CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "b-a"}
+		warmStage := stage(stageWarm, selectorWarm, 1, 14)
+		cloudSecond := stage(stageCold, "", 1, 30)
+		cloudSecond.Close = true
+		cloudSecond.CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "b-cold"}
+		g := &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "sw_trace"},
+			Catalog:  commonv1.Catalog_CATALOG_TRACE,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages:          []*commonv1.LifecycleStage{cloudFirst, warmStage, cloudSecond},
+			},
+		}
+
+		gc, _, _, _, err := parseGroup(g, "127.0.0.1:27912", map[string]string{"type": "warm"}, nodes, l, nil, nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, gc)
+		assert.Equal(t, stageWarm, gc.SourceStage)
+		assert.Equal(t, stageCold, gc.TargetStage)
+		assert.Equal(t, "b-cold", gc.CloudStorage.Target)
+	})
 }
