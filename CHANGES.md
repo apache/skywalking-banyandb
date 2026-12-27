@@ -36,6 +36,7 @@ Release Notes.
 - Upgrade `hono` to 4.13.28 in MCP to address GHSA-fchq-xxfc-3c5m.
 - Release the circuit breaker's half-open probe when a batch write ends without a recorded success or failure, such as when its writer cancels the stream or the stream cannot be opened. The batch publisher kept the probe, so a healthy node whose breaker had cooled down after a brief overload rejected every later write from that liaison as `circuit breaker open` until restart.
 - Fix a property vanishing on a standalone server when it is updated with an empty `INT_ARRAY` tag: encoding the tag panicked, but `PropertyService.Apply` reported success and deleted the previous revision. An empty array is now stored, and `Apply` and `Delete` return the error of a failed local write. Fixes [apache/skywalking#14458](https://github.com/apache/skywalking/issues/14458).
+- Fix a TopN query on a standalone server returning an empty successful response when the TopN aggregation does not exist or no sort direction is given, and failing with a nil pointer panic when such a query is traced or asks for a sort direction that the aggregation does not keep. It now returns the error. Fixes [apache/skywalking#14475](https://github.com/apache/skywalking/issues/14475).
 
 ### Features
 
