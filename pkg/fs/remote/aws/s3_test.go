@@ -19,7 +19,10 @@ package aws
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -29,7 +32,10 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
+	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
 	config2 "github.com/apache/skywalking-banyandb/pkg/fs/remote/config"
 	"github.com/apache/skywalking-banyandb/pkg/test/fakes3"
 )
@@ -113,6 +119,16 @@ func TestNewS3ClientOptions(t *testing.T) {
 		}
 		if opts.UsePathStyle {
 			t.Fatal("UsePathStyle = true, want false")
+		}
+		if opts.Retryer == nil {
+			t.Fatal("Retryer = nil, want non-nil custom retryer")
+		}
+		quotaErr := &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusInsufficientStorage}},
+			Err:      &smithy.GenericAPIError{Code: "XMinioStorageFull"},
+		}
+		if opts.Retryer.IsErrorRetryable(quotaErr) {
+			t.Fatal("custom retryer should not retry HTTP 507 quota errors")
 		}
 	})
 
@@ -268,9 +284,101 @@ func TestNewFS(t *testing.T) {
 		if s3fs.bucket != "my-bucket" || s3fs.basePath != "cluster-a" {
 			t.Fatalf("got bucket=%q basePath=%q, want my-bucket / cluster-a", s3fs.bucket, s3fs.basePath)
 		}
+		if s3fs.transferClient == nil {
+			t.Fatal("transferClient = nil, want initialized client")
+		}
+		if s3fs.checksumAlgorithm != types.ChecksumAlgorithmCrc32c {
+			t.Fatalf("default checksumAlgorithm = %q, want %q", s3fs.checksumAlgorithm, types.ChecksumAlgorithmCrc32c)
+		}
 		opts := s3fs.client.Options()
 		if opts.BaseEndpoint == nil || *opts.BaseEndpoint != "http://127.0.0.1:9000" || !opts.UsePathStyle {
 			t.Fatalf("client options = (%v, %v), want endpoint http://127.0.0.1:9000 with path style", opts.BaseEndpoint, opts.UsePathStyle)
+		}
+	})
+}
+
+func crc32cBase64(data []byte) string {
+	sum := crc32.Checksum(data, crc32.MakeTable(crc32.Castagnoli))
+	var raw [4]byte
+	binary.BigEndian.PutUint32(raw[:], sum)
+	return base64.StdEncoding.EncodeToString(raw[:])
+}
+
+func TestS3FSStat(t *testing.T) {
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-ak")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-sk")
+
+	t.Run("returns_size_etag_and_crc32c", func(t *testing.T) {
+		wantCRC := crc32cBase64([]byte("verified-part"))
+		var gotMethod, gotMode string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotMethod = r.Method
+			gotMode = r.Header.Get("X-Amz-Checksum-Mode")
+			w.Header().Set("Content-Length", "4096")
+			w.Header().Set("ETag", `"etag-meta"`)
+			w.Header().Set("X-Amz-Checksum-Crc32c", wantCRC)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
+			S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
+		})
+		if err != nil {
+			t.Fatalf("NewFSWithContext failed: %v", err)
+		}
+		statFS, ok := fs.(remote.StatFS)
+		if !ok {
+			t.Fatal("s3FS does not implement remote.StatFS")
+		}
+		info, err := statFS.Stat(context.Background(), "meta.bin")
+		if err != nil {
+			t.Fatalf("Stat failed: %v", err)
+		}
+		if gotMethod != http.MethodHead || gotMode != "ENABLED" {
+			t.Fatalf("HEAD request = (method=%q, mode=%q), want (HEAD, ENABLED)", gotMethod, gotMode)
+		}
+		if info.Size != 4096 || info.ETag != `"etag-meta"` || info.ChecksumCRC32C != wantCRC {
+			t.Fatalf("Stat = %+v, want Size=4096 ETag=%q CRC32C=%q", info, `"etag-meta"`, wantCRC)
+		}
+	})
+
+	t.Run("pins_404_and_403_errors", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			status int
+		}{
+			{name: "not_found_404", status: http.StatusNotFound},
+			{name: "access_denied_403", status: http.StatusForbidden},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(tc.status)
+				}))
+				defer srv.Close()
+
+				fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
+					S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
+				})
+				if err != nil {
+					t.Fatalf("NewFSWithContext failed: %v", err)
+				}
+				_, err = fs.(remote.StatFS).Stat(context.Background(), "missing.bin")
+				if err == nil {
+					t.Fatalf("Stat returned nil error, want HTTP %d error", tc.status)
+				}
+				var respErr *smithyhttp.ResponseError
+				if !errors.As(err, &respErr) || respErr.HTTPStatusCode() != tc.status {
+					t.Fatalf("Stat err = %v, want HTTP status %d", err, tc.status)
+				}
+				if errors.Is(err, remote.ErrQuotaExceeded) || errors.Is(err, remote.ErrAlreadyExists) {
+					t.Fatalf("Stat err = %v should not match quota or already-exists sentinels", err)
+				}
+			})
 		}
 	})
 }
