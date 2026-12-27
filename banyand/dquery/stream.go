@@ -120,7 +120,7 @@ func (p *streamQueryProcessor) Rev(ctx context.Context, message bus.Message) (re
 			case *common.Error:
 				span.Error(errors.New(d.Error()))
 				span.Stop()
-				resp = bus.NewMessage(bus.MessageID(now), &streamv1.QueryResponse{Trace: tracer.ToProto()})
+				// Keep the error response: tracing must not turn a failed query into an empty success.
 			default:
 				panic("unexpected data type")
 			}
