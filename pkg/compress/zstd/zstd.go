@@ -125,13 +125,13 @@ func DecompressBounded(src []byte, limit int) ([]byte, error) {
 	if header.HasFCS && header.FrameContentSize > uint64(limit) {
 		return nil, ErrDecompressionLimit
 	}
-	bounded, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecodeAllCapLimit(true),
-		zstd.WithDecoderMaxMemory(uint64(max(limit, 1024))))
-	if err != nil {
-		return nil, err
-	}
-	defer bounded.Close()
-	if !header.HasFCS {
+	if !header.HasFCS && header.WindowSize <= uint64(limit) {
+		bounded, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxMemory(uint64(max(limit, 1024))))
+		if err != nil {
+			return nil, err
+		}
+		defer bounded.Close()
 		if err = bounded.Reset(bytes.NewReader(src)); err != nil {
 			return nil, err
 		}
@@ -141,9 +141,28 @@ func DecompressBounded(src []byte, limit int) ([]byte, error) {
 		}
 		return decoded, readErr
 	}
-	decoded, err := bounded.DecodeAll(src, make([]byte, 0, int(header.FrameContentSize)))
+	// EncodeAll omits SingleSegment for inputs <= 1024 B (and omits FrameContentSize
+	// below 256 B), so small frames advertise the encoder's window (256 KiB or 8 MiB)
+	// even though DecodeAll writes directly into dst without a window buffer.
+	// WithDecodeAllCapLimit enforces cap(dst) (<= limit) without clamping maxWindowSize.
+	bounded, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecodeAllCapLimit(true))
+	if err != nil {
+		return nil, err
+	}
+	defer bounded.Close()
+	allocCap := limit
+	if header.HasFCS {
+		allocCap = int(header.FrameContentSize)
+	}
+	decoded, err := bounded.DecodeAll(src, make([]byte, 0, allocCap))
 	if errors.Is(err, zstd.ErrDecoderSizeExceeded) {
 		return nil, ErrDecompressionLimit
 	}
-	return decoded, err
+	if err != nil {
+		return nil, err
+	}
+	if !header.HasFCS && cap(decoded) > len(decoded) && cap(decoded) > 1024 {
+		decoded = append(make([]byte, 0, len(decoded)), decoded...)
+	}
+	return decoded, nil
 }
