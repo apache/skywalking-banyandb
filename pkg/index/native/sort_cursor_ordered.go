@@ -47,15 +47,16 @@ func SetSortReadHookForTest(fn SortReadHook) func() {
 }
 
 type orderedSortCursor struct {
-	cursor  *SortCursor
-	sources []*orderedSortSource
+	cursor   *SortCursor
+	posting  *nativeice.TermPostingCursor
+	sources  []*orderedSortSource
+	postings sortPostingCache
 }
 
 type orderedSortSource struct {
 	owner       *orderedSortCursor
 	segment     *sortCursorSegment
 	reverse     *nativeice.ReverseDictionaryTermIterator
-	posting     *nativeice.TermPostingCursor
 	membership  *sortMembership
 	run         []sortableHit
 	position    int
@@ -104,7 +105,7 @@ func (o *orderedSortCursor) nextPage(ctx context.Context) ([]SortedHit, error) {
 				if err := query.ReserveAllocationOnce(ctx, seg, 512); err != nil {
 					return nil, err
 				}
-				source = &orderedSortSource{owner: o, segment: seg, membership: newSortMembership(seg.segment)}
+				source = &orderedSortSource{owner: o, segment: seg, membership: newSortMembership(seg.segment, &o.postings)}
 				o.sources[i] = source
 				seg.loaded = true
 			}
@@ -119,6 +120,9 @@ func (o *orderedSortCursor) nextPage(ctx context.Context) ([]SortedHit, error) {
 			}
 		}
 		if best < 0 {
+			if err := o.closePostings(); err != nil {
+				return nil, err
+			}
 			break
 		}
 		source := o.sources[best]
@@ -154,16 +158,18 @@ func (s *orderedSortSource) ensureHead(ctx context.Context) error {
 			}
 		}
 		s.ordinal++
-		if s.posting == nil {
-			s.posting, err = s.segment.segment.handle.reader.NewTermPostingCursor(ctx, c.sortField, term)
+		// Share one sort-term posting cursor across segments because ensureHead
+		// drains a term's postings completely before advancing another source.
+		if s.owner.posting == nil {
+			s.owner.posting, err = s.segment.segment.handle.reader.NewTermPostingCursor(ctx, c.sortField, term)
 		} else {
-			err = s.posting.Reset(ctx, c.sortField, term)
+			err = s.owner.posting.ResetReader(ctx, s.segment.segment.handle.reader, c.sortField, term)
 		}
 		if err != nil {
 			return err
 		}
 		for {
-			number, ok, nextErr := s.posting.Next(ctx)
+			number, ok, nextErr := s.owner.posting.Next(ctx)
 			if nextErr != nil {
 				return nextErr
 			}
@@ -267,14 +273,15 @@ func (s *orderedSortSource) nextTerm(ctx context.Context) ([]byte, bool, error) 
 
 func (o *orderedSortCursor) retainedBytes() uint64 {
 	bytes := uint64(cap(o.sources))*8 + uint64(cap(o.cursor.segments))*96 + uint64(len(o.cursor.segIndexByID))*32
+	if o.posting != nil {
+		bytes += o.posting.RetainedBytes()
+	}
+	bytes += o.postings.retainedBytes()
 	for _, s := range o.sources {
 		if s == nil || s.segment.exhausted {
 			continue
 		}
 		bytes += 512 + uint64(cap(s.run))*128
-		if s.posting != nil {
-			bytes += s.posting.RetainedBytes()
-		}
 		bytes += s.membership.retainedBytes()
 		if s.reverse != nil {
 			bytes += s.reverse.RetainedBytes()
@@ -293,14 +300,19 @@ func (s *orderedSortSource) close() error {
 		errs = append(errs, s.reverse.Close())
 		s.reverse = nil
 	}
-
-	if s.posting != nil {
-		errs = append(errs, s.posting.Close())
-		s.posting = nil
-	}
 	if s.membership != nil {
-		errs = append(errs, s.membership.close())
+		s.membership.close()
 	}
+	return errors.Join(errs...)
+}
+
+func (o *orderedSortCursor) closePostings() error {
+	var errs []error
+	if o.posting != nil {
+		errs = append(errs, o.posting.Close())
+		o.posting = nil
+	}
+	errs = append(errs, o.postings.close())
 	return errors.Join(errs...)
 }
 
@@ -311,6 +323,7 @@ func (o *orderedSortCursor) close() error {
 			errs = append(errs, s.close())
 		}
 	}
+	errs = append(errs, o.closePostings())
 	o.sources = nil
 	return errors.Join(errs...)
 }

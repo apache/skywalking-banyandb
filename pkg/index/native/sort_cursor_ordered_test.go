@@ -239,3 +239,77 @@ func TestIndexedSortCursorFullDrainFixedBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexedSortCursorManySegmentsBoundedRetainedBytes(t *testing.T) {
+	const (
+		segments       = 32
+		docsPerSegment = 128
+		seriesCount    = 17
+		baseTS         = int64(1700000000000000000)
+	)
+	owner, err := NewOwner(OwnerOptions{Lease: testLease{}, Path: t.TempDir(), CompactionThreshold: -1})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+
+	seriesIDs := make([][]byte, seriesCount)
+	for i := range seriesIDs {
+		seriesIDs[i] = convert.Uint64ToBytes(uint64(i + 1))
+	}
+	for seg := range segments {
+		docs := make([]Document, docsPerSegment)
+		for i := range docsPerSegment {
+			ordinal := seg*docsPerSegment + i
+			score := nativeice.EncodePrefixCodedInt64(int64(ordinal))
+			docs[i] = Document{
+				Identifier: convert.Uint64ToBytes(uint64(ordinal + 1)),
+				Timestamp:  baseTS + int64(ordinal),
+				Fields: []Field{
+					{Name: "_series_id", Value: seriesIDs[ordinal%seriesCount], Index: true, Store: true},
+					{Name: "duration", Value: score, Index: true, Sort: true},
+				},
+			}
+		}
+		require.NoError(t, owner.Batch(context.Background(), Batch{Documents: docs}))
+	}
+
+	view, err := owner.Acquire(context.Background())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, view.Close()) }()
+
+	cursor, err := view.NewSortCursor(context.Background(), SortCursorRequest{
+		Selection: TermSetRequest{
+			Scope: QueryScope{
+				SeriesField: "_series_id",
+				SeriesIDs:   seriesIDs,
+				TimeRange:   &TimeRange{Lower: baseTS, Upper: baseTS + segments*docsPerSegment, IncludesLower: true, IncludesUpper: true},
+			},
+		},
+		SortField:         "duration",
+		IndexedSortValues: true,
+		SortValuePrefix:   []byte{0x20},
+		PageSize:          256,
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cursor.Close()) }()
+
+	var (
+		total        int
+		peakRetained uint64
+	)
+	for {
+		page, pageErr := cursor.NextPage(context.Background())
+		require.NoError(t, pageErr)
+		peakRetained = max(peakRetained, cursor.RetainedBytes())
+		if len(page) == 0 {
+			break
+		}
+		for _, hit := range page {
+			require.Equal(t, convert.Uint64ToBytes(uint64(total+1)), hit.Identifier)
+			total++
+		}
+	}
+	t.Logf("segments=%d series=%d total=%d peak_retained=%d", segments, seriesCount, total, peakRetained)
+	require.Equal(t, segments*docsPerSegment, total)
+	// Before sharing posting cursors and shrinking FST frames, 32 segments retained ~4 MiB.
+	require.Less(t, peakRetained, uint64(512<<10))
+}

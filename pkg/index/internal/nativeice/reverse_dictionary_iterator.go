@@ -45,15 +45,19 @@ type OrderedDictionaryTermIterator struct {
 	descending       bool
 }
 
+// reverseDictionaryFrame keeps decoded transitions on the FST's own slices
+// rather than fixed [256] arrays so many open segment cursors do not retain
+// ~4.4 KiB per tree depth when most states have only a handful of transitions.
 type reverseDictionaryFrame struct {
-	parent       *reverseDictionaryFrame
-	child        *reverseDictionaryFrame
-	node         fstNode
-	address      uint64
-	next         int
-	keys         [256]byte
-	destinations [256]uint64
-	outputs      [256]uint64
+	parent  *reverseDictionaryFrame
+	child   *reverseDictionaryFrame
+	node    fstNode
+	address uint64
+	next    int
+}
+
+func frameSliceBytes(frame *reverseDictionaryFrame) uint64 {
+	return uint64(cap(frame.node.keys)) + uint64(cap(frame.node.dests)+cap(frame.node.outs))*8
 }
 
 // ReverseDictionaryTermIterator is the descending ordered dictionary cursor.
@@ -104,7 +108,6 @@ func (r *Reader) NewOrderedDictionaryTermIterator(
 		return nil, err
 	}
 	iterator.window.reset(fst, fstWindowShape{shift: 12, slots: 4})
-	iterator.window.scratch = make([]byte, 0, 8192)
 	if err = iterator.push(ctx, fst.root); err != nil {
 		return nil, err
 	}
@@ -138,17 +141,24 @@ func (i *OrderedDictionaryTermIterator) push(ctx context.Context, address uint64
 			return err
 		}
 		frame = &reverseDictionaryFrame{parent: parent}
-		frame.node.keys = frame.keys[:0]
-		frame.node.dests = frame.destinations[:0]
-		frame.node.outs = frame.outputs[:0]
 		if parent != nil {
 			parent.child = frame
 		} else {
 			i.root = frame
 		}
 	}
+	before := frameSliceBytes(frame)
 	if err := i.window.node(address, &frame.node); err != nil {
+		if frameSliceBytes(frame) > before {
+			frame.node = fstNode{}
+		}
 		return err
+	}
+	if after := frameSliceBytes(frame); after > before {
+		if err := i.reserve(ctx, after-before); err != nil {
+			frame.node = fstNode{}
+			return err
+		}
 	}
 	for position := 1; position < len(frame.node.keys); position++ {
 		if frame.node.keys[position] <= frame.node.keys[position-1] {
@@ -292,7 +302,7 @@ func (i *OrderedDictionaryTermIterator) RetainedBytes() uint64 {
 		size += uint64(unsafe.Sizeof(pagedFST{})) + uint64(cap(i.window.fst.top))
 	}
 	for frame := i.root; frame != nil; frame = frame.child {
-		size += uint64(unsafe.Sizeof(*frame))
+		size += uint64(unsafe.Sizeof(*frame)) + frameSliceBytes(frame)
 	}
 	return size
 }

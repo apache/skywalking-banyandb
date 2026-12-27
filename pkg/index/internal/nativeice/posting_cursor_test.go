@@ -94,7 +94,7 @@ func TestTermPostingCursorPortableContainers(t *testing.T) {
 			_, ok, err := cursor.Next(ctx)
 			require.NoError(t, err)
 			require.False(t, ok)
-			require.Less(t, cursor.RetainedBytes(), uint64(17000))
+			require.Less(t, cursor.RetainedBytes(), uint64(9000))
 		})
 	}
 }
@@ -146,7 +146,31 @@ func TestTermPostingCursorReaderOracleAndReset(t *testing.T) {
 			require.Equal(t, peak, used, "Reset must not accumulate reservations")
 		}
 	}
-	require.Less(t, used, int64(17000))
+	require.Less(t, used, int64(9000))
+	// ResetReader must switch segments without allocating or reserving another word buffer.
+	secondDocs := make([]EncodeDocument, 256)
+	for i := range secondDocs {
+		secondDocs[i] = EncodeDocument{Identifier: []byte(fmt.Sprintf("s-%d", i)), Fields: []EncodeField{
+			{Name: "parity", Value: []byte(fmt.Sprint(i % 2)), Index: true},
+		}}
+	}
+	secondPayload, err := EncodeSegment(Generation{Documents: secondDocs})
+	require.NoError(t, err)
+	secondReader, err := OpenSegment(secondPayload)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, secondReader.Close()) }()
+	require.NoError(t, cursor.ResetReader(ctx, secondReader, "parity", []byte("0")))
+	var secondActual []uint32
+	for {
+		document, ok, nextErr := cursor.Next(ctx)
+		require.NoError(t, nextErr)
+		if !ok {
+			break
+		}
+		secondActual = append(secondActual, uint32(document))
+	}
+	require.Len(t, secondActual, 128)
+	require.Equal(t, peak, used, "ResetReader must reuse the existing word buffer and reservation")
 	require.NoError(t, cursor.Close())
 	require.NoError(t, scope.Close())
 	require.Zero(t, used)
@@ -164,7 +188,6 @@ func TestTermPostingCursorAdmissionCancellationAndBarriers(t *testing.T) {
 	_, _, err := cursor.Next(ctx)
 	require.ErrorIs(t, err, rejection)
 	require.Nil(t, cursor.words)
-	require.Nil(t, cursor.scratch)
 	require.NoError(t, scope.Close())
 	var loads []uint32
 	barrier := errors.New("later container barrier")

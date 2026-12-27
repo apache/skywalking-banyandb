@@ -26,13 +26,20 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/query"
 )
 
-// sortMembership evaluates postings with a fixed cache of reusable readers.
-// Expansion frontiers grow with query operands, never with matching documents.
-type sortMembership struct {
-	segment     *memorySegment
-	expansions  map[*TermSetRequest]*sortExpansion
+// sortPostingCache bounds reusable membership posting cursors across the whole
+// orderedSortCursor so multi-segment queries keep posting memory O(1) instead
+// of multiplying four posting cursors by every live segment.
+type sortPostingCache struct {
 	postings    [4]sortMembershipPosting
 	nextPosting int
+}
+
+// sortMembership evaluates postings through its owner's bounded cursor cache.
+// Expansion frontiers grow with query operands, never with matching documents.
+type sortMembership struct {
+	segment    *memorySegment
+	cache      *sortPostingCache
+	expansions map[*TermSetRequest]*sortExpansion
 }
 type sortExpansion struct {
 	last  [][]byte
@@ -40,38 +47,45 @@ type sortExpansion struct {
 	count uint64
 }
 
-func newSortMembership(segment *memorySegment) *sortMembership {
-	return &sortMembership{segment: segment, expansions: make(map[*TermSetRequest]*sortExpansion)}
+func newSortMembership(segment *memorySegment, cache *sortPostingCache) *sortMembership {
+	return &sortMembership{segment: segment, cache: cache}
 }
 
 type sortMembershipPosting struct {
-	cursor *nativeice.TermPostingCursor
-	field  string
-	term   []byte
+	segment *memorySegment
+	cursor  *nativeice.TermPostingCursor
+	field   string
+	term    []byte
 }
 
 func (m *sortMembership) contains(ctx context.Context, field string, term []byte, number uint64) (bool, error) {
-	for i := range m.postings {
-		slot := &m.postings[i]
-		if slot.cursor != nil && slot.field == field && bytes.Equal(slot.term, term) {
+	return m.cache.contains(ctx, m.segment, field, term, number)
+}
+
+func (c *sortPostingCache) contains(ctx context.Context, segment *memorySegment, field string, term []byte, number uint64) (bool, error) {
+	for i := range c.postings {
+		slot := &c.postings[i]
+		if slot.cursor != nil && slot.segment == segment && slot.field == field && bytes.Equal(slot.term, term) {
 			return slot.cursor.Contains(ctx, number)
 		}
 	}
-	slot := &m.postings[m.nextPosting]
-	m.nextPosting = (m.nextPosting + 1) % len(m.postings)
+	slot := &c.postings[c.nextPosting]
+	c.nextPosting = (c.nextPosting + 1) % len(c.postings)
 	if err := query.ReserveAllocationOnce(ctx, slot, uint64(max(cap(slot.term), len(term)))*2+128); err != nil {
 		return false, err
 	}
 	var err error
 	if slot.cursor == nil {
-		slot.cursor, err = m.segment.handle.reader.NewTermPostingCursor(ctx, field, term)
+		slot.cursor, err = segment.handle.reader.NewTermPostingCursor(ctx, field, term)
 	} else {
-		err = slot.cursor.Reset(ctx, field, term)
+		err = slot.cursor.ResetReader(ctx, segment.handle.reader, field, term)
 	}
 	if err != nil {
+		slot.segment = nil
+		slot.field = ""
 		return false, err
 	}
-	slot.field, slot.term = field, append(slot.term[:0], term...)
+	slot.segment, slot.field, slot.term = segment, field, append(slot.term[:0], term...)
 	return slot.cursor.Contains(ctx, number)
 }
 
@@ -246,14 +260,19 @@ func (m *sortMembership) matchTerms(ctx context.Context, request *TermSetRequest
 }
 
 func (m *sortMembership) expansion(ctx context.Context, request *TermSetRequest, operands int) (*sortExpansion, error) {
-	state := m.expansions[request]
-	if operands == 0 || state != nil {
+	if operands == 0 {
+		return nil, nil
+	}
+	if state := m.expansions[request]; state != nil {
 		return state, nil
 	}
 	if err := query.ReserveAllocationOnce(ctx, request, uint64(operands)*32+64); err != nil {
 		return nil, err
 	}
-	state = &sortExpansion{last: make([][]byte, operands), seen: make([]bool, operands)}
+	if m.expansions == nil {
+		m.expansions = make(map[*TermSetRequest]*sortExpansion)
+	}
+	state := &sortExpansion{last: make([][]byte, operands), seen: make([]bool, operands)}
 	m.expansions[request] = state
 	return state, nil
 }
@@ -303,13 +322,31 @@ func (m *sortMembership) matchRange(ctx context.Context, request *RangeRequest, 
 	}
 }
 
-func (m *sortMembership) retainedBytes() uint64 {
+func (c *sortPostingCache) retainedBytes() uint64 {
 	var total uint64
-	for _, slot := range m.postings {
+	for _, slot := range c.postings {
 		if slot.cursor != nil {
 			total += slot.cursor.RetainedBytes() + uint64(cap(slot.term)) + 128
 		}
 	}
+	return total
+}
+
+func (c *sortPostingCache) close() error {
+	var result error
+	for i := range c.postings {
+		if c.postings[i].cursor != nil {
+			if err := c.postings[i].cursor.Close(); err != nil {
+				result = err
+			}
+			c.postings[i] = sortMembershipPosting{}
+		}
+	}
+	return result
+}
+
+func (m *sortMembership) retainedBytes() uint64 {
+	var total uint64
 	for _, state := range m.expansions {
 		total += uint64(cap(state.last))*24 + uint64(cap(state.seen)) + 64
 		for _, term := range state.last {
@@ -319,16 +356,6 @@ func (m *sortMembership) retainedBytes() uint64 {
 	return total
 }
 
-func (m *sortMembership) close() error {
+func (m *sortMembership) close() {
 	m.expansions = nil
-	var result error
-	for i := range m.postings {
-		if m.postings[i].cursor != nil {
-			if err := m.postings[i].cursor.Close(); err != nil {
-				result = err
-			}
-			m.postings[i] = sortMembershipPosting{}
-		}
-	}
-	return result
 }

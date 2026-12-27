@@ -22,10 +22,20 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
+	"sync"
 	"unsafe"
 
 	"github.com/apache/skywalking-banyandb/pkg/query"
 )
+
+// postingDecodeScratchPool lends an 8 KiB container-decode buffer only for the
+// duration of load so idle cursors do not retain per-cursor decode scratch.
+var postingDecodeScratchPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 8192)
+		return &buf
+	},
+}
 
 // TermPostingCursor reads a portable roaring posting one container at a time.
 // It is not safe for concurrent use. Contains does not advance Next.
@@ -35,7 +45,6 @@ type TermPostingCursor struct {
 	reader       *Reader
 	stored       *storedSegmentReader
 	words        []uint64
-	scratch      []byte
 	start        uint64
 	length       uint64
 	descriptors  uint64
@@ -80,13 +89,50 @@ func (r *Reader) NewTermPostingCursor(ctx context.Context, field string, term []
 	return c, nil
 }
 
-// Reset reuses this cursor's buffers to read another exact term.
-func (c *TermPostingCursor) Reset(ctx context.Context, field string, term []byte) error {
-	if err := c.check(ctx); err != nil {
+// ResetReader reuses this cursor's word buffer on another single-segment Reader
+// so multi-segment cursors avoid reallocating or double-charging buffers.
+func (c *TermPostingCursor) ResetReader(ctx context.Context, reader *Reader, field string, term []byte) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	reader, stored, words, scratch, hook := c.reader, c.stored, c.words, c.scratch, c.readHook
-	*c = TermPostingCursor{reader: reader, stored: stored, words: words, scratch: scratch, readHook: hook, empty: true}
+	if c.closed || reader == nil {
+		return ErrReaderClosed
+	}
+	if err := reader.check(); err != nil {
+		return err
+	}
+	if len(reader.segments) != 1 {
+		return fmt.Errorf("nativeice: term cursor requires one segment, got %d", len(reader.segments))
+	}
+	stored, err := reader.storedReader(0)
+	if err != nil {
+		return err
+	}
+	return c.resetWith(ctx, reader, stored, field, term)
+}
+
+// Reset reuses this cursor's buffers to read another exact term.
+func (c *TermPostingCursor) Reset(ctx context.Context, field string, term []byte) error {
+	return c.resetWith(ctx, c.reader, c.stored, field, term)
+}
+
+func (c *TermPostingCursor) resetWith(ctx context.Context, reader *Reader, stored *storedSegmentReader, field string, term []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.closed {
+		return ErrReaderClosed
+	}
+	if reader != nil {
+		if err := reader.check(); err != nil {
+			return err
+		}
+	}
+	if err := query.ReserveAllocationOnce(ctx, c, uint64(cap(c.words))*8); err != nil {
+		return err
+	}
+	words, hook := c.words, c.readHook
+	*c = TermPostingCursor{reader: reader, stored: stored, words: words, readHook: hook, empty: true}
 	dictionary, err := stored.dictionary(field)
 	if err != nil || dictionary == nil {
 		return err
@@ -134,7 +180,7 @@ func (c *TermPostingCursor) Reset(ctx context.Context, field string, term []byte
 
 // RetainedBytes reports the cursor and its fixed-capacity buffers.
 func (c *TermPostingCursor) RetainedBytes() uint64 {
-	return uint64(unsafe.Sizeof(*c)) + uint64(cap(c.words))*8 + uint64(cap(c.scratch))
+	return uint64(unsafe.Sizeof(*c)) + uint64(cap(c.words))*8
 }
 
 // SetReadHookForTest installs a barrier invoked before each uncached container read.
@@ -154,7 +200,7 @@ func (c *TermPostingCursor) check(ctx context.Context) error {
 			return err
 		}
 	}
-	return query.ReserveAllocationOnce(ctx, c, uint64(cap(c.words))*8+uint64(cap(c.scratch)))
+	return query.ReserveAllocationOnce(ctx, c, uint64(cap(c.words))*8)
 }
 
 func (c *TermPostingCursor) read(ctx context.Context, offset uint64, dst []byte) error {
@@ -337,15 +383,17 @@ func (c *TermPostingCursor) load(ctx context.Context, index uint32) error {
 		}
 	}
 	if c.words == nil {
-		if err = query.ReserveAllocationOnce(ctx, c, 16384); err != nil {
+		if err = query.ReserveAllocationOnce(ctx, c, 8192); err != nil {
 			return err
 		}
 		c.words = make([]uint64, 1024)
-		c.scratch = make([]byte, 8192)
 	}
 	clear(c.words)
 	c.valid = false
-	if err = c.decodeContainer(ctx, start, length, card, run); err != nil {
+	scratchPtr := postingDecodeScratchPool.Get().(*[]byte)
+	err = c.decodeContainer(ctx, *scratchPtr, start, length, card, run)
+	postingDecodeScratchPool.Put(scratchPtr)
+	if err != nil {
 		return err
 	}
 
@@ -370,22 +418,22 @@ func (c *TermPostingCursor) load(ctx context.Context, index uint32) error {
 	return nil
 }
 
-func (c *TermPostingCursor) decodeContainer(ctx context.Context, start, length uint64, card uint32, run bool) error {
+func (c *TermPostingCursor) decodeContainer(ctx context.Context, scratch []byte, start, length uint64, card uint32, run bool) error {
 	if run {
-		return c.decodeRuns(ctx, start+2, start+length)
+		return c.decodeRuns(ctx, scratch, start+2, start+length)
 	}
-	if err := c.read(ctx, start, c.scratch[:length]); err != nil {
+	if err := c.read(ctx, start, scratch[:length]); err != nil {
 		return err
 	}
 	if card > 4096 {
 		for i := range c.words {
-			c.words[i] = binary.LittleEndian.Uint64(c.scratch[i*8:])
+			c.words[i] = binary.LittleEndian.Uint64(scratch[i*8:])
 		}
 		return nil
 	}
 	var previous uint16
 	for i := uint32(0); i < card; i++ {
-		value := binary.LittleEndian.Uint16(c.scratch[i*2:])
+		value := binary.LittleEndian.Uint16(scratch[i*2:])
 		if i > 0 && value <= previous {
 			return corruptError("unordered roaring array")
 		}
@@ -395,18 +443,18 @@ func (c *TermPostingCursor) decodeContainer(ctx context.Context, start, length u
 	return nil
 }
 
-func (c *TermPostingCursor) decodeRuns(ctx context.Context, position, end uint64) error {
+func (c *TermPostingCursor) decodeRuns(ctx context.Context, scratch []byte, position, end uint64) error {
 	// Decode runs in bounded blocks even when the encoded run count is large.
 	var previousEnd uint32
 	first := true
 	for position < end {
-		size := min(end-position, uint64(len(c.scratch)))
-		if err := c.read(ctx, position, c.scratch[:size]); err != nil {
+		size := min(end-position, uint64(len(scratch)))
+		if err := c.read(ctx, position, scratch[:size]); err != nil {
 			return err
 		}
 		for offset := uint64(0); offset < size; offset += 4 {
-			low := uint32(binary.LittleEndian.Uint16(c.scratch[offset:]))
-			high := low + uint32(binary.LittleEndian.Uint16(c.scratch[offset+2:]))
+			low := uint32(binary.LittleEndian.Uint16(scratch[offset:]))
+			high := low + uint32(binary.LittleEndian.Uint16(scratch[offset+2:]))
 			if high > 65535 || (!first && low <= previousEnd) {
 				return corruptError("invalid roaring run")
 			}
@@ -529,7 +577,6 @@ func (c *TermPostingCursor) Contains(ctx context.Context, document uint64) (bool
 func (c *TermPostingCursor) Close() error {
 	c.closed = true
 	c.words = nil
-	c.scratch = nil
 	c.reader = nil
 	c.stored = nil
 	return nil
