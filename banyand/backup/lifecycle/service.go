@@ -952,16 +952,24 @@ func (l *lifecycleService) buildMigrationReport(p *Progress) map[string]interfac
 
 // buildSummaryStats creates overall migration statistics.
 func (l *lifecycleService) buildSummaryStats(p *Progress) map[string]interface{} {
-	// total_groups reflects the cycle's scheduled set captured at the top of
-	// action(); completed_groups counts groups that ran the full
-	// processXxxGroup → MarkGroupCompleted path. The intersection guards
-	// against resume from a partial-failure progress.json where
+	// total_groups reflects the cycle's eligible non-skipped scheduled set
+	// captured at the top of action(); completed_groups counts groups that ran
+	// the full processXxxGroup → MarkGroupCompleted path; skipped_groups tracks
+	// intentionally skipped groups (such as cloud-staged groups pending upload)
+	// so clean cycles do not report < 100% completion_rate. The intersection
+	// guards against resume from a partial-failure progress.json where
 	// CompletedGroups carries entries from prior cycles that are not in
 	// the current scheduled set, which would otherwise yield
 	// completed_groups > total_groups.
-	totalGroups := len(p.GroupsToProcess)
+	totalGroups := 0
 	completedGroups := 0
+	skippedGroups := 0
 	for _, name := range p.GroupsToProcess {
+		if p.SkippedGroups[name] {
+			skippedGroups++
+			continue
+		}
+		totalGroups++
 		if p.CompletedGroups[name] {
 			completedGroups++
 		}
@@ -989,6 +997,7 @@ func (l *lifecycleService) buildSummaryStats(p *Progress) map[string]interface{}
 		"migration_status": map[string]interface{}{
 			"total_groups":     totalGroups,
 			"completed_groups": completedGroups,
+			"skipped_groups":   skippedGroups,
 			"completion_rate":  l.calculatePercentage(completedGroups, totalGroups),
 		},
 		"stream_migration": map[string]interface{}{

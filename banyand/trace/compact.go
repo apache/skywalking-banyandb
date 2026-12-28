@@ -20,9 +20,10 @@ package trace
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 
 	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
@@ -72,7 +73,6 @@ func CompactParts(ctx context.Context, fileSystem fs.FileSystem, partPaths []str
 	outPath = partPath(dstRoot, dstPartID)
 	if sidxErr := compactCompanionSidxParts(ctx, fileSystem, partPaths, partIDs, dstRoot, dstPartID); sidxErr != nil {
 		fileSystem.MustRMAll(outPath)
-		fileSystem.MustRMAll(filepath.Join(dstRoot, sidxDirName))
 		return "", sidxErr
 	}
 	return outPath, nil
@@ -86,6 +86,43 @@ func compactCompanionSidxParts(
 	dstRoot string,
 	dstPartID uint64,
 ) error {
+	names, err := companionSidxNames(partPaths)
+	if err != nil {
+		return err
+	}
+	if len(names) == 0 {
+		return nil
+	}
+
+	var created []string
+	for _, name := range names {
+		srcSidxPaths, pathsErr := companionSidxPaths(partPaths, partIDs, name)
+		if pathsErr != nil {
+			removeSidxPartOutputs(fileSystem, created)
+			return pathsErr
+		}
+		if len(srcSidxPaths) == 0 {
+			continue
+		}
+		dstSidxRoot := filepath.Join(dstRoot, sidxDirName, name)
+		outSidxPath, mergeErr := sidx.CompactParts(ctx, fileSystem, srcSidxPaths, dstSidxRoot, dstPartID)
+		if mergeErr != nil {
+			removeSidxPartOutputs(fileSystem, created)
+			fileSystem.MustRMAll(sidxPartPath(dstRoot, name, dstPartID))
+			return fmt.Errorf("compact trace sidx %q: %w", name, mergeErr)
+		}
+		created = append(created, outSidxPath)
+	}
+	return nil
+}
+
+func removeSidxPartOutputs(fileSystem fs.FileSystem, paths []string) {
+	for _, p := range paths {
+		fileSystem.MustRMAll(p)
+	}
+}
+
+func companionSidxNames(partPaths []string) ([]string, error) {
 	sidxNames := make(map[string]struct{})
 	for _, p := range partPaths {
 		sidxBase := filepath.Join(filepath.Dir(p), sidxDirName)
@@ -94,7 +131,7 @@ func compactCompanionSidxParts(
 			if os.IsNotExist(readErr) {
 				continue
 			}
-			return fmt.Errorf("read trace sidx dir %q: %w", sidxBase, readErr)
+			return nil, fmt.Errorf("read trace sidx dir %q: %w", sidxBase, readErr)
 		}
 		for _, e := range entries {
 			if e.IsDir() {
@@ -102,37 +139,23 @@ func compactCompanionSidxParts(
 			}
 		}
 	}
-	if len(sidxNames) == 0 {
-		return nil
-	}
-	sortedNames := make([]string, 0, len(sidxNames))
-	for name := range sidxNames {
-		sortedNames = append(sortedNames, name)
-	}
-	sort.Strings(sortedNames)
+	return slices.Sorted(maps.Keys(sidxNames)), nil
+}
 
-	for _, name := range sortedNames {
-		srcSidxPaths := make([]string, 0, len(partPaths))
-		for i, p := range partPaths {
-			candidate := sidxPartPath(filepath.Dir(p), name, partIDs[i])
-			info, statErr := os.Stat(candidate)
-			if statErr != nil {
-				if os.IsNotExist(statErr) {
-					continue
-				}
-				return fmt.Errorf("stat trace sidx part %q: %w", candidate, statErr)
+func companionSidxPaths(partPaths []string, partIDs []uint64, name string) ([]string, error) {
+	srcSidxPaths := make([]string, 0, len(partPaths))
+	for i, p := range partPaths {
+		candidate := sidxPartPath(filepath.Dir(p), name, partIDs[i])
+		info, statErr := os.Stat(candidate)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				continue
 			}
-			if info.IsDir() {
-				srcSidxPaths = append(srcSidxPaths, candidate)
-			}
+			return nil, fmt.Errorf("stat trace sidx part %q: %w", candidate, statErr)
 		}
-		if len(srcSidxPaths) == 0 {
-			continue
-		}
-		dstSidxRoot := filepath.Join(dstRoot, sidxDirName, name)
-		if _, err := sidx.CompactParts(ctx, fileSystem, srcSidxPaths, dstSidxRoot, dstPartID); err != nil {
-			return fmt.Errorf("compact trace sidx %q: %w", name, err)
+		if info.IsDir() {
+			srcSidxPaths = append(srcSidxPaths, candidate)
 		}
 	}
-	return nil
+	return srcSidxPaths, nil
 }

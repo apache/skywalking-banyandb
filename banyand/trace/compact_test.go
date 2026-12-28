@@ -101,6 +101,36 @@ func TestCompactParts(t *testing.T) {
 		sidxMeta, err := sidx.ParsePartMetadata(fileSystem, mergedSidxPath)
 		require.NoError(t, err, "compacted trace part 10 must have a matching compacted sidx part")
 		require.Equal(t, uint64(2), sidxMeta.TotalCount)
+
+		// Regression guard for F20: failing a second compaction into the same sidxDstRoot
+		// must clean only the failed dstPartID outputs and keep part 10's sidx intact.
+		badSrcRoot := t.TempDir()
+		bp1 := partPath(badSrcRoot, 3)
+		bmp1 := generateMemPart()
+		bmp1.mustInitFromTraces(tsTS1)
+		bmp1.mustFlush(fileSystem, bp1)
+		releaseMemPart(bmp1)
+
+		bp2 := partPath(badSrcRoot, 4)
+		bmp2 := generateMemPart()
+		bmp2.mustInitFromTraces(tsTS2)
+		bmp2.mustFlush(fileSystem, bp2)
+		releaseMemPart(bmp2)
+
+		badSidxDir := sidxPartPath(badSrcRoot, "latency", 3)
+		require.NoError(t, os.MkdirAll(badSidxDir, 0o755))
+
+		_, err = CompactParts(context.Background(), fileSystem, []string{bp1, bp2}, sidxDstRoot, 11)
+		require.Error(t, err)
+
+		_, statErr := os.Stat(partPath(sidxDstRoot, 11))
+		require.True(t, os.IsNotExist(statErr), "failed core part 11 must be removed")
+		_, statErr = os.Stat(sidxPartPath(sidxDstRoot, "latency", 11))
+		require.True(t, os.IsNotExist(statErr), "failed sidx part 11 must be removed")
+
+		keptMeta, err := sidx.ParsePartMetadata(fileSystem, mergedSidxPath)
+		require.NoError(t, err, "previously compacted sidx part 10 must remain intact")
+		require.Equal(t, uint64(2), keptMeta.TotalCount)
 	})
 
 	t.Run("corrupt_part_returns_error_without_panic", func(t *testing.T) {

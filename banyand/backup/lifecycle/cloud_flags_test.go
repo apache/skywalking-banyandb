@@ -32,6 +32,8 @@ import (
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/banyand/cloud"
+	"github.com/apache/skywalking-banyandb/banyand/metadata"
+	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
@@ -418,4 +420,106 @@ func TestProcessGroup_TerminalCloudStageHandlesNilConfig(t *testing.T) {
 	require.True(t, p.IsGroupCompleted(streamG.Metadata.Name))
 	require.True(t, p.IsGroupCompleted(measureG.Metadata.Name))
 	require.True(t, p.IsGroupCompleted(traceG.Metadata.Name))
+}
+
+type stubGroupRegistry struct {
+	schema.Group
+	groups []*commonv1.Group
+}
+
+func (r *stubGroupRegistry) ListGroup(_ context.Context) ([]*commonv1.Group, error) {
+	return r.groups, nil
+}
+
+type stubLifecycleMetaRepo struct {
+	metadata.Repo
+	groupReg schema.Group
+}
+
+func (m *stubLifecycleMetaRepo) GroupRegistry() schema.Group {
+	return m.groupReg
+}
+
+func TestGetGroupsToProcess_SkipsCompletedAndSkippedAcrossReload(t *testing.T) {
+	progressPath := filepath.Join(t.TempDir(), "progress.json")
+	l := logger.GetLogger("test")
+
+	ordinary := &commonv1.Group{
+		Metadata:     &commonv1.Metadata{Name: "sw_ordinary"},
+		Catalog:      commonv1.Catalog_CATALOG_STREAM,
+		ResourceOpts: &commonv1.ResourceOpts{Stages: []*commonv1.LifecycleStage{stage(stageWarm, selectorWarm, 1, 14)}},
+	}
+	completed := &commonv1.Group{
+		Metadata:     &commonv1.Metadata{Name: "sw_done"},
+		Catalog:      commonv1.Catalog_CATALOG_MEASURE,
+		ResourceOpts: &commonv1.ResourceOpts{Stages: []*commonv1.LifecycleStage{stage(stageWarm, selectorWarm, 1, 14)}},
+	}
+	cloudSkipped := &commonv1.Group{
+		Metadata:     &commonv1.Metadata{Name: "sw_cloud"},
+		Catalog:      commonv1.Catalog_CATALOG_TRACE,
+		ResourceOpts: &commonv1.ResourceOpts{Stages: []*commonv1.LifecycleStage{stage(stageCold, "", 1, 30)}},
+	}
+
+	svc := &lifecycleService{
+		l:                l,
+		progressFilePath: progressPath,
+		metadata: &stubLifecycleMetaRepo{
+			groupReg: &stubGroupRegistry{groups: []*commonv1.Group{ordinary, completed, cloudSkipped}},
+		},
+	}
+
+	p := NewProgress(progressPath, l)
+	p.MarkGroupCompleted(completed.Metadata.Name)
+	p.MarkGroupSkipped(cloudSkipped.Metadata.Name)
+	p.Save(progressPath, l)
+
+	reloaded := LoadProgress(progressPath, l)
+	require.True(t, reloaded.IsGroupCompleted(completed.Metadata.Name))
+	require.True(t, reloaded.IsGroupSkipped(cloudSkipped.Metadata.Name))
+
+	got, err := svc.getGroupsToProcess(context.Background(), reloaded)
+	require.NoError(t, err)
+	require.Equal(t, []string{ordinary.Metadata.Name}, getGroupNames(got))
+
+	reloaded.Remove(progressPath, l)
+	fresh := LoadProgress(progressPath, l)
+	gotAfterRemove, err := svc.getGroupsToProcess(context.Background(), fresh)
+	require.NoError(t, err)
+	require.Equal(t, []string{ordinary.Metadata.Name, completed.Metadata.Name, cloudSkipped.Metadata.Name}, getGroupNames(gotAfterRemove))
+}
+
+func TestBuildMigrationReport_SkippedCloudGroupIsCleanCycle(t *testing.T) {
+	l := logger.GetLogger("test")
+	svc := &lifecycleService{l: l}
+
+	t.Run("mixed_ordinary_and_skipped_cloud_group", func(t *testing.T) {
+		p := NewProgress("", l)
+		p.SetGroupsToProcess([]string{"sw_ordinary", "sw_cloud"})
+		p.MarkGroupCompleted("sw_ordinary")
+		p.MarkGroupSkipped("sw_cloud")
+
+		report := svc.buildMigrationReport(p)
+		summary := report["summary"].(map[string]interface{})
+		ms := summary["migration_status"].(map[string]interface{})
+
+		require.Equal(t, 1, ms["total_groups"])
+		require.Equal(t, 1, ms["completed_groups"])
+		require.Equal(t, 1, ms["skipped_groups"])
+		require.InDelta(t, 100.0, ms["completion_rate"], 1e-9)
+	})
+
+	t.Run("all_skipped_cloud_groups", func(t *testing.T) {
+		p := NewProgress("", l)
+		p.SetGroupsToProcess([]string{"sw_cloud"})
+		p.MarkGroupSkipped("sw_cloud")
+
+		report := svc.buildMigrationReport(p)
+		summary := report["summary"].(map[string]interface{})
+		ms := summary["migration_status"].(map[string]interface{})
+
+		require.Equal(t, 0, ms["total_groups"])
+		require.Equal(t, 0, ms["completed_groups"])
+		require.Equal(t, 1, ms["skipped_groups"])
+		require.InDelta(t, 0.0, ms["completion_rate"], 1e-9)
+	})
 }
