@@ -131,7 +131,7 @@ func (t *topNQueryProcessor) Rev(ctx context.Context, message bus.Message) (resp
 				d.Trace = tracer.ToProto()
 			case *common.Error:
 				span.Error(errors.New(d.Error()))
-				resp = bus.NewMessage(now, &measurev1.TopNResponse{Trace: tracer.ToProto()})
+				// Keep the error response: tracing must not turn a failed query into an empty success.
 			default:
 				panic("unexpected data type")
 			}
