@@ -190,7 +190,7 @@ under [execution diagnostics](#execution-diagnostics-limit-cancellation-and-fail
 
 [#1592](https://github.com/apache/skywalking-banyandb/pull/1592) provides the
 envelope codec, record kinds, writer, appender, validator and receiver in
-`api/data`. This section describes [revision eb9ee2e77](https://github.com/apache/skywalking-banyandb/pull/1592/commits/eb9ee2e771ff253f97408d422c1c5d3c956ba789)
+`api/data`. This section describes [revision 8e85c071d](https://github.com/apache/skywalking-banyandb/pull/1592/commits/8e85c071d2406c8e31785f8ec1dbcd0b17b7ad4d)
 under review. Its tests cover envelope fixtures and malformed input,
 ceilings across length-prefix growth, every kind's worst-case envelope,
 coalescing, delivery of buffered small fields before a blocked large input,
