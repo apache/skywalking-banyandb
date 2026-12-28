@@ -213,7 +213,7 @@ func TestMeasureCallBoundConstantCounts(t *testing.T) {
 			input := computedGroupFixture(plan.Slots)
 			source := &expressionContractSource{schema: input.schema, batches: []*vectorized.RecordBatch{input.batch, input.batch}}
 			ctx := vectorized.WithQueryMemoryTracker(t.Context(), 1<<20)
-			op, err := ql.WrapExpressions(ctx, source, plan.Expressions)
+			op, err := ql.WrapExpressionsWithRegistry(ctx, source, plan.Expressions, plan.Functions)
 			require.NoError(t, err)
 			require.NoError(t, op.Init(ctx))
 			for range 2 {

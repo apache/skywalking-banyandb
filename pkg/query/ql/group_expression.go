@@ -24,7 +24,9 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
 
-func wrapGroupExpressions(ctx context.Context, source vectorized.PullOperator, plan *AggregatePlan) (vectorized.PullOperator, error) {
+func wrapGroupExpressions(
+	ctx context.Context, source vectorized.PullOperator, plan *AggregatePlan, functions *FunctionRegistry,
+) (vectorized.PullOperator, error) {
 	keys := plan.GroupExpressions
 	if source == nil || source.OutputSchema() == nil {
 		if source != nil {
@@ -39,14 +41,14 @@ func wrapGroupExpressions(ctx context.Context, source vectorized.PullOperator, p
 		return nil, err
 	}
 	defer tracker.Release(bytes)
-	projection := &ExpressionPlan{Functions: keys.Functions, Outputs: append([]ExpressionOutput(nil), keys.Outputs...)}
+	projection := &ExpressionPlan{Outputs: append([]ExpressionOutput(nil), keys.Outputs...)}
 	for _, definition := range plan.GroupBy {
 		appendGroupInput(projection, definition)
 	}
 	for _, call := range plan.Calls {
 		appendGroupInput(projection, call.Source)
 	}
-	return wrapExpressions(ctx, source, projection, &groupExpressionMetrics, len(keys.Outputs))
+	return wrapExpressions(ctx, source, projection, &groupExpressionMetrics, len(keys.Outputs), functions)
 }
 
 func appendGroupInput(projection *ExpressionPlan, definition vectorized.ColumnDef) {

@@ -27,6 +27,12 @@ import (
 // The lexer restricts identifiers to ASCII. Leave aliases and unknown names
 // to the schema-aware compiler so prepared syntax can serve any registry.
 func (p *expressionParser) call(name string) (*GrammarExpression, error) {
+	if !ql.ValidFunctionName(name) {
+		if i := strings.LastIndexAny(name, "-*"); i >= 0 {
+			return nil, fmt.Errorf("invalid function name %q: add spaces around %q", name, name[i])
+		}
+		return nil, fmt.Errorf("invalid function name %q", name)
+	}
 	name = strings.ToUpper(name)
 	// Some special forms decline a match outside their scope (e.g. SUM in
 	// WHERE or NOW in SELECT). They must not fall through to a scalar call.

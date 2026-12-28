@@ -122,7 +122,7 @@ func (m *MeasureTemplate) bindAggregateInputs(bound *BoundQuery, plan *ql.Aggreg
 			return err
 		}
 		if plan.GroupExpressions == nil {
-			plan.GroupExpressions = &ql.ExpressionPlan{Functions: functions}
+			plan.GroupExpressions = &ql.ExpressionPlan{}
 		}
 		plan.GroupExpressions.Outputs = append(plan.GroupExpressions.Outputs, ql.ExpressionOutput{Expr: resolved, Column: source})
 		input.bindOutputs(plan.Outputs, function, source.Type)

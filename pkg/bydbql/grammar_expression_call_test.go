@@ -54,6 +54,18 @@ func TestCallSyntaxKeepsNamesContextual(t *testing.T) {
 	require.Empty(t, call.Args[4].Args)
 }
 
+func TestCallSyntaxRequiresSpacesAroundIdentifierOperators(t *testing.T) {
+	for _, op := range []string{"-", "*"} {
+		_, err := ParseQuery("SELECT total" + op + "FN(v) FROM g.m")
+		require.ErrorContains(t, err, "add spaces around '"+op+"'")
+		grammar, err := ParseQuery("SELECT total " + op + " FN(v) FROM g.m")
+		require.NoError(t, err)
+		expr := grammar.Select.Projection.Columns[0].Expression
+		require.Equal(t, op, expr.Op)
+		require.Equal(t, "call", expr.Args[1].Op)
+	}
+}
+
 func TestCallPreservesSpecialForms(t *testing.T) {
 	query := "SELECT fn(CAST(v AS INT), v::DOUBLE, COALESCE(v, 0), CASE WHEN v = 1 THEN 2 END, SUM(DECIMAL_FROM_SCALED(v, 2)), TIME_BUCKET()) " +
 		"FROM g.m WHERE time < now() - INTERVAL '1h' GROUP BY TIME_BUCKET()"

@@ -77,6 +77,5 @@ type ExpressionOutput struct {
 
 // ExpressionPlan projects typed expressions while retaining native row metadata.
 type ExpressionPlan struct {
-	Functions *FunctionRegistry
-	Outputs   []ExpressionOutput
+	Outputs []ExpressionOutput
 }

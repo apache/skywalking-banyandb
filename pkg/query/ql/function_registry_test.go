@@ -33,12 +33,13 @@ func testCallRegistry(tb testing.TB) *FunctionRegistry {
 	return r
 }
 
+// NUM is unary. The cross-package FN fixture in qltest also takes a static option.
 func testCallDescriptors() []FunctionDescriptor {
 	integer := FunctionParameter{Type: ExpressionInt}
 	text := FunctionParameter{Type: ExpressionString}
 	return []FunctionDescriptor{
 		{
-			ID: "FN", Aliases: []string{"FN_ALIAS"}, MinArgs: 1, MaxArgs: 1, Parameters: []FunctionParameter{{Type: ExpressionInt, Numeric: true}},
+			ID: "NUM", Aliases: []string{"NUM_ALIAS"}, MinArgs: 1, MaxArgs: 1, Parameters: []FunctionParameter{{Type: ExpressionInt, Numeric: true}},
 			Resolve: func(args []*Expression) (ExpressionType, error) { return args[0].Type, nil }, NewKernel: testIdentityKernel,
 		},
 		{
@@ -46,7 +47,6 @@ func testCallDescriptors() []FunctionDescriptor {
 			ValidateBind: testOptionBounds, NewKernel: testKernel(testOptionRow),
 		},
 		{ID: "FN_TEXT", MinArgs: 1, MaxArgs: 1, Parameters: []FunctionParameter{text}, Resolve: testResult(ExpressionString), NewKernel: testKernel(testTextRow)},
-		{ID: "FN_FAIL", MinArgs: 1, MaxArgs: 1, Parameters: []FunctionParameter{integer}, Resolve: testResult(ExpressionInt), NewKernel: testKernel(testFailRow)},
 		{
 			ID: "FN_STATIC", MinArgs: 2, MaxArgs: 2, Parameters: []FunctionParameter{integer, {Type: ExpressionString, Static: true}},
 			Resolve: testResult(ExpressionBool), ValidateBind: checkStaticOption, NewKernel: testKernel(testPredicateRow),
@@ -161,13 +161,13 @@ func TestFunctionRegistryInvalidDeclarations(t *testing.T) {
 		_, err = NewFunctionRegistry(bad)
 		require.Error(t, err, name)
 	}
-	for _, aliases := range [][]string{{"fn"}, {"alt", "ALT"}} {
+	for _, aliases := range [][]string{{"num"}, {"alt", "ALT"}} {
 		bad := d
 		bad.Aliases = aliases
 		_, err := NewFunctionRegistry(bad)
 		require.Error(t, err)
 	}
-	for _, name := range []FunctionID{"fn", "Fn_alias", "other"} {
+	for _, name := range []FunctionID{"num", "Num_alias", "other"} {
 		other := d
 		other.ID = name
 		_, err := NewFunctionRegistry(d, other)
@@ -201,15 +201,15 @@ func TestFunctionRegistryCopiesDeclarations(t *testing.T) {
 	defs[0].Aliases[0] = "other"
 	defs[0].Parameters[0].Type = ExpressionString
 	defs[0].NewKernel = nil
-	id, ok := r.Lookup("Fn_aLias")
+	id, ok := r.Lookup("Num_aLias")
 	require.True(t, ok)
-	require.Equal(t, FunctionID("FN"), id)
+	require.Equal(t, FunctionID("NUM"), id)
 	_, ok = r.Lookup("other")
 	require.False(t, ok)
 	require.Empty(t, DefaultFunctionRegistry().entries)
-	_, err = ResolveExpressionWithRegistry(callExpr("fn_alias", expressionInt(2)), r)
+	_, err = ResolveExpressionWithRegistry(callExpr("num_alias", expressionInt(2)), r)
 	require.NoError(t, err)
-	_, err = ResolveExpression(callExpr("FN", expressionInt(2)))
+	_, err = ResolveExpression(callExpr("NUM", expressionInt(2)))
 	require.ErrorIs(t, err, ErrInvalidExpression)
 }
 
@@ -218,13 +218,13 @@ func TestFunctionRegistryRejectsUnsupportedResult(t *testing.T) {
 	d.Resolve = testResult(ExpressionBytes)
 	r, err := NewFunctionRegistry(d)
 	require.NoError(t, err)
-	_, err = ResolveExpressionWithRegistry(callExpr("FN", expressionInt(1)), r)
+	_, err = ResolveExpressionWithRegistry(callExpr("NUM", expressionInt(1)), r)
 	require.ErrorIs(t, err, ErrInvalidExpression)
 }
 
 func TestFunctionRegistryDefaultIsolation(t *testing.T) {
 	handle := DefaultFunctionRegistry()
 	*handle = *testCallRegistry(t)
-	_, found := DefaultFunctionRegistry().Lookup("FN")
+	_, found := DefaultFunctionRegistry().Lookup("NUM")
 	require.False(t, found)
 }

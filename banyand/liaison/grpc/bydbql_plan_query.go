@@ -42,6 +42,8 @@ func planQueryStatus(err error) error {
 	return status.Errorf(codes.Internal, "failed to transform to native request: %v", err)
 }
 
+const cachedBindingAttempts = 2
+
 func (b *bydbQLService) planQueryWithCache(ctx context.Context, statement *bydbql.PreparedStatement, bound *bydbql.BoundQuery,
 ) (*bydbql.TransformResult, *ql.RawPlan, *compiledPlanHandle, string, error) {
 	if b.planCache == nil || len(statement.MeasureSources()) == 0 {
@@ -50,7 +52,8 @@ func (b *bydbQLService) planQueryWithCache(ctx context.Context, statement *bydbq
 	}
 	var now time.Time
 	captured := false
-	for attempt := 0; ; attempt++ {
+	// Try two schema snapshots and then compile once without the cache.
+	for attempt := range cachedBindingAttempts + 1 {
 		handle, outcome, err := b.planCache.acquireForBinding(ctx, statement, attempt)
 		if err != nil {
 			return nil, nil, nil, outcome, err
@@ -71,6 +74,7 @@ func (b *bydbQLService) planQueryWithCache(ctx context.Context, statement *bydbq
 			return result, execution.Plan, handle, outcome, nil
 		}
 	}
+	return nil, nil, nil, "bypass", errors.New("measure plan unavailable after uncached binding")
 }
 
 // A nil handle with no error asks the caller to retry with a fresh schema snapshot.
@@ -78,7 +82,7 @@ func (c *compiledPlanCache) acquireForBinding(
 	ctx context.Context, statement *bydbql.PreparedStatement, attempt int,
 ) (*compiledPlanHandle, string, error) {
 	// Continuous schema movement cannot pin cache lookup state or trigger retries forever.
-	if attempt >= 2 {
+	if attempt >= cachedBindingAttempts {
 		return c.uncached(ctx, statement)
 	}
 	handle, outcome, err := c.acquire(ctx, statement.QueryText(), statement)

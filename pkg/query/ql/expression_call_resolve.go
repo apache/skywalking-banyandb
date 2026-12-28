@@ -20,6 +20,7 @@ package ql
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
@@ -86,5 +87,5 @@ func callError(id FunctionID, err error) error {
 	if reservation, ok := errors.AsType[*callReservationError](err); ok {
 		return reservation.error
 	}
-	return expressionError("%s: %v", id, err)
+	return fmt.Errorf("%w: %s: %w", ErrInvalidExpression, id, err)
 }

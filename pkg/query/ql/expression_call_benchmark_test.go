@@ -44,12 +44,12 @@ func expressionCallBenchFixtures(tb testing.TB, size int) []expressionBenchFixtu
 	// A bound parameter is a literal. A negative SQL token has a separate unary node.
 	negated := &Expression{Op: "negate", Args: []*Expression{expressionInt(5)}}
 	return []expressionBenchFixture{
-		{kind: "call_constant_param", expression: call("FN", expressionInt(-5)), batch: integers, resultType: ExpressionInt, functions: functions, scalars: 1},
-		{kind: "call_constant_negative", expression: call("FN", negated), batch: integers, resultType: ExpressionInt, functions: functions, scalars: 2},
-		{kind: "call_int_dense", expression: call("FN", v), batch: integers, resultType: ExpressionInt, functions: functions},
-		{kind: "call_selected_nulls", expression: call("FN", v), batch: selected, resultType: ExpressionInt, functions: functions},
-		{kind: "call_double_dense", expression: call("FN", double), batch: doubleBatch, resultType: ExpressionFloat, functions: functions},
-		{kind: "call_nested", expression: call("FN_OPTION", call("FN", v), expressionInt(2)), batch: integers, resultType: ExpressionInt, functions: functions},
+		{kind: "call_constant_param", expression: call("NUM", expressionInt(-5)), batch: integers, resultType: ExpressionInt, functions: functions, scalars: 1},
+		{kind: "call_constant_negative", expression: call("NUM", negated), batch: integers, resultType: ExpressionInt, functions: functions, scalars: 2},
+		{kind: "call_int_dense", expression: call("NUM", v), batch: integers, resultType: ExpressionInt, functions: functions},
+		{kind: "call_selected_nulls", expression: call("NUM", v), batch: selected, resultType: ExpressionInt, functions: functions},
+		{kind: "call_double_dense", expression: call("NUM", double), batch: doubleBatch, resultType: ExpressionFloat, functions: functions},
+		{kind: "call_nested", expression: call("FN_OPTION", call("NUM", v), expressionInt(2)), batch: integers, resultType: ExpressionInt, functions: functions},
 		{kind: "call_text", expression: call("FN_TEXT", str), batch: stringBatch, resultType: ExpressionString, functions: functions},
 	}
 }
@@ -110,7 +110,7 @@ func evalBenchCall(expr *Expression, batch *vectorized.RecordBatch, row int) exp
 		return value
 	}
 	switch expr.Function {
-	case "FN":
+	case "NUM":
 	case "FN_OPTION":
 		value.integer += evalExpressionBenchScalar(expr.Args[1], batch, row).integer
 	case "FN_TEXT":

@@ -37,12 +37,11 @@ type SortKey struct {
 // Outputs must be explicit; an empty non-nil slice selects only row metadata.
 // FullSort selects the reference full-sort path even when Limit is finite.
 type SortPlan struct {
-	functions *FunctionRegistry
-	Limit     *uint32
-	Keys      []SortKey
-	Outputs   []Slot
-	Offset    uint32
-	FullSort  bool
+	Limit    *uint32
+	Keys     []SortKey
+	Outputs  []Slot
+	Offset   uint32
+	FullSort bool
 }
 
 type sortBoundKey struct {
@@ -92,7 +91,14 @@ type sortOperator struct {
 
 // WrapSort takes ownership of source on every return path and resolves typed keys once.
 // Returned batches borrow only the operator's owned candidates until the next pull or Close.
-func WrapSort(ctx context.Context, source vectorized.PullOperator, plan *SortPlan) (_ vectorized.PullOperator, err error) {
+func WrapSort(ctx context.Context, source vectorized.PullOperator, plan *SortPlan) (vectorized.PullOperator, error) {
+	return WrapSortWithRegistry(ctx, source, plan, nil)
+}
+
+// WrapSortWithRegistry is like WrapSort but resolves sort keys with functions.
+func WrapSortWithRegistry(
+	ctx context.Context, source vectorized.PullOperator, plan *SortPlan, functions *FunctionRegistry,
+) (_ vectorized.PullOperator, err error) {
 	defer func() {
 		if err != nil && source != nil {
 			_ = source.Close()
@@ -110,7 +116,7 @@ func WrapSort(ctx context.Context, source vectorized.PullOperator, plan *SortPla
 			o.release()
 		}
 	}()
-	if err = o.prepareSort(plan); err != nil {
+	if err = o.prepareSort(plan, functions); err != nil {
 		return nil, err
 	}
 	return o, nil
@@ -133,7 +139,7 @@ func newSortOperator(ctx context.Context, source vectorized.PullOperator, plan *
 	return o
 }
 
-func (o *sortOperator) prepareSort(plan *SortPlan) error {
+func (o *sortOperator) prepareSort(plan *SortPlan, functions *FunctionRegistry) error {
 	schema := o.source.OutputSchema()
 	bytes, boundErr := rawDescriptorBound(len(plan.Outputs)+len(plan.Keys), len(schema.Columns), 0)
 	if boundErr != nil {
@@ -146,7 +152,7 @@ func (o *sortOperator) prepareSort(plan *SortPlan) error {
 	if err := o.buildSortSchema(plan, schema); err != nil {
 		return err
 	}
-	o.kernel = &expressionOperator{functions: plan.functions, source: o.source, tracker: o.tracker}
+	o.kernel = &expressionOperator{functions: functions, source: o.source, tracker: o.tracker}
 	o.kernel.metrics = &operatorMetrics{expressionWork: o.recordKeyWork, reserve: o.recordReserve, release: o.recordRelease}
 	for _, key := range plan.Keys {
 		cloneBytes, cloneErr := expressionCloneBound(key.Expr, 0)
@@ -156,7 +162,7 @@ func (o *sortOperator) prepareSort(plan *SortPlan) error {
 		if err := o.kernel.reserve(cloneBytes); err != nil {
 			return err
 		}
-		resolved, resolveErr := ResolveExpressionWithRegistry(key.Expr, plan.functions)
+		resolved, resolveErr := ResolveExpressionWithRegistry(key.Expr, functions)
 		if resolveErr != nil {
 			return resolveErr
 		}

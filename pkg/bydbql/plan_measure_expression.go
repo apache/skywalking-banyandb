@@ -307,7 +307,7 @@ func (m *MeasureTemplate) bindExpressions(bound *BoundQuery, aggregate *ql.Aggre
 	if m.expressions == nil {
 		return nil, nil
 	}
-	plan := &ql.ExpressionPlan{Functions: functions, Outputs: make([]ql.ExpressionOutput, 0, len(m.expressions))}
+	plan := &ql.ExpressionPlan{Outputs: make([]ql.ExpressionOutput, 0, len(m.expressions))}
 	seen := make(map[measureColumnKey]bool, len(m.expressions))
 	for _, output := range m.expressions {
 		expression, err := output.expression.bindCompleted(bound, aggregate)

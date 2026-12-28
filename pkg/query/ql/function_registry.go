@@ -155,9 +155,11 @@ func validFunctionType(typ ExpressionType) bool {
 	}
 }
 
-func validFunctionName(name string) bool {
+// ValidFunctionName reports whether name has the ASCII syntax of a scalar function name.
+// Reserved names and registry membership are checked separately.
+func ValidFunctionName(name string) bool {
 	for i, c := range name {
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' {
+		if isFunctionLetter(c) || c == '_' {
 			continue
 		}
 		if i == 0 || c < '0' || c > '9' {
@@ -167,8 +169,12 @@ func validFunctionName(name string) bool {
 	return name != ""
 }
 
+func isFunctionLetter(c rune) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
 func (r *FunctionRegistry) insert(name string, d *FunctionDescriptor) error {
-	if !validFunctionName(name) || ReservedFunctionName(name) {
+	if !ValidFunctionName(name) || ReservedFunctionName(name) {
 		return fmt.Errorf("invalid or reserved function name %q", name)
 	}
 	key := strings.ToUpper(name)
@@ -183,7 +189,7 @@ func (r *FunctionRegistry) lookup(name string) *FunctionDescriptor {
 	if r == nil {
 		r = DefaultFunctionRegistry()
 	}
-	if !validFunctionName(name) {
+	if !ValidFunctionName(name) {
 		return nil
 	}
 	return r.entries[strings.ToUpper(name)]

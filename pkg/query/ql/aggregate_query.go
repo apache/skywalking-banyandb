@@ -35,13 +35,7 @@ func wrapAggregateQuery(ctx context.Context, source vectorized.PullOperator, pla
 	if err != nil {
 		return nil, err
 	}
-	aggregate := *plan.Aggregate
-	if aggregate.GroupExpressions != nil && plan.Functions != nil {
-		keys := *aggregate.GroupExpressions
-		keys.Functions = plan.Functions
-		aggregate.GroupExpressions = &keys
-	}
-	grouped, err := WrapAggregate(ctx, filtered, &aggregate)
+	grouped, err := WrapAggregateWithRegistry(ctx, filtered, plan.Aggregate, plan.Functions)
 	if err != nil {
 		return nil, err
 	}

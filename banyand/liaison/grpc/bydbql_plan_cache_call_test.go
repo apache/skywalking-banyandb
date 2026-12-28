@@ -69,3 +69,39 @@ func TestCompiledPlanCacheScalarCall(t *testing.T) {
 	require.Zero(t, cache.snapshot().UncachedBytes)
 	require.Zero(t, cache.snapshot().InFlight)
 }
+
+func TestCompiledPlanCacheRejectsMissingUncachedTemplate(t *testing.T) {
+	source := &entityRepoSchemaSource{measures: newEmptyEntityRepo()}
+	transformer := bydbql.NewTransformerWithSource(nil, source)
+	cache := newCompiledPlanCache(defaultPlanCacheConfig(nil), source, transformer, nil)
+	t.Cleanup(cache.Close)
+	// CompileMeasure declines a non-measure statement without an error.
+	ps, err := bydbql.Prepare("SELECT * FROM STREAM sw IN default")
+	require.NoError(t, err)
+	handle, outcome, err := cache.acquireForBinding(t.Context(), ps, cachedBindingAttempts)
+	require.ErrorContains(t, err, "no template")
+	require.Nil(t, handle)
+	require.Equal(t, "bypass", outcome)
+	require.Zero(t, cache.snapshot().CompileReservedBytes)
+}
+
+func TestCompiledPlanScalarCallWithoutCache(t *testing.T) {
+	registry := qltest.Registry(t)
+	repo := newEmptyEntityRepo()
+	repo.OnAddOrUpdate(measureAddEvent(minimalMeasure("g", "m", 100)))
+	source := &entityRepoSchemaSource{measures: repo}
+	transformer := bydbql.NewTransformerWithSource(nil, source).WithFunctionRegistry(registry)
+	service := &bydbQLService{transformer: transformer}
+	ps, err := bydbql.Prepare("SELECT FN_ALIAS(?) AS result FROM g.m")
+	require.NoError(t, err)
+	bound, err := ps.Bind([]*modelv1.TagValue{{Value: &modelv1.TagValue_Int{Int: &modelv1.Int{Value: 42}}}})
+	require.NoError(t, err)
+	_, plan, handle, outcome, err := service.planQueryWithCache(t.Context(), ps, bound)
+	require.NoError(t, err)
+	require.Nil(t, handle)
+	require.Empty(t, outcome)
+	require.Same(t, registry, plan.Functions)
+	root := plan.Expressions.Outputs[0].Expr
+	require.Equal(t, ql.FunctionID("FN"), root.Function)
+	require.EqualValues(t, 42, root.Args[0].Literal.Int64)
+}

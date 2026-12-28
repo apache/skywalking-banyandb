@@ -95,9 +95,10 @@ func startExpressionBench(tb testing.TB, fixture expressionBenchFixture) (contex
 	tb.Helper()
 	ctx := vectorized.WithQueryMemoryTracker(tb.Context(), 256<<20)
 	source := &expressionBenchSource{batch: fixture.batch}
-	operator, err := WrapExpressions(ctx, source, &ExpressionPlan{Functions: fixture.functions, Outputs: []ExpressionOutput{{
+	plan := &ExpressionPlan{Outputs: []ExpressionOutput{{
 		Expr: fixture.expression, Column: vectorized.ColumnDef{Name: "result", Role: vectorized.RoleField},
-	}}})
+	}}}
+	operator, err := WrapExpressionsWithRegistry(ctx, source, plan, fixture.functions)
 	if err != nil {
 		tb.Fatal(err)
 	}

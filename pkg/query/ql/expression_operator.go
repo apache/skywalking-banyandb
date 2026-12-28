@@ -124,12 +124,19 @@ type expressionOperator struct {
 }
 
 // WrapExpressions owns source on every return path and lends projected batches until the next pull.
-func WrapExpressions(ctx context.Context, source vectorized.PullOperator, plan *ExpressionPlan) (_ vectorized.PullOperator, err error) {
-	return wrapExpressions(ctx, source, plan, &projectionMetrics, 0)
+func WrapExpressions(ctx context.Context, source vectorized.PullOperator, plan *ExpressionPlan) (vectorized.PullOperator, error) {
+	return WrapExpressionsWithRegistry(ctx, source, plan, nil)
+}
+
+// WrapExpressionsWithRegistry is like WrapExpressions but resolves projection expressions with functions.
+func WrapExpressionsWithRegistry(
+	ctx context.Context, source vectorized.PullOperator, plan *ExpressionPlan, functions *FunctionRegistry,
+) (vectorized.PullOperator, error) {
+	return wrapExpressions(ctx, source, plan, &projectionMetrics, 0, functions)
 }
 
 func wrapExpressions(ctx context.Context, source vectorized.PullOperator, plan *ExpressionPlan,
-	metrics *operatorMetrics, keyOutputs int,
+	metrics *operatorMetrics, keyOutputs int, functions *FunctionRegistry,
 ) (_ vectorized.PullOperator, err error) {
 	defer func() {
 		if err != nil && source != nil {
@@ -142,7 +149,7 @@ func wrapExpressions(ctx context.Context, source vectorized.PullOperator, plan *
 	if source == nil || source.OutputSchema() == nil || plan == nil {
 		return nil, expressionError("source schema and plan are required")
 	}
-	op := &expressionOperator{functions: plan.Functions, source: source, tracker: vectorized.QueryMemoryTracker(ctx, 256<<20), metrics: metrics}
+	op := &expressionOperator{functions: functions, source: source, tracker: vectorized.QueryMemoryTracker(ctx, 256<<20), metrics: metrics}
 	defer func() {
 		if err != nil {
 			op.release()

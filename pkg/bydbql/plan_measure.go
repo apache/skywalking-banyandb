@@ -271,7 +271,8 @@ func baseMeasureRequest(stmt *GrammarSelectStatement) *measurev1.QueryRequest {
 	return request
 }
 
-// Bind instantiates a template with fresh parameter values and a single execution clock.
+// Bind instantiates a template using the default function registry and a single execution clock.
+// For calls compiled with a custom registry, use the same Transformer's BindMeasure method.
 func (m *MeasureTemplate) Bind(bound *BoundQuery, now time.Time) (*MeasureExecution, error) {
 	return m.bind(bound, now, nil)
 }

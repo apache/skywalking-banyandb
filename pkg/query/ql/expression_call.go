@@ -24,7 +24,8 @@ import (
 )
 
 // FunctionRow is a borrowed view of one physical row in a call's vectors.
-// The constructor selects typed accessors once, from the resolved signature.
+// Kernels must use the accessors matching the resolved argument types.
+// Each accessor reads a constant or the value at the current physical row.
 type FunctionRow struct {
 	node  *expressionNode
 	index int

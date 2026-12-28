@@ -188,7 +188,7 @@ func (m *MeasureTemplate) bindGroupKeys(bound *BoundQuery, functions *ql.Functio
 		definition.Role, definition.TagFamily = vectorized.RoleField, ""
 		plan.GroupBy[index] = definition
 		if plan.GroupExpressions == nil {
-			plan.GroupExpressions = &ql.ExpressionPlan{Functions: functions}
+			plan.GroupExpressions = &ql.ExpressionPlan{}
 		}
 		plan.GroupExpressions.Outputs = append(plan.GroupExpressions.Outputs, ql.ExpressionOutput{Expr: resolved, Column: definition})
 	}

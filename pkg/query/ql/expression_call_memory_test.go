@@ -45,7 +45,7 @@ func TestCallPayloadOwnership(t *testing.T) {
 	rows := []string{"first", "borrowed"}
 	src, expr := textCallSource(rows, []string{"a", "b"})
 	constant := callExpr("FN_TEXT", callText("cached"))
-	ctx, op := startCallOperator(t, src, callPlan(testCallRegistry(t), constant, expr))
+	ctx, op := startCallOperator(t, src, testCallRegistry(t), callPlan(constant, expr))
 	tracker := vectorized.QueryMemoryTracker(ctx, 0)
 	initial := tracker.Used()
 	batch, err := op.NextBatch(ctx)
@@ -71,8 +71,8 @@ func TestCallPayloadOwnership(t *testing.T) {
 func TestCallBudgetFailures(t *testing.T) {
 	registry := testCallRegistry(t)
 	initial, expr := textCallSource([]string{"", ""})
-	plan := callPlan(registry, expr)
-	ctx, op := startCallOperator(t, initial, plan)
+	plan := callPlan(expr)
+	ctx, op := startCallOperator(t, initial, registry, plan)
 	tracker := vectorized.QueryMemoryTracker(ctx, 0)
 	compiled := tracker.Used()
 	_, err := op.NextBatch(ctx)
@@ -83,7 +83,7 @@ func TestCallBudgetFailures(t *testing.T) {
 		src, _ := textCallSource([]string{"abc", strings.Repeat("x", 4096)})
 		limited := vectorized.WithQueryMemoryTracker(t.Context(), limit)
 		budget := vectorized.QueryMemoryTracker(limited, 0)
-		operator, wrapErr := WrapExpressions(limited, src, plan)
+		operator, wrapErr := WrapExpressionsWithRegistry(limited, src, plan, registry)
 		if limit < compiled {
 			require.ErrorIs(t, wrapErr, vectorized.ErrMemoryBudgetExceeded)
 			require.Zero(t, src.pulls)
@@ -102,7 +102,7 @@ func TestCallBudgetFailures(t *testing.T) {
 	limited := vectorized.WithQueryMemoryTracker(t.Context(), buffered+4)
 	for _, text := range []string{"oversized", "ok"} {
 		src, _ := textCallSource([]string{text, ""})
-		operator, wrapErr := WrapExpressions(limited, src, plan)
+		operator, wrapErr := WrapExpressionsWithRegistry(limited, src, plan, registry)
 		require.NoError(t, wrapErr)
 		_, pullErr := operator.NextBatch(limited)
 		if text == "ok" {
@@ -117,8 +117,9 @@ func TestCallBudgetFailures(t *testing.T) {
 func TestCallBufferReplacementBudget(t *testing.T) {
 	large := make([]string, 64)
 	source, expr := textCallSource(large)
-	plan := callPlan(testCallRegistry(t), expr)
-	ctx, op := startCallOperator(t, source, plan)
+	registry := testCallRegistry(t)
+	plan := callPlan(expr)
+	ctx, op := startCallOperator(t, source, registry, plan)
 	_, err := op.NextBatch(ctx)
 	require.NoError(t, err)
 	exact := vectorized.QueryMemoryTracker(ctx, 0).Used()
@@ -126,7 +127,7 @@ func TestCallBufferReplacementBudget(t *testing.T) {
 	// The final capacity fits, but growing must also pay for the old buffer.
 	small, _ := textCallSource([]string{""}, large)
 	limited := vectorized.WithQueryMemoryTracker(t.Context(), exact)
-	growing, err := WrapExpressions(limited, small, plan)
+	growing, err := WrapExpressionsWithRegistry(limited, small, plan, registry)
 	require.NoError(t, err)
 	_, err = growing.NextBatch(limited)
 	require.NoError(t, err)
@@ -137,10 +138,10 @@ func TestCallBufferReplacementBudget(t *testing.T) {
 
 func TestCallCancellation(t *testing.T) {
 	src, _ := rawFixture()
-	plan := callPlan(testCallRegistry(t), callExpr("FN", expressionValueColumn()))
+	plan := callPlan(callExpr("NUM", expressionValueColumn()))
 	ctx, cancel := context.WithDeadline(t.Context(), time.Unix(0, 0))
 	defer cancel()
-	_, err := WrapExpressions(ctx, src, plan)
+	_, err := WrapExpressionsWithRegistry(ctx, src, plan, testCallRegistry(t))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Equal(t, 1, src.closes)
 
@@ -160,7 +161,7 @@ func TestCallCancellation(t *testing.T) {
 	src.batches[0].Len = 4096
 	src.batches[0].Columns[4] = vectorized.NewConstInt64(1, 4096)
 	active = vectorized.WithQueryMemoryTracker(active, 1<<20)
-	op, err := WrapExpressions(active, src, callPlan(functions, callExpr("FN", expressionValueColumn())))
+	op, err := WrapExpressionsWithRegistry(active, src, plan, functions)
 	require.NoError(t, err)
 	_, err = op.NextBatch(active)
 	require.ErrorIs(t, err, context.Canceled)
@@ -186,7 +187,7 @@ func TestCallLeaseRejection(t *testing.T) {
 	lease := callLease{rejection: errors.New("lease exhausted")}
 	ctx := vectorized.WithQueryMemoryTracker(query.WithBudgetLease(t.Context(), lease), 1<<20)
 	src, expr := textCallSource([]string{"payload"})
-	op, err := WrapExpressions(ctx, src, callPlan(testCallRegistry(t), expr))
+	op, err := WrapExpressionsWithRegistry(ctx, src, callPlan(expr), testCallRegistry(t))
 	require.NoError(t, err)
 	require.NoError(t, op.Init(ctx))
 	_, err = op.NextBatch(ctx)
