@@ -146,21 +146,34 @@ func writeAtomic(path string, data []byte, sync bool) error {
 		return err
 	}
 	tmp := f.Name()
-	_, err = f.Write(data)
-	if err == nil && sync {
+	if _, err = f.Write(data); err != nil {
+		_ = f.Close()
+	} else {
+		err = commit(f, path, sync)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
+}
+
+// CommitFile closes the written temporary file f and makes it durable as path, in the same
+// directory. After an error f is closed and still there, as path if only the last sync failed.
+func CommitFile(f *os.File, path string) error { return commit(f, path, true) }
+
+func commit(f *os.File, path string, sync bool) error {
+	var err error
+	if sync {
 		err = f.Sync()
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err == nil {
-		err = renameFile(tmp, path)
+		err = renameFile(f.Name(), path)
 	}
 	if err == nil && sync {
 		err = fs.SyncDirIfSupported(filepath.Dir(path))
-	}
-	if err != nil {
-		_ = os.Remove(tmp)
 	}
 	return err
 }
