@@ -124,7 +124,7 @@ A missing or empty folder becomes an export folder with no units and only the `r
 
 **A resumed export keeps our entry.** With its progress file elsewhere, an export can die and be resumed after metrics were added, and it then writes the manifest again. It has to keep the `rca` entries it finds.
 
-**Adding is all or nothing.** The command writes the CSV under a temporary name, syncs and renames it, and then replaces the manifest with the exporter's atomic write. Everything but its own entry is copied as raw JSON, so unknown fields survive. A run that fails before the manifest is replaced removes what it wrote, and the folder if it created it. After a kill, the old manifest, if any, is still valid. The next run removes the leftovers, and a folder with nothing else in it counts as empty.
+**Adding is all or nothing.** The command writes the CSV under a temporary name, syncs and renames it, and then replaces the manifest with the exporter's atomic write. Everything but its own entry is copied as raw JSON, so unknown fields survive. A run that fails before the manifest is replaced removes what it wrote, and the folder if it created it. If only the last sync of the folder fails, the entry stays, the error says so and the exit code is 3. After a kill, the old manifest, if any, is still valid. The next run removes the leftovers, and a folder with nothing else in it counts as empty.
 
 Two limits:
 
