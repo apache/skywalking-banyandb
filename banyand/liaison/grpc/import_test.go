@@ -1582,6 +1582,20 @@ func TestImportRows_BusyNodeIsRetried(t *testing.T) {
 			t.Fatalf("ImportRows() = %v, want Canceled", err)
 		}
 	})
+	t.Run("reports cancellation when the stream is canceled before any batch is pushed", func(t *testing.T) {
+		f := newImportFixture(t, clusterNodes()[:2])
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		// push selects between handing the batch over and the canceled context, so repeat to cover both outcomes.
+		for range 200 {
+			s := &fakeImportStream{ctx: ctx, frames: []*transferv1.ImportRowsRequest{
+				initFrame(commonv1.Catalog_CATALOG_MEASURE, testMeasureGroup, ""), measureBatch(1),
+			}}
+			if err := f.svc.ImportRows(s); status.Code(err) != codes.Canceled {
+				t.Fatalf("ImportRows() = %v, want Canceled", err)
+			}
+		}
+	})
 }
 
 func TestImportRows_PropertySchemaIsChecked(t *testing.T) {
