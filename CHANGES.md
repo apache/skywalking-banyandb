@@ -6,6 +6,7 @@ Release Notes.
 
 ### Bug Fixes
 
+- Fix `timestamp.ParseDuration` silently overflowing for large day counts such as `106752d` and `213504d`, which wrapped to negative or small positive durations with no error. Values beyond the exact `time.Duration` range are now rejected, while the exact maximum and minimum durations still parse. Fixes [apache/skywalking#14420](https://github.com/apache/skywalking/issues/14420).
 - Restore the measure grammar coverage audit with rejection cases for trace-only, duplicate, and malformed WITH options.
 - Isolate Go test caches from Docker-only jobs and split expensive CI suites to avoid job timeouts.
 - Keep canceled batch writes out of node-health accounting so stopping a writer cannot trigger failover or open circuit breakers for healthy nodes.
@@ -34,6 +35,7 @@ Release Notes.
 - Fix measure queries failing with `query memory pool exhausted` when a time-ordered merge just fits the query's memory, or has many blocks. The scan now slices such a merge when that saves enough memory, and opens one slice at a time.
 - Stop one silent FODC agent from holding up every metrics request on the proxy for up to 5 minutes: `/metrics` and `/metrics-windows` now wait for their agents for at most 80% of `--http-write-timeout`, whatever the window.
 - Upgrade `hono` to 4.13.28 in MCP to address GHSA-fchq-xxfc-3c5m.
+- Fix `PropertyService.Delete` without an `id` deleting at most 100 properties of the name per shard while reporting `deleted: true`: it now deletes page by page until none is left, and reports `deleted: false` when there is nothing to delete. Fixes [apache/skywalking#14459](https://github.com/apache/skywalking/issues/14459).
 - Release the circuit breaker's half-open probe when a batch write ends without a recorded success or failure, such as when its writer cancels the stream or the stream cannot be opened. The batch publisher kept the probe, so a healthy node whose breaker had cooled down after a brief overload rejected every later write from that liaison as `circuit breaker open` until restart.
 - Fix a property vanishing on a standalone server when it is updated with an empty `INT_ARRAY` tag: encoding the tag panicked, but `PropertyService.Apply` reported success and deleted the previous revision. An empty array is now stored, and `Apply` and `Delete` return the error of a failed local write. Fixes [apache/skywalking#14458](https://github.com/apache/skywalking/issues/14458).
 - Make closing a sequential file writer or reader twice a no-op. A second `Close` put the same pooled buffer back again, so two later writers could share one buffer and write each other's bytes, a likely cause of the empty part files in the part-quarantine incident. Part of [apache/skywalking#14382](https://github.com/apache/skywalking/issues/14382).
