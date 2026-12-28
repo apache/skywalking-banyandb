@@ -54,7 +54,12 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/query"
 )
 
-const defaultQueryTimeout = 10 * time.Second
+const (
+	defaultQueryTimeout = 10 * time.Second
+	// defaultPropertyQueryLimit is the limit of a property query that does not set one, and
+	// the page size Delete removes properties with.
+	defaultPropertyQueryLimit uint32 = 100
+)
 
 type propertyServer struct {
 	propertyv1.UnimplementedPropertyServiceServer
@@ -398,31 +403,70 @@ func (ps *propertyServer) Delete(ctx context.Context, req *propertyv1.DeleteRequ
 	qReq := &propertyv1.QueryRequest{
 		Groups: []string{g},
 		Name:   req.Name,
+		Limit:  defaultPropertyQueryLimit,
 	}
 	if len(req.Id) > 0 {
 		qReq.Ids = []string{req.Id}
 	}
-	nodeProperties, _, _, err := ps.queryProperties(ctx, qReq)
+	deleted, err := ps.deleteMatched(ctx, qReq)
 	if err != nil {
 		return nil, err
 	}
-	if len(nodeProperties) == 0 {
-		return &propertyv1.DeleteResponse{Deleted: false}, nil
+	return &propertyv1.DeleteResponse{Deleted: deleted}, nil
+}
+
+// deleteMatched deletes every live property req selects and reports whether there was any.
+// A query returns at most req.Limit live properties per shard, so it queries and deletes page
+// by page until every node returns less than a full page. The caller must set req.Limit.
+func (ps *propertyServer) deleteMatched(ctx context.Context, req *propertyv1.QueryRequest) (bool, error) {
+	removed := make(map[string]struct{})
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		nodeProperties, _, _, err := ps.queryProperties(ctx, req)
+		if err != nil {
+			return false, err
+		}
+		ids, lastPage := livePropertyIDs(nodeProperties, int(req.Limit))
+		if len(ids) == 0 {
+			return len(removed) > 0, nil
+		}
+		removedBefore := len(removed)
+		for _, id := range ids {
+			removed[string(id)] = struct{}{}
+		}
+		if len(removed) == removedBefore {
+			return false, errors.Errorf("%d properties of %s are still present after their deletion", len(ids), req.Name)
+		}
+		if err = ps.remove(ids); err != nil {
+			return false, err
+		}
+		if lastPage {
+			return true, nil
+		}
 	}
-	var ids [][]byte
+}
+
+// livePropertyIDs returns the IDs of the properties that are not deleted, and whether every
+// node returned fewer of them than limit.
+func livePropertyIDs(nodeProperties map[string][]*propertyWithMetadata, limit int) (ids [][]byte, lastPage bool) {
+	lastPage = true
 	for _, properties := range nodeProperties {
+		live := 0
 		for _, p := range properties {
 			// if the property already delete, then ignore execute twice
 			if p.deletedTime > 0 {
 				continue
 			}
+			live++
 			ids = append(ids, propertydb.GetPropertyID(p.Property))
 		}
+		if live >= limit {
+			lastPage = false
+		}
 	}
-	if err := ps.remove(ids); err != nil {
-		return nil, err
-	}
-	return &propertyv1.DeleteResponse{Deleted: true}, nil
+	return ids, lastPage
 }
 
 func (ps *propertyServer) Query(ctx context.Context, req *propertyv1.QueryRequest) (resp *propertyv1.QueryResponse, err error) {
@@ -468,7 +512,7 @@ func (ps *propertyServer) Query(ctx context.Context, req *propertyv1.QueryReques
 		}
 	}()
 	if req.Limit == 0 {
-		req.Limit = 100
+		req.Limit = defaultPropertyQueryLimit
 	}
 
 	nodeProperties, groups, trace, err := ps.queryProperties(ctx, req)
@@ -771,7 +815,7 @@ func (ps *propertyServer) queryProperties(
 ) (nodeProperties map[string][]*propertyWithMetadata, groups map[string]*commonv1.Group, trace *commonv1.Trace, err error) {
 	start := time.Now()
 	if req.Limit == 0 {
-		req.Limit = 100
+		req.Limit = defaultPropertyQueryLimit
 	}
 	var span *query.Span
 	if req.Trace {
