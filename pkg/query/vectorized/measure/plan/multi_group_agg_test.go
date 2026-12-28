@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/apache/skywalking-banyandb/api/data"
@@ -205,6 +206,43 @@ func evolvedGroupSchema(group string, tagNames []string) *databasev1.Measure {
 		Metadata:    &commonv1.Metadata{Name: "demo", Group: group},
 		TagFamilies: []*databasev1.TagFamilySpec{{Name: defaultName, Tags: tags}},
 		Fields:      []*databasev1.FieldSpec{{Name: fieldValue, FieldType: databasev1.FieldType_FIELD_TYPE_INT}},
+	}
+}
+
+// TestDistributedPlan_ScalarAggOverGroupsWithDifferentTags sums without a tag key over a group that defines none of the
+// projected tags.
+func TestDistributedPlan_ScalarAggOverGroupsWithDifferentTags(t *testing.T) {
+	prevRaw := data.MeasureWireModeRaw()
+	data.SetMeasureWireModeRaw(true)
+	t.Cleanup(func() { data.SetMeasureWireModeRaw(prevRaw) })
+	schemas := []*databasev1.Measure{evolvedGroupSchema("old", []string{tagSvc}), evolvedGroupSchema("new", []string{tagSvc, tagZone})}
+	nodes := &schemaEvolvedNodes{
+		schemas: map[string]*databasev1.Measure{"old": schemas[0], "new": schemas[1]},
+		rows: map[string][]evolvedNodeRow{
+			"old": {nodeRow(2, tagSvc, "a"), nodeRow(3, tagSvc, "b")},
+			"new": {nodeRow(7, tagSvc, "a", tagZone, "west"), nodeRow(11, tagSvc, "b", tagZone, "west")},
+		},
+		projections: map[string][]string{},
+	}
+	for name, groupBy := range map[string]*measurev1.QueryRequest_GroupBy{
+		"no group by": nil,
+		"bucket":      {TimeBucket: &measurev1.QueryRequest_GroupBy_TimeBucket{Width: "1m"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, err := AnalyzeDistributed(&measurev1.QueryRequest{
+				Name: "demo", Groups: []string{"old", "new"}, GroupBy: groupBy,
+				TagProjection:   &modelv1.TagProjection{TagFamilies: []*modelv1.TagProjection_TagFamily{{Name: defaultName, Tags: []string{tagZone}}}},
+				FieldProjection: &measurev1.QueryRequest_FieldProjection{Names: []string{fieldValue}},
+				Agg:             &measurev1.QueryRequest_Aggregation{Function: modelv1.AggregationFunction_AGGREGATION_FUNCTION_SUM, FieldName: fieldValue},
+			}, schemas, nil, vmeasure.VectorizedConfig{BatchSize: 1024, QueryMemoryMiB: 16})
+			require.NoError(t, err)
+			iter, err := p.Execute(executor.WithDistributedExecutionContext(t.Context(), nodes))
+			require.NoError(t, err)
+			defer iter.Close()
+			require.True(t, iter.Next())
+			require.Equal(t, int64(23), iter.Current()[0].GetDataPoint().GetFields()[0].GetValue().GetInt().GetValue())
+			require.False(t, iter.Next())
+		})
 	}
 }
 

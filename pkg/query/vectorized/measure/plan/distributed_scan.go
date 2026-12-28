@@ -170,10 +170,12 @@ type chunkSource struct {
 	trace  *commonv1.Trace
 	bytes  int64
 	rows   int64
-	group  int
-	index  int
-	done   bool
-	failed bool
+	// dedupScope is the scope in which two partials of one shard are copies.
+	dedupScope int64
+	group      int
+	index      int
+	done       bool
+	failed     bool
 }
 
 // frameOf extracts the frame and the data node's trace from a chunk. A chunk is a raw frame, or the response
@@ -333,7 +335,12 @@ func (p *DistributedPlan) openScan(ctx, scanCtx context.Context, set *scanSet, d
 	}
 	scan := &scanTrace{span: span, ctx: spanCtx}
 	for _, stream := range streams {
-		src := &chunkSource{stream: stream, set: set, group: group, index: len(set.sources)}
+		// Shard ids are only unique within a group.
+		src := &chunkSource{stream: stream, set: set, group: group, index: len(set.sources), dedupScope: int64(group)}
+		// The nodes' distinct counts cannot be added when they hold the same shard, so COUNT_DISTINCT keeps one of them.
+		if p.unreplicated[p.queryTemplate.GetGroups()[group]] && !p.requiresSingleStage {
+			src.dedupScope = -1 - int64(src.index)
+		}
 		set.sources = append(set.sources, src)
 		scan.sources = append(scan.sources, src)
 	}
