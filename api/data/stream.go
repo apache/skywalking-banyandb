@@ -40,6 +40,20 @@ var StreamQueryKindVersion = common.KindVersion{
 // TopicStreamQuery is the stream query topic.
 var TopicStreamQuery = bus.BiTopic(StreamQueryKindVersion.String())
 
+// StreamInternalQueryKindVersion is the version tag of internal stream query kind.
+var StreamInternalQueryKindVersion = common.KindVersion{
+	Version: "v1",
+	Kind:    "internal-stream-query",
+}
+
+// TopicInternalStreamQuery is the internal stream query topic.
+var TopicInternalStreamQuery = bus.BiTopic(StreamInternalQueryKindVersion.String())
+
+// IsStreamQueryTopic reports whether topic carries stream query requests and responses.
+func IsStreamQueryTopic(topic bus.Topic) bool {
+	return topic == TopicStreamQuery || topic == TopicInternalStreamQuery
+}
+
 // StreamDeleteExpiredSegmentsKindVersion is the version tag of stream delete segments kind.
 var StreamDeleteExpiredSegmentsKindVersion = common.KindVersion{
 	Version: "v1",
