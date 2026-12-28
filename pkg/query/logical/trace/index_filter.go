@@ -417,7 +417,10 @@ func buildFilterFromLogicalExpression(le *modelv1.LogicalExpression, schema logi
 	// Merge min/max values based on logical operation
 	finalMin, finalMax := mergeMinMaxBounds(le.Op, leftMin, leftMax, rightMin, rightMax)
 
-	entities := logical.ParseEntities(le.Op, entity, leftEntities, rightEntities)
+	entities, err := logical.MergeEntities(le.Op, entity, leftEntities, rightEntities)
+	if err != nil {
+		return nil, nil, collectedTagNames, traceIDs, finalMin, finalMax, err
+	}
 	if entities == nil {
 		return nil, nil, collectedTagNames, traceIDs, finalMin, finalMax, nil
 	}

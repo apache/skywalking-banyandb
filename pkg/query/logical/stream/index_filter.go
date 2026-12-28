@@ -176,7 +176,10 @@ func buildLocalFilter(criteria *modelv1.Criteria, schema logical.Schema,
 		if err != nil {
 			return nil, nil, err
 		}
-		entities := logical.ParseEntities(le.Op, entity, leftEntities, rightEntities)
+		entities, err := logical.MergeEntities(le.Op, entity, leftEntities, rightEntities)
+		if err != nil {
+			return nil, nil, err
+		}
 		if entities == nil {
 			return nil, nil, nil
 		}

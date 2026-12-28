@@ -382,6 +382,10 @@ func (i *localIndexScan) openVectorized(ctx context.Context, dedup bool) (execut
 	// query (VecExecutable returned non-nil). Count it so integration tests can
 	// assert the vec path actually fired rather than silently falling back to row.
 	vstream.IncrQueryCount()
+	if len(i.entities) == 0 {
+		// The conditions on the entity tags exclude each other, so no series can match.
+		return emptyBatchIterator{}, nil, nil
+	}
 
 	var orderBy *index.OrderBy
 	if i.order != nil {
