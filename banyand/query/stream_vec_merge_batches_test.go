@@ -74,6 +74,10 @@ func (s *mergeScan) OpenVectorized(context.Context) (executor.BatchIterator, *ve
 	return nil, nil, errors.New("mergeScan does not support OpenVectorized")
 }
 
+func (s *mergeScan) OpenVectorizedNoDedup(ctx context.Context) (executor.BatchIterator, *vectorized.BatchSchema, error) {
+	return s.OpenVectorized(ctx)
+}
+
 func (s *mergeScan) ProjectionTags() []model.TagProjection { return s.proj }
 
 func (s *mergeScan) HiddenOrderTag() string { return s.hidden }

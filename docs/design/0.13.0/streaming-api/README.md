@@ -49,7 +49,9 @@ For current usage, see the [client guide](../../../interacting/client.md#streame
 and [bydbctl guide](../../../interacting/bydbctl/query/bydbql.md). The
 [public query contract](public-query-protobuf.md) distinguishes the model semantics;
 the [trace benchmark report](trace-benchmark.md) records measured results and the
-revised memory gates. Merged on main does not imply a published release.
+revised memory gates. The [stream verification report](stream-benchmark.md) records
+pipeline tests, paired API measurements and the large-scan gate status for #1578.
+Merged on main does not imply a published release.
 
 Shared record fragmentation is new follow-up scope. Preserve these merged
 implementations as baselines; do not reopen their PRs or treat their original

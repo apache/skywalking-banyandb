@@ -40,6 +40,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"sigs.k8s.io/yaml"
@@ -133,44 +134,7 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 		innerGm.Expect(resp.Elements).To(gm.BeEmpty())
 		return
 	}
-	if args.Want == "" {
-		args.Want = args.Input
-	}
-	ww, err := wantFS.ReadFile("want/" + args.Want + ".yaml")
-	innerGm.Expect(err).NotTo(gm.HaveOccurred())
-	want := &streamv1.QueryResponse{}
-	helpers.UnmarshalYAML(ww, want)
-	if args.DisOrder {
-		slices.SortFunc(want.Elements, func(a, b *streamv1.Element) int {
-			return strings.Compare(a.ElementId, b.ElementId)
-		})
-		slices.SortFunc(resp.Elements, func(a, b *streamv1.Element) int {
-			return strings.Compare(a.ElementId, b.ElementId)
-		})
-	}
-	var extra []cmp.Option
-	extra = append(extra, protocmp.IgnoreUnknown(),
-		protocmp.IgnoreFields(&streamv1.Element{}, "timestamp"),
-		protocmp.Transform())
-	if args.IgnoreElementID {
-		extra = append(extra, protocmp.IgnoreFields(&streamv1.Element{}, "element_id"))
-	}
-	success := innerGm.Expect(cmp.Equal(resp, want,
-		extra...)).
-		To(gm.BeTrue(), func() string {
-			var j []byte
-			j, err = protojson.Marshal(resp)
-			if err != nil {
-				return err.Error()
-			}
-			var y []byte
-			y, err = yaml.JSONToYAML(j)
-			if err != nil {
-				return err.Error()
-			}
-			return string(y)
-		})
-	if !success {
+	if !expectWanted(innerGm, args, resp) {
 		return
 	}
 	query.Trace = true
@@ -178,6 +142,55 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
 	innerGm.Expect(resp.Trace).NotTo(gm.BeNil())
 	innerGm.Expect(resp.Trace.GetSpans()).NotTo(gm.BeEmpty())
+}
+
+func expectWanted(innerGm gm.Gomega, args helpers.Args, resp *streamv1.QueryResponse) bool {
+	wantName := args.Want
+	if wantName == "" {
+		wantName = args.Input
+	}
+	ww, err := wantFS.ReadFile("want/" + wantName + ".yaml")
+	innerGm.Expect(err).NotTo(gm.HaveOccurred())
+	want := &streamv1.QueryResponse{}
+	helpers.UnmarshalYAML(ww, want)
+	return compareStreamResponses(innerGm, args, resp, want, false)
+}
+
+func compareStreamResponses(innerGm gm.Gomega, args helpers.Args, resp, want *streamv1.QueryResponse, exact bool) bool {
+	respCopy := proto.CloneOf(resp)
+	wantCopy := proto.CloneOf(want)
+	if args.DisOrder {
+		sortElements := func(a, b *streamv1.Element) int {
+			if c := strings.Compare(a.ElementId, b.ElementId); c != 0 || !exact {
+				return c
+			}
+			return a.GetTimestamp().AsTime().Compare(b.GetTimestamp().AsTime())
+		}
+		slices.SortFunc(wantCopy.Elements, sortElements)
+		slices.SortFunc(respCopy.Elements, sortElements)
+	}
+	extra := []cmp.Option{protocmp.Transform()}
+	if !exact {
+		extra = append([]cmp.Option{
+			protocmp.IgnoreUnknown(),
+			protocmp.IgnoreFields(&streamv1.Element{}, "timestamp"),
+		}, extra...)
+		if args.IgnoreElementID {
+			extra = append(extra, protocmp.IgnoreFields(&streamv1.Element{}, "element_id"))
+		}
+	}
+	return innerGm.Expect(cmp.Equal(respCopy, wantCopy, extra...)).
+		To(gm.BeTrue(), func() string {
+			j, err := protojson.Marshal(respCopy)
+			if err != nil {
+				return err.Error()
+			}
+			y, err := yaml.JSONToYAML(j)
+			if err != nil {
+				return err.Error()
+			}
+			return string(y)
+		})
 }
 
 func loadData(stream streamv1.StreamService_WriteClient, metadata *commonv1.Metadata, dataFile string, baseTime time.Time, interval time.Duration, elementCounter *int) {
