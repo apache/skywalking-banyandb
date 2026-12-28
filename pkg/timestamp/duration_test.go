@@ -17,6 +17,7 @@
 package timestamp
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -76,6 +77,61 @@ func TestParseDuration(t *testing.T) {
 		{
 			name:    "fractional day",
 			arg:     "1.5d",
+			wantErr: true,
+		},
+		{
+			name: "largest whole days",
+			arg:  "106751d",
+			want: time.Hour * 24 * 106751,
+		},
+		{
+			name: "negative largest whole days",
+			arg:  "-106751d",
+			want: -time.Hour * 24 * 106751,
+		},
+		{
+			name: "exact max duration",
+			arg:  "106751d23h47m16s854775807ns",
+			want: time.Duration(math.MaxInt64),
+		},
+		{
+			name: "exact min duration",
+			arg:  "-106751d23h47m16s854775808ns",
+			want: time.Duration(math.MinInt64),
+		},
+		{
+			name:    "one nanosecond beyond max",
+			arg:     "106751d23h47m16s854775808ns",
+			wantErr: true,
+		},
+		{
+			name:    "one nanosecond beyond min",
+			arg:     "-106751d23h47m16s854775809ns",
+			wantErr: true,
+		},
+		{
+			name:    "rest addition overflow",
+			arg:     "106751d24h",
+			wantErr: true,
+		},
+		{
+			name:    "days overflow reported",
+			arg:     "106752d",
+			wantErr: true,
+		},
+		{
+			name:    "days overflow wraps negative",
+			arg:     "200000d",
+			wantErr: true,
+		},
+		{
+			name:    "days overflow wraps small positive",
+			arg:     "213504d",
+			wantErr: true,
+		},
+		{
+			name:    "negative days overflow flips positive",
+			arg:     "-200000d",
 			wantErr: true,
 		},
 	}
