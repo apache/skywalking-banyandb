@@ -45,6 +45,14 @@ service StreamService {
     };
   }
 
+  // StreamQuery runs the same query as Query and returns the elements as they are merged.
+  rpc StreamQuery(StreamQueryRequest) returns (stream StreamQueryResponse) {
+    option (google.api.http) = {
+      post: "/v1/stream/data/stream"
+      body: "*"
+    };
+  }
+
   rpc Write(stream WriteRequest) returns (stream WriteResponse);
 
   rpc DeleteExpiredSegments(DeleteExpiredSegmentsRequest) returns (DeleteExpiredSegmentsResponse);

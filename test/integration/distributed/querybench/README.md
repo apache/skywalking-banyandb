@@ -135,6 +135,40 @@ The cases `ql_by_id`, `ql_window_100` and `ql_full` send the same queries as Byd
 
 The report is `trace-stream-compare.json` with the raw samples and `trace-stream-compare.md` with the paired ratios. The run fails on a wrong result. It only reports the latency and throughput gates, because the result depends on the host. [Trace StreamQuery benchmark](../../../../docs/design/0.13.0/streaming-api/trace-benchmark.md) has the published results.
 
+### Streamed against unary stream queries
+
+`DQB_ENGINE=stream DQB_STREAM_COMPARE=1` runs `TestStreamStreamCompare` with the same isolated processes, repeated runs, alternating mode order and resource reporting:
+
+```sh
+DQB_ENGINE=stream DQB_STREAM_COMPARE=1 DQB_CARDINALITIES=1000,10000,100000 DQB_STREAM_REPEATS=5 ./run-docker.sh --cpus 4 --memory 6g
+```
+
+The fixture has unique element IDs and timestamps one millisecond apart. Writes use batches of 256 elements. Every response is checked against an independently generated count and ordered checksum, including projected tags and public element IDs. The cases are `window_100`, `full`, `dedup_window` (a 20 ms timestamp window), and indexed `duration` ordering in both directions with a `service_id = svc-0` filter. Unique IDs make the windowed streaming result comparable to unary exact deduplication; duplicate-window behavior is covered separately by the logical stream unit tests.
+
+Reports are `stream-stream-compare.json` and `stream-stream-compare.md`. They include first-data and completion latency samples, CPU, allocations and peak RSS by process. `full_memory` runs before other queries. This comparison does not establish the 10-million-element memory gate below or bounded index-key traversal; neither claim follows from passing the small cases. The cases currently use the native service, not BydbQL.
+
+### Incremental stream index checks
+
+`TestStreamIndexedPipelineBarrierLimitAndCancel` and the other `TestStreamIndexedPipeline` cases exercise numeric index ordering with a selective filter, independently permuted timestamps and keys, and both sort directions. A read barrier blocks a later posting run after each source can provide its required merge head. The tests require an earlier batch, verify the complete result after releasing the barrier, check cancellation while blocked, and ensure LIMIT stops further reads. The fixed-segment test increases rows from 1,600 to 16,000 across four segments and checks retained index state and the memory lease.
+
+The cursor reads exact sort terms and posting containers incrementally. These tests cover distinct-key traversal; they do not establish constant memory for a large equal-key group, whose identifier tie order still requires a budgeted run buffer. Sort-only values and analyzed strings whose raw sort values are absent from the term dictionary retain the compatibility scan. Prefix, wildcard and range membership avoid a full candidate bitmap, but may revisit dictionary terms for each candidate; the equality-filter comparison is not a performance claim for those predicates.
+
+### The large streamed stream scan
+
+`DQB_ENGINE=stream DQB_STREAM_LARGE=1` runs `TestStreamStreamLarge` against 10,000,000 unique elements:
+
+```sh
+DQB_ENGINE=stream DQB_STREAM_LARGE=1 DQB_STREAM_REPEATS=3 ./run-docker.sh --cpus 4 --memory 6g
+```
+
+Each of three repetitions starts fresh servers and writes the fixture in slices of at most 100,000 elements, waiting for ten quiet seconds between slices so scheduled flushes can settle. Each writer keeps at most 4,096 requests awaiting acknowledgement and honors server retry delays. Writers generate one row at a time and drain acknowledgements concurrently; partially accepted writes are not retried. The mandatory entity tags are included. Timestamps are unique and one millisecond apart; the streaming query uses a fixed **20 ms timestamp deduplication window**. Both queries request `math.MaxInt32` rows. Results are checked against an independently generated ordered checksum and count, including IDs and projected tags.
+
+The first data query is the streaming scan, measured against the idle heap and RSS after seeding. The gate requires completion, at most **64 MiB** of held query memory per server and RSS growth no greater than **25% of each server's allowed memory**. The existing half-second heap sampler covers data nodes and liaison, including stream storage/merge/transport stacks. The unary scan runs last on the same fixture. Its exact deduplication produces the same expected rows because IDs are unique; only a clean resource refusal establishes a capacity advantage. A timeout, crash or OOM kill fails that gate and remains visible in the report.
+
+The reports are `stream-stream-large.json` and `stream-stream-large.md`. Fewer than three repetitions or a smaller `DQB_STREAM_LARGE_SPANS` value cannot pass the gate. This is a native timestamp-window memory gate; it does **not** establish bounded memory for query-wide exact deduplication, index-key ordering, BydbQL or shared fragmentation. The separate comparison benchmarks measure small windows and indexed cases.
+
+The large-scan harness saves idle and peak heap profiles under `heap/<api>-<repeat>/`, with separate peaks for total live heap and query-attributed heap. Use `go tool pprof -top -inuse_space <profile.pb.gz>` to investigate a failed gate. A failed stream records the rows and chunks received before its error; those partial results never count as a successful or correct scan.
+
 ### The large streamed trace scan
 
 `DQB_STREAM_LARGE=1` runs `TestTraceStreamLarge`, the memory gate of the streamed trace query, with the servers, limits and data shape of the comparison and 10,000,000 spans:

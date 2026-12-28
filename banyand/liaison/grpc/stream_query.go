@@ -59,13 +59,14 @@ var (
 
 // streamSettings are the negotiated options of one streamed query.
 type streamSettings struct {
+	dedupWindow      *modelv1.StreamDeduplicationWindow
 	maxBytes         uint64
 	progressInterval time.Duration
 	maxRows          uint32
 }
 
 // newStreamSettings applies the defaults and bounds to the requested options. defaultRows is the model's default chunk size.
-func newStreamSettings(opts *modelv1.StreamOptions, defaultRows uint32) streamSettings {
+func newStreamSettings(opts *modelv1.StreamOptions, defaultRows uint32, allowDedupWindow bool) streamSettings {
 	s := streamSettings{
 		maxRows:          defaultRows,
 		maxBytes:         defaultStreamChunkBytes,
@@ -80,14 +81,18 @@ func newStreamSettings(opts *modelv1.StreamOptions, defaultRows uint32) streamSe
 	if s.progressInterval > 0 {
 		s.progressInterval = max(s.progressInterval, minStreamProgressInterval)
 	}
+	if allowDedupWindow {
+		s.dedupWindow = opts.GetStreamDeduplicationWindow()
+	}
 	return s
 }
 
 func (s streamSettings) options() *modelv1.StreamOptions {
 	return &modelv1.StreamOptions{
-		MaxChunkRows:       s.maxRows,
-		MaxChunkBytes:      s.maxBytes,
-		ProgressIntervalMs: uint32(s.progressInterval.Milliseconds()),
+		MaxChunkRows:              s.maxRows,
+		MaxChunkBytes:             s.maxBytes,
+		ProgressIntervalMs:        uint32(s.progressInterval.Milliseconds()),
+		StreamDeduplicationWindow: s.dedupWindow,
 	}
 }
 
@@ -376,7 +381,11 @@ func (s *resultStream[R]) sendTrailer(ctx context.Context, stats *modelv1.Stream
 
 // shortCircuit sends the header and trailer of a query that scans nothing.
 func (s *resultStream[R]) shortCircuit(ctx context.Context, statuses map[string]modelv1.Status) error {
-	if err := s.sendHeader(ctx, statuses, true, modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT); err != nil {
+	semantics := modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT
+	if s.settings.dedupWindow != nil {
+		semantics = modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_STREAM_TIMESTAMP_WINDOW
+	}
+	if err := s.sendHeader(ctx, statuses, true, semantics); err != nil {
 		return err
 	}
 	return s.sendTrailer(ctx, &modelv1.StreamStats{DurationMs: uint64(time.Since(s.start).Milliseconds())},
@@ -439,6 +448,8 @@ type streamQuery[R proto.Message] struct {
 	// defaultLimit is the limit of a request that sets none; defaultRows is the default chunk size.
 	defaultLimit uint32
 	defaultRows  uint32
+	// allowDedupWindow permits StreamOptions.StreamDeduplicationWindow (stream queries only).
+	allowDedupWindow bool
 }
 
 // streamCall is how one RPC delivers the events of a streamed query of any model.
@@ -461,7 +472,7 @@ func newStreamCall[R, M proto.Message](start time.Time, options *modelv1.StreamO
 func runStreamQuery[R proto.Message](ctx context.Context, d streamQueryDeps, q streamQuery[R],
 	body func(context.Context, *resultStream[R]) error,
 ) (err error) {
-	if q.options.GetStreamDeduplicationWindow() != nil {
+	if !q.allowDedupWindow && q.options.GetStreamDeduplicationWindow() != nil {
 		return status.Error(codes.InvalidArgument, "stream_deduplication_window applies to stream queries only")
 	}
 	limit, offset := cmp.Or(q.req.GetLimit(), q.defaultLimit), q.req.GetOffset()
@@ -498,7 +509,7 @@ func runStreamQuery[R proto.Message](ctx context.Context, d streamQueryDeps, q s
 		start:    q.start,
 		events:   q.events,
 		sender:   sender,
-		settings: newStreamSettings(q.options, q.defaultRows),
+		settings: newStreamSettings(q.options, q.defaultRows, q.allowDedupWindow),
 		limit:    uint64(limit),
 	}
 	return streamScanStatus(ctx, body(ctx, out))
