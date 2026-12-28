@@ -104,24 +104,26 @@ fi
 # matrix benchmark. The soak test hard-fails unless DQB_IN_CONTAINER=1 (already
 # set by run-docker.sh). It emits its own JSON artifact; CI gates on the exit
 # status of this run independently from the benchmark summary.json.
-# DQB_STREAM_COMPARE=1: unary against streamed queries of DQB_ENGINE, measure by default, or trace.
+# DQB_STREAM_COMPARE=1: unary against streamed queries of DQB_ENGINE (measure by default, trace, or stream).
 if [[ "${DQB_STREAM_COMPARE:-0}" == "1" ]]; then
-  COMPARE_TEST=TestTraceStreamCompare
-  if [[ "${ENGINE}" == "measure" ]]; then
-    COMPARE_TEST=TestMeasureStreamCompare
-  fi
+  case "${ENGINE}" in
+    measure) COMPARE_TEST=TestMeasureStreamCompare ;;
+    stream)  COMPARE_TEST=TestStreamStreamCompare ;;
+    *)       COMPARE_TEST=TestTraceStreamCompare ;;
+  esac
   echo "[orchestrate] === comparing unary with streamed ${ENGINE} queries ==="
   DQB_REPORT_DIR="${REPORT_DIR}" "${BINARY}" -test.run "^${COMPARE_TEST}\$" -test.v -test.timeout "${DQB_STREAM_TEST_TIMEOUT:-6h}"
   echo "[orchestrate] stream comparison done"
   exit 0
 fi
 
-# DQB_STREAM_LARGE=1: the memory gate of the streamed trace or measure query, a full scan that a unary query cannot answer.
+# DQB_STREAM_LARGE=1: the memory gate of the streamed trace, measure or stream query.
 if [[ "${DQB_STREAM_LARGE:-0}" == "1" ]]; then
-  LARGE_TEST=TestTraceStreamLarge
-  if [[ "${ENGINE}" == "measure" ]]; then
-    LARGE_TEST=TestMeasureStreamLarge
-  fi
+  case "${ENGINE}" in
+    measure) LARGE_TEST=TestMeasureStreamLarge ;;
+    stream)  LARGE_TEST=TestStreamStreamLarge ;;
+    *)       LARGE_TEST=TestTraceStreamLarge ;;
+  esac
   echo "[orchestrate] === large streamed scan: ${LARGE_TEST} ==="
   DQB_REPORT_DIR="${REPORT_DIR}" "${BINARY}" -test.run "^${LARGE_TEST}$" -test.v -test.timeout "${DQB_STREAM_TEST_TIMEOUT:-6h}"
   echo "[orchestrate] large scan done"

@@ -378,10 +378,19 @@ func mustWriteTimestampsTo(tm *timestampsMetadata, timestamps []int64, elementID
 	timestampsWriter.MustWrite(bb.Buf)
 }
 
+// boundedReadBuffer prevents a small read from retaining a pooled buffer from a
+// much larger block. The caller reserves at most twice this read's size.
+func boundedReadBuffer(buffer []byte, size uint64) []byte {
+	if uint64(cap(buffer)) > 2*max(size, 1024) {
+		return nil
+	}
+	return buffer[:0]
+}
+
 func mustReadTimestampsFrom(timestamps []int64, elementIDs []uint64, tm *timestampsMetadata, count int, reader fs.Reader) ([]int64, []uint64) {
 	bb := bigValuePool.Generate()
 	defer bigValuePool.Release(bb)
-	bb.Buf = pkgbytes.ResizeExact(bb.Buf, int(tm.size))
+	bb.Buf = pkgbytes.ResizeExact(boundedReadBuffer(bb.Buf, tm.size), int(tm.size))
 	fs.MustReadData(reader, int64(tm.offset), bb.Buf)
 	return mustDecodeTimestampsWithVersions(timestamps, elementIDs, tm, count, reader.Path(), bb.Buf)
 }
@@ -443,6 +452,7 @@ type blockCursor struct {
 	idx              int
 	minTimestamp     int64
 	maxTimestamp     int64
+	privatePayload   bool
 }
 
 func (bc *blockCursor) reset() {
@@ -462,6 +472,9 @@ func (bc *blockCursor) reset() {
 		tff[i].reset()
 	}
 	bc.tagFamilies = tff[:0]
+	// Decoded tags belong to one admitted block. Keeping the decoder backing in
+	// the cursor pool both appends old payload on reuse and outlives its charge.
+	bc.tagValuesDecoder.ResetBounded(0)
 }
 
 func (bc *blockCursor) init(p *part, bm *blockMetadata, opts queryOptions) {
@@ -563,6 +576,10 @@ func generateBlockCursor() *blockCursor {
 }
 
 func releaseBlockCursor(bc *blockCursor) {
+	if bc.privatePayload {
+		*bc = blockCursor{}
+		return
+	}
 	bc.reset()
 	blockCursorPool.Put(bc)
 }

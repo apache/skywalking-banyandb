@@ -28,7 +28,8 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/query/logical"
 )
 
-const defaultLimit uint32 = 20
+// DefaultLimit is the default element limit applied when a stream query omits limit.
+const DefaultLimit uint32 = 20
 
 // BuildSchema returns Schema loaded from the metadata repository.
 func BuildSchema(sm *databasev1.Stream, indexRules []*databasev1.IndexRule) (logical.Schema, error) {
@@ -81,7 +82,7 @@ func Analyze(criteria *streamv1.QueryRequest, metadata []*commonv1.Metadata, ss 
 	// parse limit
 	limitParameter := criteria.GetLimit()
 	if limitParameter == 0 {
-		limitParameter = defaultLimit
+		limitParameter = DefaultLimit
 	}
 	window, validWindow := query.AddWindow(limitParameter, criteria.GetOffset())
 	if !validWindow {
@@ -120,7 +121,7 @@ func DistributedAnalyze(criteria *streamv1.QueryRequest, ss []logical.Schema) (l
 	// parse limit
 	limitParameter := criteria.GetLimit()
 	if limitParameter == 0 {
-		limitParameter = defaultLimit
+		limitParameter = DefaultLimit
 	}
 	if _, validWindow := query.AddWindow(limitParameter, criteria.GetOffset()); !validWindow {
 		return nil, fmt.Errorf("query limit and offset exceed supported range")

@@ -155,6 +155,7 @@ func (q *queryService) PreRun(ctx context.Context) error {
 	q.nqp.measureService = q.mqp.measureService
 	return multierr.Combine(
 		q.pipeline.Subscribe(data.TopicStreamQuery, q.sqp),
+		q.pipeline.SubscribeStream(data.TopicStreamQuery, q.sqp),
 		q.pipeline.Subscribe(data.TopicMeasureQuery, q.mqp),
 		q.pipeline.Subscribe(data.TopicTopNQuery, q.nqp),
 		q.pipeline.Subscribe(data.TopicTraceQuery, q.tqp),
