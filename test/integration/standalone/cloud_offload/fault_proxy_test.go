@@ -19,6 +19,9 @@ package cloudoffload_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,6 +31,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+
+	"github.com/apache/skywalking-banyandb/test/integration/dockertesthelper"
 )
 
 type recordedRequest struct {
@@ -44,7 +53,7 @@ type recordedRequest struct {
 type faultRule func(r *http.Request) faultAction
 
 type faultAction struct {
-	beforeForward      func(r *http.Request, body []byte)
+	mutateRequest      func(r *http.Request, body []byte) ([]byte, error)
 	shortCircuitBody   string
 	shortCircuitStatus int
 	corruptBody        bool
@@ -146,8 +155,13 @@ func (p *s3FaultProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if action.beforeForward != nil {
-		action.beforeForward(r, rawBody)
+	if action.mutateRequest != nil {
+		mutated, mutErr := action.mutateRequest(r, rawBody)
+		if mutErr != nil {
+			http.Error(w, fmt.Sprintf("proxy mutate request failed: %v", mutErr), http.StatusBadGateway)
+			return
+		}
+		rawBody = mutated
 	}
 
 	if action.corruptBody {
@@ -219,4 +233,74 @@ func injectQuota507Rule() faultRule {
 		}
 		return faultAction{}
 	}
+}
+
+type completeMultipartUploadXML struct {
+	XMLName xml.Name           `xml:"http://s3.amazonaws.com/doc/2006-03-01/ CompleteMultipartUpload"`
+	Parts   []completedPartXML `xml:"Part"`
+}
+
+type completedPartXML struct {
+	ChecksumCRC32C string `xml:"ChecksumCRC32C,omitempty"`
+	ETag           string `xml:"ETag,omitempty"`
+	PartNumber     int    `xml:"PartNumber"`
+}
+
+func tamperCompleteMultipartPartRule(targetPart int) faultRule {
+	return func(r *http.Request) faultAction {
+		if r.Method == http.MethodPost && r.URL.Query().Has("uploadId") {
+			return faultAction{
+				mutateRequest: func(req *http.Request, body []byte) ([]byte, error) {
+					return tamperCompleteMultipartXML(req, body, targetPart)
+				},
+			}
+		}
+		return faultAction{}
+	}
+}
+
+// tamperCompleteMultipartXML rewrites targetPart's ETag in CompleteMultipartUpload XML
+// and re-signs the request with SigV4 so MinIO validates and rejects the assembly itself
+// (InvalidPart) rather than failing earlier on transport signature mismatch.
+func tamperCompleteMultipartXML(req *http.Request, body []byte, targetPart int) ([]byte, error) {
+	var payload completeMultipartUploadXML
+	if err := xml.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("unmarshal CompleteMultipartUpload XML: %w", err)
+	}
+
+	found := false
+	for i := range payload.Parts {
+		if payload.Parts[i].PartNumber == targetPart {
+			payload.Parts[i].ETag = `"00000000000000000000000000000000"`
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("part %d not found in CompleteMultipartUpload XML", targetPart)
+	}
+
+	mutated, err := xml.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal tampered CompleteMultipartUpload XML: %w", err)
+	}
+
+	sum := sha256.Sum256(mutated)
+	payloadHash := hex.EncodeToString(sum[:])
+
+	req.Header.Del("Authorization")
+	req.Header.Del("X-Amz-Date")
+	req.Header.Del("Content-Length")
+	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
+	req.ContentLength = int64(len(mutated))
+
+	creds := aws.Credentials{
+		AccessKeyID:     dockertesthelper.MinioRootUser,
+		SecretAccessKey: dockertesthelper.MinioRootPassword,
+	}
+	signer := v4.NewSigner()
+	if err = signer.SignHTTP(req.Context(), creds, req, payloadHash, "s3", "us-east-1", time.Now().UTC()); err != nil {
+		return nil, fmt.Errorf("resign tampered CompleteMultipartUpload: %w", err)
+	}
+	return mutated, nil
 }

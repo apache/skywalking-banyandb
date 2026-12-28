@@ -23,18 +23,22 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"net/http"
+	"sync"
 	"sync/atomic"
 
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	"github.com/rs/zerolog"
 
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
 const (
@@ -94,9 +98,71 @@ func isChecksumMismatchErr(err error) bool {
 	}
 }
 
+func isCompleteMultipartRejectionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.ErrorCode() {
+	case "InvalidPart", "BadDigest", "InvalidDigest":
+		return true
+	default:
+		return false
+	}
+}
+
 func isNotFoundErr(err error) bool {
 	var respErr *smithyhttp.ResponseError
 	return errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusNotFound
+}
+
+type capturedLogRecord struct {
+	fields map[string]any
+	module string
+	level  zerolog.Level
+}
+
+type capturedLogSink struct {
+	records []capturedLogRecord
+	mu      sync.Mutex
+}
+
+func (s *capturedLogSink) Admit(level zerolog.Level, module string, line []byte) {
+	var fields map[string]any
+	_ = json.Unmarshal(line, &fields)
+	s.mu.Lock()
+	s.records = append(s.records, capturedLogRecord{module: module, level: level, fields: fields})
+	s.mu.Unlock()
+}
+
+func (s *capturedLogSink) matching(module string) []capturedLogRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []capturedLogRecord
+	for _, r := range s.records {
+		if r.module == module {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func countMultipartLifecycle(reqs []recordedRequest) (completeCount, abortCount int) {
+	for _, req := range reqs {
+		if !req.Query.Has("uploadId") {
+			continue
+		}
+		if req.Method == http.MethodPost {
+			completeCount++
+		}
+		if req.Method == http.MethodDelete {
+			abortCount++
+		}
+	}
+	return completeCount, abortCount
 }
 
 var _ = ginkgo.Describe("I-0 Cloud Storage Transport & Semantics", func() {
@@ -209,6 +275,8 @@ var _ = ginkgo.Describe("I-0 Cloud Storage Transport & Semantics", func() {
 		gomega.Expect(info.Size).To(gomega.Equal(int64(len(payload))))
 		gomega.Expect(info.ETag).NotTo(gomega.BeEmpty())
 		gomega.Expect(info.ChecksumCRC32C).To(gomega.Equal(wantCompositeCRC))
+		gomega.Expect(info.ChecksumCRC32C).NotTo(gomega.Equal(crc32cBase64(payload)),
+			"multipart Stat returns composite CRC32C rather than whole-file CRC32C")
 		ginkgo.GinkgoWriter.Printf("MinIO multipart Stat observed: Size=%d ETag=%s ChecksumCRC32C=%q\n",
 			info.Size, info.ETag, info.ChecksumCRC32C)
 
@@ -253,8 +321,46 @@ var _ = ginkgo.Describe("I-0 Cloud Storage Transport & Semantics", func() {
 		gomega.Expect(isChecksumMismatchErr(err)).To(gomega.BeTrue(), "unexpected error on corrupted UploadPart: %v", err)
 		ginkgo.GinkgoWriter.Printf("MinIO corrupted UploadPart error: %v\n", err)
 
+		completeCount, abortCount := countMultipartLifecycle(suiteHarness.proxy.Requests())
+		gomega.Expect(completeCount).To(gomega.Equal(0), "corrupted UploadPart must never invoke CompleteMultipartUpload")
+		gomega.Expect(abortCount).To(gomega.BeNumerically(">=", 1), "corrupted UploadPart must invoke AbortMultipartUpload")
+
 		_, statErr := directFS.(remote.StatFS).Stat(ctx, key)
 		gomega.Expect(isNotFoundErr(statErr)).To(gomega.BeTrue(), "corrupted multipart upload must not commit object in MinIO, got statErr=%v", statErr)
+	})
+
+	ginkgo.It("rejects tampered CompleteMultipartUpload assembly, aborts the upload, and commits no object", func() {
+		payload := deterministicPayload(largePayloadSize, 5)
+		suiteHarness.proxy.SetRule(tamperCompleteMultipartPartRule(2))
+
+		const key = "segments/seg-0006/corrupt-complete.bin"
+		err := fs.Upload(ctx, key, bytes.NewReader(payload))
+		gomega.Expect(err).To(gomega.HaveOccurred())
+		gomega.Expect(isCompleteMultipartRejectionErr(err)).To(gomega.BeTrue(),
+			"unexpected error on tampered CompleteMultipartUpload: %v", err)
+		ginkgo.GinkgoWriter.Printf("MinIO tampered CompleteMultipartUpload error: %v\n", err)
+
+		reqs := suiteHarness.proxy.Requests()
+		completeCount, abortCount := countMultipartLifecycle(reqs)
+		gomega.Expect(completeCount).To(gomega.BeNumerically(">=", 1), "expected CompleteMultipartUpload attempt")
+		gomega.Expect(abortCount).To(gomega.BeNumerically(">=", 1), "failed CompleteMultipartUpload must invoke AbortMultipartUpload")
+
+		_, statErr := directFS.(remote.StatFS).Stat(ctx, key)
+		gomega.Expect(isNotFoundErr(statErr)).To(gomega.BeTrue(),
+			"rejected CompleteMultipartUpload must not commit object in MinIO, got statErr=%v", statErr)
+	})
+
+	ginkgo.It("detects a truncated multipart object via Stat.Size without whole-file CRC coupling", func() {
+		payload := deterministicPayload(largePayloadSize, 6)
+		truncated := payload[:len(payload)-4096]
+
+		const key = "segments/seg-0007/truncated.bin"
+		gomega.Expect(fs.Upload(ctx, key, bytes.NewReader(truncated))).To(gomega.Succeed())
+
+		info, err := directFS.(remote.StatFS).Stat(ctx, key)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(info.Size).To(gomega.Equal(int64(len(truncated))))
+		gomega.Expect(info.Size).NotTo(gomega.Equal(int64(len(payload))))
 	})
 
 	ginkgo.It("enforces UploadIfNotExists atomicity on .snp manifests and preserves original bytes", func() {
@@ -302,5 +408,71 @@ var _ = ginkgo.Describe("I-0 Cloud Storage Transport & Semantics", func() {
 		err = excl.UploadIfNotExists(ctx, "replicas/node-1/manifests/quota.snp", bytes.NewReader([]byte(`{"snapshot_id":"q"}`)))
 		gomega.Expect(errors.Is(err, remote.ErrQuotaExceeded)).To(gomega.BeTrue(), "UploadIfNotExists expected ErrQuotaExceeded, got: %v", err)
 		gomega.Expect(suiteHarness.proxy.Requests()).To(gomega.HaveLen(1), "UploadIfNotExists must not retry HTTP 507")
+	})
+
+	ginkgo.It("emits one REMOTE.S3 Error per quota outage episode and re-arms after live recovery", func() {
+		sink := &capturedLogSink{}
+		detach := logger.AttachNativeSink(sink)
+		ginkgo.DeferCleanup(func() {
+			detach()
+			_ = logger.Init(logger.Logging{Env: "prod", Level: "info"})
+		})
+		gomega.Expect(logger.Init(logger.Logging{
+			Env:   "prod",
+			Level: "info",
+			Native: logger.NativeLogging{
+				Enabled: true,
+				Level:   "info",
+				TTLDays: 7,
+			},
+		})).To(gomega.Succeed())
+
+		trackedFS, err := suiteHarness.newProxiedFS(ctx, basePath)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		suiteHarness.proxy.SetRule(injectQuota507Rule())
+
+		err = trackedFS.Upload(ctx, "segments/seg-0008/quota-1.bin", bytes.NewReader([]byte("quota-episode-1a")))
+		gomega.Expect(errors.Is(err, remote.ErrQuotaExceeded)).To(gomega.BeTrue(), "first 507 Upload expected ErrQuotaExceeded, got: %v", err)
+		gomega.Expect(suiteHarness.proxy.Requests()).To(gomega.HaveLen(1), "first 507 Upload must not retry")
+
+		suiteHarness.proxy.Reset()
+		suiteHarness.proxy.SetRule(injectQuota507Rule())
+
+		err = trackedFS.Upload(ctx, "segments/seg-0008/quota-2.bin", bytes.NewReader([]byte("quota-episode-1b")))
+		gomega.Expect(errors.Is(err, remote.ErrQuotaExceeded)).To(gomega.BeTrue(), "second 507 Upload expected ErrQuotaExceeded, got: %v", err)
+		gomega.Expect(suiteHarness.proxy.Requests()).To(gomega.HaveLen(1), "second 507 Upload must not retry")
+
+		records := sink.matching("REMOTE.S3")
+		gomega.Expect(records).To(gomega.HaveLen(1), "repeated 507 rejections must emit only 1 transition Error record")
+		gomega.Expect(records[0].level).To(gomega.Equal(zerolog.ErrorLevel))
+		gomega.Expect(records[0].fields["target"]).To(gomega.Equal(suiteHarness.bucket))
+		gomega.Expect(records[0].fields["operation"]).To(gomega.Equal("Upload"))
+		gomega.Expect(records[0].fields["status_code"]).To(gomega.Equal(float64(http.StatusInsufficientStorage)))
+
+		// Clear fault rule and perform a real upload to MinIO to prove recovery re-arms the alert.
+		suiteHarness.proxy.Reset()
+		recoveryPayload := []byte("quota-recovery-payload")
+		const recoveryKey = "segments/seg-0008/recovered.bin"
+		gomega.Expect(trackedFS.Upload(ctx, recoveryKey, bytes.NewReader(recoveryPayload))).To(gomega.Succeed())
+
+		info, statErr := directFS.(remote.StatFS).Stat(ctx, recoveryKey)
+		gomega.Expect(statErr).NotTo(gomega.HaveOccurred())
+		gomega.Expect(info.Size).To(gomega.Equal(int64(len(recoveryPayload))))
+
+		// Re-inject 507 after recovery and confirm a second REMOTE.S3 Error is emitted.
+		suiteHarness.proxy.Reset()
+		suiteHarness.proxy.SetRule(injectQuota507Rule())
+
+		err = trackedFS.Upload(ctx, "segments/seg-0008/quota-3.bin", bytes.NewReader([]byte("quota-episode-2")))
+		gomega.Expect(errors.Is(err, remote.ErrQuotaExceeded)).To(gomega.BeTrue(), "post-recovery 507 Upload expected ErrQuotaExceeded, got: %v", err)
+		gomega.Expect(suiteHarness.proxy.Requests()).To(gomega.HaveLen(1), "post-recovery 507 Upload must not retry")
+
+		records = sink.matching("REMOTE.S3")
+		gomega.Expect(records).To(gomega.HaveLen(2), "recovery must re-arm REMOTE.S3 quota Error logging")
+		gomega.Expect(records[1].level).To(gomega.Equal(zerolog.ErrorLevel))
+		gomega.Expect(records[1].fields["target"]).To(gomega.Equal(suiteHarness.bucket))
+		gomega.Expect(records[1].fields["operation"]).To(gomega.Equal("Upload"))
+		gomega.Expect(records[1].fields["status_code"]).To(gomega.Equal(float64(http.StatusInsufficientStorage)))
 	})
 })

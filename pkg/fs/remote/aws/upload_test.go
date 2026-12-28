@@ -268,6 +268,115 @@ func TestS3FSUpload(t *testing.T) {
 		}
 	})
 
+	t.Run("multipart_corrupted_part_bad_digest_aborts_without_completing", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("b"), defaultMultipartUploadThreshold+1024)
+		var aborted, completed atomic.Bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			switch {
+			case r.Method == http.MethodPost && q.Has("uploads"):
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><Bucket>my-bucket</Bucket><Key>seg-1/corrupt-part.bin</Key><UploadId>u-bad-part</UploadId></InitiateMultipartUploadResult>`)
+			case r.Method == http.MethodPut && q.Get("uploadId") == "u-bad-part":
+				_, _ = io.Copy(io.Discard, r.Body)
+				if q.Get("partNumber") == "2" {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `<Error><Code>BadDigest</Code><Message>part checksum mismatch</Message></Error>`)
+					return
+				}
+				w.Header().Set("ETag", `"etag-`+q.Get("partNumber")+`"`)
+				if crc := r.Header.Get("X-Amz-Checksum-Crc32c"); crc != "" {
+					w.Header().Set("X-Amz-Checksum-Crc32c", crc)
+				}
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPost && q.Get("uploadId") == "u-bad-part":
+				_, _ = io.Copy(io.Discard, r.Body)
+				completed.Store(true)
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, `<CompleteMultipartUploadResult><ETag>"unexpected-complete"</ETag></CompleteMultipartUploadResult>`)
+			case r.Method == http.MethodDelete && q.Get("uploadId") == "u-bad-part":
+				aborted.Store(true)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+		defer srv.Close()
+
+		fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
+			S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
+		})
+		if err != nil {
+			t.Fatalf("NewFSWithContext failed: %v", err)
+		}
+		err = fs.Upload(context.Background(), "corrupt-part.bin", bytes.NewReader(payload))
+		if err == nil {
+			t.Fatal("Upload succeeded, want BadDigest error")
+		}
+		var apiErr smithy.APIError
+		if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "BadDigest" {
+			t.Fatalf("Upload err = %v, want BadDigest APIError", err)
+		}
+		if !aborted.Load() {
+			t.Fatal("expected AbortMultipartUpload after BadDigest on part 2")
+		}
+		if completed.Load() {
+			t.Fatal("CompleteMultipartUpload must not be called after part BadDigest")
+		}
+	})
+
+	t.Run("multipart_completion_bad_digest_fails_and_aborts", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("d"), defaultMultipartUploadThreshold+1024)
+		var aborted atomic.Bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			switch {
+			case r.Method == http.MethodPost && q.Has("uploads"):
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><Bucket>my-bucket</Bucket><Key>seg-1/corrupt-complete.bin</Key><UploadId>u-bad-complete</UploadId></InitiateMultipartUploadResult>`)
+			case r.Method == http.MethodPut && q.Get("uploadId") == "u-bad-complete":
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("ETag", `"etag-`+q.Get("partNumber")+`"`)
+				if crc := r.Header.Get("X-Amz-Checksum-Crc32c"); crc != "" {
+					w.Header().Set("X-Amz-Checksum-Crc32c", crc)
+				}
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPost && q.Get("uploadId") == "u-bad-complete":
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `<Error><Code>BadDigest</Code><Message>multipart assembly checksum mismatch</Message></Error>`)
+			case r.Method == http.MethodDelete && q.Get("uploadId") == "u-bad-complete":
+				aborted.Store(true)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+		defer srv.Close()
+
+		fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
+			S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
+		})
+		if err != nil {
+			t.Fatalf("NewFSWithContext failed: %v", err)
+		}
+		err = fs.Upload(context.Background(), "corrupt-complete.bin", bytes.NewReader(payload))
+		if err == nil {
+			t.Fatal("Upload succeeded, want BadDigest error on CompleteMultipartUpload")
+		}
+		var apiErr smithy.APIError
+		if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "BadDigest" {
+			t.Fatalf("Upload err = %v, want BadDigest APIError", err)
+		}
+		if !aborted.Load() {
+			t.Fatal("expected AbortMultipartUpload after BadDigest on CompleteMultipartUpload")
+		}
+	})
+
 	t.Run("multipart_failed_abort_preserves_upload_error", func(t *testing.T) {
 		payload := bytes.Repeat([]byte("z"), defaultMultipartUploadThreshold+1024)
 		var abortAttempted atomic.Bool

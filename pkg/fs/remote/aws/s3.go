@@ -50,6 +50,7 @@ type s3FS struct {
 	storageClass      types.StorageClass
 	rateLimitMu       sync.Mutex
 	rateLimited       bool
+	quotaExceeded     bool
 }
 
 var _ remote.StatFS = (*s3FS)(nil)
@@ -172,18 +173,25 @@ func (s *s3FS) handleError(operation string, err error) error {
 	if err == nil {
 		s.rateLimitMu.Lock()
 		s.rateLimited = false
+		s.quotaExceeded = false
 		s.rateLimitMu.Unlock()
 		return nil
 	}
 	wrapped := wrapS3Error(err)
 	statusCode := httpStatusCode(err)
 	if isQuotaExceeded(err) {
-		s.logger().Error().
-			Str("target", s.bucket).
-			Str("operation", operation).
-			Int("status_code", statusCode).
-			Err(wrapped).
-			Msg("remote s3 quota exceeded")
+		s.rateLimitMu.Lock()
+		shouldAlert := !s.quotaExceeded
+		s.quotaExceeded = true
+		s.rateLimitMu.Unlock()
+		if shouldAlert {
+			s.logger().Error().
+				Str("target", s.bucket).
+				Str("operation", operation).
+				Int("status_code", statusCode).
+				Err(wrapped).
+				Msg("remote s3 quota exceeded")
+		}
 		return wrapped
 	}
 	if isRateLimited(err) {
@@ -204,6 +212,12 @@ func (s *s3FS) handleError(operation string, err error) error {
 	return wrapped
 }
 
+// Stat returns object metadata from S3 HeadObject.
+// HeadObject returns a plain base64 ChecksumCRC32C for single-PUT objects (< 16 MiB)
+// and S3's composite "<base64>-<partCount>" for multipart objects (>= 16 MiB).
+// Because multipart uploads already enforce per-part CRC32C (BadDigest on corruption)
+// and atomic CompleteMultipartUpload, callers verify pre-pruning durability via Size
+// match rather than whole-file ChecksumCRC32C equality on multipart objects.
 func (s *s3FS) Stat(ctx context.Context, path string) (remote.ObjectInfo, error) {
 	key := s.getFullPath(path)
 

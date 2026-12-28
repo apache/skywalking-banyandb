@@ -23,13 +23,24 @@ import (
 )
 
 // ObjectInfo holds cloud object metadata returned without downloading the object body.
+//
+// ChecksumCRC32C is plain base64 for single-PUT objects (< 16 MiB) and an S3
+// part-size-dependent composite "<base64>-<partCount>" for multipart objects
+// (>= 16 MiB). Callers must not compare ChecksumCRC32C against a whole-file
+// CRC32C for multipart objects; pre-pruning verification relies on in-flight
+// per-part CRC32C enforcement, atomic CompleteMultipartUpload, and exact Size
+// match instead.
 type ObjectInfo struct {
 	ETag           string
 	ChecksumCRC32C string
 	Size           int64
 }
 
-// StatFS inspects cloud object metadata (used to verify size and CRC32C before pruning local disk).
+// StatFS inspects cloud object metadata without downloading object content.
+// Pre-pruning verification and crash recovery check exact Size match alongside
+// upload-time per-part CRC32C enforcement and atomic CompleteMultipartUpload,
+// because ChecksumCRC32C is a part-size-dependent composite ("<base64>-<partCount>")
+// on multipart objects (>= 16 MiB) rather than a whole-file CRC32C.
 type StatFS interface {
 	FS
 	Stat(ctx context.Context, path string) (ObjectInfo, error)

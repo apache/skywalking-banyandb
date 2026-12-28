@@ -43,7 +43,7 @@ When an operator designates a lifecycle stage (e.g., `cold`) with S3 storage, th
 2. **Strict Lifecycle Staged Scope**: Ingestion, active MemTables, and real-time query paths remain untouched on local NVMe. Offloading activates strictly when closed segments transition into an S3-marked stage. Continuous hot-node streaming offloading is explicitly deferred.
 3. **Cloud-Agnostic `CloudStorage` Marker**: Adds a clean sub-message (`provider`, `target`, `identity`, `prefix`) to `LifecycleStage`. Authenticates via standard ambient IAM roles (AWS SDK v2 default provider chain) with zero plaintext keys stored in schemas.
 4. **Local Cloud Groups Index (`cloud_groups_index.json`)**: A local on-disk fast-lookup index allows the offloader agent to target only cloud-marked groups directly, skipping non-cloud groups with zero directory traversal overhead.
-5. **CRC32C Part Checksums & Anti-PUT Compaction**: Local pre-compaction slashes cloud PUT requests by 90%+. Formal durability requires byte-length match and hardware-accelerated CRC32C checksum verification before local NVMe files are unlinked.
+5. **In-Flight CRC32C Checksums, Size-Gated Verification & Anti-PUT Compaction**: Local pre-compaction slashes cloud PUT requests by 90%+. Formal durability combines hardware-accelerated in-flight CRC32C enforcement on every single-PUT and multipart chunk (`400 BadDigest` on wire corruption), atomic `CompleteMultipartUpload` assembly, and zero-egress `Stat` (`HeadObject`) byte-length verification (`Stat.Size == localSize`) before local NVMe files are unlinked.
 6. **Thanos-Style Crash Recovery Switch**: Checkpoint tracking (`cloud_offload_progress.json`) paired with a 3-mode switch (`auto`, `restart`, `halt-and-alert`) ensures unattended Kubernetes pods never hang on interactive prompts after power cuts or restarts.
 7. **Zero-Staging HTTP Range-GET Query Path**: Data nodes never download multi-gigabyte segment archives. Columnar slices (`timestamps.bin`, `fv.bin`) stream on demand via an L1 RAM / L2 NVMe block cache (`FileCache`).
 8. **Cross-Replica Compactor & Delayed GC**: Out-of-band maintenance worker merges parts across replica namespaces using native merge algorithms, publishing consolidated manifests with a 1-hour delayed deletion queue protecting active readers.
@@ -197,7 +197,7 @@ Subsystem 1 decouples physical cloud credentials from tenant schemas while estab
 ## Subsystem 2: Agent for Cloud Offloading (`banyand/backup/lifecycle`)
 
 ### 1. Introduction
-The Agent for Cloud Offloading is the **one-way data migration engine** embedded in BanyanDB's existing lifecycle agent. It identifies closed segments that have aged out of their preceding stage (e.g., `hot` or `warm`) into a cloud-designated stage (e.g., `cold`). It safely packages and streams those immutable parts into S3 object storage, audits remote durability via CRC32C part checksums, and prunes local NVMe blocks without data loss or reader interruption.
+The Agent for Cloud Offloading is the **one-way data migration engine** embedded in BanyanDB's existing lifecycle agent. It identifies closed segments that have aged out of their preceding stage (e.g., `hot` or `warm`) into a cloud-designated stage (e.g., `cold`). It safely packages and streams those immutable parts into S3 object storage with in-flight CRC32C enforcement, verifies remote presence and exact byte length via zero-egress `Stat`, and prunes local NVMe blocks without data loss or reader interruption.
 
 ### 2. How the Design Actually Works
 
@@ -239,19 +239,18 @@ The agent streams sealed parts to the remote bucket under `s3://<bucket>/<prefix
 
 #### Step 4: Configurable Crash Recovery Switch (`--lifecycle-resume-mode`)
 When the agent starts, it checks for an existing `cloud_offload_progress.json`. To prevent unattended background pods from hanging on interactive prompts, recovery behavior is governed by a 3-way switch:
-- **`auto` (Default)**: Inspects checkpointed part files. For files marked completed, verifies remote presence via `Stat(ctx, path)` (byte size and checksum match). Uncompleted or interrupted file uploads are restarted cleanly from byte 0 via `fs.Upload()`, while dangling S3 MPU sessions are reaped by the background MPU garbage collector.
+- **`auto` (Default)**: Inspects checkpointed part files. For files marked completed, verifies remote presence and exact byte-length match via `Stat(ctx, path)` (`Stat.Size == localSize`; multipart objects return a part-size-dependent composite `ChecksumCRC32C`, so whole-file CRC32C comparison is not used). Uncompleted or interrupted file uploads are restarted cleanly from byte 0 via `fs.Upload()`, while dangling S3 MPU sessions are reaped by the background MPU garbage collector.
 - **`restart`**: Aborts active migrations, deletes any staged uncommitted part files under that segment prefix, clears `cloud_offload_progress.json`, and restarts migration of the segment fresh from Part 1.
 - **`halt-and-alert`**: Freezes migration on the impacted group, increments the error meter (`pkg/meter`), and alerts the operator for manual verification via `bydbctl`.
 
-#### Step 5: Part Checksum Verification & Safe Local Pruning
-Formal durability verification is established through a 3-phase CRC32C checksum lifecycle:
-1. **Local Computation**: As the agent reads the local part from NVMe to stream it, it calculates hardware-accelerated `localCRC32C` in memory.
-2. **In-Flight Cloud Enforcement**: The agent attaches `localCRC32C` to the S3 upload request (`x-amz-checksum-crc32c`). S3 calculates the checksum on the fly; if network corruption or bit rot occurs in transit, S3 **rejects the upload immediately with a `400 BadDigest` error**.
-3. **Post-Upload Formal Verification**: The agent issues a zero-egress `HeadObject` call to S3 and verifies:
-   - **Byte-Length Match**: Remote `ContentLength` matches the local part component byte size exactly.
-   - **Checksum Match**: Remote `ChecksumCRC32C` matches `localCRC32C` identically.
+#### Step 5: Part Integrity Verification & Safe Local Pruning
+Formal durability verification is established through a size-agnostic, vendor-compatible 3-phase integrity contract:
+1. **In-Flight Checksum Enforcement**: `s3FS.Upload` attaches hardware-accelerated `CRC32C` (`x-amz-checksum-crc32c`) to every single `PutObject` (`< 16 MiB`) and every multipart `UploadPart` (`>= 16 MiB`). S3 validates each payload or chunk on the fly and **rejects any wire corruption immediately with `400 BadDigest`**.
+2. **Atomic Multipart Assembly**: For multipart uploads (`>= 16 MiB`), `CompleteMultipartUpload` commits atomically only after every uploaded part passes validation. Any part or completion failure aborts the upload (`AbortMultipartUpload`) so partial or corrupted objects never become visible in the bucket.
+3. **Post-Upload `Stat` Verification (`HeadObject`)**: Before local NVMe pruning (and on `auto` crash recovery), the agent issues a zero-egress `Stat(ctx, path)` (`HeadObject`) call and verifies exact byte-length match (`Stat.Size == localSize`):
+   - **Why `Stat.Size` (Not Whole-File `ChecksumCRC32C` Equality)**: S3 returns plain base64 `ChecksumCRC32C` only for single-PUT objects (`< 16 MiB`). For multipart objects (`>= 16 MiB`), S3 returns a part-size-dependent composite checksum (`<base64>-<partCount>`) computed over per-part digests rather than the whole-file byte stream. Callers must **not** compare multipart `Stat.ChecksumCRC32C` against a whole-file local CRC32C; relying on in-flight per-part `CRC32C` + atomic `CompleteMultipartUpload` + exact `Stat.Size` match keeps verification decoupled from internal multipart chunk sizes and portable across S3-compatible backends.
 
-Only after **100% of the parts** in the shard pass their checksum verification does the agent commit the snapshot:
+Only after **100% of the parts** in the shard pass this verification does the agent commit the snapshot:
 1. **Pre-Manifest Schema Sync**: The agent verifies that the immutable schema snapshot (`schemas/rev-<revision>.json`) is durable in S3 **before** publishing the manifest, eliminating any crash window with un-decodable data.
 2. **Snapshot Manifest Publication**:
    - The agent writes an immutable snapshot manifest: `shard-<shard_id>/replicas/<node_id>/manifests/<snapshot_id>.snp` (embedding `schema_revision: <revision>`) via `s3.PutObject(..., IfNoneMatch: "*")`.
@@ -271,7 +270,7 @@ In multi-replica cluster deployments (`replicas > 0`):
    - A restarted node continues using the same stable `replicas/<node_id>/` namespace.
    - It reconciles its local checkpoint (`cloud_offload_progress.json`) with committed remote state in its replica folder, resuming missing part files without re-uploading completed ones.
 3. **Autonomous Local Pruning**:
-   - Each replica verifies that its own snapshot manifest (`replicas/<node_id>/manifests/<snapshot_id>.snp`) and all its constituent parts are durably confirmed in S3 (matching byte count and CRC32C checksums).
+   - Each replica verifies that its own snapshot manifest (`replicas/<node_id>/manifests/<snapshot_id>.snp`) and all its constituent parts are durably confirmed in S3 (in-flight `CRC32C` enforcement + atomic upload completion + exact `Stat.Size` byte-length match).
    - Once remote durability of its own snapshot is verified, the replica safely prunes its local NVMe files. Pruning is 100% autonomous per node—no cross-replica coverage checks or sync barriers required.
    - **Configurable Pruning Toggle**: Adhering to Principle 2, pruning is governed by `--lifecycle-prune-local-replicas=true` (Default: `true` to reclaim NVMe disk). Operators can set this to `false` to retain local replica copies on disk alongside S3 for local fallback.
 
@@ -332,7 +331,7 @@ Because local segments are strictly retained until full remote manifest commit (
 | **Schema Deletion During Migration (Orphan Rows)** | Schema removed while segment is queued for S3 upload. | Native orphan handling routes deleted measure/stream rows to the local orphan archive (`--migration-orphan-policy=archive`), allowing remaining valid columnar parts to upload cleanly. |
 
 ### 5. Conclusion
-The Agent for Cloud Offloading provides a linear, crash-resilient ingress path into object storage. Governed by strict design principles, it couples pre-upload compaction with a 3-way configurable recovery switch (`auto`, `restart`, `halt-and-alert`), atomic `manifests/CURRENT` CAS pointer commits, and hardware-accelerated CRC32C part checksum verification, ensuring local NVMe blocks are only reclaimed after remote cloud durability is 100% verified.
+The Agent for Cloud Offloading provides a linear, crash-resilient ingress path into object storage. Governed by strict design principles, it couples pre-upload compaction with a 3-way configurable recovery switch (`auto`, `restart`, `halt-and-alert`), atomic `manifests/CURRENT` CAS pointer commits, in-flight hardware-accelerated `CRC32C` enforcement, atomic multipart assembly, and zero-egress `Stat.Size` verification, ensuring local NVMe blocks are only reclaimed after remote cloud durability is 100% verified.
 
 ---
 
@@ -720,7 +719,7 @@ Operators adjust console and `_monitoring_log` levels per module through the exi
 | :--- | :--- | :--- |
 | **Storage & LSM Engine** | Native LSM tree, `mergePolicy.getPartsToMerge` (size ratio math), local `.snp` snapshot parser, SST columnar format (`.bin`). | S3 HTTP Range-GET reader, S3 two-tier local block cache (`FileCache`), remote multipart streaming. |
 | **Trace Subsystem** | `Trace Fragment Guard` execution logic (`docs/.../trace-fragment-sampling-guard.md`), span grouping by `trace_id`. | S3 Bloom filter upload persistence, remote Bloom filter fetching for unselected candidate parts, merged output Bloom serialization. |
-| **Lifecycle & Offloading** | In-memory MemTable flusher, local segment timestamp boundary rotation, TTL calculation. | S3 Lifecycle Agent offloader (`banyand/backup/lifecycle`), S3 CRC32C checksum auditor, local NVMe pruning gate (`StatFS`), file-level `cloud_offload_progress.json` resume. |
+| **Lifecycle & Offloading** | In-memory MemTable flusher, local segment timestamp boundary rotation, TTL calculation. | S3 Lifecycle Agent offloader (`banyand/backup/lifecycle`), in-flight CRC32C + atomic multipart upload integrity, zero-egress `StatFS` byte-length pruning gate, file-level `cloud_offload_progress.json` resume. |
 | **Compactor** | Local single-shard merger, sorted K-way iterator (`mergeParts` $\to$ `mergeBlocks`). | Remote S3 Compactor daemon, atomic S3 `.snp` manifest swapping, delayed GC queue. |
 | **Cluster Metadata** | Native metadata schema repository (`banyand/metadata`), node discovery, group catalog tracking. | Protobuf extensions (`CloudStorage` sub-message on `LifecycleStage`), `cloud_groups_index.json` local index. |
 | **Remote Driver (`pkg/fs/remote/aws`)** | Basic `s3FS` with single `PutObject`, AWS default config. | Encapsulated dual-strategy `s3FS.Upload()` (`manager.Uploader`), `StatFS` (`s3.HeadObject`), `RangeReaderFS` (`s3.GetObjectInput{Range}`), `IncompleteUploadCleaner` (`ListMultipartUploads` + `AbortMultipartUpload`), `Endpoint` & `UsePathStyle` config for MinIO/Ceph. |

@@ -48,6 +48,17 @@ func newTransferClient(client *s3.Client) *transfermanager.Client {
 	})
 }
 
+// Upload streams data to S3 via AWS SDK v2 transfermanager, using a single
+// PutObject below 16 MiB and concurrent 8 MiB multipart uploads at or above 16 MiB.
+//
+// Integrity contract: transfermanager attaches hardware-accelerated CRC32C to
+// every single PutObject and every multipart UploadPart (S3 rejects wire
+// corruption with 400 BadDigest), and commits multipart objects atomically via
+// CompleteMultipartUpload (aborting on any part or completion failure so partial
+// or corrupt objects never become visible). Because S3 returns a part-size-dependent
+// composite ChecksumCRC32C ("<base64>-<partCount>") for multipart objects rather
+// than a whole-file CRC32C, post-upload verification uses exact Stat.Size match
+// instead of whole-file ChecksumCRC32C equality.
 func (s *s3FS) Upload(ctx context.Context, path string, data io.Reader) error {
 	key := s.getFullPath(path)
 

@@ -18,6 +18,7 @@
 package aws
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -27,6 +28,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -343,6 +345,96 @@ func TestS3FSStat(t *testing.T) {
 		}
 		if info.Size != 4096 || info.ETag != `"etag-meta"` || info.ChecksumCRC32C != wantCRC {
 			t.Fatalf("Stat = %+v, want Size=4096 ETag=%q CRC32C=%q", info, `"etag-meta"`, wantCRC)
+		}
+	})
+
+	t.Run("multipart_composite_crc32c_differs_from_whole_file_crc_but_size_matches", func(t *testing.T) {
+		const (
+			partSize    = defaultUploadPartSizeBytes
+			payloadSize = 17 * 1024 * 1024
+		)
+		payload := bytes.Repeat([]byte("m"), payloadSize)
+		wholeFileCRC := crc32cBase64(payload)
+
+		// Compute S3-style composite CRC32C across the 3 multipart chunks (8 MiB, 8 MiB, 1 MiB).
+		table := crc32.MakeTable(crc32.Castagnoli)
+		var partDigests []byte
+		for offset := 0; offset < len(payload); offset += partSize {
+			end := offset + partSize
+			if end > len(payload) {
+				end = len(payload)
+			}
+			var raw [4]byte
+			binary.BigEndian.PutUint32(raw[:], crc32.Checksum(payload[offset:end], table))
+			partDigests = append(partDigests, raw[:]...)
+		}
+		compositeCRC := crc32cBase64(partDigests) + "-3"
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodHead {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(payloadSize))
+			w.Header().Set("ETag", `"multipart-etag-3"`)
+			w.Header().Set("X-Amz-Checksum-Crc32c", compositeCRC)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
+			S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
+		})
+		if err != nil {
+			t.Fatalf("NewFSWithContext failed: %v", err)
+		}
+		info, err := fs.(remote.StatFS).Stat(context.Background(), "timestamps.bin")
+		if err != nil {
+			t.Fatalf("Stat failed: %v", err)
+		}
+		if info.Size != payloadSize {
+			t.Fatalf("Stat.Size = %d, want %d", info.Size, payloadSize)
+		}
+		if info.ChecksumCRC32C != compositeCRC {
+			t.Fatalf("Stat.ChecksumCRC32C = %q, want composite %q", info.ChecksumCRC32C, compositeCRC)
+		}
+		if info.ChecksumCRC32C == wholeFileCRC {
+			t.Fatalf("multipart composite CRC32C %q unexpectedly matched whole-file CRC32C %q", info.ChecksumCRC32C, wholeFileCRC)
+		}
+	})
+
+	t.Run("truncated_remote_object_size_mismatch_detected", func(t *testing.T) {
+		const (
+			expectedLocalSize   int64 = 17 * 1024 * 1024
+			truncatedRemoteSize int64 = expectedLocalSize - 4096
+		)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodHead {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.FormatInt(truncatedRemoteSize, 10))
+			w.Header().Set("ETag", `"truncated-etag"`)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
+			S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
+		})
+		if err != nil {
+			t.Fatalf("NewFSWithContext failed: %v", err)
+		}
+		info, err := fs.(remote.StatFS).Stat(context.Background(), "timestamps.bin")
+		if err != nil {
+			t.Fatalf("Stat failed: %v", err)
+		}
+		if info.Size != truncatedRemoteSize {
+			t.Fatalf("Stat.Size = %d, want truncated %d", info.Size, truncatedRemoteSize)
+		}
+		if info.Size == expectedLocalSize {
+			t.Fatalf("Stat.Size = %d unexpectedly matched expectedLocalSize %d", info.Size, expectedLocalSize)
 		}
 	})
 
