@@ -5,7 +5,8 @@ Status: replacement design, not implemented or measured. Updated 2026-12-25 for
 This document supersedes the trace-specific whole-entry, equal-key-run and
 mandatory-trailer rules in [Public query protobuf](public-query-protobuf.md) for
 the proposed release. That document still describes the existing implementation;
-its measure and stream-model contracts are unaffected.
+the [shared fragmentation revision](shared-fragmentation.md) additionally changes
+framing and byte ceilings for all three models, preserving their query semantics.
 
 ## Decisions and scope
 
@@ -24,7 +25,7 @@ secondary index / matching pass
     -> qualified trace IDs, deduplicated and selected in logical query order
     -> bounded queue of selected IDs
     -> concurrent retrieval of ALL spans of each selected trace
-    -> data-node native batches / payload fragments
+    -> data-node native batches / shared record fragments (tags and payloads)
     -> liaison per-trace deduplication and ready-event scheduling
     -> client span processing and per-trace completion
 ```
@@ -259,7 +260,7 @@ contracts, not generated schema definitions:
 | --- | --- |
 | Header | Resolved query semantics, effective row/byte caps and active-trace limit. Sent once before data. |
 | SpanBatch | trace_id, result_position and complete spans with IDs, payloads and projected tags. One trace per batch, nonempty, bounded encoded size. |
-| SpanFragment | trace_id, result_position, span_id, byte_offset, total_bytes, is_last and payload bytes; projected tags on the first fragment only. One part of one logical span, not another Span row. |
+| RecordFragment | Shared bounded record_id, record_kind, byte_offset, data, is_last and final total_bytes. The incrementally encoded span contains trace_id, result_position, span_id, projected typed tags and payload; none must fit the first fragment. Also used for oversized schema/control records. |
 | TraceComplete | trace_id, result_position and emitted logical span_count. No later data or completion may reference this trace. |
 | Progress / optional FinalStats | Delivery counters; FinalStats additionally carries completion reason, distinct nodes_queried and elapsed duration. Neither marks a trace complete nor substitutes for successful transport termination. |
 
@@ -274,13 +275,14 @@ Parity prerequisites for duplicate winners and selected results still apply;
 the new enum must not conceal content differences. Measure and stream-model
 enum values and meanings stay unchanged.
 
-For trace data events, max_chunk_bytes changes from a soft target with an
-oversized-row exception to a hard encoded-event ceiling. max_chunk_rows counts
-complete spans in SpanBatch, not traces or fragments. Update shared comments to
-state these trace-specific rules explicitly. Header, progress, TraceComplete and
-FinalStats have separately admitted control-event/server message ceilings; a tiny
-data quantum need not fit a multi-group Header. No control event carries an
-unbounded payload. Report effective data and control ceilings in the trace Header.
+For all three models, max_chunk_bytes is a hard encoded-data-frame ceiling with
+no oversized-row exception; shared server flags also cap native/public/control
+frames and HTTP events. Trace max_chunk_rows counts complete spans in SpanBatch,
+not traces or fragments. Header, progress, TraceComplete and FinalStats have
+separately admitted control credit and obey the shared server ceiling; oversized
+logical controls are fragmented too. A tiny request data quantum need not fit a
+multi-group Header. Report effective data and control ceilings in the logical
+Header, which must finish decoding before logical data begins.
 
 FinalStats, when emitted, is the last application event on a successful producer
 path and uses the existing EXHAUSTED / LIMIT_REACHED / SHORT_CIRCUITED meanings.
@@ -335,16 +337,17 @@ trace-specific HTTP forwarding adapter in banyand/liaison/http for the native
 trace route and the trace branch of BydbQL. The existing server.go registers
 generated gateway handlers; stock clean EOF does not synthesize this envelope.
 Use a custom forwarding/route integration instead of relying on that behavior.
-Preserve authentication, cancellation, middleware and measure/stream routes.
+Preserve authentication, cancellation and middleware. Measure/stream routes adopt
+the same shared fragment framing while retaining their own completion semantics.
 Replace the trace path's receiveWholeChunks interceptor allowance of
 math.MaxInt32 with a configured receive cap that covers its admitted data/control
 events. For BydbQL, use the prepared statement's model dispatch rather than
-changing receive behavior for unrelated model queries or adding a second parser.
+adding a second statement parser. The shared size flags apply to all model paths.
 
 The adapter forwards each event as it arrives and shares a metadata-only event
 validator with bydbctl: identities/positions, active fragment offset/length/count
 state, required tag presence, completed records and Header state. It does not
-reassemble payloads or retain every received span ID; exact content/dedup is the
+reassemble whole payloads/tags or retain every received span ID; exact content/dedup is the
 producer's responsibility and the full test oracle checks it independently.
 All validator maps/capacities and simultaneous protobuf/JSON/base64 buffers are
 charged to an adapter budget. Reserve before growth; exhaustion cancels upstream
@@ -358,43 +361,48 @@ TraceComplete. Verify this through the real gateway, not only a validator stub.
 bydbctl uses the same rules for streamed file/stdout records and a nonzero exit
 status on failure. This is a transport convention, not another query/mode.
 
-### Large spans and payload fragments
+### Large spans, tags and shared record fragments
 
 Use SpanBatch for complete spans that fit the effective scheduling/message cap.
-A larger payload uses SpanFragment so another trace can send between its pieces.
-For each (trace_id, span_id), offsets start at zero, are contiguous and increasing,
-total_bytes is fixed, and is_last is true exactly when offset + payload length
-reaches total_bytes. Reject overflow, gaps, overlap, conflicting lengths, repeated
-starts, changed tags, empty nonterminal pieces and data after the final piece.
-A zero-byte payload uses a complete SpanBatch entry. An omitted payload under
-exclude_span is not a fragmented empty payload.
+A larger span uses the [shared RecordFragment contract](shared-fragmentation.md),
+including oversized tags, arrays, IDs and payload bytes. Offset/length describe
+the complete encoded logical span, not just its payload. A bounded numeric
+record_id identifies pieces; full model IDs and tags are inside the incrementally
+encoded record, not repeated in an unbounded envelope. final total_bytes is
+checked on is_last; it need not be discovered before the first piece is sent.
+Reject overflow, gaps, overlaps, changed kinds, conflicting final lengths,
+repeated starts, empty nonterminal pieces and data after the final piece.
 
 Each logical span uses either complete-span or fragment encoding, never both.
-Tags/projection layout must be complete on its first fragment; layout is fixed at
-planning time with explicit nulls for missing projected values. Only payload bytes
-are fragmented. Oversized tag metadata that cannot fit one admitted frame fails
-with RESOURCE_EXHAUSTED. A fragment-aware consumer can stream payload bytes to its
-processor or a file; a consumer rebuilding an entire Span pays that memory cost.
+Projection layout is fixed at planning time with explicit nulls, but its wire
+representation and tag values may cross fragments. Large metadata is not a
+frame-size rejection. Zero-payload and exclude_span results can still need
+fragments when their tags are large. Consumers incrementally decode typed fields
+and may write values to a file; rebuilding an entire Span is an explicitly
+budgeted consumer choice. No server adapter may marshal or reassemble the whole
+span merely to split it again. Oversized logical schema/control records use the
+same framing layer.
 
 Use at most one open fragmented span per active trace, with a bounded number of
 active traces. Within that trace, finish the open span before starting another
 logical span; another trace may run between any two fragments. The public sender
 applies a byte/frame quantum Q: each data message
-fits Q including its envelope, and after each message it selects the next ready
+fits Q including its envelope, and after each data message it selects the next ready
 trace in round-robin order. Q respects max_chunk_bytes and transport message caps.
-If a data envelope cannot fit, fail rather than silently exceed Q. This may occur
-midstream when an actual ID/tag width is first known. Choose
+If even the bounded fixed framing envelope cannot fit, fail rather than silently
+exceed Q. Large variable-length IDs/tags are carried inside fragments. Choose
 and report a concrete Q before benchmark runs; do not tune it after seeing results.
 
-Example with a 16 MiB prompt on A and an illustrative 256 KiB encoded-message cap:
+Example with a 16 MiB prompt or tag on A and a 256 KiB encoded-message cap
+(A/prompt labels are explanatory; the envelope carries a numeric record_id):
 
 ```text
-SpanFragment(A, prompt, offset=0, ...)
+RecordFragment(A/prompt, offset=0, ...)
 SpanBatch(B): small spans
 TraceComplete(B)
-SpanFragment(A, prompt, offset=next_offset, ...)
-...                         # offsets count actual payload bytes, excluding envelope
-SpanFragment(A, prompt, ..., is_last=true)
+RecordFragment(A/prompt, offset=next_offset, ...)
+...                         # offsets count encoded logical-record bytes
+RecordFragment(A/prompt, ..., is_last=true, total_bytes=...)
 TraceComplete(A)
 ```
 
@@ -405,26 +413,34 @@ worker slots are stalled. Native inter-node frames must also respect a bounded
 quantum; fragmenting only at the public handler leaves an internal giant-message
 stall intact.
 
-Define two explicit effective data caps: Q_public <= the trace max_chunk_bytes,
-server send cap and available output credit; Q_native <= the Scan chunk cap,
-node send cap, liaison receive cap and per-source credit. Count the enclosing
-StreamQueryResponse or ScanResponse and codec overhead, respectively, before
-fragmenting. The caps need not be equal: liaison may re-fragment a native piece
-without rebuilding the span, charging input/output overlap. Controls use their
-own bounded cap on each hop. Fail if one required header/tag record cannot fit.
+Use the common --streaming-max-frame-bytes flag (proposed default 2 MiB) for
+trace, stream and measure, plus --streaming-http-max-event-bytes (2 MiB) for
+actual HTTP JSON envelopes. Define independent effective native/public data caps
+from the configured ceiling, applicable request/Scan cap, sender/receiver limits
+and memory-derived output allowance. Count enclosing StreamQueryResponse,
+BydbQL or ScanResponse and codec overhead before fragmenting. Caps need not be
+equal: liaison may incrementally transcode/re-fragment without rebuilding the
+span, charging input/output overlap. Controls have separate credit but obey the
+same server/transport ceilings, fragmenting large metadata when necessary.
 The current queue client receives up to 32 MiB (pub/client.go); the liaison
 server's 16 MiB defaultRecvSize bounds incoming public requests, not client-side
 response reception. Neither is an automatic public-client receive negotiation.
 Set and record actual per-hop caps, including gateway gRPC reception and HTTP
 encoding expansion. Clients must configure a response receive cap >= Q_public.
 
-Payload fragmentation does not automatically make storage decoding incremental.
+Record fragmentation does not automatically make storage decoding incremental.
 A compressed block or current span decoder may require a larger allocation than
 Q. Admit the actual minimum decoding unit before reading/decompressing it, charge
 any retained span backing buffer across fragment sends, and reject units that
 cannot fit. Supporting a payload larger than that unit's admitted memory requires
 an incremental decoder or separately designed bounded spill path. Do not claim
 fragmentation removes that limitation or omit oversized spans with a warning.
+
+These are application messages above gRPC, not HTTP/2 DATA frames. Keep the
+server-streaming RPC shape; bidirectional streaming does not allow a client to
+receive part of one giant protobuf message. The [shared transport contract](shared-fragmentation.md#relationship-to-grpc-and-http2)
+defines exact message-body accounting and pre-encoding reservation, backed by
+the [gRPC research](grpc-fragmentation-research.md).
 
 ## Internal execution, source completion and ownership
 
@@ -535,8 +551,11 @@ without establishing N1's winning bytes, even a hash comparison is not available
 The old merge also reads sources in node-name order within equal-key runs; do not
 claim this is a new determinism penalty without measuring the matched old path.
 
-At the first event of a span, reserve ID-set growth and decide keep/drop. If kept,
-forward all its fragments from that source; never combine pieces from different
+Incrementally read the span record's canonical identity prefix, which may cross
+fragments. Reserve full ID-set growth and decide keep/drop before forwarding;
+pause upstream and retain only charged prefix/identity state until that decision.
+If kept, forward that prefix and the remaining record from the same source;
+never combine pieces from different
 copies. If dropped, discard that copy through its end without buffering it.
 Failure midway through a winning span fails the query; do not switch replicas
 mid-payload. Complete spans use the same decision. Count the logical span only
@@ -577,7 +596,7 @@ selection cursors + exact trace-ID state + queued selected IDs
 The trace-ID term includes positive, skipped, absent, negative and in-flight
 qualification entries keyed by retained view/source as needed, expiry structures
 and their capacities. The source term includes retained read-view handles,
-first-fragment projected-tag ownership and keep/drop state for the remainder of
+incremental tag parser state, any tags retained for query operators, and keep/drop state for the remainder of
 a duplicated fragmented span. Charge these while draining a dropped copy too;
 dropping its payload does not remove its parser/cursor state.
 
@@ -622,14 +641,16 @@ reproducible scenarios and gates. Implementation tests must cover these invarian
    and cancellation releases both phases and all leases without a deadlock.
 7. Logical ordering/offset/limit remain correct despite B completing before A;
    repeated candidate IDs across index pages/stages are never selected twice.
-8. Validate exact fragment offsets, length, first-fragment tags, one encoding per
+8. Validate exact fragment offsets, final length, incremental typed tags, one encoding per
    span, one TraceComplete, count agreement, no data after completion, and errors
    after some traces completed. OK with missing completion is a protocol failure.
 9. Standalone multi-group, distributed copies, native/OTLP payloads, projection,
    exclude_span, segment completion, retained stages and unsupported-plan preflight.
-10. Total trace or span payload exceeds the wire cap but fragments fit and the
-    actual storage unit is admitted: exact bytes arrive. Oversized metadata or
-    decode units fail before unbudgeted allocation, with no omissions or OOM.
+10. A span payload, single tag, field/array, ID or schema exceeds the wire cap but
+    fragments fit and the actual storage/operator units are admitted: exact typed
+    values arrive. Test tag-only oversized spans and exclude_span. Actual decode
+    or operator units exceeding the budget fail before unbudgeted allocation,
+    with no omissions or OOM; metadata is not rejected merely for crossing a frame.
 11. Forced trace-ID hash collisions preserve distinct full IDs. Safe frontier
     eviction checks all sources, ASC/DESC and equality; unknown bounds retain
     identity. Repeated rejected hits perform one qualification per retained view.
@@ -649,7 +670,8 @@ Update trace/BydbQL protobuf response definitions and comments, shared-option un
 comments, native codecs, repository-generated bindings, all adapters and client
 guides in their implementing PRs. Remove assumptions that a TraceChunk is a whole
 trace, that arrival order equals result order, and that all models require the
-same success trailer. Preserve unrelated unary and measure/stream behavior.
+same success trailer. Preserve unary and model query semantics; measure/stream
+adopt the shared framing/flags through their own implementation workstreams.
 
 Implement selection/qualification and native owned readers first, then per-trace
 merge/dedup/scheduling, then public adapters and documentation, with focused tests
@@ -667,8 +689,13 @@ opt-in proposal.
 | --- | --- |
 | [#14397](https://github.com/apache/skywalking/issues/14397) | Streaming index/qualification and selected-ID handoff; retained view/release protocol; incremental all-span retrieval, native bounded frames/fragments, source completion, standalone multi-group and ownership. The single-ID reader proposed in PR #1577 is a prerequisite to inspect/integrate, not already present in this checkout. |
 | [#14398](https://github.com/apache/skywalking/issues/14398) | Exact per-trace dedup and prerequisite parity fixes, final logical selection/pagination, bounded active-trace scheduling, fair interleaving and global TraceComplete. |
-| [#14399](https://github.com/apache/skywalking/issues/14399) | Replace trace StreamQuery response contract, payload fragments, positions/completion, BydbQL/HTTP/bydbctl adapters, bindings, comments and guides; no opt-in mode. |
+| [#14399](https://github.com/apache/skywalking/issues/14399) | Shared RecordFragment schema, maximum-frame flags and adapters; trace response replacement with fragmentable tags/payloads/schema, positions/completion, BydbQL/HTTP/bydbctl, bindings, comments and guides; no opt-in mode. Stream/measure activation remains in their model trackers. |
 | [#14400](https://github.com/apache/skywalking/issues/14400) | Deterministic two-phase, multi-trace stall/fragment/cancellation tests and large-prompt benchmarks with source and memory evidence. |
+
+Native tag fragmentation belongs to #14397; fair scheduling of large-tag fragments
+belongs to #14398. #14400 includes metadata-only large-record cases and shared
+cross-model frame-boundary fixtures. See [shared ownership](shared-fragmentation.md#acceptance-and-implementation-ownership)
+for stream/measure adoption and the issue-body updates to publish with this design.
 
 Each child owns its focused correctness and resource tests. Larger trackers may
 need sequential reviewable PRs; this document neither creates more issues nor
@@ -679,6 +706,6 @@ single-ID native-reader foundation. Its initial scope does not need to expand to
 the entire pipeline in one PR. Review its block ownership, memory accounting,
 cancellation and native Scan tests on their own merits. Follow-up changes under
 #14397 add streaming selection/qualification, shared retained views and native
-payload fragmentation. Merging that foundation alone must not close #14397 or
+record fragmentation including tags. Merging that foundation alone must not close #14397 or
 claim completion of this design; the public replacement remains gated on all four
 workstreams.
