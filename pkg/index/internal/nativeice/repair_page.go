@@ -525,6 +525,33 @@ func (r *repairDocValueReader) valuesContext(ctx context.Context, documentNumber
 	return decodeRepairDocValueTermsAll(encoded, r.path)
 }
 
+func (r *repairDocValueReader) hasValuesContext(ctx context.Context, documentNumber uint64) (bool, error) {
+	chunkNumber := documentNumber / docValueDocumentsPerChunk
+	if r.chunkNumber != chunkNumber {
+		if err := r.loadChunkContext(ctx, chunkNumber); err != nil {
+			return false, err
+		}
+	}
+	if err := r.reserveChunkBuffers(ctx, 0, 0, 0); err != nil {
+		return false, err
+	}
+	position := sort.Search(len(r.header), func(index int) bool {
+		return r.header[index].documentNumber >= documentNumber
+	})
+	if position == len(r.header) || r.header[position].documentNumber != documentNumber {
+		return false, nil
+	}
+	start := uint64(0)
+	if position > 0 {
+		start = r.header[position-1].valueEnd
+	}
+	end := r.header[position].valueEnd
+	if end < start || end > uint64(len(r.decodedBuffer)) {
+		return false, corruptError("segment %q has invalid doc-value bounds in a chunk", r.path)
+	}
+	return end > start, nil
+}
+
 //nolint:contextcheck // Legacy context-free maintenance path; query callers use the context-aware variant.
 func (r *repairDocValueReader) loadChunk(chunkNumber uint64) error {
 	return r.loadChunkContext(context.Background(), chunkNumber)
