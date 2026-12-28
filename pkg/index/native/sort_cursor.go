@@ -24,12 +24,34 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync/atomic"
 
 	roaringpkg "github.com/RoaringBitmap/roaring"
 
 	"github.com/apache/skywalking-banyandb/pkg/index/internal/nativeice"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 )
+
+// SortSegmentHook observes lazy segment activation in SortCursor.
+type SortSegmentHook func(ctx context.Context, segmentOrder int, segmentID uint64, retainedBytes uint64) error
+
+type sortSegmentHookHolder struct {
+	fn SortSegmentHook
+}
+
+var sortSegmentHook atomic.Pointer[sortSegmentHookHolder]
+
+// SetSortSegmentHookForTest installs a process-wide callback invoked before
+// SortCursor lazily activates each segment. Tests must serialize overrides and
+// call the returned restore function.
+func SetSortSegmentHookForTest(fn SortSegmentHook) func() {
+	var next *sortSegmentHookHolder
+	if fn != nil {
+		next = &sortSegmentHookHolder{fn: fn}
+	}
+	prev := sortSegmentHook.Swap(next)
+	return func() { sortSegmentHook.Store(prev) }
+}
 
 // SortKey is a complete keyset cursor position. Segment and document
 // coordinates make equal repeated values and duplicate identifiers stable.
@@ -52,6 +74,14 @@ type SortKey struct {
 type SortCursorRequest struct {
 	Selection TermSetRequest
 	Range     *RangeRequest
+	// IndexedSortValues guarantees that every sort doc value is also an exact indexed term.
+	// It enables incremental dictionary traversal; raw/analyzed-only sort values retain the compatibility scan.
+	IndexedSortValues bool
+	// SortValuePrefix restricts ordered terms to the exact sort-value encoding, excluding numeric trie approximations.
+	SortValuePrefix []byte
+	// Filter narrows candidates at posting level per segment before decoding
+	// any document, avoiding upfront cross-segment matching-ID materialization.
+	Filter    *PostingFilter
 	SortField string
 	Desc      bool
 	PageSize  int
@@ -73,7 +103,10 @@ type sortCursorSegment struct {
 	segment    *memorySegment
 	segmentID  uint64
 	candidates *roaringpkg.Bitmap
+	timeClass  timeClass
 	all        bool
+	loaded     bool
+	exhausted  bool
 	// timeExact records that every candidate here is already known to be in
 	// the query's time range, because the range contains the segment's bounds
 	// or the _timestamp trie selected exactly the in-range documents. It lets
@@ -82,22 +115,48 @@ type sortCursorSegment struct {
 	timeExact bool
 }
 
-// SortCursor retains per-segment candidate bitmaps and one page-sized frontier
-// per call. It never materializes the complete hit list. The caller keeps the
-// ReadView pinned until Close and must not use the view concurrently with its
-// own Close.
+// SortCursor traverses exact indexed sort values with bounded posting readers,
+// dictionary cursors and one equal-key run per active segment. Raw-only sort
+// values retain the compatibility candidate-bitmap and page-frontier path.
+// Equal-key runs (including missing values) require memory proportional to their
+// width. The caller keeps the ReadView pinned until Close and must not close
+// the view concurrently with cursor operations.
 //
 //nolint:govet // cursor state is grouped by pinned view and continuation.
 type SortCursor struct {
-	view      *ReadView
-	ctx       context.Context
-	sortField string
-	desc      bool
-	pageSize  int
-	timeRange *TimeRange
-	after     *SortKey
-	segments  []sortCursorSegment
-	closed    bool
+	view           *ReadView
+	ctx            context.Context
+	request        SortCursorRequest
+	patterns       compiledTermPatterns
+	filter         *compiledPostingFilter
+	sortField      string
+	desc           bool
+	pageSize       int
+	timeRange      *TimeRange
+	after          *SortKey
+	afterTimestamp int64
+	segments       []sortCursorSegment
+	segIndexByID   map[uint64]int
+	ordered        *orderedSortCursor
+	lazy           bool
+	closed         bool
+}
+
+func validateSortCursorSelection(request SortCursorRequest) error {
+	switch {
+	case request.Range != nil:
+		if len(request.Selection.Terms) != 0 || request.Selection.Field != "" {
+			return fmt.Errorf("sort cursor cannot combine range and exact selection: %w", ErrInvalidQuery)
+		}
+		return nil
+	case len(request.Selection.Terms) == 0 && len(request.Selection.Prefix) == 0 && len(request.Selection.Wildcard) == 0 && len(request.Selection.WildcardPatterns) == 0:
+		if request.Selection.Field != "" {
+			return fmt.Errorf("sort cursor empty selection requires no field: %w", ErrQueryLimit)
+		}
+		return nil
+	default:
+		return validateTermSetRequest(request.Selection)
+	}
 }
 
 // sortCursorCandidates computes one segment's starting candidate set for a
@@ -110,9 +169,6 @@ func sortCursorCandidates(
 ) (candidates *roaringpkg.Bitmap, all bool, err error) {
 	switch {
 	case request.Range != nil:
-		if len(request.Selection.Terms) != 0 || request.Selection.Field != "" {
-			return nil, false, fmt.Errorf("sort cursor cannot combine range and exact selection: %w", ErrInvalidQuery)
-		}
 		rangeRequest := *request.Range
 		if rangeRequest.Scope.SeriesField == "" {
 			rangeRequest.Scope = request.Selection.Scope
@@ -120,18 +176,12 @@ func sortCursorCandidates(
 		candidates, err = rangeCandidates(ctx, segment, rangeRequest)
 		return candidates, false, err
 	case len(request.Selection.Terms) == 0 && len(request.Selection.Prefix) == 0 && len(request.Selection.Wildcard) == 0 && len(request.Selection.WildcardPatterns) == 0:
-		if request.Selection.Field != "" {
-			return nil, false, fmt.Errorf("sort cursor empty selection requires no field: %w", ErrQueryLimit)
-		}
 		if request.Selection.Scope.SeriesField == "" {
 			return nil, true, nil
 		}
 		candidates, err = seriesCandidates(ctx, segment, request.Selection.Scope)
 		return candidates, false, err
 	default:
-		if validateErr := validateTermSetRequest(request.Selection); validateErr != nil {
-			return nil, false, validateErr
-		}
 		// MaxCandidates is deferred to the cross-segment total check NewSortCursor
 		// makes after time narrowing, like the original per-term selection already did.
 		selection := request.Selection
@@ -155,9 +205,25 @@ func (v *ReadView) NewSortCursor(ctx context.Context, request SortCursorRequest)
 	if request.Range != nil && len(request.Selection.WildcardPatterns) != 0 {
 		return nil, fmt.Errorf("sort cursor cannot combine range and wildcard pattern selection: %w", ErrInvalidQuery)
 	}
+	if err := validateSortCursorSelection(request); err != nil {
+		return nil, err
+	}
+	compiledFilter, filterErr := compilePostingFilter(ctx, request.Filter)
+	if filterErr != nil {
+		return nil, filterErr
+	}
+
+	hasMaxCandidates := request.Selection.MaxCandidates != 0 || (request.Range != nil && request.Range.MaxCandidates != 0)
 	cursor := &SortCursor{
-		view: v, ctx: ctx, sortField: request.SortField, desc: request.Desc,
-		pageSize: request.PageSize, timeRange: request.Selection.Scope.TimeRange,
+		view:      v,
+		ctx:       ctx,
+		request:   request,
+		filter:    compiledFilter,
+		sortField: request.SortField,
+		desc:      request.Desc,
+		pageSize:  request.PageSize,
+		timeRange: request.Selection.Scope.TimeRange,
+		lazy:      !hasMaxCandidates,
 	}
 
 	if len(v.root.segments) == 0 && len(request.Selection.WildcardPatterns) == 0 {
@@ -168,81 +234,193 @@ func (v *ReadView) NewSortCursor(ctx context.Context, request SortCursorRequest)
 	if patternErr != nil {
 		return nil, patternErr
 	}
+	cursor.patterns = selectionPatterns
 	if len(v.root.segments) == 0 {
 		return cursor, nil
 	}
+
+	var order []int
+	if request.SortField == timestampField {
+		order = v.topTimeSegmentOrder(request.Desc)
+	} else {
+		order = make([]int, len(v.root.segments))
+		for i := range order {
+			order[i] = i
+		}
+	}
+	cursor.segIndexByID = make(map[uint64]int, len(order))
+	timeRange := request.Selection.Scope.TimeRange
 	var total uint64
-	for index, current := range v.root.segments {
+	for _, index := range order {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		current := v.root.segments[index]
 		segment, ok := current.(*memorySegment)
 		if !ok {
 			return nil, fmt.Errorf("sort cursor segment %d has type %T", index, current)
 		}
-		candidates, all, err := sortCursorCandidates(ctx, segment, request, selectionPatterns)
-		if err != nil {
-			return nil, err
-		}
-		// Narrow to the query's time range before the cursor retains anything.
-		// A disjoint segment is dropped outright; an overlapping one keeps only
-		// the documents the range can match, so the per-document comparison
-		// later is redundant for them.
-		// Same source the cursor projects against, so the narrowing and the
-		// later per-document check can never disagree.
-		timeRange := request.Selection.Scope.TimeRange
+		// Classify the time footer upfront: disjoint segments never allocate
+		// candidate bitmaps or enter the cursor segment list.
 		class := classifyTime(segment.handle, timeRange)
 		if class == timeDisjoint {
 			v.owner.recordTimeClass("disjoint")
 			continue
 		}
-		beforeCardinality := cardinalityOf(segment, candidates)
-		timeExact := true
-		if class == timeOverlap {
-			narrowed, exact, narrowErr := narrowCandidatesToRange(ctx, segment, candidates, class, timeRange)
-			if narrowErr != nil {
-				return nil, narrowErr
+		seg := sortCursorSegment{
+			segment:   segment,
+			segmentID: uint64(index),
+			timeClass: class,
+		}
+		if hasMaxCandidates {
+			if err := cursor.loadSegment(ctx, len(cursor.segments), &seg); err != nil {
+				return nil, err
 			}
-			if exact {
-				candidates, timeExact = narrowed, true
-				// The "all documents" path walks every ordinal. Once the trie
-				// has selected the in-range ones, the candidates are that set.
-				if all {
-					all = false
-				}
-			} else {
-				timeExact = false
+			if seg.candidates != nil {
+				total += seg.candidates.GetCardinality()
+			}
+			if request.Selection.MaxCandidates != 0 && total > request.Selection.MaxCandidates {
+				return nil, ErrQueryLimit
+			}
+			if request.Range != nil && request.Range.MaxCandidates != 0 && total > request.Range.MaxCandidates {
+				return nil, ErrQueryLimit
 			}
 		}
-		recordSegmentTimeClass(v.owner, class, timeExact, beforeCardinality, cardinalityOf(segment, candidates))
-		// Accumulated after narrowing, and after the "all documents" path has
-		// become an explicit candidate set, so a document the range excludes is
-		// never charged against the caller's limit. This must add to total, not
-		// replace it: MaxCandidates is a cross-segment budget (see NewSortCursor's
-		// doc comment), so a document decoded in an earlier segment this call
-		// still counts here.
-		if all {
-			total += segment.handle.count
-		} else if candidates != nil {
-			total += candidates.GetCardinality()
-		}
-		if request.Selection.MaxCandidates != 0 && total > request.Selection.MaxCandidates {
-			return nil, ErrQueryLimit
-		}
-		if request.Range != nil && request.Range.MaxCandidates != 0 && total > request.Range.MaxCandidates {
-			return nil, ErrQueryLimit
-		}
-		cursor.segments = append(cursor.segments, sortCursorSegment{
-			segment: segment, segmentID: uint64(index), candidates: candidates, all: all, timeExact: timeExact,
-		})
+		cursor.segIndexByID[seg.segmentID] = len(cursor.segments)
+		cursor.segments = append(cursor.segments, seg)
+	}
+	if err := cursor.enableOrdered(ctx, hasMaxCandidates); err != nil {
+		return nil, err
 	}
 	return cursor, nil
+}
+
+func (c *SortCursor) enableOrdered(ctx context.Context, hasMaxCandidates bool) error {
+	if hasMaxCandidates || (!c.request.IndexedSortValues && c.sortField != timestampField) {
+		return nil
+	}
+	// Older or raw native segments may carry sort-only values with no ordered dictionary.
+	for _, seg := range c.segments {
+		_, frequency, err := seg.segment.handle.reader.FieldStats(c.sortField)
+		if err != nil {
+			return err
+		}
+		if frequency == 0 {
+			names, nameErr := seg.segment.handle.fieldNames()
+			if nameErr != nil {
+				return nameErr
+			}
+			if _, present := names[c.sortField]; present {
+				return nil
+			}
+		}
+	}
+	if err := query.ReserveAllocation(ctx, uint64(len(c.segments))*8+64); err != nil {
+		return err
+	}
+	c.ordered = newOrderedSortCursor(c)
+	return nil
+}
+
+// loadSegment evaluates postings, filter, and time narrowing for one segment
+// and stores its privately owned, run-optimized candidate bitmap.
+func (c *SortCursor) loadSegment(ctx context.Context, segOrder int, seg *sortCursorSegment) error {
+	if c.lazy {
+		if h := sortSegmentHook.Load(); h != nil && h.fn != nil {
+			if err := h.fn(ctx, segOrder, seg.segmentID, c.RetainedBytes()); err != nil {
+				return err
+			}
+		}
+	}
+	candidates, all, err := sortCursorCandidates(ctx, seg.segment, c.request, c.patterns)
+	if err != nil {
+		return err
+	}
+	if c.filter != nil {
+		if all {
+			candidates = roaringpkg.New()
+			candidates.AddRange(0, seg.segment.handle.count)
+			all = false
+		}
+		candidates, err = narrowByFilter(ctx, seg.segment, candidates, c.filter)
+		c.filter.clearSegment(seg.segment)
+		if err != nil {
+			return err
+		}
+	}
+	beforeCardinality := cardinalityOf(seg.segment, candidates)
+	timeExact := true
+	if seg.timeClass == timeOverlap {
+		narrowed, exact, narrowErr := narrowCandidatesToRange(ctx, seg.segment, candidates, seg.timeClass, c.timeRange)
+		if narrowErr != nil {
+			return narrowErr
+		}
+		if exact {
+			candidates, timeExact = narrowed, true
+			all = false
+		} else {
+			timeExact = false
+		}
+	}
+	recordSegmentTimeClass(c.view.owner, seg.timeClass, timeExact, beforeCardinality, cardinalityOf(seg.segment, candidates))
+	if all {
+		candidates = roaringpkg.New()
+		candidates.AddRange(0, seg.segment.handle.count)
+	}
+	if candidates != nil && len(seg.segment.deleted) > 0 {
+		for number := range seg.segment.deleted {
+			candidates.Remove(uint32(number))
+		}
+	}
+	seg.loaded = true
+	seg.timeExact = timeExact
+	if candidates == nil || candidates.IsEmpty() {
+		seg.candidates = nil
+		seg.exhausted = true
+		return nil
+	}
+	candidates.RunOptimize()
+	seg.candidates = candidates
+	return nil
+}
+
+// pageCtx pairs the caller's pull context (cancellation/deadline) with the
+// cursor's allocation scope when one was attached at creation time.
+func (c *SortCursor) pageCtx(ctx context.Context) context.Context {
+	if scope, ok := query.AllocationScopeFromContext(c.ctx); ok {
+		return query.WithExistingAllocationScope(ctx, scope)
+	}
+	return ctx
+}
+
+// RetainedBytes reports query-owned reader buffers, equal-key runs and cursor
+// continuation state, or candidate bitmaps on the compatibility path. Shared
+// pinned-index caches and the returned page are accounted by their owners.
+func (c *SortCursor) RetainedBytes() uint64 {
+	if c == nil || c.closed {
+		return 0
+	}
+	if c.ordered != nil {
+		return c.ordered.retainedBytes()
+	}
+	var total uint64
+	for i := range c.segments {
+		seg := &c.segments[i]
+		if !seg.loaded || seg.exhausted || seg.candidates == nil {
+			continue
+		}
+		total += seg.candidates.GetSizeInBytes() + 64
+	}
+	if c.after != nil {
+		total += uint64(len(c.after.Value)+len(c.after.Identifier)) + 64
+	}
+	return total
 }
 
 // NextPage returns the next ordered page and advances its keyset position.
 // Cancellation is checked between candidates and leaves the cursor closeable.
 //
-//nolint:contextcheck // The cursor owns the allocation scope from creation; the page context adds cancellation.
+//nolint:contextcheck // pageCtx merges pull cancellation with the active allocation scope.
 func (c *SortCursor) NextPage(ctx context.Context) ([]SortedHit, error) {
 	if c == nil || c.closed {
 		return nil, errors.New("native: sort cursor closed")
@@ -253,21 +431,55 @@ func (c *SortCursor) NextPage(ctx context.Context) ([]SortedHit, error) {
 	if err := c.ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := query.ReserveAllocation(c.ctx, uint64(c.pageSize)*128); err != nil {
+	pageCtx := c.pageCtx(ctx)
+	if c.ordered != nil {
+		return c.ordered.nextPage(pageCtx)
+	}
+	if err := query.ReserveAllocation(pageCtx, uint64(c.pageSize)*128); err != nil {
 		return nil, err
 	}
 	frontier := &sortedFrontier{items: make([]sortableHit, 0, c.pageSize)}
-	for _, current := range c.segments {
-		if c.after == nil {
-			handled, err := c.scanLadderFirstPage(ctx, current, frontier)
-			if err != nil {
+	for i := range c.segments {
+		seg := &c.segments[i]
+		if seg.exhausted {
+			continue
+		}
+		if c.sortField == timestampField {
+			if c.retireTimestampSegment(seg) {
+				continue
+			}
+			// Segments are in topTimeSegmentOrder: once the frontier is full and
+			// this segment's time bounds cannot beat its worst item, no later
+			// segment can beat it either, so skip loading the remaining segments.
+			if len(frontier.items) >= c.pageSize && !frontier.items[0].missing &&
+				topTimeSegmentCannotBeat(seg.segment.handle, frontier.items[0].hit.Timestamp, c.desc) {
+				break
+			}
+		}
+		if !seg.loaded && !seg.all {
+			if err := c.loadSegment(pageCtx, i, seg); err != nil {
 				return nil, err
 			}
-			if handled {
+			if seg.exhausted {
 				continue
 			}
 		}
-		if _, err := c.scanSegment(ctx, current, current.candidates, frontier); err != nil {
+		var (
+			handled bool
+			err     error
+		)
+		if c.sortField == timestampField {
+			handled, err = c.scanTimestampTriePage(pageCtx, seg, frontier)
+		} else {
+			handled, err = c.scanLadderPage(pageCtx, seg, frontier)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if handled {
+			continue
+		}
+		if _, err := c.scanSegment(pageCtx, seg, seg.candidates, frontier); err != nil {
 			return nil, err
 		}
 	}
@@ -277,7 +489,7 @@ func (c *SortCursor) NextPage(ctx context.Context) ([]SortedHit, error) {
 	for _, item := range ordered {
 		bytes += uint64(len(item.value))*2 + uint64(len(item.hit.Identifier))
 	}
-	if err := query.ReserveAllocation(c.ctx, bytes); err != nil {
+	if err := query.ReserveAllocation(pageCtx, bytes); err != nil {
 		return nil, err
 	}
 	result := make([]SortedHit, len(ordered))
@@ -285,32 +497,132 @@ func (c *SortCursor) NextPage(ctx context.Context) ([]SortedHit, error) {
 		result[index] = SortedHit{QueryHit: item.hit, SortValue: append([]byte(nil), item.value...), Missing: item.missing}
 	}
 	if len(result) > 0 {
-		last := result[len(result)-1]
-		c.after = &SortKey{
-			Value: append([]byte(nil), last.SortValue...), Missing: last.Missing,
-			Identifier: append([]byte(nil), last.Identifier...), Segment: last.Segment,
-			DocumentNumber: last.DocumentNumber,
-		}
+		c.recordPageEmitted(result)
 	}
 	return result, nil
 }
 
-// scanLadderFirstPage serves the first page of one segment from the sort field's ladder: the descent selects a superset of
-// the segment's first pageSize documents, so only those are decoded instead of every candidate. It reports false, leaving
-// the frontier untouched, when the ladder cannot prove the result, and the caller scans every candidate. The retained
-// candidate bitmap is never replaced, so later pages stay exact.
-func (c *SortCursor) scanLadderFirstPage(ctx context.Context, current sortCursorSegment, frontier *sortedFrontier) (bool, error) {
-	live := current.candidates
-	if current.all {
-		live = roaringpkg.New()
-		live.AddRange(0, current.segment.handle.count)
+// recordPageEmitted removes emitted ordinals from their segments so multi-page
+// trie/ladder descents advance past emitted hits and exhausted segments release
+// their candidate bitmaps immediately.
+func (c *SortCursor) recordPageEmitted(result []SortedHit) {
+	for _, hit := range result {
+		if segIdx, ok := c.segIndexByID[hit.Segment]; ok {
+			seg := &c.segments[segIdx]
+			if seg.candidates != nil {
+				seg.candidates.Remove(uint32(hit.DocumentNumber))
+				if seg.candidates.IsEmpty() {
+					seg.candidates = nil
+					seg.exhausted = true
+				}
+			}
+		}
 	}
-	selected, ok, err := ladderSelection(ctx, current.segment, c.sortField, live, c.desc, uint64(c.pageSize))
+	last := result[len(result)-1]
+	c.after = &SortKey{
+		Value: append([]byte(nil), last.SortValue...), Missing: last.Missing,
+		Identifier: append([]byte(nil), last.Identifier...), Segment: last.Segment,
+		DocumentNumber: last.DocumentNumber,
+	}
+	c.afterTimestamp = last.Timestamp
+	if c.sortField == timestampField {
+		// Retire segments whose time bounds are now strictly behind the
+		// cursor so RetainedBytes drops immediately after the final page
+		// of a segment rather than waiting for the next NextPage call.
+		for i := range c.segments {
+			if !c.segments[i].exhausted {
+				c.retireTimestampSegment(&c.segments[i])
+			}
+		}
+	}
+}
+
+// retireTimestampSegment drops a segment once the cursor's timestamp position
+// has passed its bounds and missing-timestamp documents are excluded by timeRange.
+func (c *SortCursor) retireTimestampSegment(seg *sortCursorSegment) bool {
+	if c.after == nil || c.after.Missing || c.timeRange == nil {
+		return false
+	}
+	minBound, maxBound, known := segmentTimeBounds(seg.segment.handle)
+	if !known {
+		return false
+	}
+	if (!c.desc && maxBound < c.afterTimestamp) || (c.desc && minBound > c.afterTimestamp) {
+		seg.candidates = nil
+		seg.exhausted = true
+		return true
+	}
+	return false
+}
+
+// scanTimestampTriePage serves any page of a _timestamp-ordered segment from
+// its 16-level _timestamp trie, bounded by the segment footer, cursor position,
+// and current frontier worst timestamp.
+func (c *SortCursor) scanTimestampTriePage(ctx context.Context, seg *sortCursorSegment, frontier *sortedFrontier) (bool, error) {
+	if !seg.timeExact || (c.after != nil && c.after.Missing) || seg.candidates == nil {
+		return false, nil
+	}
+	if seg.candidates.GetCardinality() <= uint64(c.pageSize)*topTimeKeepFactor {
+		return false, nil
+	}
+	minBound, maxBound, known := segmentTimeBounds(seg.segment.handle)
+	if !known || !seg.segment.handle.trieUsable() {
+		return false, nil
+	}
+	lower, upper := sortableInt64(minBound), sortableInt64(maxBound)
+	if c.after != nil {
+		if c.desc {
+			upper = min(upper, sortableInt64(c.afterTimestamp))
+		} else {
+			lower = max(lower, sortableInt64(c.afterTimestamp))
+		}
+	}
+	if len(frontier.items) >= c.pageSize && !frontier.items[0].missing {
+		if c.desc {
+			lower = max(lower, sortableInt64(frontier.items[0].hit.Timestamp))
+		} else {
+			upper = min(upper, sortableInt64(frontier.items[0].hit.Timestamp))
+		}
+	}
+	if lower > upper {
+		return true, nil
+	}
+	selected, err := trieDescent(ctx, seg.segment, timestampField, seg.candidates, lower, upper, c.desc, uint64(c.pageSize))
+	if err != nil {
+		return false, err
+	}
+	// When no timeRange is set, missing-timestamp documents are valid and not
+	// indexed on the trie, so a short selection must fall back to full scan.
+	if c.timeRange == nil && selected.GetCardinality() < uint64(c.pageSize) {
+		return false, nil
+	}
+	local := &sortedFrontier{items: make([]sortableHit, 0, c.pageSize)}
+	skipped, err := c.scanSegment(ctx, seg, selected, local)
+	if err != nil {
+		return false, err
+	}
+	if skipped > 0 {
+		return false, nil
+	}
+	for _, item := range local.items {
+		offerFrontier(frontier, item, c.pageSize)
+	}
+	return true, nil
+}
+
+// scanLadderPage serves any page of one segment from the sort field's ladder:
+// because emitted ordinals are removed from seg.candidates, each subsequent
+// page's descent skips exhausted prefix buckets and decodes only ~pageSize docs.
+func (c *SortCursor) scanLadderPage(ctx context.Context, seg *sortCursorSegment, frontier *sortedFrontier) (bool, error) {
+	if c.after != nil && c.after.Missing {
+		return false, nil
+	}
+	selected, ok, err := ladderSelection(ctx, seg.segment, c.sortField, seg.candidates, c.desc, uint64(c.pageSize))
 	if err != nil || !ok {
 		return false, err
 	}
 	local := &sortedFrontier{items: make([]sortableHit, 0, c.pageSize)}
-	skipped, err := c.scanSegment(ctx, current, selected, local)
+	skipped, err := c.scanSegment(ctx, seg, selected, local)
 	if err != nil {
 		return false, err
 	}
@@ -326,14 +638,17 @@ func (c *SortCursor) scanLadderFirstPage(ctx context.Context, current sortCursor
 	return true, nil
 }
 
-// scanSegment projects the given candidates of one segment into the frontier and returns how many it skipped. A nil
-// candidates set with current.all walks every ordinal of the segment.
+// scanSegment projects the given candidates of one segment into the frontier
+// and returns how many it skipped.
 func (c *SortCursor) scanSegment(
-	ctx context.Context, current sortCursorSegment, candidates *roaringpkg.Bitmap, frontier *sortedFrontier,
+	ctx context.Context, current *sortCursorSegment, candidates *roaringpkg.Bitmap, frontier *sortedFrontier,
 ) (int, error) {
 	var hasDocument func() bool
 	var nextDocument func() uint64
 	if candidates == nil {
+		if !current.all {
+			return 0, nil
+		}
 		var ordinal uint64
 		hasDocument = func() bool { return ordinal < current.segment.handle.count }
 		nextDocument = func() uint64 {
@@ -342,11 +657,15 @@ func (c *SortCursor) scanSegment(
 			return value
 		}
 	} else {
+		if candidates.IsEmpty() {
+			return 0, nil
+		}
 		iterator := candidates.Iterator()
 		hasDocument = iterator.HasNext
 		nextDocument = func() uint64 { return uint64(iterator.Next()) }
 	}
 	skipped := 0
+	var skippedDocs []uint32
 	for hasDocument() {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -355,10 +674,11 @@ func (c *SortCursor) scanSegment(
 			return 0, err
 		}
 		documentNumber := nextDocument()
-		hit, value, missing, err := c.project(current.segmentID, current.segment, documentNumber, current.timeExact)
+		hit, value, missing, err := c.project(ctx, current.segmentID, current.segment, documentNumber, current.timeExact)
 		if err != nil {
 			if errors.Is(err, errSkipSortCandidate) {
 				skipped++
+				skippedDocs = append(skippedDocs, uint32(documentNumber))
 				continue
 			}
 			return 0, err
@@ -368,6 +688,15 @@ func (c *SortCursor) scanSegment(
 			continue
 		}
 		offerFrontier(frontier, item, c.pageSize)
+	}
+	if len(skippedDocs) > 0 && current.candidates != nil {
+		for _, doc := range skippedDocs {
+			current.candidates.Remove(doc)
+		}
+		if current.candidates.IsEmpty() {
+			current.candidates = nil
+			current.exhausted = true
+		}
 	}
 	return skipped, nil
 }
@@ -389,12 +718,18 @@ func (c *SortCursor) Close() error {
 		return nil
 	}
 	c.closed = true
+	if c.ordered != nil {
+		_ = c.ordered.close()
+		c.ordered = nil
+	}
 	c.segments = nil
+	c.segIndexByID = nil
+	c.filter = nil
 	c.after = nil
 	return nil
 }
 
-func (c *SortCursor) project(segmentID uint64, segment *memorySegment, documentNumber uint64, timeExact bool) (QueryHit, []byte, bool, error) {
+func (c *SortCursor) project(ctx context.Context, segmentID uint64, segment *memorySegment, documentNumber uint64, timeExact bool) (QueryHit, []byte, bool, error) {
 	if _, deleted := segment.deleted[documentNumber]; deleted {
 		return QueryHit{}, nil, true, errSkipSortCandidate
 	}
@@ -403,10 +738,10 @@ func (c *SortCursor) project(segmentID uint64, segment *memorySegment, documentN
 	var timestamp int64
 	var timestampErr error
 	var hasTimestamp bool
-	visitErr := segment.handle.reader.VisitDocumentContext(c.ctx, documentNumber, func(document nativeice.StoredDocument) error {
+	visitErr := segment.handle.reader.VisitDocumentContext(ctx, documentNumber, func(document nativeice.StoredDocument) error {
 		return document.VisitStoredFields(func(name string, value []byte) bool {
 			if name == identifierField || name == seriesIDField {
-				timestampErr = query.ReserveAllocation(c.ctx, uint64(len(value)))
+				timestampErr = query.ReserveAllocation(ctx, uint64(len(value)))
 				if timestampErr != nil {
 					return false
 				}
@@ -445,11 +780,11 @@ func (c *SortCursor) project(segmentID uint64, segment *memorySegment, documentN
 			return QueryHit{}, nil, true, errSkipSortCandidate
 		}
 	}
-	values, valuesErr := segment.handle.reader.DocumentValuesContext(c.ctx, c.sortField, documentNumber)
+	values, valuesErr := segment.handle.reader.DocumentValuesContext(ctx, c.sortField, documentNumber)
 	if valuesErr != nil {
 		return QueryHit{}, nil, false, valuesErr
 	}
-	if err := reserveSortValueCopies(c.ctx, values); err != nil {
+	if err := reserveSortValueCopies(ctx, values); err != nil {
 		return QueryHit{}, nil, false, err
 	}
 	value, missing := smallestDocValue(values)

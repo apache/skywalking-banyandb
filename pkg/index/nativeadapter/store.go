@@ -119,11 +119,19 @@ func (s *Store) NewSearcher(ctx context.Context) (*Searcher, error) {
 func (s *Store) Sort(ctx context.Context, seriesIDs []common.SeriesID, fieldKey index.FieldKey,
 	order modelv1.Sort, timeRange *timestamp.TimeRange, pageSize int,
 ) (index.FieldIterator[*index.DocumentResult], error) {
+	return s.SortFiltered(ctx, seriesIDs, fieldKey, order, timeRange, pageSize, nil)
+}
+
+// SortFiltered creates a filtered ordered iterator owning the request searcher
+// until Close, pushing filter evaluation lazily into each native segment.
+func (s *Store) SortFiltered(ctx context.Context, seriesIDs []common.SeriesID, fieldKey index.FieldKey,
+	order modelv1.Sort, timeRange *timestamp.TimeRange, pageSize int, filter *native.PostingFilter,
+) (index.FieldIterator[*index.DocumentResult], error) {
 	searcher, err := s.NewSearcher(ctx)
 	if err != nil {
 		return nil, err
 	}
-	iterator, err := searcher.Sort(ctx, seriesIDs, fieldKey, order, timeRange, pageSize)
+	iterator, err := searcher.SortFiltered(ctx, seriesIDs, fieldKey, order, timeRange, pageSize, filter)
 	if err != nil {
 		_ = searcher.Close()
 		return nil, err
@@ -174,6 +182,26 @@ func (s *Store) Close() error {
 type ownedIterator struct {
 	index.FieldIterator[*index.DocumentResult]
 	searcher *Searcher
+}
+
+func (i *ownedIterator) NextContext(ctx context.Context) bool {
+	if i == nil {
+		return false
+	}
+	if nc, ok := i.FieldIterator.(interface{ NextContext(context.Context) bool }); ok {
+		return nc.NextContext(ctx)
+	}
+	return i.FieldIterator.Next()
+}
+
+func (i *ownedIterator) RetainedBytes() uint64 {
+	if i == nil {
+		return 0
+	}
+	if rb, ok := i.FieldIterator.(interface{ RetainedBytes() uint64 }); ok {
+		return rb.RetainedBytes()
+	}
+	return 0
 }
 
 func (i *ownedIterator) Close() error {

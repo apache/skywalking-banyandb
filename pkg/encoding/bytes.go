@@ -72,12 +72,22 @@ func EncodeBytesBlock(dst []byte, a [][]byte) []byte {
 // BytesBlockDecoder decodes a block of strings from src.
 // It reuses the underlying buffer for storing the decoded strings.
 type BytesBlockDecoder struct {
-	data     []byte
-	maxBytes int
+	data         []byte
+	maxBytes     int
+	reserveBytes int
+}
+
+// PreallocateOnDecode bounds the payload and reserves its backing only when a
+// plain block is decoded. Dictionary-only readers need no shared backing.
+func (bbd *BytesBlockDecoder) PreallocateOnDecode(limit int) {
+	bbd.maxBytes, bbd.reserveBytes = limit, limit
 }
 
 // SetMaxBytes bounds decoded payload bytes held by this decoder; zero disables the bound.
-func (bbd *BytesBlockDecoder) SetMaxBytes(limit int) { bbd.maxBytes = limit }
+func (bbd *BytesBlockDecoder) SetMaxBytes(limit int) { bbd.maxBytes, bbd.reserveBytes = limit, 0 }
+
+// DecodedLen returns the payload bytes currently stored in the shared backing.
+func (bbd *BytesBlockDecoder) DecodedLen() int { return len(bbd.data) }
 
 // MaxBytes returns the bound set by SetMaxBytes; zero means unbounded.
 func (bbd *BytesBlockDecoder) MaxBytes() int { return bbd.maxBytes }
@@ -103,6 +113,7 @@ func (bbd *BytesBlockDecoder) AdoptBacking(data []byte) {
 // Reset resets the decoder.
 func (bbd *BytesBlockDecoder) Reset() {
 	bbd.data = bbd.data[:0]
+	bbd.reserveBytes = 0
 }
 
 // ResetBounded resets the decoder and discards cached backing larger than limit.
@@ -114,8 +125,16 @@ func (bbd *BytesBlockDecoder) ResetBounded(limit int) {
 	}
 }
 
+func (bbd *BytesBlockDecoder) ensureBacking() {
+	if bbd.reserveBytes > 0 && cap(bbd.data) == 0 {
+		bbd.data = make([]byte, 0, bbd.reserveBytes)
+	}
+}
+
 // Decode decodes a block of strings from src.
 func (bbd *BytesBlockDecoder) Decode(dst [][]byte, src []byte, itemsCount uint64) ([][]byte, error) {
+	bbd.ensureBacking()
+
 	u64List := generateBoundedUint64List()
 	defer ReleaseUint64List(u64List)
 
@@ -162,6 +181,7 @@ func (bbd *BytesBlockDecoder) Decode(dst [][]byte, src []byte, itemsCount uint64
 
 // DecodeWithTail decodes a block of strings from src and returns the remaining tail.
 func (bbd *BytesBlockDecoder) DecodeWithTail(dst [][]byte, src []byte, itemsCount uint64) ([][]byte, []byte, error) {
+	bbd.ensureBacking()
 	u64List := generateBoundedUint64List()
 	defer ReleaseUint64List(u64List)
 
@@ -398,6 +418,14 @@ func decompressBlockLimit(dst, src []byte, limit int) ([]byte, []byte, error) {
 			return dst, src, fmt.Errorf("cannot decompress block: %w", err)
 		}
 
+		// A bounded decode owns its freshly allocated backing. Transfer it when
+		// the caller has no destination to avoid keeping two payload copies.
+		if limit > 0 && cap(dst) == 0 {
+			dst = bb.Buf
+			bb.Buf = nil
+			bbPool.Release(bb)
+			return dst, src, nil
+		}
 		// Copy the decompressed block to dst.
 		dst = append(dst, bb.Buf...)
 		bbPool.Release(bb)
