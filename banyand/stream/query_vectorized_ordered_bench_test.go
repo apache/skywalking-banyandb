@@ -312,15 +312,16 @@ func openOrderedBenchDB(t *testing.T, path string, ttlDays int) storage.TSDB[*ts
 }
 
 type orderedBenchFixtureSpec struct {
-	name            string
-	segments        int
-	partsPerSeg     int
-	seriesCount     int
-	seriesPerPBM    int
-	blocksPerSeries int
-	rowsPerBlock    int
-	payloadBytes    int
-	populateIndex   bool
+	name             string
+	segments         int
+	partsPerSeg      int
+	seriesCount      int
+	seriesPerPBM     int
+	blocksPerSeries  int
+	rowsPerBlock     int
+	payloadBytes     int
+	populateIndex    bool
+	isolatedMemParts bool
 }
 
 type orderedBenchFixture struct {
@@ -392,6 +393,10 @@ func buildOrderedBenchFixture(t *testing.T, spec orderedBenchFixtureSpec) ordere
 		for partIdx := range spec.partsPerSeg {
 			mp := generateMemPart()
 			mp.reset()
+			if spec.isolatedMemParts {
+				// Keep fixture parts independent of the background in-memory merger.
+				mp.segmentID = int64(partIdx + 1)
+			}
 			bsw := generateBlockWriter()
 			bsw.MustInitForMemPart(mp)
 

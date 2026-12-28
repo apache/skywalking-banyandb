@@ -78,14 +78,13 @@ func TraceFrameDecodedCount() int64 { return traceFrameDecoded.Load() }
 // encoded []byte straight to the transport, so counting at the codec would report
 // zero frames on a cluster that is in fact emitting them.
 func IncrFrameEncoded(t bus.Topic) {
-	switch t {
-	case TopicInternalMeasureQuery, TopicInternalMeasurePatternQuery:
+	switch {
+	case IsInternalMeasureQueryTopic(t):
 		measureFrameEncoded.Add(1)
-	case TopicStreamQuery:
+	case IsStreamQueryTopic(t):
 		streamFrameEncoded.Add(1)
-	case TopicTraceQuery:
+	case t == TopicTraceQuery:
 		traceFrameEncoded.Add(1)
-	default:
 	}
 }
 

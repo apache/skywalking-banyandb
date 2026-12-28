@@ -74,7 +74,7 @@ func (ud *unresolvedDistributed) Analyze(s logical.Schema) (logical.Plan, error)
 	}
 	limit := ud.originalQuery.GetLimit()
 	if limit == 0 {
-		limit = defaultLimit
+		limit = DefaultLimit
 	}
 	window, validWindow := query.AddWindow(limit, ud.originalQuery.Offset)
 	if !validWindow {
@@ -409,6 +409,7 @@ type distributedRow struct {
 	sortField  []byte
 	timeKey    [8]byte
 	id         uint64
+	ts         int64
 	index      int
 }
 
@@ -461,14 +462,22 @@ func (s *sortableNodeRows) frameRow(batch *vectorized.RecordBatch) *distributedR
 	if s.active == 0 {
 		s.projection = vstream.ProjectionFromBatchSchema(batch)
 	}
-	index := s.active
+	return frameRowFromBatch(batch, s.projection, s.active, s.plan.sortByTime)
+}
+
+func (s *sortableNodeRows) protoRow(element *streamv1.Element) (*distributedRow, error) {
+	return protoRowFromElement(element, s.plan.sortByTime, s.plan.sortTagSpec)
+}
+
+func frameRowFromBatch(batch *vectorized.RecordBatch, projection []model.TagProjection, active int, sortByTime bool) *distributedRow {
+	index := active
 	if batch.Selection != nil {
 		index = int(batch.Selection[index])
 	}
 	id := batch.Columns[batch.Schema.ElementIDIndex()].(*vectorized.TypedColumn[int64]).Data()[index]
-	row := &distributedRow{frame: batch, projection: s.projection, id: vstream.ColumnToElementID(id), index: index}
-	if s.plan.sortByTime {
-		ts := batch.Columns[batch.Schema.TimestampIndex()].(*vectorized.TypedColumn[int64]).Data()[index]
+	ts := batch.Columns[batch.Schema.TimestampIndex()].(*vectorized.TypedColumn[int64]).Data()[index]
+	row := &distributedRow{frame: batch, projection: projection, id: vstream.ColumnToElementID(id), ts: ts, index: index}
+	if sortByTime {
 		row.setTimeKey(ts)
 	} else {
 		row.sortField = batch.Columns[batch.Schema.OrderKeyIndex()].(*vectorized.TypedColumn[[]byte]).Data()[index]
@@ -476,23 +485,25 @@ func (s *sortableNodeRows) frameRow(batch *vectorized.RecordBatch) *distributedR
 	return row
 }
 
-func (s *sortableNodeRows) protoRow(element *streamv1.Element) (*distributedRow, error) {
-	row := &distributedRow{element: element}
-	if s.plan.sortByTime {
-		row.setTimeKey(element.GetTimestamp().AsTime().UnixNano())
+func protoRowFromElement(element *streamv1.Element, sortByTime bool, sortTagSpec logical.TagSpec) (*distributedRow, error) {
+	ts := element.GetTimestamp().AsTime().UnixNano()
+	row := &distributedRow{element: element, ts: ts}
+	if sortByTime {
+		row.setTimeKey(ts)
 		return row, nil
 	}
-	spec := s.plan.sortTagSpec
 	families := element.GetTagFamilies()
-	if spec.TagFamilyIdx >= len(families) || spec.TagIdx >= len(families[spec.TagFamilyIdx].GetTags()) {
+	if sortTagSpec.TagFamilyIdx >= len(families) || sortTagSpec.TagIdx >= len(families[sortTagSpec.TagFamilyIdx].GetTags()) {
 		return nil, fmt.Errorf("stream element lacks its sort tag")
 	}
 	var err error
-	row.sortField, err = pbv1.MarshalTagValue(families[spec.TagFamilyIdx].GetTags()[spec.TagIdx].GetValue())
+	row.sortField, err = pbv1.MarshalTagValue(families[sortTagSpec.TagFamilyIdx].GetTags()[sortTagSpec.TagIdx].GetValue())
 	return row, err
 }
 
 func (r *distributedRow) setTimeKey(ts int64) {
-	binary.BigEndian.PutUint64(r.timeKey[:], uint64(ts))
+	r.ts = ts
+	// Flip the sign bit so signed int64 timestamps sort naturally as big-endian unsigned bytes.
+	binary.BigEndian.PutUint64(r.timeKey[:], uint64(ts)^(1<<63))
 	r.sortField = r.timeKey[:]
 }

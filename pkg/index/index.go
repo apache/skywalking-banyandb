@@ -72,6 +72,9 @@ type FieldKey struct {
 	TagName     string
 	SeriesID    common.SeriesID
 	IndexRuleID uint32
+	// NumericSort restricts ordered traversal to full-precision numeric terms.
+	// It is a query hint and does not change the persisted field key.
+	NumericSort bool
 }
 
 // Marshal encodes f to string.

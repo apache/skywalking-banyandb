@@ -36,6 +36,7 @@ var (
 	TopicMap = map[string]bus.Topic{
 		TopicStreamWrite.String():               TopicStreamWrite,
 		TopicStreamQuery.String():               TopicStreamQuery,
+		TopicInternalStreamQuery.String():       TopicInternalStreamQuery,
 		TopicMeasureWrite.String():              TopicMeasureWrite,
 		TopicMeasureQuery.String():              TopicMeasureQuery,
 		TopicInternalMeasureQuery.String():      TopicInternalMeasureQuery,
@@ -84,6 +85,9 @@ var (
 		},
 		TopicStreamQuery: func() proto.Message {
 			return &streamv1.QueryRequest{}
+		},
+		TopicInternalStreamQuery: func() proto.Message {
+			return &streamv1.StreamQueryRequest{}
 		},
 		TopicMeasureWrite: func() proto.Message {
 			return &measurev1.InternalWriteRequest{}
@@ -193,6 +197,13 @@ var (
 		},
 	}
 
+	streamResponseCodec = &streamQueryResponseCodec{
+		proto: NewProtoCodec(func() proto.Message {
+			return &streamv1.QueryResponse{}
+		}),
+		raw: NewRawFrameCodec(),
+	}
+
 	// TopicResponseMap is the map of topic name to per-topic response codec.
 	// Every proto-bodied topic is wrapped in a behavior-preserving ProtoCodec
 	// (byte-identical to the pre-G9f.0 proto.Marshal/proto.Unmarshal path).
@@ -203,12 +214,8 @@ var (
 	// mode selection, G9f spec G9f.0).
 	// nolint: exhaustruct
 	TopicResponseMap = map[bus.Topic]ResponseCodec{
-		TopicStreamQuery: &streamQueryResponseCodec{
-			proto: NewProtoCodec(func() proto.Message {
-				return &streamv1.QueryResponse{}
-			}),
-			raw: NewRawFrameCodec(),
-		},
+		TopicStreamQuery:         streamResponseCodec,
+		TopicInternalStreamQuery: streamResponseCodec,
 		TopicMeasureQuery: NewProtoCodec(func() proto.Message {
 			return &measurev1.QueryResponse{}
 		}),
@@ -311,6 +318,7 @@ var operationMap = map[bus.Topic]string{
 	TopicTraceImport:               OperationBatchWriteValue,
 	TopicPropertyImport:            OperationBatchWriteValue,
 	TopicStreamQuery:               OperationQueryValue,
+	TopicInternalStreamQuery:       OperationQueryValue,
 	TopicMeasureQuery:              OperationQueryValue,
 	TopicInternalMeasureQuery:      OperationQueryValue,
 	TopicTopNQuery:                 OperationQueryValue,
@@ -369,6 +377,8 @@ func GroupFromMessageData(topic bus.Topic, payload any) string {
 		return firstGroup(v.GetGroups())
 	case *streamv1.QueryRequest:
 		return firstGroup(v.GetGroups())
+	case *streamv1.StreamQueryRequest:
+		return firstGroup(v.GetQuery().GetGroups())
 	case *tracev1.QueryRequest:
 		return firstGroup(v.GetGroups())
 	case *propertyv1.InternalUpdateRequest:
