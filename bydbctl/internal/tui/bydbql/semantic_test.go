@@ -55,6 +55,109 @@ func TestSemanticValidatorRequiresLimitClause(t *testing.T) {
 	}
 }
 
+func TestSemanticValidatorQueryBounds(t *testing.T) {
+	const (
+		wantTime  = "TIME clause is required for MEASURE, STREAM, TRACE, and SHOW TOP queries"
+		wantLimit = "LIMIT clause is required for SELECT queries"
+		measure   = "SELECT * FROM MEASURE m IN g "
+		stream    = "SELECT * FROM STREAM s IN g "
+		trace     = "SELECT * FROM TRACE sw_trace IN sw_trace "
+		property  = "SELECT * FROM PROPERTY p IN g "
+		showTop   = "SHOW TOP 5 FROM MEASURE m IN g "
+		selectTop = "SELECT TOP 5 latency DESC FROM MEASURE m IN g "
+		recent    = "TIME > '-1h' "
+	)
+	metrics := &session.SchemaSnapshot{Type: session.ResourceTypeMeasure, Tags: []string{"service_id"}, Fields: []string{"latency"}}
+	logs := &session.SchemaSnapshot{
+		Type:    session.ResourceTypeStream,
+		Tags:    []string{"service_id", "time"},
+		Columns: []session.SchemaColumn{{Name: "service_id", Kind: session.SchemaColumnTag}, {Name: "time", Kind: session.SchemaColumnTag}},
+	}
+	traces := traceSchema()
+	properties := &session.SchemaSnapshot{Type: session.ResourceTypeProperty}
+	top := &session.SchemaSnapshot{
+		Type:       session.ResourceTypeTopN,
+		Tags:       []string{"service_id"},
+		EntityTags: []string{"service_id"},
+		Columns:    []session.SchemaColumn{{Name: "service_id", Kind: session.SchemaColumnEntityTag}},
+	}
+	validator := NewSemanticValidator()
+	for _, tc := range []struct {
+		schema           *session.SchemaSnapshot
+		query, wantError string
+	}{
+		{metrics, measure + recent + "LIMIT ?", ""},
+		{metrics, measure + "WHERE time >= ? LIMIT ?", ""},
+		{metrics, measure + "WHERE time >= ? AND latency::FIELD > 1 LIMIT ?", ""},
+		{metrics, measure + recent + "WHERE service_id = 'LIMIT 10'", wantLimit},
+		{metrics, measure + recent + "LIMIT 0", ""},
+		{metrics, measure + recent + "OFFSET ?", wantLimit},
+		{metrics, measure + "WHERE missing = 'TIME'", wantTime},
+		{metrics, measure + recent + "WHERE missing = 'LIMIT 10'", wantLimit},
+		{metrics, measure + `WHERE "time" >= 100 LIMIT 10`, wantTime},
+		{metrics, selectTop + recent + "LIMIT ?", ""},
+		{metrics, selectTop + recent, wantLimit},
+		{metrics, selectTop + "WHERE time >= 100 LIMIT 5", wantTime},
+		{logs, stream + recent + "LIMIT ?", ""},
+		{logs, stream + "TIME BETWEEN ? AND ? LIMIT ? OFFSET ?", ""},
+		{logs, stream + recent + "WHERE service_id = 'LIMIT 10'", wantLimit},
+		{logs, stream + "WHERE service_id = 'TIME' LIMIT 10", wantTime},
+		{logs, stream + "WHERE service_id = 'TIME LIMIT 10'", wantTime},
+		{logs, stream + recent + "WHERE service_id = 'TIME LIMIT 10' LIMIT 5", ""},
+		{logs, "SELECT time FROM STREAM s IN g LIMIT 10", wantTime},
+		{logs, `SELECT "time" FROM STREAM s IN g LIMIT 10`, wantTime},
+		{logs, stream + "ORDER BY TIME DESC LIMIT 10", wantTime},
+		{logs, stream + "WHERE time >= 100 LIMIT 10", wantTime},
+		{logs, stream + recent + "OFFSET 10", wantLimit},
+		{logs, stream + recent + "LIMIT 0", ""},
+		{logs, stream + recent + "LIMIT -1", ""}, // The core transformer checks the numeric range.
+		{logs, stream + "time >= ?\nLiMiT 10 OFFSET 5", ""},
+		{traces, trace + recent + "ORDER BY start_time DESC LIMIT ?", ""},
+		{traces, trace + recent + "ORDER BY start_time DESC LIMIT 0", ""},
+		{traces, trace + "WHERE trace_id = 'TIME' LIMIT 10", wantTime},
+		{traces, trace + recent + "WHERE trace_id = 'LIMIT 10'", wantLimit},
+		{properties, property + "LIMIT ?", ""},
+		{properties, property + "LIMIT 0", ""},
+		{properties, property + "WHERE ID = 'LIMIT 10'", wantLimit},
+		{top, showTop + recent + "ORDER BY DESC", ""},
+		{top, "SHOW TOP ? FROM MEASURE m IN g TIME >= ?", ""},
+		{top, showTop + "ORDER BY DESC", wantTime},
+		{top, showTop + "WHERE service_id = 'TIME' ORDER BY DESC", wantTime},
+		{logs, measure + "LIMIT 10", "query resource type MEASURE does not match schema type STREAM"},
+		{nil, stream, ""},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			report, err := validator.Validate(context.Background(), tc.query, tc.schema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report.Valid != (tc.wantError == "") || !report.Valid && report.Message != tc.wantError {
+				t.Fatalf("valid=%t, message=%q, want error %q", report.Valid, report.Message, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestSemanticValidatorPreservesBoundsSyntaxErrors(t *testing.T) {
+	validator := NewSemanticValidator()
+	for _, query := range []string{
+		"SELECT * FROM STREAM s IN g TIME",
+		"SELECT * FROM MEASURE m IN g TIME > '-1h' LIMIT",
+		"SHOW TOP 5 FROM MEASURE m IN g TIME > '-1h' LIMIT 10",
+	} {
+		t.Run(query, func(t *testing.T) {
+			_, syntax := validator.parser.parse(query)
+			report, err := validator.Validate(context.Background(), query, &session.SchemaSnapshot{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if syntax.Valid || report.Valid || report.Message != syntax.Message {
+				t.Fatalf("expected syntax error %q, got %+v", syntax.Message, report)
+			}
+		})
+	}
+}
+
 func TestSemanticValidatorRejectsNonIndexedOrderBy(t *testing.T) {
 	validator := NewSemanticValidator()
 	schema := &session.SchemaSnapshot{
