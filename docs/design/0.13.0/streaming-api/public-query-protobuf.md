@@ -1,14 +1,25 @@
 # Public streaming query protobuf API
 
+**Shared fragmentation revision (2026-12-25):**
+[Shared fragmentation and frame limits](shared-fragmentation.md) defines one
+RecordFragment contract for trace spans, stream elements and measure data points,
+including oversized tags, fields, IDs and schema/control metadata. It adds common
+server flags and makes max_chunk_bytes a hard data-message ceiling for all three
+models. Public/native/BydbQL/HTTP/CLI consumers must adopt the shared framing layer;
+the original response oneof sketches below need its fragment event. This is a
+proposed protocol change, not implemented behavior. Model selection, ordering,
+deduplication and completion semantics remain as specified for each model.
+
 **Trace design revision (2026-12-25):** the proposed 0.13.0 trace contract is now
 [interleaved span-level streaming](trace-span-streaming.md), with a streaming
-selection/retrieval pipeline, payload fragments, result positions and explicit
+selection/retrieval pipeline, record fragments, result positions and explicit
 per-trace completion. It replaces the unreleased whole-trace stream; there is no
 opt-in mode. Successful gRPC termination completes a trace query without a
 mandatory application trailer. The trace-specific whole-entry, equal-key-run,
 ordering, sizing and trailer rules below describe the prior implementation, not
 the revised target. Shared rules still apply where the new design does not
-override them; measure and stream-model contracts are unchanged. See the
+override them; measure and stream-model result semantics are unchanged, while the
+shared fragmentation revision changes their framing and sizing. See the
 [revised test plan](trace-span-benchmark.md). This is a design change, not a claim
 that the replacement is implemented.
 
@@ -17,7 +28,7 @@ are hard ceilings, with separate bounded control-event caps. Final statistics
 remain optional. Execution tracing (`trace=true`) is initially rejected before
 output; ordinary trace lookup/search and unary execution tracing are distinct.
 
-Status: **partially implemented on main for 0.13.0**, checked on 2026-12-23.
+Status: **partially implemented on main for 0.13.0**, checked on 2026-12-25.
 The shared protocol and native trace streaming are merged in
 [#1547](https://github.com/apache/skywalking-banyandb/pull/1547), BydbQL trace
 streaming in [#1548](https://github.com/apache/skywalking-banyandb/pull/1548), and
@@ -31,6 +42,12 @@ The stream data model remains pending. The stream timestamp-window option below 
 feature of the implemented trace API. BydbQL streaming currently rejects
 stream, property and dedicated TopN statements with UNIMPLEMENTED before output.
 Existing unary APIs remain available.
+
+Shared fragmentation is proposed follow-up scope for these merged implementations
+and the open stream API [#1578](https://github.com/apache/skywalking-banyandb/pull/1578).
+Agree the revised contract before model adoption; use separate dependent PRs,
+without retroactively changing the original submissions' acceptance criteria.
+See [delivery and contributor coordination](shared-fragmentation.md#delivery-and-contributor-coordination).
 
 This document retains the original proposal baseline, `origin/main` at `68413fc33`,
 and specifies the shared contract plus requirements for unfinished model paths.
@@ -242,9 +259,10 @@ message StreamDeduplicationWindow {
 message StreamOptions {
   // Zero selects the model default. Nonzero values are upper bounds.
   uint32 max_chunk_rows = 1;
-  // Target serialized StreamQueryResponse size for a chunk event, before gRPC
-  // framing/compression. A single oversized row may exceed this target.
-  // Zero selects 2 MiB. Control events are governed by server message limits.
+  // Hard serialized data-response ceiling for all models, before gRPC framing
+  // and compression, including the event/fragment wrapper. Oversized records
+  // are fragmented, including tags and fields. Zero selects the finite default.
+  // Control frames obey the shared server cap and their admitted memory limits.
   uint64 max_chunk_bytes = 2;
   // Zero disables progress. Otherwise requests the minimum time between
   // progress events when no chunk is being sent; the server may increase it.
@@ -287,6 +305,8 @@ message StreamHeader {
   // Resolved public result limit after API/language defaults, excluding offset.
   // Zero means an explicitly empty result, never unlimited.
   uint64 effective_limit = 5;
+  // The shared-fragmentation amendment also requires effective_control_bytes.
+  // Allocate its field number against the implementation revision.
 }
 
 // StreamProgress reports cumulative delivery, not a percentage of scan work.
@@ -327,6 +347,11 @@ value must not be interpreted as successful completion of a supported contract.
 ## Event lifecycle and errors
 
 The normal sequence is `header → (chunk | progress)* → trailer → gRPC OK`.
+For stream and measure, this is the logical event sequence: the shared framing
+layer may deliver an oversized data or control record through several
+`RecordFragment` messages. Complete a fragmented header before data and a
+fragmented trailer before accepting success. A partial element or data point is
+not a delivered row, and EOF inside any record cannot complete the query.
 A chunk contains at least one row. Progress may occur before the first chunk and
 between chunks. Empty results still have a header and trailer. There is exactly
 one header and, on success, exactly one trailer, with no later application events.
@@ -428,6 +453,92 @@ imply incremental index-mode buckets. With a Top, the liaison reduces bucket by
 bucket too, but answers at the end; see [Top over time buckets](bucket-top.md). See
 [measure implementation #14298](https://github.com/apache/skywalking/issues/14298).
 
+### Measure record fragmentation
+
+One measure fragmentation unit is one **final DataPoint**, including its identity,
+timestamp, typed tags, fields and projected nulls. Split a batch between points
+first; if one point still exceeds the effective ceiling, incrementally encode it
+using the [shared RecordFragment contract](shared-fragmentation.md). A large tag,
+binary/string field, array or combined collection of small values may cross
+fragments. Oversized schema/projection records use the shared control record kind.
+No tag, field or metadata value must fit the first fragment.
+
+Choose replica/version winners and finalize the point before exposing any of its
+fragments. Native partial aggregates retain their internal meaning; transporting
+their bytes incrementally does not make them final public points. A bucket still
+waits for every required frontier, and a blocking aggregate or Top plan still
+waits for its required input. Complete the current output point before starting
+the next, preserving existing sort order, group mapping and numerical semantics.
+Deduplication and offset/limit act on logical points, never transport record IDs.
+Count a point once, after its direct event or final fragment has been sent;
+`max_chunk_rows` cannot split its query identity or bypass a byte ceiling.
+
+The implementation in [#14298](https://github.com/apache/skywalking/issues/14298)
+must adopt the shared framing/flags from
+[#14399](https://github.com/apache/skywalking/issues/14399) across native data-node
+Scan, standalone/distributed execution, public gRPC, BydbQL, HTTP and bydbctl.
+Typed native-to-public conversion must read and write incrementally, including
+large fields and schema metadata. Do not marshal a whole point and slice it or
+reassemble it at the liaison/gateway before forwarding. Separately admit storage
+decode units, version/dedup state and reducer state; the framing layer does not
+bound those operators. See the [unrun measure acceptance extension](measure-benchmark.md#planned-shared-fragmentation-acceptance-not-yet-run)
+for the additional cases beyond the recorded benchmark results.
+
+### Stream element fragmentation
+
+One stream fragmentation unit is one **final Element**, including its full
+identity, timestamp, typed projected tags and null state. Use direct batches for
+fitting elements, then the same shared RecordFragment format for one oversized
+element or schema/control record. A single large tag, an array entry and many
+small tags that collectively exceed the cap are all supported; no first-fragment
+metadata exception or oversized-element escape is permitted.
+
+Preserve timestamp or index-key ordering as appropriate for the query. Establish
+the ordered winner and the exact element-ID dedup decision before forwarding its
+record; stream the canonical identity prefix first and charge retained identity
+state even when that prefix spans frames. A discarded duplicate is one discarded
+element, not a set of independently deduplicated fragments. Apply global
+offset/limit after the selected dedup policy, finish the current retained element
+before starting the next, and count it once after delivery completes. Progress
+and fragment boundaries never reset the query-wide or timestamp-window state.
+Progress may interleave with unfinished element fragments after the header;
+rows_sent advances only on the final fragment, while bytes_sent includes each
+successfully sent data fragment. See the [stream integration contract](shared-fragmentation.md#stream-integration-contract)
+for the native prefix/Scan dispatch, separate execution diagnostics, control caps,
+HTTP batch splitting and required boundary tests.
+
+The implementation in [#14297](https://github.com/apache/skywalking/issues/14297)
+must adopt the same framing module and flags across native Scan, standalone and
+distributed merge, public gRPC, BydbQL, HTTP and bydbctl. The liaison/gateway must
+forward or transcode large values incrementally without full-element marshaling
+or reassembly. Exact identity retention, ordered source heads and storage block
+decoding remain separately budgeted. Fragmenting a completed element does not
+make a fully materialized secondary-index filter or multi-group scan progressive;
+verify those stages independently with a paused producer before declaring the
+whole query pipeline streaming.
+
+### Shared stream and measure ceilings
+
+Both models use `--streaming-max-frame-bytes` and
+`--streaming-http-max-event-bytes`, each with a proposed default of 2 MiB. These
+are hard maximums, not minimum unit sizes. The effective data ceiling is the
+minimum of the configured message cap, applicable request `max_chunk_bytes`,
+known hop limits and a safe output allowance derived from reserved memory.
+Include the full native/public/BydbQL envelope before compression; exclude only
+the five-byte gRPC prefix and lower transport framing. Controls obey the server
+and transport caps with their own reserved credit. HTTP counts actual JSON/base64
+expansion and the event delimiter against its separate cap.
+
+Different native, public and HTTP caps require incremental re-fragmentation,
+with simultaneous input/parser/output buffers charged before allocation. The
+memory protector may shrink the next fragment or backpressure the producer; it
+cannot override a transport maximum. The server cannot discover an arbitrary
+client's receive cap: configure clients/gateway reception for the advertised
+data/control ceilings. Existing gRPC transport fragmentation does not deliver
+partial application messages. New fragment events require coordinated consumers
+before release; preserving the RPC name alone does not make old clients capable
+of reading them. See [shared sizing and compatibility](shared-fragmentation.md).
+
 ### Stream timestamp-window deduplication
 
 For the stream data model, support an explicit `stream_deduplication_window` in
@@ -520,23 +631,32 @@ a query-wide set. This design defines its own explicit timestamp-window contract
 
 ## Sizing, progress, and resource ownership
 
-Proposed public defaults are 2 MiB and the model row counts above. The current
-internal Scan defaults remain 4 MiB and 4096/4096/256 rows. The liaison repacks final
-public rows, so public and internal chunk boundaries need not match.
+The revised public/native frame ceiling defaults to 2 MiB through the shared
+--streaming-max-frame-bytes flag; existing Scan defaults are historical behavior,
+not an exception to this ceiling. Model row defaults remain as listed above.
+The liaison repacks or re-fragments incrementally, so public and internal
+boundaries need not match. The separate shared HTTP event ceiling counts JSON
+expansion. See [effective ceilings](shared-fragmentation.md#shared-configuration-and-effective-ceilings).
 
 The server clamps positive requested row and byte values down to its configured
 maximums; zero chooses defaults. It reports the resulting values in the header.
 Byte size is the exact protobuf serialized size of the entire chunk response,
 including its event wrapper, before compression and the five-byte gRPC message
-prefix. Flush before adding a row that would exceed either bound. One row larger
-than the byte target is sent alone only if it fits the server's hard message and
-query-memory limits; otherwise fail with `RESOURCE_EXHAUSTED`. A whole trace is
-never fragmented. Clients must configure their receive limit for oversized rows
-and control messages, not assume the byte target is a hard message limit.
+prefix. Flush before adding a row that would exceed either bound. Fragment a
+single oversized logical record using the shared incremental codec, including
+its tags and fields; no oversized-row escape is permitted. Trace fragments one
+span rather than a whole trace. Schema/control records use the same framing
+layer under their own admitted credit and the shared server ceiling. Clients
+must understand fragments and configure receive limits for the effective data
+and control ceilings. Actual storage/operator state that exceeds its admitted
+memory still fails with `RESOURCE_EXHAUSTED`; frame size alone does not reject
+large metadata.
 
 `bytes_sent` and trailer `bytes` sum those successfully sent serialized chunk
-responses only; exclude headers, progress, trailers, and transport framing. Count
-rows and chunks only after Send succeeds (this is server delivery accounting,
+responses and data-record fragment responses only; exclude headers, progress,
+execution diagnostics, trailers (including their fragments), and transport framing. Count
+rows once after their final fragment or direct delivery succeeds, and count each
+physical data frame after Send succeeds (this is server delivery accounting,
 not a client acknowledgement). Progress counts are monotonic. Distinct nodes are
 counted once even when several groups open scans to the same node; a node is done
 only after all its scans finish successfully. Standalone execution reports zero
@@ -597,7 +717,10 @@ intended memory behavior. Wrapping an existing unary response in chunks would
 implement the protobuf shape without delivering progressive execution.
 
 Reuse `cluster.v1.Service/Scan`, codecs and cancellation. No internal protobuf
-change is required by this public contract. Keep old unary execution paths and
+change was required by the original public-only proposal. The shared fragmentation
+revision requires native codec/framing changes and coordinated consumers; retain
+the Scan RPC shape and allocate actual schema fields against the implementation
+revision. Keep old unary execution paths and
 semantics available. Add method-policy classification, wrapper-aware validation
 and group authorization before any output; adding a service method without its
 policy is insufficient. Generated clients can call old servers and receive
@@ -674,6 +797,37 @@ hashes are supplementary and must use the same canonicalization rules.
 | Stream | Timestamp and index-key ordering, element-ID duplicates across nodes/chunks, filters, projections, offset/limit, single/multiple groups, multiple stages, empty nodes and oversized elements. |
 | Trace | Trace-ID order and single-stage key order, span-ID deduplication, projected-tag union/null backfill, replica copies across chunks, whole-trace boundaries, heavy-tailed span counts and large equal-key runs. |
 | All | Empty result, zero/default limit, nonzero offset, exact limit-sized result, tracing on/off, gate rejection, created-at clamp, missing schema, invalid request, denied access and exhausted query budget. |
+
+For stream and measure, add shared-framing cases on native Scan, public gRPC,
+BydbQL and HTTP, in both standalone and distributed execution:
+
+- Use independently generated records with an 8 MiB tag, binary value, typed
+  array, and many small values; include measure fields and oversized identities
+  and schema/control metadata. Verify exact types, nulls, empty values and bytes,
+  including boundaries inside UTF-8, array items and length prefixes. Small
+  fixtures may reconstruct expected values; production forwarding stays bounded.
+- Sweep 1 KiB, 256 KiB and 2 MiB ceilings, unequal native/public caps and lower
+  gRPC receive limits. Measure every complete encoded message and actual HTTP
+  event, including wrappers, escaping/base64 and delimiters. Test compression on
+  and off; no frame may use an oversized-row exemption.
+- Exercise duplicate elements across nodes and fragments, both stream dedup
+  policies, conflicting measure versions, pagination and bucket boundaries. Row
+  counts advance once per complete retained record; no partial aggregate is
+  exposed as final and no next row overtakes the current row's fragments.
+- Hold later value bytes behind a barrier and require the first fragment at the
+  client before release when the storage unit permits it. Separately hold later
+  index/scan batches to prove progressive execution for eligible plans; a header
+  or heartbeat satisfies neither gate. Do not apply a first-result improvement
+  gate to inherently blocking aggregates.
+- Interrupt metadata or value fragments, inject malformed offsets/final lengths,
+  pause reads and cancel under low credit. Require non-OK/incomplete completion,
+  bounded parser and queue capacities, and cleanup of all owners/reservations.
+  Measure growing values at fixed concurrency and caps; report storage decode,
+  identity and reducer state separately from framing memory.
+
+These are proposed acceptance cases, not coverage established by the existing
+measure benchmark. Shared boundary fixtures belong to the framing module; each
+model implementation owns its integration and semantic assertions.
 
 Multi-stage key-ordered trace queries require a separate oracle. Pin both the
 unary whole-trace result and the streaming equal-key-run entries. Assert
@@ -835,8 +989,10 @@ run validates the harness and cannot establish p99 or release performance gates.
    including order, offset, replicas, versions, projections and aggregation.
    Cover the explicit cross-stage trace difference, repeated IDs at different
    keys, span/tag merging and its offset/limit counting separately.
-4. Verify row caps and exact encoded-byte accounting, single oversized rows,
-   hard-limit failures, progress monotonicity, traced trailers and zero results.
+4. Verify row caps and exact encoded-byte accounting, shared fragmentation of
+   oversized rows/tags/fields/schema, cross-hop limits and HTTP expansion for all
+   three models, hard-budget failures, progress monotonicity and zero results.
+   Apply each model's documented execution-tracing and terminal-event rules.
    Verify effective_limit for all native defaults, positive limits, offsets,
    exhaustion below the limit, gates/clamps and native/BydbQL explicit-zero
    differences. Changing chunk caps must not change the reported result limit.
