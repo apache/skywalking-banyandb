@@ -37,6 +37,63 @@ func TestDecompressBoundedKnownSizeAllocatesActualFrame(t *testing.T) {
 	require.ErrorIs(t, err, ErrDecompressionLimit)
 }
 
+func TestDecompressBoundedSmallFrameTightLimit(t *testing.T) {
+	// Inputs <= 1024 B (zstd.MinWindowSize) are encoded with SingleSegment=false (and
+	// < 256 B also omit FrameContentSize), advertising the encoder's window (256 KiB or
+	// 8 MiB); tight limits below that window must still decode when the payload fits.
+	defaultWinWriter, err := nativezstd.NewWriter(nil, nativezstd.WithEncoderCRC(false),
+		nativezstd.WithEncoderLevel(nativezstd.EncoderLevelFromZstd(1)))
+	require.NoError(t, err)
+	defer defaultWinWriter.Close()
+
+	pattern := bytes.Repeat([]byte("0123456789abcdef"), 64)
+	for _, size := range []int{128, 255, 300, 1024} {
+		for _, data := range [][]byte{bytes.Repeat([]byte("p"), size), pattern[:size]} {
+			for _, compressed := range [][]byte{Compress(nil, data, 1), defaultWinWriter.EncodeAll(data, nil)} {
+				var header nativezstd.Header
+				require.NoError(t, header.Decode(compressed))
+				require.Greater(t, header.WindowSize, uint64(size))
+
+				decoded, decErr := DecompressBounded(compressed, size)
+				require.NoError(t, decErr)
+				require.Equal(t, data, decoded)
+				require.Equal(t, size, cap(decoded))
+
+				if !header.HasFCS {
+					shrunk, shrunkErr := DecompressBounded(compressed, 4096)
+					require.NoError(t, shrunkErr)
+					require.Equal(t, data, shrunk)
+					require.Less(t, cap(shrunk), 1024)
+				}
+
+				_, decErr = DecompressBounded(compressed, size-1)
+				require.ErrorIs(t, decErr, ErrDecompressionLimit)
+			}
+		}
+	}
+
+	// Unknown-FCS streaming frame whose declared window (256 KiB) exceeds the limit (4096 B).
+	var streamBuf bytes.Buffer
+	streamWriter, err := nativezstd.NewWriter(&streamBuf, nativezstd.WithEncoderConcurrency(1),
+		nativezstd.WithWindowSize(smallBlockSize))
+	require.NoError(t, err)
+	small := bytes.Repeat([]byte("abcd1234"), 20)
+	_, err = streamWriter.Write(small)
+	require.NoError(t, err)
+	require.NoError(t, streamWriter.Flush())
+	require.NoError(t, streamWriter.Close())
+	var streamHeader nativezstd.Header
+	require.NoError(t, streamHeader.Decode(streamBuf.Bytes()))
+	require.False(t, streamHeader.HasFCS)
+	require.Greater(t, streamHeader.WindowSize, uint64(4096))
+	decoded, err := DecompressBounded(streamBuf.Bytes(), 4096)
+	require.NoError(t, err)
+	require.Equal(t, small, decoded)
+	require.Equal(t, len(small), cap(decoded))
+	_, err = DecompressBounded(streamBuf.Bytes(), len(small)-1)
+	require.ErrorIs(t, err, ErrDecompressionLimit)
+}
+
 func TestDecompressBoundedUnknownFrameSize(t *testing.T) {
 	var output bytes.Buffer
 	writer, err := nativezstd.NewWriter(&output, nativezstd.WithEncoderConcurrency(1), nativezstd.WithWindowSize(1024))
