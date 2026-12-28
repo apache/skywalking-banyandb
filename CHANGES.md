@@ -40,6 +40,7 @@ Release Notes.
 - Fix a property vanishing on a standalone server when it is updated with an empty `INT_ARRAY` tag: encoding the tag panicked, but `PropertyService.Apply` reported success and deleted the previous revision. An empty array is now stored, and `Apply` and `Delete` return the error of a failed local write. Fixes [apache/skywalking#14458](https://github.com/apache/skywalking/issues/14458).
 - Make closing a sequential file writer or reader twice a no-op. A second `Close` put the same pooled buffer back again, so two later writers could share one buffer and write each other's bytes, a likely cause of the empty part files in the part-quarantine incident. Part of [apache/skywalking#14382](https://github.com/apache/skywalking/issues/14382).
 - Reject overflowing 64-bit varints when decoding signed and unsigned lists, so a damaged timestamp delta or stream element ID cannot silently decode as a different value.
+- Fix `ImportRows` returning `Unavailable`, `Internal` or success instead of `Canceled` when the stream is canceled while batches are being published, and fix the flaky active series test that read the cluster twice per poll after a liaison rejoined.
 
 ### Features
 
