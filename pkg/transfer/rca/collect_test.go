@@ -19,6 +19,7 @@ package rca
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -162,7 +164,7 @@ func (c doneOnceWritten) Err() error {
 }
 
 func TestCollectMetrics_TimeoutWhileWriting(t *testing.T) {
-	points := make([]string, 2*ctxCheckRows)
+	points := make([]string, 2)
 	for i := range points {
 		points[i] = point(1, "1")
 	}
@@ -283,9 +285,9 @@ func TestSamplesFile_StopsBetweenRows(t *testing.T) {
 	out := &samplesFile{dir: dir, left: 1 << 20}
 	defer out.discard()
 	ctx := doneOnceWritten{context.Background(), filepath.Join(dir, filepath.FromSlash(samplesDir), "*")}
-	rows, err := out.write(ctx, "data-0", &reply{series: []series{{}}, samples: make([]sample, 2*ctxCheckRows)})
+	rows, err := out.write(ctx, "data-0", &reply{series: []series{{}}, samples: make([]sample, 2)})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Equal(t, ctxCheckRows, rows)
+	require.Equal(t, 1, rows)
 }
 
 func skipRoot(t *testing.T) {
@@ -309,4 +311,40 @@ func TestSamplesFile_AFailedSyncLeavesNothing(t *testing.T) {
 	require.FileExists(t, out.target())
 	out.discard()
 	require.Empty(t, names(t, dir))
+}
+
+func TestCollectMetrics_TheProxyCannotWriteToTheTerminal(t *testing.T) {
+	const evil = `["x\npod data-1: observed, 500 rows\u001b[2J"]`
+	for name, handler := range map[string]http.HandlerFunc{
+		"reply": func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, evil) },
+		"header": func(w http.ResponseWriter, _ *http.Request) {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\n \x1b[2J\r\n\r\n")
+				_ = conn.Close()
+			}
+		},
+		"long": func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `[{"data":[{"timestamp":"`+strings.Repeat("9", 1<<20)+`"}]}]`)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(handler)
+			defer srv.Close()
+			proxy, err := url.Parse(srv.URL)
+			require.NoError(t, err)
+			var log strings.Builder
+			err = CollectMetrics(context.Background(), Metrics{
+				Proxy: proxy, Output: t.TempDir(), Pods: []string{"data-0"}, Start: windowStart, End: windowEnd, MaxBytes: 1 << 20,
+			}, &log)
+			require.Equal(t, exitcode.ExitRuntime, exitcode.For(err), "%v", err)
+			require.Equal(t, 1, strings.Count(log.String(), "\n"))
+			require.NotContains(t, log.String(), "\x1b")
+			require.Less(t, log.Len(), 400)
+		})
+	}
+}
+
+func TestPrintable(t *testing.T) {
+	require.Equal(t, "a?b?c?[2J é", printable(errors.New("a\nb\u009bc\x1b[2J é")))
 }

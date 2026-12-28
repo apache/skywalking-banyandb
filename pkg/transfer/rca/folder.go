@@ -37,6 +37,9 @@ const (
 	sourceName   = "fodc_metrics"
 )
 
+// lockWith is replaced by tests.
+var lockWith = resume.LockWith
+
 // folder is an export folder this run may add to. Its lock is held until close.
 type folder struct {
 	unlock  func() error
@@ -52,7 +55,14 @@ type folder struct {
 func openFolder(dir string, log io.Writer) (*folder, error) {
 	_, err := os.Lstat(dir)
 	f := &folder{dir: dir, created: errors.Is(err, os.ErrNotExist)}
-	if f.unlock, err = resume.LockWith(filepath.Join(dir, manifest.FileName), log); err != nil {
+	path := filepath.Join(dir, manifest.FileName)
+	if f.unlock, err = lockWith(path, log); err != nil {
+		if f.created {
+			if !errors.Is(err, resume.ErrLocked) {
+				_ = os.Remove(resume.LockPath(path))
+			}
+			_ = os.Remove(dir)
+		}
 		return nil, err
 	}
 	if err = f.load(); err != nil {
@@ -157,8 +167,8 @@ func onlySamples(dir string) error {
 
 // add writes the manifest with the entry; everything else in it stays as it is. replaced says
 // whether the manifest at the path has the entry, which it can have despite an error.
-func (f *folder) add(started time.Time, entry any) (replaced bool, err error) {
-	block, err := f.withEntry(entry)
+func (f *folder) add(started time.Time, value any) (replaced bool, err error) {
+	block, err := f.withEntry(value)
 	if err != nil {
 		return false, err
 	}
@@ -181,7 +191,7 @@ func (f *folder) add(started time.Time, entry any) (replaced bool, err error) {
 	return false, fmt.Errorf("write %s: %w", manifest.FileName, err)
 }
 
-func (f *folder) withEntry(entry any) (json.RawMessage, error) {
+func (f *folder) withEntry(value any) (json.RawMessage, error) {
 	if f.sources == nil {
 		f.sources = map[string]json.RawMessage{}
 	}
@@ -189,7 +199,7 @@ func (f *folder) withEntry(entry any) (json.RawMessage, error) {
 		f.block = map[string]json.RawMessage{}
 	}
 	var err error
-	if f.sources[sourceName], err = json.Marshal(entry); err != nil {
+	if f.sources[sourceName], err = json.Marshal(value); err != nil {
 		return nil, err
 	}
 	if f.block["sources"], err = json.Marshal(f.sources); err != nil {

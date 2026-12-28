@@ -171,12 +171,21 @@ func (r *reply) decodeSamples(dec *json.Decoder, start, end time.Time) error {
 
 // sort orders the samples by time, then by series, as the proxy returns the series in any order.
 func (r *reply) sort() {
-	slices.SortStableFunc(r.samples, func(a, b sample) int {
-		if c := cmp.Compare(a.unixNano, b.unixNano); c != 0 || a.series == b.series {
-			return c
-		}
-		x, y := r.series[a.series], r.series[b.series]
+	// Rank the series first: comparing long labels for every sample could take minutes.
+	order := make([]int, len(r.series))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		x, y := r.series[a], r.series[b]
 		return cmp.Or(cmp.Compare(x.name, y.name), cmp.Compare(x.labels, y.labels))
+	})
+	rank := make([]int, len(order))
+	for i, s := range order {
+		rank[s] = i
+	}
+	slices.SortStableFunc(r.samples, func(a, b sample) int {
+		return cmp.Or(cmp.Compare(a.unixNano, b.unixNano), cmp.Compare(rank[a.series], rank[b.series]))
 	})
 }
 
@@ -186,7 +195,7 @@ func expect(dec *json.Decoder, want json.Delim) error {
 		return err
 	}
 	if got != want {
-		return fmt.Errorf("want %v, got %v", want, got)
+		return fmt.Errorf("want %v, got %T", want, got)
 	}
 	return nil
 }

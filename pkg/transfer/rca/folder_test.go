@@ -20,6 +20,7 @@ package rca
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exporter"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/format/manifest"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/importer"
@@ -145,4 +147,33 @@ func TestOpenFolder_KeepsADanglingLink(t *testing.T) {
 	require.Error(t, err)
 	_, err = os.Lstat(link)
 	require.False(t, errors.Is(err, os.ErrNotExist))
+}
+
+func TestOpenFolder_ARefusedLockRemovesTheCreatedFolder(t *testing.T) {
+	for name, cause := range map[string]error{"no locks": fs.ErrLockUnsupported, "other": errors.New("disk"), "held": resume.ErrLocked} {
+		for _, existed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, existed %v", name, existed), func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), "out")
+				if existed {
+					require.NoError(t, os.Mkdir(dir, 0o700))
+				}
+				lockWith = func(path string, _ io.Writer) (func() error, error) {
+					require.NoError(t, os.MkdirAll(dir, 0o700))
+					put(t, dir, filepath.Base(resume.LockPath(path)), "")
+					return nil, cause
+				}
+				defer func() { lockWith = resume.LockWith }()
+				_, err := openFolder(dir, io.Discard)
+				require.ErrorIs(t, err, cause)
+				switch {
+				case errors.Is(cause, resume.ErrLocked):
+					require.Equal(t, []string{"manifest.json.lock"}, names(t, dir), "it belongs to the holder")
+				case existed:
+					require.DirExists(t, dir)
+				default:
+					require.NoDirExists(t, dir)
+				}
+			})
+		}
+	}
 }

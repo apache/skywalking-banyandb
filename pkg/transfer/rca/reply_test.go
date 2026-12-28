@@ -128,3 +128,18 @@ func TestReadReply_BoundsMemory(t *testing.T) {
 		})
 	}
 }
+
+func TestReadReply_LongLabelsDoNotSlowTheSort(t *testing.T) {
+	r := &reply{}
+	long := strings.Repeat("x", 4<<20)
+	for i, last := range []string{"b", "a"} {
+		r.series = append(r.series, series{name: "up", labels: long + last})
+		for sec := int64(0); sec < 20000; sec++ {
+			r.samples = append(r.samples, sample{unixNano: sec, series: i})
+		}
+	}
+	began := time.Now()
+	r.sort()
+	require.Less(t, time.Since(began), 2*time.Second)
+	require.Equal(t, []sample{{series: 1}, {series: 0}, {unixNano: 1, series: 1}}, r.samples[:3])
+}

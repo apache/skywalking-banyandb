@@ -37,8 +37,6 @@ import (
 const (
 	samplesDir  = "rca/fodc_metrics"
 	samplesPath = samplesDir + "/samples.csv"
-	// ctxCheckRows is how many rows are written between two looks at the context.
-	ctxCheckRows = 1024
 )
 
 var samplesHeader = []string{"name", "labels", "pod_name", "agent_id", "timestamp", "value"}
@@ -66,7 +64,7 @@ func (s *samplesFile) write(ctx context.Context, pod string, r *reply) (rows int
 	var buf bytes.Buffer
 	enc := csv.NewWriter(&buf)
 	for _, v := range r.samples {
-		if rows%ctxCheckRows == 0 && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return rows, ctx.Err()
 		}
 		buf.Reset()

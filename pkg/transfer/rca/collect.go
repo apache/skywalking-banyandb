@@ -26,13 +26,18 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/format/manifest"
 )
 
 // requestTimeout bounds the one request made for a pod. Tests shorten it.
 var requestTimeout = 15 * time.Second
+
+const entryVersion = 1
 
 // The statuses of a pod.
 const (
@@ -78,6 +83,44 @@ type gap struct {
 	End   string `json:"end"`
 }
 
+// entry is the fodc_metrics entry of the manifest.
+type entry struct {
+	Scope          scope           `json:"scope"`
+	Tool           string          `json:"tool"`
+	ResultCoverage string          `json:"resultCoverage"`
+	History        string          `json:"history"`
+	SampleTimes    string          `json:"sampleTimes"`
+	Pods           []podResult     `json:"pods"`
+	Files          []manifest.File `json:"files"`
+	Limits         limits          `json:"limits"`
+	Version        int             `json:"version"`
+}
+
+type scope struct {
+	Start string   `json:"start"`
+	End   string   `json:"end"`
+	Pods  []string `json:"pods"`
+}
+
+type limits struct {
+	MaxBytes      int64 `json:"maxBytes"`
+	MaxReplyBytes int64 `json:"maxReplyBytes"`
+}
+
+func newEntry(m Metrics, pods []podResult, files []manifest.File) entry {
+	return entry{
+		Version:        entryVersion,
+		Tool:           m.Tool,
+		Scope:          scope{Start: m.Start.UTC().Format(time.RFC3339), End: m.End.UTC().Format(time.RFC3339), Pods: m.Pods},
+		Limits:         limits{MaxBytes: m.MaxBytes, MaxReplyBytes: maxReplyBytes},
+		ResultCoverage: coverageOf(pods),
+		History:        "unknown",
+		SampleTimes:    "unverified",
+		Pods:           pods,
+		Files:          files,
+	}
+}
+
 // CollectMetrics saves the metric windows of the pods into the export folder m.Output. It never
 // returns nil: the API cannot prove a window complete, so a saved entry ends with
 // exitcode.ExitIncomplete.
@@ -91,40 +134,10 @@ func CollectMetrics(ctx context.Context, m Metrics, log io.Writer) (err error) {
 	out := &samplesFile{dir: f.dir, left: m.MaxBytes}
 	defer out.discard()
 
-	var pods []podResult
-	unreachable := 0
-	for _, pod := range m.Pods {
-		p, podErr := collectPod(ctx, m, pod, out)
-		if p.Reason == reasonUnreachable {
-			unreachable++
-		}
-		if ctx.Err() != nil {
-			if unreachable == len(pods)+1 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return exitcode.Exit(exitcode.ExitPreflight, "the FODC proxy cannot be reached within --timeout")
-			}
-			return stopped(ctx)
-		}
-		var write *writeError
-		if errors.As(podErr, &write) {
-			return exitcode.Exit(exitcode.ExitRuntime, "%w", podErr)
-		}
-		line := fmt.Sprintf("pod %s: %s, %d rows", pod, p.Status, p.Rows)
-		if p.CutFrom != "" {
-			line += ", cut from " + p.CutFrom
-		}
-		if podErr != nil {
-			line += ": " + podErr.Error()
-		}
-		fmt.Fprintln(log, line)
-		pods = append(pods, p)
+	pods, err := collectPods(ctx, m, out, log)
+	if err != nil {
+		return err
 	}
-	if unreachable == len(pods) {
-		return exitcode.Exit(exitcode.ExitPreflight, "the FODC proxy cannot be reached")
-	}
-	if !slices.ContainsFunc(pods, func(p podResult) bool { return p.Status != statusFailed }) {
-		return exitcode.Exit(exitcode.ExitRuntime, "every pod failed, nothing was saved")
-	}
-
 	files, err := out.finish()
 	if err != nil {
 		return exitcode.Exit(exitcode.ExitRuntime, "%w", err)
@@ -132,20 +145,8 @@ func CollectMetrics(ctx context.Context, m Metrics, log io.Writer) (err error) {
 	if ctx.Err() != nil {
 		return stopped(ctx)
 	}
-	coverage := coverageOf(pods)
-	replaced, err := f.add(started, map[string]any{
-		"version": 1,
-		"tool":    m.Tool,
-		"scope": map[string]any{
-			"start": m.Start.UTC().Format(time.RFC3339), "end": m.End.UTC().Format(time.RFC3339), "pods": m.Pods,
-		},
-		"limits":         map[string]int64{"maxBytes": m.MaxBytes, "maxReplyBytes": maxReplyBytes},
-		"resultCoverage": coverage,
-		"history":        "unknown",
-		"sampleTimes":    "unverified",
-		"pods":           pods,
-		"files":          files,
-	})
+	e := newEntry(m, pods, files)
+	replaced, err := f.add(started, e)
 	if replaced {
 		out.keep()
 	}
@@ -153,7 +154,56 @@ func CollectMetrics(ctx context.Context, m Metrics, log io.Writer) (err error) {
 		return exitcode.Exit(exitcode.ExitRuntime, "%w", err)
 	}
 	fmt.Fprintf(log, "saved to %s; the files are private and not sanitized\n", m.Output)
-	return exitcode.Exit(exitcode.ExitIncomplete, "the evidence may have gaps: coverage is %s", coverage)
+	return exitcode.Exit(exitcode.ExitIncomplete, "the evidence may have gaps: coverage is %s", e.ResultCoverage)
+}
+
+// collectPods collects one pod after the other. It fails when the run has to stop or no pod answered.
+func collectPods(ctx context.Context, m Metrics, out *samplesFile, log io.Writer) ([]podResult, error) {
+	var pods []podResult
+	for _, pod := range m.Pods {
+		p, err := collectPod(ctx, m, pod, out)
+		pods = append(pods, p)
+		if ctx.Err() != nil {
+			if unreachable(pods) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, exitcode.Exit(exitcode.ExitPreflight, "the FODC proxy cannot be reached within --timeout")
+			}
+			return nil, stopped(ctx)
+		}
+		var write *writeError
+		if errors.As(err, &write) {
+			return nil, exitcode.Exit(exitcode.ExitRuntime, "%w", err)
+		}
+		line := fmt.Sprintf("pod %s: %s, %d rows", pod, p.Status, p.Rows)
+		if p.CutFrom != "" {
+			line += ", cut from " + p.CutFrom
+		}
+		if err != nil {
+			line += ": " + printable(err)
+		}
+		fmt.Fprintln(log, line)
+	}
+	if unreachable(pods) {
+		return nil, exitcode.Exit(exitcode.ExitPreflight, "the FODC proxy cannot be reached")
+	}
+	if !slices.ContainsFunc(pods, func(p podResult) bool { return p.Status != statusFailed }) {
+		return nil, exitcode.Exit(exitcode.ExitRuntime, "every pod failed, nothing was saved")
+	}
+	return pods, nil
+}
+
+// unreachable tells whether no pod got a connection to the proxy.
+func unreachable(pods []podResult) bool {
+	return !slices.ContainsFunc(pods, func(p podResult) bool { return p.Reason != reasonUnreachable })
+}
+
+// printable is the start of the text of err, which can quote the proxy, safe for a terminal.
+func printable(err error) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return '?'
+	}, fmt.Sprintf("%.300s", err))
 }
 
 func stopped(ctx context.Context) error {
