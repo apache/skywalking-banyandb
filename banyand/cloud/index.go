@@ -159,7 +159,8 @@ func RebuildIndex(ctx context.Context, path string, lister GroupLister) (*Groups
 	return idx, nil
 }
 
-// LoadOrRebuildIndex loads cloud_groups_index.json or rebuilds it from lister.
+// LoadOrRebuildIndex loads cloud_groups_index.json or builds an in-memory fallback
+// from lister without writing to disk. Writing remains exclusively owned by IndexService.
 func LoadOrRebuildIndex(ctx context.Context, path string, lister GroupLister) (*GroupsIndex, bool, error) {
 	if path == "" {
 		return nil, false, fmt.Errorf("cloud groups index path is empty")
@@ -168,11 +169,14 @@ func LoadOrRebuildIndex(ctx context.Context, path string, lister GroupLister) (*
 	if err == nil {
 		return idx, false, nil
 	}
-	rebuilt, rebuildErr := RebuildIndex(ctx, path, lister)
-	if rebuildErr != nil {
-		return nil, false, fmt.Errorf("load cloud groups index (%w); rebuild failed: %w", err, rebuildErr)
+	if lister == nil {
+		return nil, false, fmt.Errorf("load cloud groups index (%w); fallback failed: group lister is nil", err)
 	}
-	return rebuilt, true, nil
+	groups, listErr := lister.ListGroup(ctx)
+	if listErr != nil {
+		return nil, false, fmt.Errorf("load cloud groups index (%w); fallback list groups failed: %w", err, listErr)
+	}
+	return BuildIndex(groups, time.Now()), true, nil
 }
 
 func sortEntries(entries []GroupEntry) {

@@ -19,6 +19,7 @@ package lifecycle
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -62,4 +63,42 @@ func TestCompactShardParts_GuardsAndBypass(t *testing.T) {
 			"/tmp/0000000000000010",
 		}))
 	})
+}
+
+func TestCompactShardParts_CorruptPartReturnsErrorAndCleansScratch(t *testing.T) {
+	ctx := context.Background()
+	catalogs := []struct {
+		name    string
+		catalog commonv1.Catalog
+	}{
+		{name: "measure", catalog: commonv1.Catalog_CATALOG_MEASURE},
+		{name: "stream", catalog: commonv1.Catalog_CATALOG_STREAM},
+		{name: "trace", catalog: commonv1.Catalog_CATALOG_TRACE},
+	}
+
+	for _, tc := range catalogs {
+		t.Run(tc.name, func(t *testing.T) {
+			shardDir := t.TempDir()
+			p1 := filepath.Join(shardDir, "0000000000000001")
+			p2 := filepath.Join(shardDir, "0000000000000002")
+			require.NoError(t, os.MkdirAll(p1, 0o755))
+			require.NoError(t, os.MkdirAll(p2, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(p1, "metadata.json"), []byte("{truncated"), 0o600))
+
+			scratch := t.TempDir()
+			var (
+				cleanup func()
+				err     error
+			)
+			require.NotPanics(t, func() {
+				_, cleanup, err = compactShardParts(ctx, tc.catalog, []string{p1, p2}, scratch, true)
+			})
+			defer cleanup()
+			require.Error(t, err)
+
+			entries, readErr := filepath.Glob(filepath.Join(scratch, "banyandb-cloud-compact-*"))
+			require.NoError(t, readErr)
+			require.Empty(t, entries, "scratch work dir must be removed on corrupt part failure")
+		})
+	}
 }

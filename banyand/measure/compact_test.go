@@ -19,6 +19,7 @@ package measure
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -66,5 +67,19 @@ func TestCompactParts(t *testing.T) {
 
 		_, err = CompactParts(context.Background(), fileSystem, []string{p1, filepath.Join(srcRoot, "not-hex")}, dstRoot, 13)
 		require.ErrorContains(t, err, "parse measure part id")
+	})
+
+	t.Run("corrupt_part_returns_error_without_panic", func(t *testing.T) {
+		corruptRoot := t.TempDir()
+		bad1 := partPath(corruptRoot, 1)
+		bad2 := partPath(corruptRoot, 2)
+		require.NoError(t, os.MkdirAll(bad1, 0o755))
+		require.NoError(t, os.MkdirAll(bad2, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(bad1, metadataFilename), []byte("{truncated"), 0o600))
+
+		require.NotPanics(t, func() {
+			_, err := CompactParts(context.Background(), fileSystem, []string{bad1, bad2}, t.TempDir(), 20)
+			require.Error(t, err)
+		})
 	})
 }

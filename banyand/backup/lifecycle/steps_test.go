@@ -290,6 +290,60 @@ func TestParseGroup_CloudStageBypass(t *testing.T) {
 		require.NotNil(t, gc)
 		assert.Equal(t, stageWarm, gc.SourceStage)
 		assert.Equal(t, stageCold, gc.TargetStage)
+		assert.Equal(t, uint32(31), gc.AccumulatedTTL.Num, "earlier cloud stage TTL must be included in accumulated TTL")
 		assert.Equal(t, "b-cold", gc.CloudStorage.Target)
+	})
+
+	t.Run("earlier_cloud_stage_with_selector_counts_toward_accumulated_ttl", func(t *testing.T) {
+		archiveStage := stage("archive", "type=archive", 1, 10)
+		archiveStage.Close = true
+		archiveStage.CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "b-archive"}
+		warmStage := stage(stageWarm, selectorWarm, 1, 14)
+		coldStage := stage(stageCold, "", 1, 30)
+		coldStage.Close = true
+		coldStage.CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "b-cold"}
+		g := &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "sw_stream"},
+			Catalog:  commonv1.Catalog_CATALOG_STREAM,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages:          []*commonv1.LifecycleStage{archiveStage, warmStage, coldStage},
+			},
+		}
+
+		gc, _, _, _, err := parseGroup(g, "127.0.0.1:27912", map[string]string{"type": "warm"}, nodes, l, nil, nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, gc)
+		assert.Equal(t, stageWarm, gc.SourceStage)
+		assert.Equal(t, stageCold, gc.TargetStage)
+		assert.Equal(t, uint32(31), gc.AccumulatedTTL.Num, "expected 7d + 10d (archive) + 14d (warm) = 31d")
+	})
+
+	t.Run("node_matching_explicit_cloud_stage_selector_has_no_next_stage", func(t *testing.T) {
+		warmStage := stage(stageWarm, selectorWarm, 1, 14)
+		coldStage := stage(stageCold, selectorCold, 1, 30)
+		coldStage.Close = true
+		coldStage.CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "b-cold"}
+		g := &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "sw_stream"},
+			Catalog:  commonv1.Catalog_CATALOG_STREAM,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages:          []*commonv1.LifecycleStage{warmStage, coldStage},
+			},
+		}
+
+		coldNodes := append(nodes, &databasev1.Node{
+			Metadata:    &commonv1.Metadata{Name: "data-cold-1"},
+			GrpcAddress: "127.0.0.1:37912",
+			Labels:      map[string]string{"type": "cold"},
+		})
+		gc, _, _, _, err := parseGroup(g, "127.0.0.1:37912", map[string]string{"type": "cold"}, coldNodes, l, nil, nil, nil)
+		require.NoError(t, err)
+		assert.Nil(t, gc, "node matching explicit cloud stage selector must not fall back to Stages[0]")
 	})
 }

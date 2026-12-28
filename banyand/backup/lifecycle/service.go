@@ -290,6 +290,16 @@ func (l *lifecycleService) Validate() error {
 	if filepath.IsAbs(l.orphanArchiveSubdir) {
 		return fmt.Errorf("migration-orphan-archive-subdir must be a relative path (under each catalog's root), got %q", l.orphanArchiveSubdir)
 	}
+	if err := l.validateCloudOffload(); err != nil {
+		return err
+	}
+	// rootDir is resolved per-catalog (under each catalog's root path) via
+	// orphanConfigFor; here we only fix the policy.
+	l.orphanCfg = orphanConfig{policy: policy}
+	return nil
+}
+
+func (l *lifecycleService) validateCloudOffload() error {
 	if l.cloudGroupsIndexPath == "" && l.propertyRoot != "" {
 		l.cloudGroupsIndexPath = filepath.Join(l.propertyRoot, "property", "cloud", cloud.DefaultCloudGroupsIndexFile)
 	}
@@ -303,9 +313,6 @@ func (l *lifecycleService) Validate() error {
 			return fmt.Errorf("lifecycle-scratch-dir must be a directory, got file %q", l.lifecycleScratchDir)
 		}
 	}
-	// rootDir is resolved per-catalog (under each catalog's root path) via
-	// orphanConfigFor; here we only fix the policy.
-	l.orphanCfg = orphanConfig{policy: policy}
 	return nil
 }
 
@@ -641,6 +648,7 @@ func (l *lifecycleService) action(ctx context.Context) (err error) {
 		progress.SnapshotTraceDir = recoveredProgress.SnapshotTraceDir
 		for groupName := range progress.samplingOwnedGroups {
 			delete(progress.CompletedGroups, groupName)
+			delete(progress.SkippedGroups, groupName)
 			delete(progress.DeletedTraceGroups, groupName)
 		}
 	}
@@ -1247,8 +1255,8 @@ func (l *lifecycleService) getGroupsToProcess(ctx context.Context, progress *Pro
 			l.l.Debug().Msgf("skipping group %s because stages is empty", g.Metadata.Name)
 			continue
 		}
-		if progress.IsGroupCompleted(g.Metadata.Name) {
-			l.l.Debug().Msgf("skipping already completed group: %s", g.Metadata.Name)
+		if progress.IsGroupCompleted(g.Metadata.Name) || progress.IsGroupSkipped(g.Metadata.Name) {
+			l.l.Debug().Msgf("skipping already processed group: %s", g.Metadata.Name)
 			continue
 		}
 		groups = append(groups, g)
@@ -1266,6 +1274,10 @@ func (l *lifecycleService) processStreamGroup(ctx context.Context, g *commonv1.G
 		l.l.Error().Err(err).Msgf("failed to parse group %s", g.Metadata.Name)
 		return
 	}
+	if group == nil {
+		progress.MarkGroupCompleted(g.Metadata.Name)
+		return
+	}
 	l.recordCycleGroup(g.Metadata.Name, senderNode, senderRole, senderTier)
 	defer group.Close()
 	tr := l.getRemovalSegmentsTimeRange(group)
@@ -1276,6 +1288,7 @@ func (l *lifecycleService) processStreamGroup(ctx context.Context, g *commonv1.G
 	}
 	if group.CloudStorage != nil {
 		l.l.Warn().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical stream migration for cloud storage stage; cloud upload not yet wired, retaining local segments")
+		progress.MarkGroupSkipped(g.Metadata.Name)
 		return
 	}
 
@@ -1390,6 +1403,11 @@ func (l *lifecycleService) processMeasureGroup(ctx context.Context, g *commonv1.
 		l.l.Error().Err(err).Msgf("failed to parse group %s", g.Metadata.Name)
 		return
 	}
+	if group == nil {
+		progress.MarkGroupCompleted(g.Metadata.Name)
+		progress.Save(l.progressFilePath, l.l)
+		return
+	}
 	l.recordCycleGroup(g.Metadata.Name, senderNode, senderRole, senderTier)
 	defer group.Close()
 
@@ -1402,6 +1420,7 @@ func (l *lifecycleService) processMeasureGroup(ctx context.Context, g *commonv1.
 	}
 	if group.CloudStorage != nil {
 		l.l.Warn().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical measure migration for cloud storage stage; cloud upload not yet wired, retaining local segments")
+		progress.MarkGroupSkipped(g.Metadata.Name)
 		return
 	}
 
@@ -1501,6 +1520,11 @@ func (l *lifecycleService) processTraceGroup(ctx context.Context, g *commonv1.Gr
 		l.l.Error().Err(err).Msgf("failed to parse group %s", g.Metadata.Name)
 		return
 	}
+	if group == nil {
+		progress.MarkGroupCompleted(g.Metadata.Name)
+		progress.Save(l.progressFilePath, l.l)
+		return
+	}
 	group.LegacyTraceReplay = progress.legacyTraceSnapshot && !progress.samplingOwnedGroups[g.Metadata.Name]
 	group.SamplingHost = l.samplingHost
 	group.SamplingHost.ArtifactRoot = l.progressFilePath + ".sampling"
@@ -1517,6 +1541,7 @@ func (l *lifecycleService) processTraceGroup(ctx context.Context, g *commonv1.Gr
 	}
 	if group.CloudStorage != nil {
 		l.l.Warn().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical trace migration for cloud storage stage; cloud upload not yet wired, retaining local segments")
+		progress.MarkGroupSkipped(g.Metadata.Name)
 		return
 	}
 

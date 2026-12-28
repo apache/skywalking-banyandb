@@ -62,7 +62,7 @@ func TestCloudOffloadFlagsWithCobra(t *testing.T) {
 
 func TestCloudOffloadFlagValidation(t *testing.T) {
 	newSvc := func(args ...string) *lifecycleService {
-		svc := &lifecycleService{orphanPolicyStr: "archive", orphanArchiveSubdir: "archive"}
+		svc := &lifecycleService{}
 		fs := svc.FlagSet()
 		require.NoError(t, fs.Parse(args))
 		return svc
@@ -72,14 +72,14 @@ func TestCloudOffloadFlagValidation(t *testing.T) {
 		svc := newSvc()
 		require.True(t, svc.preUploadCompact)
 		require.Equal(t, "/tmp", svc.propertyRoot)
-		require.NoError(t, svc.Validate())
+		require.NoError(t, svc.validateCloudOffload())
 		require.Equal(t, filepath.Join("/tmp", "property", "cloud", cloud.DefaultCloudGroupsIndexFile), svc.cloudGroupsIndexPath)
 	})
 
 	t.Run("default_index_path_follows_property_root_path", func(t *testing.T) {
 		propRoot := t.TempDir()
 		svc := newSvc("--property-root-path=" + propRoot)
-		require.NoError(t, svc.Validate())
+		require.NoError(t, svc.validateCloudOffload())
 		want := filepath.Join(propRoot, "property", "cloud", cloud.DefaultCloudGroupsIndexFile)
 		require.Equal(t, want, svc.cloudGroupsIndexPath)
 	})
@@ -88,20 +88,27 @@ func TestCloudOffloadFlagValidation(t *testing.T) {
 		propRoot := t.TempDir()
 		override := filepath.Join(t.TempDir(), "custom-index.json")
 		svc := newSvc("--property-root-path="+propRoot, "--cloud-groups-index-path="+override)
-		require.NoError(t, svc.Validate())
+		require.NoError(t, svc.validateCloudOffload())
 		require.Equal(t, override, svc.cloudGroupsIndexPath)
 	})
 
 	t.Run("rejects_directory_as_index_path", func(t *testing.T) {
 		svc := newSvc("--cloud-groups-index-path=" + t.TempDir())
-		require.ErrorContains(t, svc.Validate(), "cloud-groups-index-path must be a file path")
+		require.ErrorContains(t, svc.validateCloudOffload(), "cloud-groups-index-path must be a file path")
 	})
 
 	t.Run("rejects_file_as_scratch_dir", func(t *testing.T) {
 		filePath := filepath.Join(t.TempDir(), "not-a-dir")
 		require.NoError(t, os.WriteFile(filePath, []byte("x"), 0o600))
 		svc := newSvc("--lifecycle-scratch-dir=" + filePath)
-		require.ErrorContains(t, svc.Validate(), "lifecycle-scratch-dir must be a directory")
+		require.ErrorContains(t, svc.validateCloudOffload(), "lifecycle-scratch-dir must be a directory")
+	})
+
+	t.Run("validate_delegates_to_validateCloudOffload", func(t *testing.T) {
+		svc := newSvc("--cloud-groups-index-path=" + t.TempDir())
+		svc.orphanPolicyStr = "archive"
+		svc.orphanArchiveSubdir = "archive"
+		require.ErrorContains(t, svc.Validate(), "cloud-groups-index-path must be a file path")
 	})
 }
 
@@ -298,7 +305,8 @@ func TestProcessCloudGroup_SkipsWithoutCompletingAndWarns(t *testing.T) {
 
 			groupName := tc.group.Metadata.Name
 			require.False(t, p.IsGroupCompleted(groupName), "cloud-skipped group must not be marked completed")
-			require.Equal(t, []string{groupName}, p.AllGroupsNotFullyCompleted([]*commonv1.Group{tc.group}))
+			require.True(t, p.IsGroupSkipped(groupName), "cloud-skipped group must be recorded as skipped")
+			require.Empty(t, p.AllGroupsNotFullyCompleted([]*commonv1.Group{tc.group}), "skipped cloud group must not stall cycle completion")
 			require.False(t, tc.deleted(p, groupName), "cloud-skipped group must not prune local segments")
 
 			records := sink.matching("LIFECYCLE")[beforeLogs:]
@@ -311,4 +319,103 @@ func TestProcessCloudGroup_SkipsWithoutCompletingAndWarns(t *testing.T) {
 			require.Equal(t, 1, warnCount, "expected one Warn log when skipping cloud stage in I-1")
 		})
 	}
+}
+
+func TestCloudGroupDoesNotBlockLaterCyclesOfOtherGroups(t *testing.T) {
+	progressPath := filepath.Join(t.TempDir(), "progress.json")
+	l := logger.GetLogger("test")
+	nodes := []*databasev1.Node{
+		{Metadata: &commonv1.Metadata{Name: "data-hot-1"}, GrpcAddress: "127.0.0.1:17912", Labels: map[string]string{"type": "hot"}},
+	}
+	labels := map[string]string{"type": "hot"}
+
+	coldStage := stage(stageCold, "", 1, 30)
+	coldStage.Close = true
+	coldStage.CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "archive-bucket"}
+	cloudGroup := &commonv1.Group{
+		Metadata: &commonv1.Metadata{Name: "sw_cloud"},
+		Catalog:  commonv1.Catalog_CATALOG_STREAM,
+		ResourceOpts: &commonv1.ResourceOpts{
+			ShardNum:        1,
+			SegmentInterval: dayInterval(1),
+			Ttl:             dayInterval(7),
+			Stages:          []*commonv1.LifecycleStage{coldStage},
+		},
+	}
+	ordinaryGroup := &commonv1.Group{
+		Metadata: &commonv1.Metadata{Name: "sw_ordinary"},
+		Catalog:  commonv1.Catalog_CATALOG_STREAM,
+		ResourceOpts: &commonv1.ResourceOpts{
+			ShardNum:        1,
+			SegmentInterval: dayInterval(1),
+			Ttl:             dayInterval(7),
+			Stages:          []*commonv1.LifecycleStage{stage(stageWarm, selectorWarm, 1, 14)},
+		},
+	}
+
+	svc := &lifecycleService{
+		l:                l,
+		gRPCAddr:         "127.0.0.1:17912",
+		progressFilePath: progressPath,
+	}
+
+	// Cycle 1: ordinary group completes and cloud group skips.
+	p1 := LoadProgress(progressPath, l)
+	p1.MarkGroupCompleted(ordinaryGroup.Metadata.Name)
+	svc.processStreamGroup(context.Background(), cloudGroup, t.TempDir(), nodes, labels, p1)
+	p1.Save(progressPath, l)
+
+	allGroups := []*commonv1.Group{ordinaryGroup, cloudGroup}
+	require.Empty(t, p1.AllGroupsNotFullyCompleted(allGroups), "cloud skip must not block progress cleanup")
+	p1.Remove(progressPath, l)
+	_, statErr := os.Stat(progressPath)
+	require.True(t, os.IsNotExist(statErr), "progress.json must be removed after cycle completes")
+
+	// Cycle 2: fresh progress evaluates ordinaryGroup again instead of skipping it forever.
+	p2 := LoadProgress(progressPath, l)
+	require.False(t, p2.IsGroupCompleted(ordinaryGroup.Metadata.Name))
+	require.False(t, p2.IsGroupSkipped(cloudGroup.Metadata.Name))
+}
+
+func TestProcessGroup_TerminalCloudStageHandlesNilConfig(t *testing.T) {
+	nodes := []*databasev1.Node{
+		{Metadata: &commonv1.Metadata{Name: "data-cold-1"}, GrpcAddress: "127.0.0.1:37912", Labels: map[string]string{"type": "cold"}},
+	}
+	labels := map[string]string{"type": "cold"}
+
+	makeGroup := func(name string, catalog commonv1.Catalog) *commonv1.Group {
+		coldStage := stage(stageCold, selectorCold, 1, 30)
+		coldStage.Close = true
+		coldStage.CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "archive-bucket"}
+		return &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: name},
+			Catalog:  catalog,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages:          []*commonv1.LifecycleStage{stage(stageWarm, selectorWarm, 1, 14), coldStage},
+			},
+		}
+	}
+
+	svc := &lifecycleService{
+		l:                logger.GetLogger("test"),
+		gRPCAddr:         "127.0.0.1:37912",
+		progressFilePath: filepath.Join(t.TempDir(), "progress.json"),
+	}
+	p := NewProgress(svc.progressFilePath, svc.l)
+
+	streamG := makeGroup("sw_stream_cold", commonv1.Catalog_CATALOG_STREAM)
+	measureG := makeGroup("sw_measure_cold", commonv1.Catalog_CATALOG_MEASURE)
+	traceG := makeGroup("sw_trace_cold", commonv1.Catalog_CATALOG_TRACE)
+
+	require.NotPanics(t, func() {
+		svc.processStreamGroup(context.Background(), streamG, t.TempDir(), nodes, labels, p)
+		svc.processMeasureGroup(context.Background(), measureG, t.TempDir(), nodes, labels, p)
+		svc.processTraceGroup(context.Background(), traceG, t.TempDir(), nodes, labels, p)
+	})
+	require.True(t, p.IsGroupCompleted(streamG.Metadata.Name))
+	require.True(t, p.IsGroupCompleted(measureG.Metadata.Name))
+	require.True(t, p.IsGroupCompleted(traceG.Metadata.Name))
 }

@@ -314,16 +314,20 @@ func parseGroup(
 	var targetSegmentInterval *commonv1.IntervalRule
 	var sourceStage string
 	for i, st := range ro.Stages {
-		if st.CloudStorage != nil {
+		ttlTime.Num += st.Ttl.Num
+		if st.CloudStorage != nil && st.NodeSelector == "" {
 			continue
 		}
 		selector, parseErr := pub.ParseLabelSelector(st.NodeSelector)
 		if parseErr != nil {
 			return nil, "", "", "", errors.WithMessagef(parseErr, "failed to parse node selector %s", st.NodeSelector)
 		}
-		ttlTime.Num += st.Ttl.Num
 		if !selector.Matches(nodeLabels) {
 			continue
+		}
+		if st.CloudStorage != nil {
+			l.Info().Msgf("no next stage for group %s at cloud stage %s", g.Metadata.Name, st.Name)
+			return nil, "", "", "", nil
 		}
 		if i+1 >= len(ro.Stages) {
 			l.Info().Msgf("no next stage for group %s at stage %s", g.Metadata.Name, st.Name)

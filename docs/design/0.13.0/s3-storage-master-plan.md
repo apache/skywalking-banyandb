@@ -133,6 +133,9 @@ message LifecycleStage {
 The presence of `cloud_storage` acts as the explicit binary decision fork for the engine:
 - **`cloud_storage == nil`**: Standard local physical tier. Data routes across bare-metal data nodes via `node_selector: "type=warm"` (Hot on NVMe, Warm on SATA SSD).
 - **`cloud_storage != nil`**: Marked cloud stage. The lifecycle agent bypasses data-node gRPC streaming and offloads segment files straight into the designated cloud bucket.
+- **Stage Resolution Invariants**:
+  - **Cumulative TTL**: Cloud stages still contribute their `ttl` to accumulated TTL for any subsequent physical stage, matching `pub.ResolveStageResourceOpts` on data nodes so lifecycle removal cutoffs never fire early.
+  - **Explicit `node_selector` on Cloud Stages**: Only cloud stages with an empty `node_selector` are skipped during source-stage matching. If a physical node matches an explicit `node_selector` on a cloud stage (for example, after `UpdateGroup` attaches `cloud_storage` to an existing `cold` stage), stage resolution returns no next stage rather than falling back to `Stages[0]`.
 
 #### Step 3: Local Fast-Lookup Index File (`cloud_groups_index.json`)
 To ensure the Cloud Offload Agent never has to traverse the entire catalog or inspect non-cloud group directories, `banyand/cloud.IndexService` subscribes to `schema.KindGroup` events on data/standalone nodes and maintains a lightweight local index file (configured via `--cloud-groups-index-path`, default `<property-root-path>/property/cloud/cloud_groups_index.json`). Each node must use its own property root, as for its property database; the index directory is created with mode `0700`.
@@ -153,7 +156,7 @@ To ensure the Cloud Offload Agent never has to traverse the entire catalog or in
 }
 ```
 - **Lifecycle**: Synced on startup via `GroupRegistry().ListGroup` and rewritten atomically using `pkg/fs.FileSystem.WriteAtomic` (temporary file, file sync, rename, parent-directory sync) on every cloud-backed group create/update/delete (skipping disk writes for non-cloud groups). Groups with multiple cloud stages emit one deterministically sorted entry per `(group, cloud_stage)`.
-- **Agent Consumption**: On every offload cycle, the agent reads `cloud_groups_index.json` directly. It immediately targets the exact disk directories of marked groups, skipping 100% of non-cloud groups with zero directory traversal overhead.
+- **Single-Writer Ownership & Agent Fallback**: `IndexService` on the data/standalone node is the sole on-disk writer of `cloud_groups_index.json`. On every offload cycle, the lifecycle agent reads `cloud_groups_index.json` read-only and targets marked groups directly. If the file is missing or unreadable, the agent builds an **in-memory** fallback via `GroupRegistry().ListGroup` + `BuildIndex` and never writes `cloud_groups_index.json` or its `.tmp` sibling, preventing stale overwrites or rename races with `IndexService`.
 
 #### Step 4: Schema Validation Guardrails
 Before accepting a group creation or schema update (`bydbctl group create/apply` or schema import), `api/validate` (`validateStageCloudStorage`, `GroupUpdate`), `banyand/metadata/schema/property/client.go` (`UpdateGroup`), and `pkg/transfer/importer/schemadiff.go` (`updateRejection`) enforce strict policy rules:
@@ -183,7 +186,7 @@ If any operation returns an error (e.g. `403 AccessDenied`, `404 NoSuchBucket`),
 
 | Failure Mode / Edge Case | System Impact | Mitigation & Recovery |
 | :--- | :--- | :--- |
-| **`cloud_groups_index.json` Corruption or Deletion** | Agent cannot read local index. | `IndexService` always rebuilds from `GroupRegistry().ListGroup` at data-node startup, including when the file is missing, corrupt, or stale. Runtime recovery by the offload agent is future consumer work; deleting the file does not itself trigger a rebuild. |
+| **`cloud_groups_index.json` Corruption or Deletion** | Agent cannot read local index. | `IndexService` rebuilds the on-disk file from `GroupRegistry().ListGroup` at data-node startup and on cloud-group schema events. If the lifecycle agent sees a missing or corrupt file at runtime, it builds an in-memory fallback without writing to disk so it never races with `IndexService`. |
 | **Invalid IAM Role / Missing Permissions** | Offloader or Query engine fails with 403 Access Denied. | Optional preflight probe catches core permission gaps (`s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`) at schema creation. Scheduled orphan Multipart Upload cleanup additionally requires `s3:ListBucketMultipartUploads` (bucket) and `s3:AbortMultipartUpload` / `s3:ListMultipartUploadParts` (object) on the lifecycle role; if absent, the sweep logs a warning and increments an error meter without blocking offloading. |
 | **Transient Network Outage During Preflight Probe** | Schema creation could hang or fail intermittently. | Preflight probe has a strict 5-second context timeout with full-jitter retry; if network is unreachable, operator can pass `--skip-verification` or set `verify_on_save=false` to unblock offline deployments. |
 | **Operator Attempts Hot Stage Offloading** | Violates staged offload architectural boundary. | Protobuf schema omits `cloud_storage` from root `resource_opts`, and `api/validate` rejects `cloud_storage` on stages named `hot` (case-insensitive). |
@@ -209,6 +212,8 @@ The Agent for Cloud Offloading is the **one-way data migration engine** embedded
 #### Step 2: Pre-Upload Part Compaction (Default: Enabled)
 To prevent S3 PUT bill shock, the agent runs BanyanDB's native LSM merger locally on the sealed segment before hitting the network:
 - **Consolidation**: Merges all small, flushed parts in each shard into **one optimized part** per shard.
+- **Trace Secondary Indexes (`sidx`)**: For Trace shards, pre-upload compaction MUST co-compact every companion `<shard>/sidx/<index_name>/<part_id>` part set into `<dst>/sidx/<index_name>/<dst_part_id>` under the exact same `dstPartID` as the compacted core part so ordered trace queries remain intact.
+- **Fault Isolation & Scratch Cleanup**: Opening or merging a corrupt/unreadable local part must convert any panic into a shard-level error and always remove the temporary `banyandb-cloud-compact-*` scratch directory so one damaged shard never crashes the lifecycle process or starves unrelated groups.
 - **Cost Reduction**: Slashes S3 PUT requests by 85–95% compared to uploading raw micro-flushes.
 - **Configurability**: Controlled by `--lifecycle-pre-upload-compact=true` (Default: `true`). If disabled by the operator (`false`), raw parts stream directly to S3 as-is.
 
@@ -242,6 +247,7 @@ When the agent starts, it checks for an existing `cloud_offload_progress.json`. 
 - **`auto` (Default)**: Inspects checkpointed part files. For files marked completed, verifies remote presence via `Stat(ctx, path)` (byte size and checksum match). Uncompleted or interrupted file uploads are restarted cleanly from byte 0 via `fs.Upload()`, while dangling S3 MPU sessions are reaped by the background MPU garbage collector.
 - **`restart`**: Aborts active migrations, deletes any staged uncommitted part files under that segment prefix, clears `cloud_offload_progress.json`, and restarts migration of the segment fresh from Part 1.
 - **`halt-and-alert`**: Freezes migration on the impacted group, increments the error meter (`pkg/meter`), and alerts the operator for manual verification via `bydbctl`.
+- **Shared Lifecycle `progress.json` Isolation**: When a cloud-staged group is intentionally skipped or frozen (e.g., pending upload wiring or `halt-and-alert`), lifecycle's shared `progress.json` records it in a separate `skipped_groups` set rather than `completed_groups` and excludes `skipped_groups` from `AllGroupsNotFullyCompleted`. Local cloud segments remain untouched, while `progress.json` still cleans up at cycle end so ordinary physical-tier groups on the same node continue migrating on subsequent cycles.
 
 #### Step 5: Part Checksum Verification & Safe Local Pruning
 Formal durability verification is established through a 3-phase CRC32C checksum lifecycle:
@@ -329,6 +335,7 @@ Because local segments are strictly retained until full remote manifest commit (
 | **Prolonged Remote Storage Outage / Slowdown** | Uncommitted segments pile up on local disk, risking disk exhaustion. | Strict FIFO offload with low-speed log warning (2 MB/s for 30s); pauses local compaction at <20% disk to eliminate 2× scratch spike; throttles ingestion at <5% disk to prevent node panics. |
 | **Node Crash / Restart Mid-Upload** | Interrupted upload session for a replica. | Restarted node continues using its stable `replicas/<node_id>/` namespace, audits `cloud_offload_progress.json`, and resumes uploading missing parts without re-uploading completed ones. |
 | **Local Disk Exhaustion During Pre-Compaction** | Machine runs out of scratch space before uploading. | Pre-compaction streams with bounded memory (128–256 MB buffer ceiling) or writes to a dedicated scratch volume (`--lifecycle-scratch-dir`) monitored by low-watermark safety checks. |
+| **Corrupt Local Part During Pre-Compaction** | Truncated or unreadable `metadata.json` would panic the lifecycle process and leak scratch directories. | Each catalog's `CompactParts` recovers panics into returned shard errors and `compactShardParts` removes its temporary scratch directory on error, isolating failure to the affected shard. |
 | **Schema Deletion During Migration (Orphan Rows)** | Schema removed while segment is queued for S3 upload. | Native orphan handling routes deleted measure/stream rows to the local orphan archive (`--migration-orphan-policy=archive`), allowing remaining valid columnar parts to upload cleanly. |
 
 ### 5. Conclusion

@@ -19,11 +19,14 @@ package trace
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
+	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 )
 
@@ -54,6 +57,64 @@ func TestCompactParts(t *testing.T) {
 		merged := mustOpenFilePart(10, dstRoot, fileSystem)
 		defer merged.close()
 		require.Equal(t, wantCount, merged.partMetadata.TotalCount)
+	})
+
+	t.Run("merges_companion_sidx_parts_under_dst_part_id", func(t *testing.T) {
+		sidxSrcRoot := t.TempDir()
+		sidxDstRoot := t.TempDir()
+
+		cp1 := partPath(sidxSrcRoot, 1)
+		cmp1 := generateMemPart()
+		cmp1.mustInitFromTraces(tsTS1)
+		cmp1.mustFlush(fileSystem, cp1)
+		releaseMemPart(cmp1)
+
+		cp2 := partPath(sidxSrcRoot, 2)
+		cmp2 := generateMemPart()
+		cmp2.mustInitFromTraces(tsTS2)
+		cmp2.mustFlush(fileSystem, cp2)
+		releaseMemPart(cmp2)
+
+		latencyDir := filepath.Join(sidxSrcRoot, sidxDirName, "latency")
+		opts, err := sidx.NewOptions(latencyDir, protector.Nop{})
+		require.NoError(t, err)
+		idx, err := sidx.NewSIDX(fileSystem, opts)
+		require.NoError(t, err)
+
+		sm1, err := idx.ConvertToMemPart([]sidx.WriteRequest{{SeriesID: 1, Key: 100, Data: []byte("trace-1")}}, 0, nil, nil)
+		require.NoError(t, err)
+		idx.IntroduceMemPart(1, sm1)
+		sm2, err := idx.ConvertToMemPart([]sidx.WriteRequest{{SeriesID: 1, Key: 200, Data: []byte("trace-2")}}, 0, nil, nil)
+		require.NoError(t, err)
+		idx.IntroduceMemPart(2, sm2)
+
+		fi, err := idx.Flush(nil, map[uint64]struct{}{1: {}, 2: {}})
+		require.NoError(t, err)
+		idx.IntroduceFlushed(fi)
+		require.NoError(t, idx.Close())
+
+		outPath, err := CompactParts(context.Background(), fileSystem, []string{cp1, cp2}, sidxDstRoot, 10)
+		require.NoError(t, err)
+		require.Equal(t, partPath(sidxDstRoot, 10), outPath)
+
+		mergedSidxPath := sidxPartPath(sidxDstRoot, "latency", 10)
+		sidxMeta, err := sidx.ParsePartMetadata(fileSystem, mergedSidxPath)
+		require.NoError(t, err, "compacted trace part 10 must have a matching compacted sidx part")
+		require.Equal(t, uint64(2), sidxMeta.TotalCount)
+	})
+
+	t.Run("corrupt_part_returns_error_without_panic", func(t *testing.T) {
+		corruptRoot := t.TempDir()
+		bad1 := partPath(corruptRoot, 1)
+		bad2 := partPath(corruptRoot, 2)
+		require.NoError(t, os.MkdirAll(bad1, 0o755))
+		require.NoError(t, os.MkdirAll(bad2, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(bad1, metadataFilename), []byte("{truncated"), 0o600))
+
+		require.NotPanics(t, func() {
+			_, err := CompactParts(context.Background(), fileSystem, []string{bad1, bad2}, t.TempDir(), 20)
+			require.Error(t, err)
+		})
 	})
 
 	t.Run("single_part_noop", func(t *testing.T) {

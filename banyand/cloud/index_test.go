@@ -32,12 +32,16 @@ import (
 
 type stubGroupLister struct {
 	err    error
+	onList func()
 	groups []*commonv1.Group
 	calls  int
 }
 
 func (s *stubGroupLister) ListGroup(_ context.Context) ([]*commonv1.Group, error) {
 	s.calls++
+	if s.onList != nil {
+		s.onList()
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -156,7 +160,7 @@ func TestLoadOrRebuildIndex(t *testing.T) {
 		require.Equal(t, "sw_metric", idx.Groups[0].Name)
 	})
 
-	t.Run("missing_file_rebuilds", func(t *testing.T) {
+	t.Run("missing_file_builds_in_memory_without_writing_disk", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
 		lister := &stubGroupLister{groups: []*commonv1.Group{cloudGroup}}
 
@@ -166,12 +170,11 @@ func TestLoadOrRebuildIndex(t *testing.T) {
 		require.Equal(t, 1, lister.calls)
 		require.Len(t, idx.Groups, 1)
 
-		onDisk, err := ReadIndex(path)
-		require.NoError(t, err)
-		require.Equal(t, idx.Groups, onDisk.Groups)
+		_, statErr := os.Stat(path)
+		require.True(t, os.IsNotExist(statErr), "LoadOrRebuildIndex must not write the shared index file")
 	})
 
-	t.Run("corrupt_file_rebuilds", func(t *testing.T) {
+	t.Run("corrupt_file_builds_in_memory_without_overwriting_disk", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
 		require.NoError(t, os.WriteFile(path, []byte("{corrupt"), 0o600))
 		lister := &stubGroupLister{groups: []*commonv1.Group{cloudGroup}}
@@ -181,6 +184,39 @@ func TestLoadOrRebuildIndex(t *testing.T) {
 		require.True(t, rebuilt)
 		require.Equal(t, 1, lister.calls)
 		require.Len(t, idx.Groups, 1)
+
+		raw, readErr := os.ReadFile(path)
+		require.NoError(t, readErr)
+		require.Equal(t, "{corrupt", string(raw), "LoadOrRebuildIndex must leave disk writes to IndexService")
+	})
+
+	t.Run("keeps_newer_index_written_by_owner_during_fallback", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
+		groupA := makeTestGroup("group_a", commonv1.Catalog_CATALOG_MEASURE,
+			&commonv1.LifecycleStage{Name: "cold", CloudStorage: &commonv1.CloudStorage{Provider: "s3", Target: "bucket"}},
+		)
+		groupB := makeTestGroup("group_b", commonv1.Catalog_CATALOG_MEASURE,
+			&commonv1.LifecycleStage{Name: "cold", CloudStorage: &commonv1.CloudStorage{Provider: "s3", Target: "bucket"}},
+		)
+		lister := &stubGroupLister{
+			groups: []*commonv1.Group{groupA},
+			onList: func() {
+				// Simulate IndexService writing a newer [group_a, group_b] snapshot
+				// while the lifecycle agent is running its fallback listing.
+				require.NoError(t, WriteIndex(path, BuildIndex([]*commonv1.Group{groupA, groupB}, time.Unix(200, 0))))
+			},
+		}
+
+		idx, rebuilt, err := LoadOrRebuildIndex(ctx, path, lister)
+		require.NoError(t, err)
+		require.True(t, rebuilt)
+		require.Len(t, idx.Groups, 1)
+
+		onDisk, err := ReadIndex(path)
+		require.NoError(t, err)
+		require.Len(t, onDisk.Groups, 2, "agent fallback must not overwrite owner's newer index")
+		require.Equal(t, "group_a", onDisk.Groups[0].Name)
+		require.Equal(t, "group_b", onDisk.Groups[1].Name)
 	})
 
 	t.Run("empty_path_and_rebuild_error", func(t *testing.T) {

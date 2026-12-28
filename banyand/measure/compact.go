@@ -28,7 +28,7 @@ import (
 )
 
 // CompactParts merges multiple sealed measure part directories into one part under dstRoot.
-func CompactParts(ctx context.Context, fileSystem fs.FileSystem, partPaths []string, dstRoot string, dstPartID uint64) (string, error) {
+func CompactParts(ctx context.Context, fileSystem fs.FileSystem, partPaths []string, dstRoot string, dstPartID uint64) (outPath string, err error) {
 	if len(partPaths) == 0 {
 		return "", errNoPartToMerge
 	}
@@ -41,19 +41,25 @@ func CompactParts(ctx context.Context, fileSystem fs.FileSystem, partPaths []str
 			pw.decRef()
 		}
 	}()
+	defer func() {
+		if r := recover(); r != nil {
+			outPath = ""
+			err = fmt.Errorf("compact measure parts panicked: %v", r)
+		}
+	}()
 	for _, p := range partPaths {
-		id, err := strconv.ParseUint(filepath.Base(p), 16, 64)
-		if err != nil {
-			return "", fmt.Errorf("parse measure part id %q: %w", p, err)
+		id, parseErr := strconv.ParseUint(filepath.Base(p), 16, 64)
+		if parseErr != nil {
+			return "", fmt.Errorf("parse measure part id %q: %w", p, parseErr)
 		}
 		pw := newPartWrapper(nil, mustOpenFilePart(id, filepath.Dir(p), fileSystem))
 		pw.p.partMetadata.ID = id
 		wrappers = append(wrappers, pw)
 	}
 	tst := &tsTable{pm: protector.Nop{}}
-	merged, err := tst.mergeParts(fileSystem, ctx.Done(), wrappers, dstPartID, dstRoot)
-	if err != nil {
-		return "", err
+	merged, mergeErr := tst.mergeParts(fileSystem, ctx.Done(), wrappers, dstPartID, dstRoot)
+	if mergeErr != nil {
+		return "", mergeErr
 	}
 	merged.decRef()
 	return partPath(dstRoot, dstPartID), nil
