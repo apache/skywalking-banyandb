@@ -27,8 +27,10 @@ import (
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/pkg/index"
+	"github.com/apache/skywalking-banyandb/pkg/index/nativeadapter"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
+	logicalstream "github.com/apache/skywalking-banyandb/pkg/query/logical/stream"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 	vstream "github.com/apache/skywalking-banyandb/pkg/query/vectorized/stream"
@@ -528,7 +530,16 @@ func (s *stream) queryVectorized(ctx context.Context, sqo model.StreamQueryOptio
 	if admittedLease, admitted := query.BudgetLeaseFromContext(ctx); admitted {
 		lease = admittedLease
 	}
+	useNativeFilter, filterErr := prepareNativeInvertedFilter(&qo)
+	if filterErr != nil {
+		return nil, filterErr
+	}
 	if !indexOrder {
+		if useNativeFilter {
+			scan := newTimestampFilteredVecScan(s, segments, series, qo, &tr, schema, mem, lease, batchSize, asc, true, "", "")
+			segmentsNeedRelease = false
+			return scan, nil
+		}
 		scan := &orderedTSVecScan{
 			sm:        s,
 			segments:  segments,
@@ -541,16 +552,20 @@ func (s *stream) queryVectorized(ctx context.Context, sqo model.StreamQueryOptio
 			active:    orderedTSCursorHeap{asc: asc},
 			batchSize: batchSize,
 			asc:       asc,
-			tmpBlock:  generateBlock(),
 		}
 		segmentsNeedRelease = false
 		return scan, nil
 	}
 	if sqo.Order.Index.GetType() == databasev1.IndexRule_TYPE_INVERTED && !sqo.Order.Index.GetNoSort() && len(sqo.Order.Index.GetTags()) == 1 {
-		scan, initErr := newOrderedIndexVecScan(ctx, s, segments, series, qo, &tr, schema, mem, lease, batchSize, asc, orderTagFamily, orderTagName)
+		scan, initErr := newOrderedIndexVecScan(ctx, s, segments, series, qo, &tr, schema, mem, lease, batchSize, asc, useNativeFilter, orderTagFamily, orderTagName)
 		if initErr != nil {
 			return nil, initErr
 		}
+		segmentsNeedRelease = false
+		return scan, nil
+	}
+	if useNativeFilter {
+		scan := newTimestampFilteredVecScan(s, segments, series, qo, &tr, schema, mem, lease, batchSize, asc, false, orderTagFamily, orderTagName)
 		segmentsNeedRelease = false
 		return scan, nil
 	}
@@ -573,6 +588,24 @@ func (s *stream) queryVectorized(ctx context.Context, sqo model.StreamQueryOptio
 	}
 	segmentsNeedRelease = false
 	return scan, nil
+}
+
+// prepareNativeInvertedFilter checks whether qo.InvertedFilter can be evaluated
+// lazily inside native SortCursor. A bypass filter (matches all docs in scope)
+// is cleared so the caller takes the unfiltered timestamp scan directly.
+func prepareNativeInvertedFilter(qo *queryOptions) (bool, error) {
+	if qo.InvertedFilter == nil || qo.InvertedFilter == logicalstream.ENode {
+		return false, nil
+	}
+	_, bypass, ok, err := logicalstream.BuildPostingFilter(qo.InvertedFilter, nativeadapter.DefaultMaxTerms)
+	if err != nil {
+		return false, err
+	}
+	if ok && bypass {
+		qo.InvertedFilter = nil
+		return false, nil
+	}
+	return ok, nil
 }
 
 // resolveOrderTag returns the (family, name) of the single ordered tag for an

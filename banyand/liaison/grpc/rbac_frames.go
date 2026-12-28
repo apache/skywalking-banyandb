@@ -203,6 +203,8 @@ func streamedQueryScopes(request any) ([]string, error) {
 		return RequestScopes(ScopeRepeatedGroups, typedRequest.GetQuery())
 	case *measurev1.StreamQueryRequest:
 		return RequestScopes(ScopeRepeatedGroups, typedRequest.GetQuery())
+	case *streamv1.StreamQueryRequest:
+		return RequestScopes(ScopeRepeatedGroups, typedRequest.GetQuery())
 	default:
 		return nil, unresolvableScope(ScopeStreamedQuery, request)
 	}

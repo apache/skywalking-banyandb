@@ -30,6 +30,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	idxmetrics "github.com/apache/skywalking-banyandb/pkg/index/metrics"
+	"github.com/apache/skywalking-banyandb/pkg/index/native"
 	"github.com/apache/skywalking-banyandb/pkg/index/nativeadapter"
 	"github.com/apache/skywalking-banyandb/pkg/index/posting"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
@@ -79,11 +80,13 @@ func newElementIndex(ctx context.Context, root string, flushTimeoutSeconds int64
 func (e *elementIndex) Sort(ctx context.Context, sids []common.SeriesID, fieldKey index.FieldKey, order modelv1.Sort,
 	timeRange *timestamp.TimeRange, preloadSize int,
 ) (index.FieldIterator[*index.DocumentResult], error) {
-	iter, err := e.store.Sort(ctx, sids, fieldKey, order, timeRange, preloadSize)
-	if err != nil {
-		return nil, err
-	}
-	return iter, nil
+	return e.SortFiltered(ctx, sids, fieldKey, order, timeRange, preloadSize, nil)
+}
+
+func (e *elementIndex) SortFiltered(ctx context.Context, sids []common.SeriesID, fieldKey index.FieldKey, order modelv1.Sort,
+	timeRange *timestamp.TimeRange, preloadSize int, filter *native.PostingFilter,
+) (index.FieldIterator[*index.DocumentResult], error) {
+	return e.store.SortFiltered(ctx, sids, fieldKey, order, timeRange, preloadSize, filter)
 }
 
 func (e *elementIndex) Write(docs index.Documents) error {
