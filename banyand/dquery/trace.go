@@ -80,7 +80,7 @@ func (p *traceQueryProcessor) Rev(ctx context.Context, message bus.Message) (res
 			case *common.Error:
 				span.Error(errors.New(d.Error()))
 				span.Stop()
-				resp = bus.NewMessage(bus.MessageID(now), &tracev1.QueryResponse{TraceQueryResult: tracer.ToProto()})
+				// Keep the error response: tracing must not turn a failed query into an empty success.
 			default:
 				panic("unexpected data type")
 			}
