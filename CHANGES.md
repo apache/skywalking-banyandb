@@ -6,6 +6,7 @@ Release Notes.
 
 ### Bug Fixes
 
+- Keep Canopy measure chart series separate when a grouped tag value contains ` / `.
 - Restore the measure grammar coverage audit with rejection cases for trace-only, duplicate, and malformed WITH options.
 - Isolate Go test caches from Docker-only jobs and split expensive CI suites to avoid job timeouts.
 - Keep canceled batch writes out of node-health accounting so stopping a writer cannot trigger failover or open circuit breakers for healthy nodes.
