@@ -146,11 +146,10 @@ func newReleaseSessionCmd() *cobra.Command {
 	return c
 }
 
-// isDataCommand reports whether c is the data command or one of its subcommands, which do
-// not use the bydbctl config file.
-func isDataCommand(c *cobra.Command) bool {
+// ignoresConfigFile reports whether c is the data or the rca command or one of their subcommands.
+func ignoresConfigFile(c *cobra.Command) bool {
 	for ; c != nil && c.HasParent(); c = c.Parent() {
-		if c.Name() == "data" && !c.Parent().HasParent() {
+		if (c.Name() == "data" || c.Name() == "rca") && !c.Parent().HasParent() {
 			return true
 		}
 	}
@@ -214,14 +213,19 @@ func (c *liaisonConn) close() {
 	c.stop()
 }
 
+// signalContext ends with Ctrl-C or SIGTERM. A second one is no longer caught: it stops bydbctl at
+// once instead of waiting for what the first one is winding down.
+func signalContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	return ctx, stop
+}
+
 // connectLiaisons runs the preflight of a data command: Ctrl-C or SIGTERM cancels ctx (a second
 // one stops the process), the preflight runs within timeout, and the liaison it reached is printed on s.hints, a skipped
 // liaison on s.info. The caller must close the connection.
 func connectLiaisons(cmd *cobra.Command, conn *config.Connection, timeout time.Duration, s dataStreams) (*liaisonConn, error) {
-	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-	// Once the first signal ends ctx, a second one is no longer caught: it stops bydbctl at once
-	// instead of waiting for what the first one is winding down.
-	context.AfterFunc(ctx, stop)
+	ctx, stop := signalContext(cmd.Context())
 	bounded, cancel := context.WithTimeout(ctx, timeout)
 	liaisons, info, err := cluster.Preflight(bounded, conn.Nodes, connectOptions(conn, s.info))
 	if err != nil {

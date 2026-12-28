@@ -1138,3 +1138,40 @@ With RBAC enabled `data import` needs `cluster:read` (preflight), schema read an
 liaison's `ImportService` and for the session-less `ExportService.Plan` that the baseline, the reconciliation and `--verify` count
 with. `--dry-run` writes nothing. See
 [Permissions](#permissions) for the credentials and TLS.
+
+## RCA collect
+
+`bydbctl rca collect` saves the metrics the [FODC](../../operation/fodc/overview.md) agents hold for an incident window. They are only in the agents' memory, so collect them soon.
+
+```shell
+bydbctl rca collect --source fodc-metrics --fodc http://fodc-proxy:17913 \
+  --start 2026-12-24T10:00:00Z --end 2026-12-24T10:05:00Z --pod data-0 --pod data-1 --output ./incident
+```
+
+`--output` is a new or empty folder, or the folder of a finished `data export`. The samples go to `rca/fodc_metrics/samples.csv` and
+what is known about them to the `rca` block of `manifest.json`. The files are private and not sanitized.
+
+| Flag | Meaning |
+| --- | --- |
+| `--source` | `fodc-metrics` |
+| `--fodc` | URL of the FODC proxy; it is not recorded |
+| `--start`, `--end` | the window, RFC 3339 in whole seconds; `--end` is excluded and can't be in the future |
+| `--pod` | `pod_name` of an agent, repeatable; put the most important first |
+| `--max-bytes` | most bytes of CSV, default 32 MiB; a pod over it keeps its earliest rows |
+| `--timeout` | limit of the whole run, default `2m` |
+| `--output` | the folder |
+
+| Exit | Meaning |
+| --- | --- |
+| `1` | bad flags |
+| `2` | the folder is refused or in use, or the proxy can't be reached, also when `--timeout` ends the run |
+| `3` | `--timeout`, Ctrl-C, a failed write, or every pod failed; nothing is saved unless the error says so |
+| `8` | saved, but the evidence has or may have gaps |
+
+Good to know:
+
+- Collect before you import the folder. An import with its own `--checkpoint` that started before the metrics were added can't be resumed or run again with it.
+- Pod names must be unique among the agents of the proxy. Nothing is saved for a pod with two agents.
+- Nothing is saved for a pod whose reply is over 32 MiB. Use a shorter window.
+
+It never exits `0`: the agents can't prove that they had every sample. The [design](../../design/0.13.0/rca/fodc-metrics.md) explains each field.

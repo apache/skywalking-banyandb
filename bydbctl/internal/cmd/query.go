@@ -18,10 +18,7 @@
 package cmd
 
 import (
-	"context"
 	"fmt"
-	"os/signal"
-	"syscall"
 
 	"github.com/go-resty/resty/v2"
 	"github.com/spf13/cobra"
@@ -67,10 +64,8 @@ cannot stream the query answers with an error. A command that fails after it pri
 			}
 			// The usage text would hide why a running query failed.
 			cmd.SilenceUsage = true
-			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+			ctx, stop := signalContext(cmd.Context())
 			defer stop()
-			// A second signal ends the process even if the output is blocked.
-			defer context.AfterFunc(ctx, stop)()
 			for i, request := range requests {
 				if err = streamQuery(ctx, cmd.OutOrStdout(), cmd.ErrOrStderr(), i, request.data, output); err != nil {
 					return err
