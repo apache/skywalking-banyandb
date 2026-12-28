@@ -48,6 +48,7 @@ type queryService struct {
 	imqp        *measureInternalQueryProcessor
 	nqp         *topNQueryProcessor
 	tqp         *traceQueryProcessor
+	tsqp        *traceSpanQueryProcessor
 	nodeID      string
 	slowQuery   time.Duration
 }
@@ -94,6 +95,11 @@ func NewService(_ context.Context, streamService stream.Service, measureService 
 		queryService: svc,
 		distributed:  distributed,
 	}
+	// trace span stream processor of the internal span topic
+	svc.tsqp = &traceSpanQueryProcessor{
+		traceService: traceService,
+		queryService: svc,
+	}
 	return svc, nil
 }
 
@@ -121,6 +127,7 @@ func (q *queryService) PreRun(ctx context.Context) error {
 		q.pipeline.Subscribe(data.TopicInternalTopNQuery, q.nqp),
 		q.pipeline.Subscribe(data.TopicTraceQuery, q.tqp),
 		q.pipeline.SubscribeStream(data.TopicTraceQuery, q.tqp),
+		q.pipeline.SubscribeStream(data.TopicTraceSpanQuery, q.tsqp),
 	)
 }
 

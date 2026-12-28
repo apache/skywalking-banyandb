@@ -846,6 +846,9 @@ func (i *seqReader) Path() string {
 }
 
 func (i *seqReader) Close() error {
+	if i.reader == nil {
+		return nil
+	}
 	if i.file != nil {
 		if !i.skipFadvise {
 			applyFadviseBestEffort(i.file, 0, 0)
@@ -854,6 +857,7 @@ func (i *seqReader) Close() error {
 	if i.pooled {
 		releaseReader(i.reader)
 	}
+	i.reader = nil
 	return nil
 }
 
@@ -885,7 +889,13 @@ func (w *seqWriter) Path() string {
 }
 
 func (w *seqWriter) Close() error {
-	defer releaseWriter(w.writer)
+	if w.writer == nil {
+		return nil
+	}
+	defer func() {
+		releaseWriter(w.writer)
+		w.writer = nil
+	}()
 	if err := w.writer.Flush(); err != nil {
 		return &FileSystemError{
 			Code:    closeError,
