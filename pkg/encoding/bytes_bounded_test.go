@@ -31,3 +31,26 @@ func TestBytesBlockDecoderResetBoundedDropsCachedBacking(t *testing.T) {
 		t.Fatal("normal decoder backing was not reused")
 	}
 }
+
+func TestBytesBlockDecoderLazyReservedBacking(t *testing.T) {
+	var decoder BytesBlockDecoder
+	decoder.PreallocateOnDecode(4096)
+	if decoder.BackingCap() != 0 {
+		t.Fatal("unused decoder allocated backing")
+	}
+	source := EncodeBytesBlock(nil, [][]byte{[]byte("first"), []byte("second")})
+	values, err := decoder.Decode(nil, source, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(values[0]) != "first" || string(values[1]) != "second" {
+		t.Fatal("wrong decoded values")
+	}
+	if decoder.BackingCap() != 4096 || decoder.DecodedLen() != 11 {
+		t.Fatal("reserved backing was not used")
+	}
+	decoder.ResetBounded(0)
+	if decoder.BackingCap() != 0 {
+		t.Fatal("released decoder retained backing")
+	}
+}
