@@ -136,7 +136,7 @@ func DecompressBounded(src []byte, limit int) ([]byte, error) {
 			return nil, err
 		}
 		decoded, readErr := io.ReadAll(io.LimitReader(bounded, int64(limit)+1))
-		if len(decoded) > limit {
+		if len(decoded) > limit || errors.Is(readErr, zstd.ErrDecoderSizeExceeded) || errors.Is(readErr, zstd.ErrWindowSizeExceeded) {
 			return nil, ErrDecompressionLimit
 		}
 		return decoded, readErr
@@ -165,4 +165,14 @@ func DecompressBounded(src []byte, limit int) ([]byte, error) {
 		decoded = append(make([]byte, 0, len(decoded)), decoded...)
 	}
 	return decoded, nil
+}
+
+// FrameContentSize returns the decoded size that the zstd frame at the start of src declares. It reports false when the
+// frame does not declare one.
+func FrameContentSize(src []byte) (uint64, bool, error) {
+	var header zstd.Header
+	if err := header.Decode(src); err != nil {
+		return 0, false, err
+	}
+	return header.FrameContentSize, header.HasFCS, nil
 }

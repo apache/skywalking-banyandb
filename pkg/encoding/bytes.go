@@ -83,14 +83,14 @@ func (bbd *BytesBlockDecoder) PreallocateOnDecode(limit int) {
 	bbd.maxBytes, bbd.reserveBytes = limit, limit
 }
 
-// MaxBytes returns the configured decoded payload limit.
-func (bbd *BytesBlockDecoder) MaxBytes() int { return bbd.maxBytes }
-
 // SetMaxBytes bounds decoded payload bytes held by this decoder; zero disables the bound.
 func (bbd *BytesBlockDecoder) SetMaxBytes(limit int) { bbd.maxBytes, bbd.reserveBytes = limit, 0 }
 
 // DecodedLen returns the payload bytes currently stored in the shared backing.
 func (bbd *BytesBlockDecoder) DecodedLen() int { return len(bbd.data) }
+
+// MaxBytes returns the bound set by SetMaxBytes; zero means unbounded.
+func (bbd *BytesBlockDecoder) MaxBytes() int { return bbd.maxBytes }
 
 // BackingCap returns the capacity in bytes of the decoder's backing array.
 func (bbd *BytesBlockDecoder) BackingCap() int { return cap(bbd.data) }
@@ -399,6 +399,14 @@ func decompressBlockLimit(dst, src []byte, limit int) ([]byte, []byte, error) {
 
 		// Decompress the block
 		var err error
+		if limit > 0 && len(dst) == 0 {
+			// The bounded result is owned by the caller, so an empty dst takes it without a second copy.
+			owned, boundedErr := zstd.DecompressBounded(compressedBlock, limit)
+			if boundedErr != nil {
+				return dst, src, fmt.Errorf("cannot decompress block: %w", boundedErr)
+			}
+			return owned, src, nil
+		}
 		bb := bbPool.Generate()
 		if limit > 0 {
 			bb.Buf, err = zstd.DecompressBounded(compressedBlock, limit-len(dst))
