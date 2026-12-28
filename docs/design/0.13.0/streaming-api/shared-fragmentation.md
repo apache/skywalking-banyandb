@@ -1,6 +1,9 @@
 # Shared streaming fragmentation and frame limits
 
-Status: proposed 0.13.0 contract, not implemented or measured. Updated 2026-12-26.
+Status: proposed 0.13.0 contract, not implemented end to end or measured. Updated
+2026-12-28. The `api/data` framing foundation is under review in
+[#1592](https://github.com/apache/skywalking-banyandb/pull/1592), not merged and
+with no production caller; see [foundation status](#foundation-status-and-limitations).
 This revision applies to trace, stream and measure streaming, including native
 data-node traffic, public gRPC, BydbQL, HTTP and bydbctl. It supersedes the soft
 byte targets and oversized-row exceptions in [public query protobuf](public-query-protobuf.md)
@@ -52,9 +55,10 @@ split at record boundaries.
 
 Small records retain their model's direct batch event. Before a batch exceeds
 its effective cap, flush it. A single oversized record uses the shared
-`RecordFragment` event: one trace span, one stream Element, or one measure
-DataPoint. Oversized logical schema/control events use the same framing layer
-with an explicit control record kind. Do not fragment a whole result or trace as
+`RecordFragment` event: one trace span, one stream Element, one measure
+DataPoint, or on a native measure hop one partial aggregate. Oversized logical
+schema/control events use the same framing layer with an explicit control
+[record kind](#record-kinds). Do not fragment a whole result or trace as
 one giant record. Fragmentation does not make a blocking measure aggregate or a
 materialized secondary-index filter incremental; their execution requirements
 remain separate.
@@ -63,7 +67,7 @@ The conceptual fragment envelope has only bounded scalar routing fields:
 
 | Field | Contract |
 | --- | --- |
-| record_id | Nonzero uint64, assigned monotonically on each sending hop when a record starts; never reused within that stream. Not an element/span identity or a dedup key. |
+| record_id | Nonzero uint64, assigned monotonically on each sending hop when a record's first fragment is sent; never reused within that stream. Not an element/span identity or a dedup key. |
 | record_kind | Shared enum selecting the typed logical record or control event decoder; fixed for the record. |
 | byte_offset | Offset in that record's encoded bytes, starting at zero and increasing contiguously. |
 | data | The next encoded bytes, bounded by the effective frame ceiling after envelope overhead. |
@@ -77,14 +81,22 @@ string, UTF-8 code point or array boundary; the incremental typed decoder restor
 the original value. Native codecs can have a different representation from
 public protobuf, but use the same framing rules and limit configuration.
 Implement a shared framing module and shared boundary fixtures; do not create
-three divergent fragment protocols. Allocate actual protobuf field numbers and
-record-kind enum values against the implementation revision.
+three divergent fragment protocols.
+
+The envelope uses protobuf wire encoding with fields 1 through 6 in the table
+order above. A zero byte_offset and a false is_last are omitted. total_bytes is
+present exactly on the last fragment, including when it is zero, and the last
+fragment may carry no data. The decoder is strict: unknown or duplicate fields,
+wrong wire types, truncation and unknown record kinds fail. Extending the
+envelope therefore needs a coordinated consumer upgrade. The containing Scan and
+public response field numbers are still to be allocated with their schemas.
 
 Canonical record encoding places routing/dedup identity and position fields
 before bulk tags/values. These fields may themselves span frames. A merge
 consumer incrementally reads that prefix, reserves the exact identity state and
 decides keep/drop before forwarding the record; it pauses upstream rather than
-reading the remaining large fields while that decision is pending. Identity
+reading the remaining large fields while that decision is pending, unless the merge rule needs
+later records first, as for a [measure sort window](#native-final-point). Identity
 retention is charged separately and may fail for real budget exhaustion. Once
 qualified, forward the retained prefix and stream the rest without whole-record
 buffering. Do not rely on arbitrary protobuf field order for this contract.
@@ -101,7 +113,10 @@ final fragments, record-ID reuse and bytes after completion. Reserve active
 decoder state before accepting a record. Use a completed-ID frontier plus bounded
 active/out-of-order completion state; never add an unbounded set of every frame
 or record ID. Cancellation or EOF with an unfinished record fails that logical
-record and cannot produce successful query completion.
+record and cannot produce successful query completion. The only exception is a
+partial record of a scan that the liaison itself
+[cancels after satisfying LIMIT](#execution-diagnostics-limit-cancellation-and-failure);
+it is discarded.
 
 The framing layer sits below the model event state machine. A fragmented Header
 must finish before logical data events, and a fragmented terminal control event
@@ -114,6 +129,88 @@ pagination counters retain their model meaning (logical traces for trace queries
 with trace completion counted at TraceComplete). Frame/encoded-byte counters count
 each physical frame separately. Partial bytes delivered before failure remain
 incomplete.
+
+## Record kinds
+
+The record kind selects the payload decoder and hop representation. For generic
+native control records (kind 1), the native protocol must identify the specific
+control type unambiguously. Zero is invalid and unknown values
+fail the stream. Values are wire identifiers: append, never renumber.
+
+| Value | Kind | Payload | Hop |
+| ---: | --- | --- | --- |
+| 1 | Control | Oversized native schema or control event with no dedicated kind | Native |
+| 2 | TraceSpan | One public trace span record | Public |
+| 3 | StreamElement | One `stream.v1.Element` | Public |
+| 4 | MeasureDataPoint | One `measure.v1.DataPoint` | Public |
+| 5 | NativeTraceSpan | One native trace span | Native |
+| 6 | NativeStreamElement | One canonical native stream element | Native |
+| 7 | NativeMeasureDataPoint | One canonical native final measure point | Native |
+| 8 | NativeMeasurePartialAggregate | One partial aggregate; reducer input only | Native |
+| 9 | NativeExecutionDiagnostics | A data node's query execution trace, not trace-model data | Native |
+| 10 | StreamHeader | One `model.v1.StreamHeader` | Public |
+| 11 | BydbQLStreamHeader | One `bydbql.v1.StreamQueryHeader` | Public |
+| 12 | StreamTrailer | One `model.v1.StreamTrailer`, shared by model and BydbQL streams | Public |
+
+Native kinds are never public protobuf, and an adapter must reject them on a
+public stream and must not forward them there. StreamProgress is never fragmented
+and has no kind. No kind is defined yet for an oversized public control other than
+a header or trailer, such as a TraceComplete with a very large trace ID. The
+adopting PR must append one before it emits such a record; kind 1 is not a public
+substitute.
+
+## Incremental writing, coalescing and flush
+
+The framing module offers two ways to write one record. Both size every complete
+outgoing message against the hard ceiling before emitting it.
+
+- A whole-source write sends each read as soon as it returns. It suits one
+  already-encoded source, but many small sources would become many small messages.
+- A record appender coalesces encoded pieces: append copies bytes into one
+  bounded buffer and sends a fragment only when the buffer is full and more bytes
+  arrive. Finish sends the last fragment; abort drops the buffered bytes.
+
+A producer must flush the appender before it waits on anything that may block,
+such as reading a large tag from storage, waiting for a source head or for memory
+credit owned by the consumer. Otherwise the identity prefix and earlier fields
+stay buffered while the receiver waits for them. Appending from a reader flushes
+before every read. Nothing flushes on a timer. Appending fields already in memory
+coalesces them, so fifty small tags share one message.
+
+The emit callback must encode or copy the fragment before returning, because its
+data aliases a reused buffer, and must send before returning so that transport
+backpressure reaches the producer. The writer reserves its data buffer and output
+copy from the query budget when a record begins and releases both on finish,
+abort, error or cancellation. The first error is final. A record abandoned after
+a fragment was sent stays unfinished at the receiver, so the sender must fail that
+stream. The one exception is the receiver's own deliberate cancellation, described
+under [execution diagnostics](#execution-diagnostics-limit-cancellation-and-failure).
+
+## Foundation status and limitations
+
+[#1592](https://github.com/apache/skywalking-banyandb/pull/1592) provides the
+envelope codec, record kinds, writer, appender, validator and receiver in
+`api/data`. This section describes [revision eb9ee2e77](https://github.com/apache/skywalking-banyandb/pull/1592/commits/eb9ee2e771ff253f97408d422c1c5d3c956ba789)
+under review. Its tests cover envelope fixtures and malformed input,
+ceilings across length-prefix growth, every kind's worst-case envelope,
+coalescing, delivery of buffered small fields before a blocked large input,
+budget and active-slot release, backpressure and cancellation, validator
+reservations, and an 8 MiB record over real server-streaming gRPC with a 256 KiB
+ceiling and a 1 MiB receive limit. They establish the framing layer only.
+
+It does not provide:
+
+- production callers, proto declarations, server flags or HTTP/JSON sizing;
+- typed record encoders or decoders, including identity-first public and native
+  layouts, so it accepts any bytes under any known kind;
+- hop enforcement: the validator does not know whether a kind is native or public;
+- scheduling or fairness between traces, progress timers or stall timeouts;
+- cancellation of a blocked source read: the source must observe the context;
+- a bound on operator state, storage decode units or a client's reconstruction.
+
+One appender is not safe for concurrent use. The validator keeps its active-record
+reservation at the high-water mark while any record is unfinished, and releases
+it when none is, or on close.
 
 ## Stream integration contract
 
@@ -149,20 +246,8 @@ select an oversized whole-record fallback. Unary behavior is unchanged.
 
 ### Execution-trace metadata and completion
 
-For stream queries with `trace=true`, data-node execution diagnostics use a
-separate trailing Scan control record, with their own record kind. They are not
-appended to the final data chunk or held together with the final Element.
-Diagnostics that exceed the control ceiling are fragmented using the shared
-module. After the last element finishes, send diagnostics, then the Scan terminal
-marker; mark the scan done only after all of these arrive successfully. An EOF
-partway through diagnostics is a failed stream, not successful completion.
-
-At the public hop, preserve the logical trailer's existing diagnostics meaning;
-a large trailer uses its control record kind and fragments. Native diagnostics
-must not be counted as result rows or data bytes. Their collection/merging is
-also budgeted: fragmenting their transport does not permit an unbounded in-memory
-execution-trace object. This concerns query execution diagnostics, not records
-from the trace data model.
+For stream queries with `trace=true`, data-node execution diagnostics follow the
+shared [execution diagnostics contract](#execution-diagnostics-limit-cancellation-and-failure).
 
 ### Progress between element fragments
 
@@ -185,6 +270,134 @@ or fragmented. HTTP adapters preserve upstream statistics rather than replacing
 them with JSON event counts; HTTP wire-byte measurements are reported separately.
 No progress is emitted before a fragmented header completes or after terminal
 control delivery starts.
+
+## Measure integration contract
+
+These decisions answer the
+[measure contributor's questions](https://github.com/apache/skywalking-banyandb/pull/1588#issuecomment-8084508059)
+and record the [agreed direction](https://github.com/apache/skywalking-banyandb/pull/1588#issuecomment-8114763316).
+They are proposed requirements for #14298.
+
+Small native batches remain columnar frames. An oversized point uses a canonical
+native record, not a sliced one-row frame. Flush the pending direct batch first so
+a source keeps its row order, and give the merge operator one ordered-row
+interface over both forms. Fragments use the same ScanResponse-level alternative
+as stream, dispatched before codec selection.
+
+### Native final point
+
+Encode a NativeMeasureDataPoint in this order:
+
+1. the sort key, only when the plan orders by a tag or field rather than time,
+   including its missing/null marker;
+2. timestamp, version, series ID (sid) and shard ID;
+3. the column layout needed to decode the rest, then tag families and fields.
+
+The prefix has fixed types, so it can be read without the layout. Each source's
+layout may differ, as raw frames already can during a tag move. Preserve the
+existing merge rules:
+
+- compare the same encoded sort-key bytes, or timestamp, in the query direction;
+- within one equal-sort-key window keep the highest version of each
+  (sid, timestamp), and keep the first accepted copy when versions are equal;
+- in index mode, also emit each (storage group, sid) once across windows, taking
+  the group from the Scan source as today;
+- apply offset and limit to the surviving points.
+
+The sort key and shard ID are native-only and are removed by public transcoding.
+A large sort key or identity may span fragments and is charged while retained.
+
+Identity-first encoding lets the liaison compare the record at the head of each
+source without reading its bulk fields. It does not make a whole window streamable:
+a winner is known only when its window closes, and the next record of a source
+cannot be seen until the current one is consumed. A candidate that must be passed
+to reach later identities is retained under the query budget, or the query fails
+with RESOURCE_EXHAUSTED. An implementation may avoid that retention with a proven
+identity order or identity list from data nodes; this design does not assume one,
+and must not change winner selection to get it.
+
+### Partial aggregates
+
+A partial aggregate uses NativeMeasurePartialAggregate, never the final-point
+kind. Encode it in this order:
+
+1. shard ID and, for a bucketed query, the bucket timestamp;
+2. the column layout;
+3. group key tags, by tag family and name, with types and nulls;
+4. typed aggregate state for each aggregate: the value, plus the count for MEAN,
+   including null state;
+5. the other projected tags the reducer carries through.
+
+Group tags, other tags and state may cross fragment boundaries. A scalar reduce
+has no group keys. The liaison decodes these records into input for the existing
+reducer and keeps its rules: replica deduplication on storage group, shard ID and
+the group key including the bucket; combination across different shards; the
+existing consumption order, which floating-point sums depend on; and the existing
+MEAN, Top and bucket-frontier behavior. A replica copy can be recognized after the
+key prefix, and the rest is then drained without being retained.
+
+Partial aggregates are never public DataPoints. Final points produced by the
+reducer use the public kind. Fragmentation does not remove the wait for all
+required inputs or frontiers, or the reducer's memory: group keys and state that
+the reducer keeps are whole values, charged to the query budget however they
+arrived, and may exhaust it.
+
+### Public DataPoint encoding
+
+The reassembled bytes of a MeasureDataPoint record are a valid
+`measure.v1.DataPoint`. Encode identity first, keeping every existing field number
+and wire type:
+
+| Order | Field | Number |
+| ---: | --- | ---: |
+| 1 | timestamp | 1 |
+| 2 | sid | 4 |
+| 3 | version | 5 |
+| 4 | tag_families, in projection order | 2 |
+| 5 | fields, in projection order | 3 |
+
+Protobuf decoders identify fields by number, so this order is valid. The generated
+marshaler writes fields in another order, so this needs an explicit incremental
+encoder. Write each singular field once, omit zero sid and version as proto3 does,
+and derive nested length prefixes from value lengths without materializing the
+values. Tests compare decoded messages, not bytes against `proto.Marshal`.
+
+A client may concatenate the fragment data of one record and call the normal
+protobuf decoder, if it accepts holding the whole point. Over HTTP it decodes each
+base64 piece before concatenating. The data node, liaison and gateway must process
+the record incrementally and must not do this.
+
+## Execution diagnostics: LIMIT, cancellation and failure
+
+This applies to measure and stream queries with `trace=true`; trace-model queries
+reject it (see [trace span streaming](trace-span-streaming.md)). Diagnostics are
+best-effort about stopped work, never part of the result, and never counted as
+rows or data bytes.
+
+A data node sends diagnostics as a separate trailing Scan control record of kind
+NativeExecutionDiagnostics, fragmented if it exceeds the control ceiling. It is
+not attached to the last data chunk or held with the last record. The node sends
+its last data, then diagnostics, then the Scan terminal marker. The public trailer
+keeps its existing `trace_query_result` meaning and uses the StreamTrailer kind if
+it is oversized.
+
+| Outcome | Upstream scans and diagnostics | Public result |
+| --- | --- | --- |
+| EXHAUSTED | Every scan must deliver its complete diagnostics and terminal marker. EOF without them, or inside a record, is a failure. | Trailer, then gRPC OK. |
+| LIMIT_REACHED | The liaison cancels unfinished scans and does not wait for or drain them. It keeps diagnostics already completed, discards partial records and releases their reservations. The resulting upstream cancellation is expected, not a node error. | Trailer with LIMIT_REACHED, then gRPC OK. The diagnostics may omit canceled nodes; the liaison span marks which. |
+| SHORT_CIRCUITED | No scan runs. | Trailer with any liaison diagnostics, then gRPC OK. |
+| Client cancellation or deadline | Cancel all scans; do not collect diagnostics; release all state. | CANCELLED or DEADLINE_EXCEEDED; no success trailer. |
+| Failure | Node error, unexpected EOF, malformed or interrupted record, or budget exhaustion. Cancel sibling scans and discard partial records. | Non-OK status; no success trailer, so no promise of diagnostics. |
+
+The receiver closes its validator for a deliberate LIMIT cancellation instead of
+requiring every record to be finished. It may do so only after the liaison has
+decided the limit is satisfied. An unfinished record found for any other reason is
+a failure. A later failure while sending the public trailer also fails the query.
+
+Collecting and merging diagnostics is budgeted: fragmenting their transport does
+not permit an unbounded execution-trace object. Existing summarization of per-node
+traces may bound it; state that still cannot be admitted fails the query with
+RESOURCE_EXHAUSTED.
 
 ## Shared configuration and effective ceilings
 
@@ -230,9 +443,10 @@ cap. Fail cleanly if a required admitted decoding/operator unit cannot fit.
 Report configured/effective data and control ceilings in logical headers. Add
 an explicit `effective_control_bytes` field to the shared StreamHeader;
 `effective_options.max_chunk_bytes` remains the advertised data ceiling. BydbQL's
-header must expose the same effective values. Allocate distinct record kinds for
-native controls, model.v1.StreamHeader, bydbql.v1.StreamQueryHeader and their
-terminal controls so decoders do not guess a protobuf type from payload bytes.
+header must expose the same effective values. model.v1.StreamHeader,
+bydbql.v1.StreamQueryHeader and model.v1.StreamTrailer have their own
+[record kinds](#record-kinds), so decoders do not guess a protobuf type from
+payload bytes.
 These advertised ceilings bound the stream; actual frames can be smaller as
 credit changes. A fragmented header itself obeys the control ceiling. Clients
 must configure a bootstrap receive cap compatible with server configuration:
@@ -343,6 +557,11 @@ integration fixtures.
   separate diagnostic control fragments before the terminal marker, with every
   enclosing message below its cap. Interrupt diagnostics and require failure;
   verify cleanup and separate memory admission for diagnostic construction.
+- With `trace=true`, reach LIMIT while one node is paused inside an element and
+  another inside its diagnostics. Require OK with LIMIT_REACHED without releasing
+  either node, the omitted nodes marked and all reservations released. Cancel at
+  the same points and require CANCELLED with no trailer; fail a node there and
+  require a non-OK status with no trailer.
 - Pause element A after two fragments beyond progress_interval_ms. Require a
   progress event before releasing the payload barrier, unchanged rows_sent,
   increased data bytes and the correct offset when A resumes. Repeat with slow
@@ -357,6 +576,25 @@ integration fixtures.
   oversized element and require canonical-protobuf/base64 fragments. Check every
   actual JSON event including delimiter, exact reconstruction, unequal upstream
   and HTTP caps, unchanged upstream counters, and bounded gateway memory.
+
+### Measure boundary acceptance cases (not yet run)
+
+- Order by a hidden tag or field, ascending and descending, with an 8 MiB tag held
+  behind a barrier after the native prefix. Establish the source head without
+  releasing it. Cover null sort keys, equal keys, conflicting and equal versions,
+  replicas, index mode across groups, and a window whose candidates exceed the
+  budget, which must fail rather than drop or reorder.
+- Reduce partial aggregates whose group tags exceed the frame ceiling, over
+  several shards and replicas, groups with equal shard numbers, buckets and Top,
+  for SUM, COUNT, MIN, MAX and MEAN. Compare with an independent oracle and the
+  unary result. Require that no partial reaches a public client, and that a group
+  state too large for the budget fails with RESOURCE_EXHAUSTED.
+- Reassemble fragmented public points, including zero sid and version, nulls and
+  empty values, and decode them with the standard `measure.v1.DataPoint` decoder.
+  Require equality with the expected message.
+- Emit fifty small tags and one 8 MiB tag, and block before the large value. The
+  buffered small tags must arrive, and the number of messages must not grow with
+  the number of small tags.
 
 Use real gRPC calls to distinguish message fragmentation from HTTP/2 framing:
 with a 1 MiB receive limit and transport compression disabled, one unsplit 8 MiB
@@ -400,13 +638,13 @@ from unchanged RPC names.
 
 ## Delivery and contributor coordination
 
-Implementation status checked on 2026-12-25:
+Implementation status checked on 2026-12-28:
 
 | Workstream | Existing baseline | Follow-up scope |
 | --- | --- | --- |
 | Measure | Native API [#1555](https://github.com/apache/skywalking-banyandb/pull/1555) and BydbQL [#1556](https://github.com/apache/skywalking-banyandb/pull/1556) are merged. | #14298 tracks shared record framing adoption across existing paths, large tags/fields, hard caps and additional tests. |
 | Stream | Internal multi-group merge [#1567](https://github.com/apache/skywalking-banyandb/pull/1567) is merged; public API [#1578](https://github.com/apache/skywalking-banyandb/pull/1578) is open. | #14297 tracks separate fragmentation adoption and cross-hop validation after the shared contract is agreed. |
-| Trace/shared | Span-pipeline design [#1579](https://github.com/apache/skywalking-banyandb/pull/1579) is merged; #14395 tracks its implementation. | #14399 owns the common framing/configuration foundation; #14397/#14398 integrate native retrieval/scheduling and #14400 verifies the extended cases. |
+| Trace/shared | Span-pipeline design [#1579](https://github.com/apache/skywalking-banyandb/pull/1579) and the data-node span reader [#1577](https://github.com/apache/skywalking-banyandb/pull/1577) are merged; #14395 tracks the implementation. The framing foundation [#1592](https://github.com/apache/skywalking-banyandb/pull/1592) is open. | #14399 owns the common framing/configuration foundation; #14397/#14398 integrate native retrieval/scheduling and #14400 verifies the extended cases. |
 
 This is a new proposal affecting contributors' plans. It does not reopen merged
 PRs, invalidate their original acceptance evidence, or require an existing open

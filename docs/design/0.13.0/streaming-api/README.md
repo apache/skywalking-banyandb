@@ -1,6 +1,6 @@
 # Streaming API: progressive queries and acknowledged write streams
 
-**Shared fragmentation revision (2026-12-25):**
+**Shared fragmentation revision (2026-12-28):**
 [Shared fragmentation and frame limits](shared-fragmentation.md) applies to trace,
 stream and measure. Oversized tags, field values, IDs and schema metadata can be
 fragmented as well as span payloads. All three models use the same hard frame-size
