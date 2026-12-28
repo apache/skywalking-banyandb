@@ -19,14 +19,18 @@ package lifecycle
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
+	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
@@ -67,7 +71,25 @@ func TestCloudOffloadFlagValidation(t *testing.T) {
 	t.Run("defaults_valid", func(t *testing.T) {
 		svc := newSvc()
 		require.True(t, svc.preUploadCompact)
+		require.Equal(t, "/tmp", svc.propertyRoot)
 		require.NoError(t, svc.Validate())
+		require.Equal(t, filepath.Join("/tmp", "property", "cloud", cloud.DefaultCloudGroupsIndexFile), svc.cloudGroupsIndexPath)
+	})
+
+	t.Run("default_index_path_follows_property_root_path", func(t *testing.T) {
+		propRoot := t.TempDir()
+		svc := newSvc("--property-root-path=" + propRoot)
+		require.NoError(t, svc.Validate())
+		want := filepath.Join(propRoot, "property", "cloud", cloud.DefaultCloudGroupsIndexFile)
+		require.Equal(t, want, svc.cloudGroupsIndexPath)
+	})
+
+	t.Run("explicit_index_path_overrides_property_root_path", func(t *testing.T) {
+		propRoot := t.TempDir()
+		override := filepath.Join(t.TempDir(), "custom-index.json")
+		svc := newSvc("--property-root-path="+propRoot, "--cloud-groups-index-path="+override)
+		require.NoError(t, svc.Validate())
+		require.Equal(t, override, svc.cloudGroupsIndexPath)
 	})
 
 	t.Run("rejects_directory_as_index_path", func(t *testing.T) {
@@ -104,4 +126,189 @@ func TestLoadCloudGroupsIndex(t *testing.T) {
 	require.NotNil(t, idx)
 	require.Len(t, idx.Groups, 1)
 	require.Equal(t, "sw_metric", idx.Groups[0].Name)
+
+	t.Run("loads_from_property_root_default", func(t *testing.T) {
+		propRoot := t.TempDir()
+		defaultIdxPath := filepath.Join(propRoot, "property", "cloud", cloud.DefaultCloudGroupsIndexFile)
+		require.NoError(t, cloud.WriteIndex(defaultIdxPath, cloud.BuildIndex([]*commonv1.Group{g}, time.Unix(200, 0))))
+
+		defaultSvc := &lifecycleService{l: logger.GetLogger("test"), orphanPolicyStr: "archive", orphanArchiveSubdir: "archive"}
+		require.NoError(t, defaultSvc.FlagSet().Parse([]string{"--property-root-path=" + propRoot}))
+		require.NoError(t, defaultSvc.Validate())
+
+		got := defaultSvc.loadCloudGroupsIndex(context.Background())
+		require.NotNil(t, got)
+		require.Len(t, got.Groups, 1)
+		require.Equal(t, "sw_metric", got.Groups[0].Name)
+	})
+}
+
+type lifecycleLogRecord struct {
+	fields map[string]any
+	module string
+	level  zerolog.Level
+}
+
+type lifecycleLogSink struct {
+	records []lifecycleLogRecord
+	mu      sync.Mutex
+}
+
+func (s *lifecycleLogSink) Admit(level zerolog.Level, module string, line []byte) {
+	var fields map[string]any
+	_ = json.Unmarshal(line, &fields)
+	s.mu.Lock()
+	s.records = append(s.records, lifecycleLogRecord{module: module, level: level, fields: fields})
+	s.mu.Unlock()
+}
+
+func (s *lifecycleLogSink) matching(module string) []lifecycleLogRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []lifecycleLogRecord
+	for _, r := range s.records {
+		if r.module == module {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func attachLifecycleLogSink(t *testing.T) *lifecycleLogSink {
+	t.Helper()
+	sink := &lifecycleLogSink{}
+	detach := logger.AttachNativeSink(sink)
+	require.NoError(t, logger.Init(logger.Logging{
+		Env:   "prod",
+		Level: "info",
+		Native: logger.NativeLogging{
+			Enabled: true,
+			Level:   "info",
+			TTLDays: 7,
+		},
+	}))
+	t.Cleanup(func() {
+		detach()
+		_ = logger.Init(logger.Logging{Env: "prod", Level: "info"})
+	})
+	return sink
+}
+
+func TestLoadCloudGroupsIndex_CorruptOrUnreadableReturnsNilAndLogsError(t *testing.T) {
+	sink := attachLifecycleLogSink(t)
+
+	t.Run("corrupt_index_without_lister", func(t *testing.T) {
+		badPath := filepath.Join(t.TempDir(), cloud.DefaultCloudGroupsIndexFile)
+		require.NoError(t, os.WriteFile(badPath, []byte("{not-json"), 0o600))
+
+		svc := &lifecycleService{l: logger.GetLogger("test"), cloudGroupsIndexPath: badPath}
+		require.Nil(t, svc.loadCloudGroupsIndex(context.Background()))
+
+		records := sink.matching("CLOUD.INDEX")
+		require.NotEmpty(t, records)
+		last := records[len(records)-1]
+		require.Equal(t, zerolog.ErrorLevel, last.level)
+		require.NotEmpty(t, last.fields["op_id"])
+	})
+
+	t.Run("unwritable_parent_path", func(t *testing.T) {
+		fileAsParent := filepath.Join(t.TempDir(), "not-a-dir")
+		require.NoError(t, os.WriteFile(fileAsParent, []byte("x"), 0o600))
+
+		svc := &lifecycleService{
+			l:                    logger.GetLogger("test"),
+			cloudGroupsIndexPath: filepath.Join(fileAsParent, cloud.DefaultCloudGroupsIndexFile),
+		}
+		require.Nil(t, svc.loadCloudGroupsIndex(context.Background()))
+
+		records := sink.matching("CLOUD.INDEX")
+		require.NotEmpty(t, records)
+		last := records[len(records)-1]
+		require.Equal(t, zerolog.ErrorLevel, last.level)
+	})
+}
+
+func TestProcessCloudGroup_SkipsWithoutCompletingAndWarns(t *testing.T) {
+	sink := attachLifecycleLogSink(t)
+
+	nodes := []*databasev1.Node{
+		{Metadata: &commonv1.Metadata{Name: "data-hot-1"}, GrpcAddress: "127.0.0.1:17912", Labels: map[string]string{"type": "hot"}},
+	}
+	labels := map[string]string{"type": "hot"}
+
+	newCloudGroup := func(name string, catalog commonv1.Catalog) *commonv1.Group {
+		coldStage := stage(stageCold, "", 1, 30)
+		coldStage.Close = true
+		coldStage.CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "archive-bucket"}
+		return &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: name},
+			Catalog:  catalog,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages:          []*commonv1.LifecycleStage{coldStage},
+			},
+		}
+	}
+
+	cases := []struct {
+		invoke  func(svc *lifecycleService, g *commonv1.Group, p *Progress)
+		deleted func(p *Progress, name string) bool
+		name    string
+		group   *commonv1.Group
+	}{
+		{
+			name:  "stream",
+			group: newCloudGroup("sw_stream_cloud", commonv1.Catalog_CATALOG_STREAM),
+			invoke: func(svc *lifecycleService, g *commonv1.Group, p *Progress) {
+				svc.processStreamGroup(context.Background(), g, t.TempDir(), nodes, labels, p)
+			},
+			deleted: func(p *Progress, name string) bool { return p.IsStreamGroupDeleted(name) },
+		},
+		{
+			name:  "measure",
+			group: newCloudGroup("sw_measure_cloud", commonv1.Catalog_CATALOG_MEASURE),
+			invoke: func(svc *lifecycleService, g *commonv1.Group, p *Progress) {
+				svc.processMeasureGroup(context.Background(), g, t.TempDir(), nodes, labels, p)
+			},
+			deleted: func(p *Progress, name string) bool { return p.IsMeasureGroupDeleted(name) },
+		},
+		{
+			name:  "trace",
+			group: newCloudGroup("sw_trace_cloud", commonv1.Catalog_CATALOG_TRACE),
+			invoke: func(svc *lifecycleService, g *commonv1.Group, p *Progress) {
+				svc.processTraceGroup(context.Background(), g, t.TempDir(), nodes, labels, p)
+			},
+			deleted: func(p *Progress, name string) bool { return p.IsTraceGroupDeleted(name) },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeLogs := len(sink.matching("LIFECYCLE"))
+			svc := &lifecycleService{
+				l:                logger.GetLogger("lifecycle"),
+				gRPCAddr:         "127.0.0.1:17912",
+				progressFilePath: filepath.Join(t.TempDir(), "progress.json"),
+			}
+			p := NewProgress(svc.progressFilePath, svc.l)
+
+			tc.invoke(svc, tc.group, p)
+
+			groupName := tc.group.Metadata.Name
+			require.False(t, p.IsGroupCompleted(groupName), "cloud-skipped group must not be marked completed")
+			require.Equal(t, []string{groupName}, p.AllGroupsNotFullyCompleted([]*commonv1.Group{tc.group}))
+			require.False(t, tc.deleted(p, groupName), "cloud-skipped group must not prune local segments")
+
+			records := sink.matching("LIFECYCLE")[beforeLogs:]
+			var warnCount int
+			for _, r := range records {
+				if r.level == zerolog.WarnLevel && r.fields["group"] == groupName && r.fields["stage"] == stageCold {
+					warnCount++
+				}
+			}
+			require.Equal(t, 1, warnCount, "expected one Warn log when skipping cloud stage in I-1")
+		})
+	}
 }

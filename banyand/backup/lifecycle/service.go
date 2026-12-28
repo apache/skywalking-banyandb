@@ -131,6 +131,7 @@ type lifecycleService struct {
 	lifecycleKeyFile     string
 	lifecycleGRPCAddr    string
 	measureRoot          string
+	propertyRoot         string
 	orphanPolicyStr      string
 	orphanArchiveSubdir  string
 	cloudGroupsIndexPath string
@@ -196,6 +197,7 @@ func (l *lifecycleService) FlagSet() *run.FlagSet {
 	flagS.StringVar(&l.streamRoot, "stream-root-path", "/tmp", "Root directory for stream catalog")
 	flagS.StringVar(&l.traceRoot, "trace-root-path", "/tmp", "Root directory for trace catalog")
 	flagS.StringVar(&l.measureRoot, "measure-root-path", "/tmp", "Root directory for measure catalog")
+	flagS.StringVar(&l.propertyRoot, "property-root-path", "/tmp", "Root directory for property catalog")
 	flagS.StringVar(&l.progressFilePath, "progress-file", "/tmp/lifecycle-progress.json", "Path to store progress for crash recovery")
 	flagS.StringVar(&l.reportDir, "report-dir", "/tmp/lifecycle-reports", "Directory to store migration reports")
 	flagS.StringVar(
@@ -223,7 +225,7 @@ func (l *lifecycleService) FlagSet() *run.FlagSet {
 	flagS.DurationVar(&l.samplingHost.Timeout, "trace-sampling-timeout", time.Second, "Maximum execution time for a migration sampling batch")
 
 	// Cloud offload routing & pre-upload compaction flags
-	flagS.StringVar(&l.cloudGroupsIndexPath, "cloud-groups-index-path", "", "Path to local cloud_groups_index.json")
+	flagS.StringVar(&l.cloudGroupsIndexPath, "cloud-groups-index-path", "", "Path to local cloud_groups_index.json (default: <property-root-path>/property/cloud/cloud_groups_index.json)")
 	flagS.BoolVar(&l.preUploadCompact, "lifecycle-pre-upload-compact", true, "Compact sealed shard parts before cloud upload")
 	flagS.StringVar(&l.lifecycleScratchDir, "lifecycle-scratch-dir", "", "Scratch directory for pre-upload part compaction")
 
@@ -287,6 +289,9 @@ func (l *lifecycleService) Validate() error {
 	}
 	if filepath.IsAbs(l.orphanArchiveSubdir) {
 		return fmt.Errorf("migration-orphan-archive-subdir must be a relative path (under each catalog's root), got %q", l.orphanArchiveSubdir)
+	}
+	if l.cloudGroupsIndexPath == "" && l.propertyRoot != "" {
+		l.cloudGroupsIndexPath = filepath.Join(l.propertyRoot, "property", "cloud", cloud.DefaultCloudGroupsIndexFile)
 	}
 	if l.cloudGroupsIndexPath != "" {
 		if info, statErr := os.Stat(l.cloudGroupsIndexPath); statErr == nil && info.IsDir() {
@@ -1270,8 +1275,7 @@ func (l *lifecycleService) processStreamGroup(ctx context.Context, g *commonv1.G
 		return
 	}
 	if group.CloudStorage != nil {
-		l.l.Info().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical stream migration for cloud storage stage")
-		progress.MarkGroupCompleted(g.Metadata.Name)
+		l.l.Warn().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical stream migration for cloud storage stage; cloud upload not yet wired, retaining local segments")
 		return
 	}
 
@@ -1397,9 +1401,7 @@ func (l *lifecycleService) processMeasureGroup(ctx context.Context, g *commonv1.
 		return
 	}
 	if group.CloudStorage != nil {
-		l.l.Info().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical measure migration for cloud storage stage")
-		progress.MarkGroupCompleted(g.Metadata.Name)
-		progress.Save(l.progressFilePath, l.l)
+		l.l.Warn().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical measure migration for cloud storage stage; cloud upload not yet wired, retaining local segments")
 		return
 	}
 
@@ -1514,9 +1516,7 @@ func (l *lifecycleService) processTraceGroup(ctx context.Context, g *commonv1.Gr
 		return
 	}
 	if group.CloudStorage != nil {
-		l.l.Info().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical trace migration for cloud storage stage")
-		progress.MarkGroupCompleted(g.Metadata.Name)
-		progress.Save(l.progressFilePath, l.l)
+		l.l.Warn().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical trace migration for cloud storage stage; cloud upload not yet wired, retaining local segments")
 		return
 	}
 
