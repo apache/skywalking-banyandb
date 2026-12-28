@@ -26,7 +26,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Exit codes of data export and import; codes 1 to 3 and 6 are shared, 4, 5 and 7 are import only.
+// Exit codes of data export and import; codes 1 to 3 and 6 are shared, 4, 5 and 7 are import only,
+// 8 is of rca collect, which also uses 1 to 3.
 const (
 	// ExitUsage is a parameter or usage error.
 	ExitUsage = 1
@@ -48,6 +49,8 @@ const (
 	// ExitHalted is an import halted by its resume duplication policy (block); what was
 	// imported before is valid.
 	ExitHalted = 7
+	// ExitIncomplete is an rca collect that saved its evidence, which has or may have gaps.
+	ExitIncomplete = 8
 )
 
 // ExitError carries a process exit code alongside the error.

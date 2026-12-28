@@ -38,7 +38,6 @@ import (
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	transferv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/transfer/v1"
-	pkgfs "github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/cluster"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
@@ -463,17 +462,7 @@ func (n *nodeExport) finishFile(u *plannedUnit, p *partialFile, ff *transferv1.F
 	if err := n.checkSchemaRevisions(u, p, ff); err != nil {
 		return receivedFile{}, err
 	}
-	err := p.f.Sync()
-	if closeErr := p.f.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Rename(p.tmp, p.final)
-	}
-	if err == nil {
-		err = pkgfs.SyncDirIfSupported(filepath.Dir(p.final))
-	}
-	if err != nil {
+	if err := resume.CommitFile(p.f, p.final); err != nil {
 		return receivedFile{}, fmt.Errorf("node %s: persist %s: %w", n.job.nodeID, p.rel, err)
 	}
 	return receivedFile{
