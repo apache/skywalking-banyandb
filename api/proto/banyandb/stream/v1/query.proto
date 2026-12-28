@@ -107,3 +107,24 @@ message QueryRequest {
 message ElementChunk {
   repeated Element elements = 1;
 }
+
+// StreamQueryRequest wraps the unary query with the options of its streamed response.
+message StreamQueryRequest {
+  // query is the same request Query accepts, with the same defaults.
+  QueryRequest query = 1 [(validate.rules).message.required = true];
+  // options requests chunk sizes and progress events. Absence selects the defaults.
+  model.v1.StreamOptions options = 2;
+}
+
+// StreamQueryResponse is one event of a streamed query. A successful stream is one header,
+// any number of chunks and progress events, and one trailer. A failed stream ends with a
+// non-OK status and has no trailer.
+message StreamQueryResponse {
+  oneof event {
+    option (validate.required) = true;
+    model.v1.StreamHeader header = 1;
+    ElementChunk chunk = 2;
+    model.v1.StreamProgress progress = 3;
+    model.v1.StreamTrailer trailer = 4;
+  }
+}
