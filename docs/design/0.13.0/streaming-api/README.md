@@ -1,10 +1,30 @@
 # Streaming API: progressive queries and acknowledged write streams
 
+**Shared fragmentation revision (2026-12-25):**
+[Shared fragmentation and frame limits](shared-fragmentation.md) applies to trace,
+stream and measure. Oversized tags, field values, IDs and schema metadata can be
+fragmented as well as span payloads. All three models use the same hard frame-size
+flags and bounded encoding/decoding rules. This proposed contract supersedes the
+historical soft byte targets and oversized-row exceptions below; it is not an
+implementation claim.
+
+The [gRPC transport research](grpc-fragmentation-research.md) explains why HTTP/2
+framing and bidirectional streaming do not replace application fragments. Existing
+server-streaming RPCs can carry the revised bounded messages.
+
+The model-specific requirements are in
+[stream element fragmentation](public-query-protobuf.md#stream-element-fragmentation)
+and [measure record fragmentation](public-query-protobuf.md#measure-record-fragmentation).
+They cover logical ordering/deduplication, final measure values and native/public
+adapter adoption. The [measure benchmark extension](measure-benchmark.md#planned-shared-fragmentation-acceptance-not-yet-run)
+adds large-record acceptance cases; existing measurements remain historical and
+do not establish support for this revision.
+
 **Trace design revision (2026-12-25):**
 [Span-level trace streaming](trace-span-streaming.md) replaces the unreleased
 whole-trace StreamQuery contract with one pipeline from index selection through
 all-span retrieval to the client. Traces can interleave; explicit per-trace
-completion and payload fragments handle slow reads and large prompts. Successful
+completion and shared record fragments handle slow reads, large tags and prompts. Successful
 gRPC termination completes the query. The [test and benchmark plan](trace-span-benchmark.md)
 specifies deterministic stall, fairness, pagination and bounded-memory scenarios.
 These are proposed changes; the implementation status and historical decisions
@@ -14,7 +34,7 @@ precedence over their trace-specific whole-entry and equal-key-run rules.
 Status: **partially implemented on main for 0.13.0**. Native and BydbQL
 StreamQuery for trace and measure and `bydbctl query --stream` for trace are merged. Public
 stream-model StreamQuery remains pending. Decisions recorded in §13 on 2026-10-14
-and 2026-10-15; implementation status checked on 2026-12-23.
+and 2026-10-15; implementation status checked on 2026-12-25.
 
 | Public streaming capability | Status on main |
 |---|---|
@@ -22,7 +42,7 @@ and 2026-10-15; implementation status checked on 2026-12-23.
 | BydbQL dispatcher and trace streaming | Implemented in [#1548](https://github.com/apache/skywalking-banyandb/pull/1548). |
 | `bydbctl query --stream`, YAML and NDJSON output | Implemented for trace in [#1549](https://github.com/apache/skywalking-banyandb/pull/1549). |
 | Native and BydbQL streaming for measure | Implemented in [#1555](https://github.com/apache/skywalking-banyandb/pull/1555) and [#1556](https://github.com/apache/skywalking-banyandb/pull/1556). |
-| Native and BydbQL streaming for the stream data model | Pending; its BydbQL streaming statements currently return UNIMPLEMENTED. |
+| Native and BydbQL streaming for the stream data model | Pending; public stream API work is open in [#1578](https://github.com/apache/skywalking-banyandb/pull/1578). Internal incremental multi-group merging is merged in [#1567](https://github.com/apache/skywalking-banyandb/pull/1567). |
 | Stream-model timestamp-window deduplication | Design only; not activated by the trace implementation. |
 
 For current usage, see the [client guide](../../../interacting/client.md#streamed-trace-queries)
@@ -30,6 +50,13 @@ and [bydbctl guide](../../../interacting/bydbctl/query/bydbql.md). The
 [public query contract](public-query-protobuf.md) distinguishes the model semantics;
 the [trace benchmark report](trace-benchmark.md) records measured results and the
 revised memory gates. Merged on main does not imply a published release.
+
+Shared record fragmentation is new follow-up scope. Preserve these merged
+implementations as baselines; do not reopen their PRs or treat their original
+acceptance results as failures of this later proposal. Discuss and agree the
+shared contract first, then deliver it through dependent follow-up PRs. Do not
+silently add all-model fragmentation to the open stream API PR's original scope.
+See [delivery and contributor coordination](shared-fragmentation.md#delivery-and-contributor-coordination).
 
 **Milestone split (§1.1).** 0.12.0 implements the streaming *process* behind the existing APIs:
 the internal `Scan` transport, chunked emission on data nodes, an incremental merge on the liaison

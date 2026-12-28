@@ -37,7 +37,9 @@ type partIter struct {
 	p        *part
 	curBlock *blockMetadata
 	// onRead learns of every primary block that was read. It may be nil.
-	onRead               func()
+	onRead func()
+	// budget reserves the buffers of every primary block before they are allocated. It may be nil.
+	budget               *primaryBlockBudget
 	tids                 []string
 	primaryBlockMetadata []primaryBlockMetadata
 	bms                  []blockMetadata
@@ -221,11 +223,20 @@ func searchPBM(pbmIndex []primaryBlockMetadata, tid string) []primaryBlockMetada
 }
 
 func (pi *partIter) readPrimaryBlock(bms []blockMetadata, mr *primaryBlockMetadata) ([]blockMetadata, error) {
+	if pi.budget != nil {
+		if err := pi.budget.begin(pi, mr.size); err != nil {
+			return nil, err
+		}
+	}
 	pi.compressedPrimaryBuf = bytes.ResizeOver(pi.compressedPrimaryBuf, int(mr.size))
 	fs.MustReadData(pi.p.primary, int64(mr.offset), pi.compressedPrimaryBuf)
 
 	var err error
-	pi.primaryBuf, err = zstd.Decompress(pi.primaryBuf[:0], pi.compressedPrimaryBuf)
+	if pi.budget != nil {
+		pi.primaryBuf, err = pi.budget.decompress(pi)
+	} else {
+		pi.primaryBuf, err = zstd.Decompress(pi.primaryBuf[:0], pi.compressedPrimaryBuf)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("cannot decompress index block: %w", err)
 	}
