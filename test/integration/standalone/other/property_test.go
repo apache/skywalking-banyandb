@@ -19,6 +19,7 @@ package other
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	g "github.com/onsi/ginkgo/v2"
@@ -438,5 +439,30 @@ var _ = g.Describe("Property application", func() {
 		})
 		gm.Expect(err).NotTo(gm.HaveOccurred())
 		gm.Expect(qGot.Properties).To(gm.HaveLen(0))
+	})
+	g.It("deletes all properties beyond the default query limit", func() {
+		const total = 250
+		for i := range total {
+			applyCreatedProperty(client, &propertyv1.ApplyRequest{Property: &propertyv1.Property{
+				Metadata: &commonv1.Metadata{Name: "p", Group: "g"},
+				Id:       fmt.Sprintf("bulk-%d", i),
+				Tags: []*modelv1.Tag{
+					{Key: "t1", Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "v1"}}}},
+				},
+			}}, 1)
+		}
+		got, err := client.Delete(context.Background(), &propertyv1.DeleteRequest{Name: "p", Group: "g"})
+		gm.Expect(err).NotTo(gm.HaveOccurred())
+		gm.Expect(got.Deleted).To(gm.BeTrue())
+		qGot, err := client.Query(context.Background(), &propertyv1.QueryRequest{
+			Groups: []string{"g"},
+			Name:   "p",
+			Limit:  total,
+		})
+		gm.Expect(err).NotTo(gm.HaveOccurred())
+		gm.Expect(qGot.Properties).To(gm.BeEmpty())
+		got, err = client.Delete(context.Background(), &propertyv1.DeleteRequest{Name: "p", Group: "g"})
+		gm.Expect(err).NotTo(gm.HaveOccurred())
+		gm.Expect(got.Deleted).To(gm.BeFalse())
 	})
 })
