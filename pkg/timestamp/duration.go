@@ -19,6 +19,7 @@ package timestamp
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -46,7 +47,17 @@ func ParseDuration(s string) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	d := time.Hour * 24 * time.Duration(days)
+	// Accumulate the magnitude in uint64 so the negative limit
+	// (math.MinInt64, one nanosecond past math.MaxInt64) stays exact.
+	limit := uint64(math.MaxInt64)
+	if neg {
+		limit++
+	}
+	const day = uint64(24 * time.Hour)
+	if days < 0 || uint64(days) > limit/day {
+		return 0, fmt.Errorf("invalid duration %q", orig)
+	}
+	total := uint64(days) * day
 	if rest := s[i+1:]; rest != "" {
 		if rest[0] == '-' || rest[0] == '+' {
 			return 0, fmt.Errorf("invalid duration %q", orig)
@@ -55,10 +66,16 @@ func ParseDuration(s string) (time.Duration, error) {
 		if restErr != nil {
 			return 0, fmt.Errorf("invalid duration %q: %w", orig, restErr)
 		}
-		d += restDuration
+		if uint64(restDuration) > limit-total {
+			return 0, fmt.Errorf("invalid duration %q", orig)
+		}
+		total += uint64(restDuration)
 	}
 	if neg {
-		d = -d
+		if total == uint64(1)<<63 {
+			return time.Duration(math.MinInt64), nil
+		}
+		return -time.Duration(total), nil
 	}
-	return d, nil
+	return time.Duration(total), nil
 }
