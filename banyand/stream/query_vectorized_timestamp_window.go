@@ -24,7 +24,6 @@ import (
 	"fmt"
 
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
-	"github.com/apache/skywalking-banyandb/banyand/protector"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
@@ -322,7 +321,7 @@ func (v *orderedTSVecScan) materializeTimestampWindow(ctx context.Context, count
 	owner := &leaseChargeOwner{lease: v.lease}
 	bytes := orderedBatchCapBytes(v.schema, count)
 	if err = chargeTimestampOutput(owner, bytes); err != nil {
-		if count > 1 && errors.Is(err, protector.ErrQueryResourceExhausted) {
+		if count > 1 && isPerQueryBudgetErr(err) {
 			return nil, errIndexWindowTooLarge
 		}
 		return nil, err
@@ -363,7 +362,7 @@ func (v *orderedTSVecScan) materializeTimestampWindow(ctx context.Context, count
 		if selected.cursor.headOnly {
 			loaded, cached, err = v.timestampPayload(ctx, source)
 			if err != nil {
-				if count > 1 && (errors.Is(err, protector.ErrQueryResourceExhausted) || errors.Is(err, vectorized.ErrMemoryBudgetExceeded)) {
+				if count > 1 && isPerQueryBudgetErr(err) {
 					return nil, errIndexWindowTooLarge
 				}
 				return nil, err
@@ -390,7 +389,7 @@ func (v *orderedTSVecScan) materializeTimestampWindow(ctx context.Context, count
 					return errIndexWindowTooLarge
 				}
 				if chargeErr := v.retryTimestampReservation(source, func() error { return chargeTimestampOutput(owner, bytes+rowBytes) }); chargeErr != nil {
-					if selected.cursor.headOnly && count > 1 && errors.Is(chargeErr, protector.ErrQueryResourceExhausted) {
+					if selected.cursor.headOnly && count > 1 && isPerQueryBudgetErr(chargeErr) {
 						return errIndexWindowTooLarge
 					}
 					return chargeErr

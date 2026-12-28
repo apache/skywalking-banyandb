@@ -60,6 +60,9 @@ const (
 	largeElements   = 3000
 	largeBodyBytes  = 8 << 10
 	largeChunkRows  = 4
+	// The "default" stream group in pkg/test/stream has replicas=1, so both data nodes
+	// store every row and a full scan produces largeScanCopies*(largeElements/largeChunkRows) chunks.
+	largeScanCopies = 2
 	streamHTTPPath  = "/api/v1/stream/data/stream"
 )
 
@@ -270,7 +273,15 @@ var _ = ginkgo.Describe("Streamed stream query of a large result", ginkgo.Ordere
 		gomega.Eventually(func(innerGm gomega.Gomega) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			resp, queryErr := streamv1.NewStreamServiceClient(conn).Query(ctx, clusterStreamQuery(base, largeElements))
+			// Only check row presence here; omitting data_binary avoids warming the gRPC
+			// connection's BDP flow-control window with a 24 MiB unary response before streaming.
+			query := clusterStreamQuery(base, largeElements)
+			query.Projection = &modelv1.TagProjection{
+				TagFamilies: []*modelv1.TagProjection_TagFamily{
+					{Name: "searchable", Tags: []string{"trace_id", "duration"}},
+				},
+			}
+			resp, queryErr := streamv1.NewStreamServiceClient(conn).Query(ctx, query)
 			innerGm.Expect(queryErr).NotTo(gomega.HaveOccurred())
 			innerGm.Expect(resp.GetElements()).To(gomega.HaveLen(largeElements))
 		}, time.Minute, time.Second).Should(gomega.Succeed())
@@ -307,7 +318,7 @@ var _ = ginkgo.Describe("Streamed stream query of a large result", ginkgo.Ordere
 		defer cancel()
 		start := data.ScanChunkCount()
 		stream := openStream(ctx)
-		gomega.Expect(settledChunks(start)).To(gomega.BeNumerically("<", largeElements/largeChunkRows/2), "the scans must wait for the client")
+		gomega.Expect(settledChunks(start)).To(gomega.BeNumerically("<", largeScanCopies*largeElements/largeChunkRows/2), "the scans must wait for the client")
 		err, trailer := drain(stream)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(trailer).To(gomega.BeTrue())
@@ -321,7 +332,7 @@ var _ = ginkgo.Describe("Streamed stream query of a large result", ginkgo.Ordere
 		err, trailer := drain(stream)
 		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Canceled))
 		gomega.Expect(trailer).To(gomega.BeFalse())
-		gomega.Expect(settledChunks(start)).To(gomega.BeNumerically("<", largeElements/largeChunkRows/2))
+		gomega.Expect(settledChunks(start)).To(gomega.BeNumerically("<", largeScanCopies*largeElements/largeChunkRows/2))
 	})
 
 	ginkgo.It("negotiates progress_interval_ms and accepts progress events", func() {
@@ -413,7 +424,7 @@ var _ = ginkgo.Describe("Streamed stream query of a large result", ginkgo.Ordere
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		}
 		leave()
-		gomega.Expect(settledChunks(start)).To(gomega.BeNumerically("<", largeElements/largeChunkRows/2))
+		gomega.Expect(settledChunks(start)).To(gomega.BeNumerically("<", largeScanCopies*largeElements/largeChunkRows/2))
 	})
 
 	ginkgo.It("fails without a trailer when a data node leaves after the first chunk", func() {

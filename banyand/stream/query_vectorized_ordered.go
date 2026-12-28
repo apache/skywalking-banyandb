@@ -67,6 +67,19 @@ const (
 
 var errIndexWindowTooLarge = errors.New("stream: ordered index window exceeds budget")
 
+// isPerQueryBudgetErr reports whether shrinking the sub-window can relieve err.
+// Shared-pool and node-headroom refusals mean concurrent load saturated the node,
+// so retrying smaller sub-windows would only amplify block decodes instead of
+// releasing this query's reservation back to the pool.
+func isPerQueryBudgetErr(err error) bool {
+	if exhausted, ok := protector.ExhaustionReason(err); ok {
+		return exhausted.Reason == protector.ReasonPerQueryLimit
+	}
+	return errors.Is(err, protector.ErrQueryResourceExhausted) ||
+		errors.Is(err, ErrQueryMemoryBudgetExceeded) ||
+		errors.Is(err, vectorized.ErrMemoryBudgetExceeded)
+}
+
 func roundUpSlab(size uint64) uint64 {
 	if size == 0 {
 		return 0
@@ -744,6 +757,7 @@ type orderedIndexVecScan struct {
 	baseQO            queryOptions
 	hitsCharged       uint64
 	indexCharged      uint64
+	rowBytes          uint64
 	pendingOffset     int
 	batchSize         int
 	pageSize          int
@@ -1174,6 +1188,27 @@ func (v *orderedIndexVecScan) advanceTimestampSegment(ctx context.Context) (bool
 	return false, nil
 }
 
+func (v *orderedIndexVecScan) nextSubWindowSize(avail int, windowMaxBytes uint64) int {
+	if windowMaxBytes > 0 && v.rowBytes > 0 {
+		fit := max(windowMaxBytes/v.rowBytes, 1)
+		return int(min(fit, uint64(avail)))
+	}
+	return min(avail, max(v.subWindow, 1))
+}
+
+func (v *orderedIndexVecScan) shrinkSubWindow(take int, windowMaxBytes, measuredRowBytes uint64) int {
+	nextTake := max(take/2, 1)
+	if measuredRowBytes > 0 {
+		v.rowBytes = max(v.rowBytes, measuredRowBytes)
+		if windowMaxBytes > 0 {
+			fit := int(min(max(windowMaxBytes/v.rowBytes, 1), uint64(take-1)))
+			nextTake = min(nextTake, fit)
+		}
+	}
+	v.subWindow = nextTake
+	return nextTake
+}
+
 func (v *orderedIndexVecScan) NextBatch(ctx context.Context) (*vectorized.RecordBatch, error) {
 	if v.closed {
 		return nil, nil
@@ -1217,20 +1252,22 @@ func (v *orderedIndexVecScan) NextBatch(ctx context.Context) (*vectorized.Record
 			}
 		}
 		avail := v.pendingHits[v.pendingOffset:]
-		take := min(len(avail), max(v.subWindow, 1))
 		windowMaxBytes := query.BatchBytes(ctx, query.ScanChunkRowBytes)
+		take := v.nextSubWindowSize(len(avail), windowMaxBytes)
 		shrank := false
 		for {
-			batch, err := v.materializeSubWindow(ctx, avail[:take], windowMaxBytes)
+			batch, measuredRowBytes, err := v.materializeSubWindow(ctx, avail[:take], windowMaxBytes)
 			if err != nil {
 				if errors.Is(err, errIndexWindowTooLarge) && take > 1 {
-					take = max(take/2, 1)
-					v.subWindow = take
+					take = v.shrinkSubWindow(take, windowMaxBytes, measuredRowBytes)
 					shrank = true
 					continue
 				}
 				v.failErr = err
 				return nil, err
+			}
+			if measuredRowBytes > 0 {
+				v.rowBytes = measuredRowBytes
 			}
 			v.pendingOffset += take
 			if v.pendingOffset >= len(v.pendingHits) {
@@ -1241,7 +1278,7 @@ func (v *orderedIndexVecScan) NextBatch(ctx context.Context) (*vectorized.Record
 					v.window = min(v.window*2, min(firstIndexWindow, v.batchSize))
 				}
 			}
-			if !shrank && v.subWindow < v.window {
+			if !shrank && v.rowBytes == 0 && v.subWindow < v.window {
 				v.subWindow = min(v.subWindow*2, v.window)
 			}
 			if batch != nil && batch.Len > 0 {
@@ -1436,11 +1473,24 @@ type indexStagingState struct {
 	staged        *vectorized.RecordBatch
 	rowIndex      map[orderedIndexHit][]int
 	chargeStaged  func(targetBytes uint64) error
+	stagedCharged func() uint64
 	rowBytes      []uint64
 	colCapBytes   uint64
 	rowIndexBytes uint64
 	stagedBytes   uint64
 	stagedCap     int
+}
+
+func (st *indexStagingState) measuredRowBytes() uint64 {
+	if st.staged == nil || st.staged.Len == 0 || len(st.hits) == 0 {
+		return 0
+	}
+	perHitOverhead := (st.colCapBytes + st.rowIndexBytes + uint64(len(st.hits)) - 1) / uint64(len(st.hits))
+	// Use min(staged.Len, len(hits)) so partial failures measure per-row payload
+	// while multi-row duplicate hits still price each hit accurately.
+	denom := uint64(min(st.staged.Len, len(st.hits)))
+	perHitPayload := (st.stagedBytes + denom - 1) / denom
+	return max(perHitOverhead+perHitPayload, 1)
 }
 
 func (v *orderedIndexVecScan) stageIndexTable(
@@ -1505,11 +1555,11 @@ func (v *orderedIndexVecScan) stageIndexTable(
 		}
 		held, loadErr := loadHeldBlock(ctx, &bs, is, v.tmpBlock, v.lease, v.mem, &v.budgetEngaged, true)
 		if loadErr != nil {
-			isBudget := errors.Is(loadErr, protector.ErrQueryResourceExhausted) ||
-				errors.Is(loadErr, ErrQueryMemoryBudgetExceeded) ||
-				errors.Is(loadErr, vectorized.ErrMemoryBudgetExceeded)
-			blockFits := v.lease == nil || v.lease.Limit() == 0 || bs.bm.uncompressedSizeBytes <= v.lease.Limit()
-			if len(st.hits) > 1 && isBudget && blockFits {
+			staged := st.stagedCharged()
+			// Shrinking st.hits only frees staged bytes; it never shrinks the block itself.
+			blockFits := v.lease == nil || v.lease.Limit() == 0 ||
+				(staged > 0 && v.lease.Used() >= staged && v.lease.Used()-staged+bs.bm.uncompressedSizeBytes <= v.lease.Limit())
+			if len(st.hits) > 1 && isPerQueryBudgetErr(loadErr) && blockFits {
 				iterErr = errIndexWindowTooLarge
 			} else {
 				iterErr = loadErr
@@ -1600,7 +1650,7 @@ func (v *orderedIndexVecScan) buildIndexOutputBatch(
 		outCharged = roundUpSlab(outBytes)
 		if outCharged > 0 {
 			if err := v.lease.Charge(outCharged); err != nil {
-				if len(hits) > 1 {
+				if len(hits) > 1 && isPerQueryBudgetErr(err) {
 					return nil, errIndexWindowTooLarge
 				}
 				return nil, err
@@ -1644,7 +1694,7 @@ func (v *orderedIndexVecScan) materializeSubWindow(
 	ctx context.Context,
 	hits []orderedIndexHit,
 	windowMaxBytes uint64,
-) (*vectorized.RecordBatch, error) {
+) (*vectorized.RecordBatch, uint64, error) {
 	tableWindows := buildIndexTableWindows(hits)
 	var stagedCharged uint64
 	defer func() {
@@ -1665,7 +1715,7 @@ func (v *orderedIndexVecScan) materializeSubWindow(
 				return err
 			}
 			if err := v.lease.Charge(want - stagedCharged); err != nil {
-				if len(hits) > 1 {
+				if len(hits) > 1 && isPerQueryBudgetErr(err) {
 					return errIndexWindowTooLarge
 				}
 				return err
@@ -1681,12 +1731,13 @@ func (v *orderedIndexVecScan) materializeSubWindow(
 	st := &indexStagingState{
 		hits:          hits,
 		chargeStaged:  chargeStaged,
+		stagedCharged: func() uint64 { return stagedCharged },
 		colCapBytes:   orderedBatchCapBytes(v.schema, stagedCap),
 		rowIndexBytes: uint64(len(hits)) * orderedRowIndexEntryBytes,
 		stagedCap:     stagedCap,
 	}
 	if err := chargeStaged(st.colCapBytes + st.rowIndexBytes); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	st.staged = vectorized.NewRecordBatch(v.schema, stagedCap)
 	st.rowIndex = make(map[orderedIndexHit][]int, len(hits))
@@ -1698,10 +1749,11 @@ func (v *orderedIndexVecScan) materializeSubWindow(
 
 	for tabIdx, tw := range tableWindows {
 		if err := v.stageIndexTable(ctx, tabIdx, tw, is, st); err != nil {
-			return nil, err
+			return nil, st.measuredRowBytes(), err
 		}
 	}
-	return v.buildIndexOutputBatch(ctx, hits, st)
+	batch, err := v.buildIndexOutputBatch(ctx, hits, st)
+	return batch, st.measuredRowBytes(), err
 }
 
 func (v *orderedIndexVecScan) closeIterError() error {

@@ -100,8 +100,9 @@ var _ = ginkgo.Describe("Streamed stream query with little memory", ginkgo.Order
 			}
 			id := fmt.Sprintf("small-%05d", i)
 			rows = append(rows, streamTestRow{
-				// Spread across 17 instances (coprime with the 2 shards) so each series block stays well below the 3 MiB per-query cap.
-				elemID: id, traceID: id, serviceID: svc, instanceID: fmt.Sprintf("inst-%d", i%17),
+				// Bucket into 16 contiguous instance series (~1 MiB per series block on each shard) so every block fits
+				// below the 3 MiB per-query cap without forcing every sub-window to re-decode all series across the scan.
+				elemID: id, traceID: id, serviceID: svc, instanceID: fmt.Sprintf("inst-%d", i/250),
 				duration: int64(i), size: bodyBytes, at: base.Add(time.Duration(i) * time.Millisecond),
 			})
 		}
