@@ -67,9 +67,15 @@ func liaisonAddrs() []string {
 }
 
 // expectAggregate asserts every shard of group has exactly one exporting liaison and the shards add up to want within the tolerance.
-func expectAggregate(gm gomega.Gomega, metric, group string, want float64) {
+func expectAggregate(gm gomega.Gomega, metric, group string, want float64) aggregate {
 	agg, err := aggregateOf(metric, group)
 	gm.Expect(err).NotTo(gomega.HaveOccurred())
+	expectAggregateIn(gm, agg, metric, group, want)
+	return agg
+}
+
+// expectAggregateIn asserts one scrape: every shard of group has exactly one exporting liaison and the shards add up to want.
+func expectAggregateIn(gm gomega.Gomega, agg aggregate, metric, group string, want float64) {
 	gm.Expect(agg.writers).To(gomega.HaveLen(shardCount), "shards that export %s of %s", metric, group)
 	for shard, n := range agg.writers {
 		gm.Expect(n).To(gomega.Equal(1), "liaisons that export shard %s of %s: %v", shard, group, agg.byLiaison)
@@ -193,20 +199,14 @@ var _ = g.Describe("Active series of liaisons in a cluster", g.Ordered, g.Serial
 		monitor.SetURLs(liaisonURLs())
 		writer.SetTargets(liaisonAddrs())
 
-		joinedExports := func(gm gomega.Gomega) {
-			agg, err := aggregateOf(measureActiveSeries, measureGroup)
-			gm.Expect(err).NotTo(gomega.HaveOccurred())
+		// Both checks share one scrape: a second scrape could see the joined liaison export before the old owner's value is gone.
+		settled := func(gm gomega.Gomega) {
+			agg := expectAggregate(gm, measureActiveSeries, measureGroup, measureSeries)
 			gm.Expect(slicesOf(agg.byLiaison[joined.MetricsURL])).To(gomega.ContainElement(gomega.BeNumerically(">", 0)),
 				"the joined liaison %s exports no shard", joined.GRPCAddr)
 		}
-		gomega.Eventually(func(gm gomega.Gomega) {
-			expectAggregate(gm, measureActiveSeries, measureGroup, measureSeries)
-			joinedExports(gm)
-		}, firstExport, time.Second).Should(gomega.Succeed())
-		gomega.Consistently(func(gm gomega.Gomega) {
-			expectAggregate(gm, measureActiveSeries, measureGroup, measureSeries)
-			joinedExports(gm)
-		}, observe, time.Second).Should(gomega.Succeed())
+		gomega.Eventually(settled, firstExport, time.Second).Should(gomega.Succeed())
+		gomega.Consistently(settled, observe, time.Second).Should(gomega.Succeed())
 
 		gomega.Expect(monitor.Stop()).To(gomega.BeEmpty())
 	})
