@@ -285,6 +285,12 @@ func (p *importPipeline) run(stream transferv1.ImportService_ImportRowsServer, w
 			break
 		}
 	}
+	// A receiver that lost the race with a cancellation pushes no step, so an empty channel is not a complete stream.
+	if err == nil {
+		if ctxErr := stream.Context().Err(); ctxErr != nil {
+			err = status.FromContextError(ctxErr).Err()
+		}
+	}
 	// The later batches still in flight are canceled and waited for.
 	p.cancel()
 	p.workersMu.Lock()
@@ -781,6 +787,9 @@ func (w *importWriter) publishToNodeOnce(ctx context.Context, seq uint64, topic 
 	for i, p := range frames {
 		if _, err = publisher.Publish(ctx, topic, bus.NewBatchMessageWithNode(bus.MessageID(time.Now().UnixNano()), node, p)); err != nil {
 			_, _ = publisher.Close()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return notBusy, status.FromContextError(ctxErr).Err()
+			}
 			var ce *common.Error
 			if i == 0 && errors.As(err, &ce) {
 				if busy = busyOf(ce); busy != notBusy {
@@ -791,6 +800,9 @@ func (w *importWriter) publishToNodeOnce(ctx context.Context, seq uint64, topic 
 		}
 	}
 	cee, err := publisher.Close()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return notBusy, status.FromContextError(ctxErr).Err()
+	}
 	for _, ce := range cee {
 		if ce != nil && ce.Status() != modelv1.Status_STATUS_SUCCEED {
 			if busy = busyOf(ce); busy != notBusy {
