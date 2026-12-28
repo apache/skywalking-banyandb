@@ -534,7 +534,7 @@ func TestSchemaR2_ScopeFamilyClassification(t *testing.T) {
 		liaisongrpc.ScopePropertyGroup:         1,
 		liaisongrpc.ScopeFrameGroups:           3,
 		liaisongrpc.ScopePostTransform:         2,
-		liaisongrpc.ScopeStreamedQuery:         2,
+		liaisongrpc.ScopeStreamedQuery:         3,
 		liaisongrpc.ScopeUnspecified:           4,
 	} {
 		if familyCounts[family] != want {

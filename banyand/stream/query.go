@@ -222,6 +222,11 @@ func loadBlockCursor(bc *blockCursor, tmpBlock *block, qo queryOptions, is index
 		releaseBlockCursor(bc)
 		return false
 	}
+	populateBlockCursorEntities(bc, qo, is)
+	return true
+}
+
+func populateBlockCursorEntities(bc *blockCursor, qo queryOptions, is indexSchema) {
 	entityValues := qo.seriesToEntity[bc.bm.seriesID]
 
 	tagFamilyMap := make(map[string]int)
@@ -240,12 +245,22 @@ func loadBlockCursor(bc *blockCursor, tmpBlock *block, qo queryOptions, is index
 			}
 			tagFamilyPos := tagFamilyMap[tagFamilyProj.Family]
 			valueType := pbv1.MustTagValueToValueType(entityValues[entityPos-1])
-			bc.tagFamilies[tagFamilyPos-1].tags[j] = tag{
-				name:      tagProj,
-				values:    mustEncodeTagValue(tagProj, tagSpec.GetType(), entityValues[entityPos-1], len(bc.timestamps)),
-				valueType: valueType,
+			if bc.privatePayload {
+				target := &bc.tagFamilies[tagFamilyPos-1].tags[j]
+				encoded := encodeTagValue(tagProj, tagSpec.GetType(), entityValues[entityPos-1])
+				value := encoded.marshal()
+				releaseTagValue(encoded)
+				target.name, target.valueType = tagProj, valueType
+				for k := range target.values {
+					target.values[k] = value
+				}
+			} else {
+				bc.tagFamilies[tagFamilyPos-1].tags[j] = tag{
+					name:      tagProj,
+					values:    mustEncodeTagValue(tagProj, tagSpec.GetType(), entityValues[entityPos-1], len(bc.timestamps)),
+					valueType: valueType,
+				}
 			}
 		}
 	}
-	return true
 }

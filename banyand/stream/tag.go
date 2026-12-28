@@ -172,7 +172,7 @@ func (t *tag) mustReadValues(decoder *pkgencoding.BytesBlockDecoder, reader fs.R
 	// Use shared decoding module
 	bb := bigValuePool.Generate()
 	defer bigValuePool.Release(bb)
-	bb.Buf = bytes.ResizeOver(bb.Buf[:0], int(valuesSize))
+	bb.Buf = bytes.ResizeOver(boundedReadBuffer(bb.Buf, valuesSize), int(valuesSize))
 	fs.MustReadData(reader, int64(cm.offset), bb.Buf)
 
 	var err error
