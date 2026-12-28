@@ -756,6 +756,36 @@ func TestOrderedIndexVecScan_LargePayloadsAndDuplicatePhysicalRows(t *testing.T)
 				}
 			})
 		}
+
+		for _, reason := range []string{protector.ReasonSharedPool, protector.ReasonNodeHeadroom} {
+			t.Run("node-pressure-fails-fast-"+reason, func(t *testing.T) {
+				_, baseLease, base, release := admitCappedBudgetLease(t, 512<<10)
+				defer release()
+
+				injected := &failLargeChargeLease{
+					BudgetLease: baseLease,
+					threshold:   32 << 10,
+					reason:      reason,
+				}
+				ctx := query.WithBudgetLease(context.Background(), injected)
+				sqo := model.StreamQueryOptions{
+					Name:           "idx-large-payloads",
+					TimeRange:      &tr,
+					Entities:       entities,
+					TagProjection:  []model.TagProjection{{Family: "benchmark-family", Names: []string{entityTagName, "filter-tag"}}},
+					Order:          &index.OrderBy{Index: invertedRule, Sort: modelv1.Sort_SORT_ASC},
+					MaxElementSize: rowCount,
+				}
+				src, queryErr := s.queryVectorized(ctx, sqo)
+				require.NoError(t, queryErr)
+				_, nextErr := src.NextBatch(ctx)
+				require.ErrorIs(t, nextErr, protector.ErrQueryResourceExhausted)
+				require.Equal(t, int64(1), injected.failures.Load(), "node-level exhaustion must fail fast without shrinking sub-windows")
+				src.Release()
+				require.Equal(t, base+baseLease.lookup.Load(), baseLease.Used(), "lease charge leaked on node-pressure exhaustion")
+				require.Zero(t, vectorized.OutstandingOwnerPins(), "owner pins leaked on node-pressure exhaustion")
+			})
+		}
 	})
 
 	t.Run("duplicate-physical-rows", func(t *testing.T) {
@@ -853,4 +883,24 @@ func TestOrderedIndexVecScan_LargePayloadsAndDuplicatePhysicalRows(t *testing.T)
 			require.Zero(t, vectorized.OutstandingOwnerPins(), "owner pins leaked on exhaustion")
 		})
 	})
+}
+
+type failLargeChargeLease struct {
+	query.BudgetLease
+	reason    string
+	threshold uint64
+	failures  atomic.Int64
+}
+
+func (l *failLargeChargeLease) Charge(bytes uint64) error {
+	if bytes >= l.threshold {
+		l.failures.Add(1)
+		return &protector.ExhaustedError{
+			Reason:    l.reason,
+			Limit:     l.Limit(),
+			Used:      l.Used(),
+			Requested: bytes,
+		}
+	}
+	return l.BudgetLease.Charge(bytes)
 }
