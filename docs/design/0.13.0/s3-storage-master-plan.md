@@ -189,6 +189,11 @@ If any operation returns an error (e.g. `403 AccessDenied`, `404 NoSuchBucket`),
 | **Operator Attempts Hot Stage Offloading** | Violates staged offload architectural boundary. | Protobuf schema omits `cloud_storage` from root `resource_opts`, and `api/validate` rejects `cloud_storage` on stages named `hot` (case-insensitive). |
 | **Bucket Non-Existent or Region Mismatch** | S3 API returns 301 Moved Permanently or 404 NoSuchBucket. | AWS SDK v2 auto-resolves bucket region if endpoint is regional, and preflight probe immediately flags non-existent buckets before group creation succeeds. |
 
+#### Cruise Logging Contract
+- **Modules & Levels**: `cloud.index` (`Info`, `Error`), `cloud.probe` (`Info`, `Error`).
+- **When**: `Info` fires once on `cloud_groups_index.json` startup/reconcile rebuild (`1` row) and once per preflight canary probe completion; `Error` fires on index write failure or probe failure. Never logs per routine group metadata lookup or non-cloud group update.
+- **What (Required Fields & Bound)**: `op_id`, `group`, `provider`, `target`, `duration`, and `err` (on failure); `<= 1` row per rebuild or probe invocation (`<= 1,024 B/row`).
+
 ### 4. Conclusion
 Subsystem 1 decouples physical cloud credentials from tenant schemas while establishing a clean, cloud-agnostic marker (`cloud_storage`). By maintaining a fast-lookup local index (`cloud_groups_index.json`), enforcing compile-time protobuf validation, and offering an optional 3-step preflight probe, it guarantees that only valid, reachable, and properly permissioned storage stages can ever be registered in BanyanDB.
 
@@ -318,6 +323,11 @@ Because local segments are strictly retained until full remote manifest commit (
    - When S3-compatible storage (e.g., MinIO, Ceph RGW) rejects an upload due to a bucket quota or backend disk-full error, the offloader treats it as **non-retryable** (zero SDK retries), immediately aborts the active Multipart Upload (`LeavePartsOnError: false`), retains local segments, trips a cooldown circuit breaker for that target/group, logs a critical error, and increments `lifecycle_remote_quota_exceeded_total`.
    - Retaining segments locally causes the `<20%` and `<5%` local-disk watermarks above to automatically propagate backpressure upstream to compaction and ingestion until remote space or quota is restored.
 
+#### Cruise Logging Contract
+- **Module & Levels**: `lifecycle.cloud-offload` (`Info`, `Warn`, `Error`).
+- **When**: `Info` fires **once per offloaded segment** at snapshot commit (`1` row whether the segment holds 2 files or 200 files); `Warn`/`Error` fires only on disk-watermark state transitions (`<20%`, `<5%`), quota/throttle circuit-breaker trips, or sustained low-speed/SLA breaches — never per part, file, or S3 request.
+- **What (Required Fields & Bound)**: `op_id`, `group`, `catalog`, `segment`, `shards`, `parts_in`, `parts_out`, `files`, `bytes`, `duration`, `pruned`; Docker E2E asserts `Info` count equals offloaded segment count (`O(1)` per segment, `<= 1,024 B/row`).
+
 ### 4. Theoretical Failures & Edge Cases
 
 | Failure Mode / Edge Case | System Impact | Mitigation & Recovery |
@@ -399,6 +409,11 @@ Because `s3FS.Upload()` encapsulates `manager.Uploader` and never returns `uploa
 #### Cleanup Verification Requirements
 Fault-injection tests MUST cover a live upload crossing the age threshold (unsafe lifetime/TTL configurations are rejected), cancellation followed by failed SDK abort, an in-flight part completing during abort, paginated part verification, concurrent sweep `NoSuchUpload`, and denied `ListMultipartUploadParts`. Verify bounded retries and error metrics, and that failed `restart` cleanup preserves its checkpoint and does not begin replacement uploads.
 
+#### Cruise Logging Contract
+- **Module & Levels**: `lifecycle.cloud-recovery` (`Info`, `Warn`, `Error`).
+- **When**: `Info` fires once per interrupted segment recovery decision (`auto`/`restart`/`halt-and-alert`) and once per scheduled orphan Multipart Upload sweep summary; `Warn`/`Error` fires only when orphaned uploads fail abort/verification or recovery halts. Never logs per inspected checkpoint file or per `ListMultipartUploads` page.
+- **What (Required Fields & Bound)**: `op_id`, `group`, `segment`, `mode`, `aborted`, `failed`, `duration`; Docker E2E asserts `1` row per recovery run or sweep cycle (`<= 1,024 B/row`).
+
 ### 4. Theoretical Failures & Edge Cases
 
 | Failure Mode / Edge Case | System Impact | Mitigation & Recovery |
@@ -456,6 +471,11 @@ When the background cloud compactor consolidates parts:
 - When remote compaction replaces `part-1` and `part-2` with `part-3`, new queries reading `<epoch+1>.snp` automatically target and cache blocks under `part-3`.
 - Blocks belonging to superseded parts stop receiving query hits and are naturally evicted by the LRU queue as new data arrives, requiring zero distributed cache invalidation RPCs.
 
+#### Cruise Logging Contract
+- **Module & Levels**: `storage.cloud-query` (`Warn`, `Error` — silent at `Info`).
+- **When**: Emits **`0` `Info` logs** during normal Range-GET queries and cache hits/misses. `Warn` fires only on sustained cache eviction pressure (transition/cooldown gated); `Error` fires on corrupt local cache block eviction and S3 self-heal fallback (short-window rate-limited if repeated on the same part).
+- **What (Required Fields & Bound)**: `op_id`, `group`, `segment`, `part_id`, `cache_tier`, `err`; Docker E2E normal-query workload asserts `0` `storage.cloud-query` rows (`<= 1,024 B/row` on fault).
+
 ### 3. Theoretical Failures & Edge Cases
 
 | Failure Mode / Edge Case | System Impact | Mitigation & Recovery |
@@ -506,6 +526,11 @@ To prevent active queries reading superseded parts from encountering 404 errors:
 - Superseded input parts from replica folders are not deleted immediately.
 - The compactor enqueues superseded part keys into a delayed deletion queue (default: 1 hour).
 - Once the safety window elapses, a background worker issues batch `DeleteObjects` to retire the replaced input parts safely.
+
+#### Cruise Logging Contract
+- **Module & Levels**: `compactor.cloud` (`Info`, `Warn`, `Error`).
+- **When**: `Info` fires **once per shard compaction commit** and **once per delayed GC retirement batch** — never per merged part, K-way block, or deleted object. `Warn`/`Error` fires only on CAS manifest conflict retries exceeding threshold or sustained compaction/GC failure.
+- **What (Required Fields & Bound)**: `op_id`, `group`, `segment`, `shard_id`, `parts_in`, `parts_out`, `bytes`, `retired`, `duration`; Docker E2E asserts `1` `Info` row per compaction commit regardless of input part count (`<= 1,024 B/row`).
 
 ### 3. Theoretical Failures & Edge Cases
 
@@ -619,6 +644,11 @@ To support private clouds and hybrid environments alongside AWS S3, the driver p
 
 Backend-specific compatibility and quirks (AWS S3, MinIO, Ceph, Cloudflare R2) mature iteratively during subsystem implementation, with MinIO serving as the baseline target in CI.
 
+#### Cruise Logging Contract
+- **Module & Levels**: `remote.s3` (`Warn`, `Error` — silent at `Info`).
+- **When**: Emits **`0` logs** on normal `Upload`, `UploadIfNotExists`, `Stat`, `Download`, `List`, `Delete`, and expected client rejections (`404`, `412`). `Error` (`507` / `QuotaExceeded`) and `Warn` (`429` / `503` throttling) fire strictly on `healthy -> degraded` transition under `rateLimitMu` and re-arm only on `err == nil`.
+- **What (Required Fields & Bound)**: `target`, `operation`, `status_code`, `err`; E2E asserts `0` rows on happy path and `<= 1` row per fault episode (`<= 1,024 B/row`).
+
 ### 3. Theoretical Failures & Edge Cases
 
 | Failure Mode / Edge Case | System Impact | Mitigation & Recovery |
@@ -676,6 +706,11 @@ When local infrastructure is destroyed and a fresh cluster is booted with a blan
    - The query engine scans shard snapshot manifests (`manifests/<epoch>.snp`) in S3.
    - Historical queries across measures, streams, and traces become operational immediately via HTTP Range-GETs without downloading or re-ingesting raw data.
 
+#### Cruise Logging Contract
+- **Modules & Levels**: `cloud.schema-mirror` (`Info`, `Error`), `bydbctl.restore` (`Info`, `Error`).
+- **When**: `Info` fires once per immutable `schemas/rev-<revision>.json` mirror commit and once per `bydbctl` DR catalog restore completion — never per individual group/measure/stream resource inside the snapshot. `Error` fires on mirror failure or corrupted/unrecoverable schema revision fallback.
+- **What (Required Fields & Bound)**: `op_id`, `group`, `revision`, `resources`, `duration`, and `err` (on failure); Docker E2E asserts `1` row per revision commit or restore run (`<= 1,024 B/row`).
+
 ### 3. Theoretical Failures & Edge Cases
 
 | Failure Mode / Edge Case | System Impact | Mitigation & Recovery |
@@ -694,10 +729,21 @@ Subsystem 7 eliminates external metadata dependencies during catastrophic failur
 ### 1. Native Log Integration & Scope
 All seven S3 subsystems emit structured operational logs through `pkg/logger` under dedicated child modules (for example, `lifecycle.cloud-offload`). BanyanDB already routes every `pkg/logger` event into the `_monitoring_log` stream group when an operator enables `--logging-native-enabled`. The native log sink serializes custom key-value fields into the `data.fields` binary tag, so new S3 fields need no schema migration. Standalone, data, liaison, and lifecycle roles already run this native log pipeline. When Subsystem 5 runs as a separate compactor process, it attaches a `logging.NewProducer` unit that mirrors the lifecycle agent.
 
-### 2. Cruise Policy & Buffer Bounds
-Cruise mode is the default `Info` level for S3 subsystems. Each subsystem emits one summary record per coarse unit of work, such as one offloaded segment or one committed shard compaction. It never emits per-file or per-block lines at `Info` level. That limit keeps normal traffic inside the 8 MiB and 8,192-event native log buffer and satisfies Principle 4. Warning and error records fire only on state transitions or sustained degradation, never on every request. Each cruise summary carries an `op_id` correlation field so future detail tools can group related records.
+### 2. Cruise Policy, Runtime Guardrails & Quantified Buffer Bounds
+Cruise mode is the default `Info` level for S3 subsystems and obeys four hard invariants:
+1. **Coarse-Unit `Info` Only (`O(1)` Scale Invariance)**: Each subsystem emits at most one summary `Info` record per coarse unit of work (one offloaded segment, one committed shard compaction, one schema revision mirror), never per file, part, block, or Range-GET request.
+2. **Per-Record Size Ceiling (`<= 1,024 B`)**: Every serialized native log line averages `<= 1,024 B` (no raw stack traces, full manifests, or object listings), guaranteeing `8,192` events always fit inside the `8 MiB` native log buffer and satisfying Principle 4.
+3. **Transition-Only Alerts + Short-Window Fallback (No 24h Blackouts)**: `Warn` and `Error` records fire on state transitions (`healthy -> degraded`) and re-arm only after recovery (`degraded -> healthy`), never per request or retry. Any high-frequency fallback path uses a short-window (`1s`–`60s`) per-`(module, level, message)` burst sampler with a `"suppressed N"` count — never a 24-hour global quota cutoff that would blind operators to later failures.
+4. **Correlation (`op_id`)**: Every coarse-unit summary carries an `op_id` correlation field so future detail tools can group related records.
 
-### 3. Per-Subsystem Cruise Log Matrix
+### 3. Docker E2E Cruise Audit Gate (`check-cruise-logs.sh`)
+Unit tests cannot prove cruise compliance across an active ingest/offload/query/compaction pipeline. The full S3 Docker Compose E2E suite (matching `test/e2e-v2/cases/nativelog-producers/`) runs with `--logging-native-enabled` and enforces a post-workflow audit querying `POST /api/v1/stream/data` on `_monitoring_log` and scraping `/metrics` across all containers (`liaison`, `data`, `lifecycle`, `compactor`):
+- **Zero-Drop & Byte Budget**: `banyandb_logging_native_log_written_total > 0` where expected, native drop/overflow counters equal `0`, every S3-module row is `<= 1,024 B`, and `rows_per_cycle * cycles_per_24h <= 8,192` (`<= 8 MiB` daily extrapolated budget).
+- **Scale-Invariance Check (`N=1` vs `N=M`)**: Offloads and compacts both a small segment (few files/parts) and a large multipart segment (`>= 16 MiB`, many files/parts); asserts `Info` row counts per segment/shard remain identical (`1` per coarse unit), while `remote.s3` and `storage.cloud-query` stay at `0` `Info` rows.
+- **Fault-Burst Transition Check**: Sustains repeated `507` / `503` proxy faults across multiple cycles and verifies `<= 1` `Error`/`Warn` row per outage episode per process until recovery.
+- **Schema Check**: Validates every emitted `data.fields` payload against the Per-Subsystem Cruise Log Matrix below.
+
+### 4. Per-Subsystem Cruise Log Matrix
 
 | Subsystem | Logger Module | Level | Event | Structured Fields |
 | :--- | :--- | :--- | :--- | :--- |
@@ -709,7 +755,7 @@ Cruise mode is the default `Info` level for S3 subsystems. Each subsystem emits 
 | **Sub 6 (Remote Storage Driver)** | `remote.s3` | `Warn`, `Error` | Non-retryable quota or `507` rejection, rate-limit alert (silent on normal requests) | `target`, `operation`, `status_code`, `err` |
 | **Sub 7 (Schema Mirror & Disaster Recovery)** | `cloud.schema-mirror`, `bydbctl.restore` | `Info`, `Error` | Schema revision mirror commit, Disaster Recovery catalog restore summary | `op_id`, `group`, `revision`, `resources`, `duration`, `err` |
 
-### 4. Operator Control
+### 5. Operator Control
 Operators adjust console and `_monitoring_log` levels per module through the existing `--logging-modules` / `--logging-levels` and `--logging-native-modules` / `--logging-native-levels` flags. S3 subsystems add zero new logging flags.
 
 ---
