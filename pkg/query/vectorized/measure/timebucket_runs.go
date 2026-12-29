@@ -51,7 +51,11 @@ func (bt *BatchTimeBucket) consumeRuns(ctx context.Context, b *vectorized.Record
 	if !ok || tsCol.MayHaveNulls() {
 		return false, nil
 	}
-	if _, ok = keyConstancy(b, bt.aggKeyIndices, bt.keyEntity, bt.timestampIdx); !ok || tooFragmented(b) {
+	if _, ok = keyConstancy(b, bt.aggKeyIndices, bt.keyEntity, bt.timestampIdx, bt.shardKey); !ok {
+		return false, nil
+	}
+	changes := shardChanges(b, bt.shardKey)
+	if tooFragmented(b, len(b.Hints.SeriesEnds)+changes) {
 		return false, nil
 	}
 	n := b.ActiveLen()
@@ -68,7 +72,7 @@ func (bt *BatchTimeBucket) consumeRuns(ctx context.Context, b *vectorized.Record
 	ts, sel := tsCol.Data(), b.Selection
 	verify := verifyRuns.Load()
 	pos := 0
-	for _, seriesEnd := range runs {
+	for _, seriesEnd := range splitRunsAtShard(b, runs, bt.shardKey, changes) {
 		for pos < seriesEnd {
 			bucket := bucketStart(ts[rowAt(sel, pos)], bt.widthNanos)
 			end := bucketRunEnd(ts, sel, pos, seriesEnd, bucket, bt.widthNanos)

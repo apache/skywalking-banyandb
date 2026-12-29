@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/apache/skywalking-banyandb/api/common"
@@ -61,6 +62,8 @@ type measureDistributedExecutable interface {
 	// resolves node selectors), so Rev checks it here, after
 	// buildNodeSelectors resolves them and before dispatch.
 	RequiresSingleStage() bool
+	// SetUnreplicated tells the plan which groups have no replicas.
+	SetUnreplicated(groups map[string]bool)
 }
 
 func (p *measureQueryProcessor) Rev(ctx context.Context, message bus.Message) (resp bus.Message) {
@@ -97,6 +100,7 @@ func (p *measureQueryProcessor) Rev(ctx context.Context, message bus.Message) (r
 	if e := ml.Debug(); e.Enabled() {
 		e.Str("plan", plan.String()).Msg("query plan")
 	}
+	plan.SetUnreplicated(p.unreplicatedGroups(queryCriteria.Groups))
 	nodeSelectors, selErr := p.buildNodeSelectors(queryCriteria, ml)
 	if selErr != nil {
 		resp = bus.NewMessage(bus.MessageID(now), common.NewError("%s", selErr.Error()))
@@ -259,6 +263,23 @@ func (p *measureQueryProcessor) analyzeDistributedPlan(
 		return nil, fmt.Errorf("vec distributed plan requires at least one measure schema")
 	}
 	return vecplan.AnalyzeDistributed(queryCriteria, measureSchemas, measureIndexRules, vecCfg, patterns...)
+}
+
+func (p *measureQueryProcessor) unreplicatedGroups(groups []string) map[string]bool {
+	unreplicated := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		if gs, ok := p.measureService.LoadGroup(g); ok {
+			unreplicated[g] = !hasReplicas(gs.GetSchema().GetResourceOpts())
+		}
+	}
+	return unreplicated
+}
+
+// hasReplicas reports whether the group keeps copies of a shard in any lifecycle stage.
+func hasReplicas(opts *commonv1.ResourceOpts) bool {
+	return opts.GetReplicas() > 0 || slices.ContainsFunc(opts.GetStages(), func(stage *commonv1.LifecycleStage) bool {
+		return stage.GetReplicas() > 0
+	})
 }
 
 func (p *measureQueryProcessor) buildNodeSelectors(queryCriteria *measurev1.QueryRequest, ml *logger.Logger) (map[string][]string, error) {

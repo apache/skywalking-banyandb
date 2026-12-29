@@ -19,6 +19,7 @@ package measure
 
 import (
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
@@ -71,11 +72,11 @@ func rowAt(sel []uint16, pos int) int {
 // keyConstancy reports whether every key column of a batch is constant within the
 // runs the batch can describe, and whether those runs are the batch's series runs.
 // A key column is constant when it is a ConstColumn, or when it is an entity tag and
-// the batch knows its series. skip is a key column the caller treats separately (the
-// time bucket) or -1. ok is false when some key column is neither.
-func keyConstancy(b *vectorized.RecordBatch, keyIndices []int, keyEntity []bool, skip int) (series, ok bool) {
+// the batch knows its series. The caller treats the time bucket (skip, or -1) and the shard
+// (shardKey, or -1; see splitRunsAtShard) separately. ok is false when some key column is neither.
+func keyConstancy(b *vectorized.RecordBatch, keyIndices []int, keyEntity []bool, skip, shardKey int) (series, ok bool) {
 	for i, kIdx := range keyIndices {
-		if kIdx == skip {
+		if kIdx == skip || kIdx == shardKey {
 			continue
 		}
 		if _, isConst := vectorized.AsConst(b.Columns[kIdx]); isConst {
@@ -90,16 +91,59 @@ func keyConstancy(b *vectorized.RecordBatch, keyIndices []int, keyEntity []bool,
 	return series, true
 }
 
+// shardKeyIndex returns the shard column when it is one of the keys, or -1.
+func shardKeyIndex(input *vectorized.BatchSchema, keyIndices []int) int {
+	if idx := findShardIDIndex(input); slices.Contains(keyIndices, idx) {
+		return idx
+	}
+	return -1
+}
+
+// shardChanges counts the rows of b that hold another shard than the row before them, or 0 when the shard is not a key.
+func shardChanges(b *vectorized.RecordBatch, shardKey int) int {
+	if shardKey < 0 {
+		return 0
+	}
+	shards := b.Columns[shardKey].(*vectorized.TypedColumn[int64]).Data()
+	changes := 0
+	for i := 1; i < len(shards); i++ {
+		if shards[i] != shards[i-1] {
+			changes++
+		}
+	}
+	return changes
+}
+
+// splitRunsAtShard also ends the runs of b at its shard changes, as counted by shardChanges.
+func splitRunsAtShard(b *vectorized.RecordBatch, runs []int, shardKey, changes int) []int {
+	if changes == 0 {
+		return runs
+	}
+	shards := b.Columns[shardKey].(*vectorized.TypedColumn[int64]).Data()
+	split := make([]int, 0, len(runs)+changes)
+	start := 0
+	for _, end := range runs {
+		for pos := start + 1; pos < end; pos++ {
+			if shards[rowAt(b.Selection, pos)] != shards[rowAt(b.Selection, pos-1)] {
+				split = append(split, pos)
+			}
+		}
+		split = append(split, end)
+		start = end
+	}
+	return split
+}
+
 // minRunRows is the average run length below which the runs paths are not worth it:
 // a run costs about what a row does on the per-row path (a key, a lookup, a fold
 // call), so a batch that interleaves series row by row is better folded row by row.
 const minRunRows = 3
 
-// tooFragmented reports whether b is known to split into so many series runs that
-// the runs paths would cost more than the per-row path. It looks only at the number
-// of series ends the producer listed, an upper bound on the runs of the batch.
-func tooFragmented(b *vectorized.RecordBatch) bool {
-	return len(b.Hints.SeriesEnds)*minRunRows > b.ActiveLen()
+// tooFragmented reports whether b is known to split into so many runs that the runs
+// paths would cost more than the per-row path. cuts is an upper bound on the runs:
+// the series ends the producer listed plus the shard changes.
+func tooFragmented(b *vectorized.RecordBatch, cuts int) bool {
+	return cuts*minRunRows > b.ActiveLen()
 }
 
 // keyEntityFlags lists, per key column, whether the input schema marks it as an
