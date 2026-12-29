@@ -88,6 +88,53 @@ func TestDeletionMasksCopyASegmentOnce(t *testing.T) {
 	require.EqualValues(t, 3, handle.refs.Load(), "one reference for each of the three segments")
 }
 
+// copyCountingSegment counts how often a set of deleted documents is copied.
+type copyCountingSegment struct {
+	rootSegment
+	copies *int
+}
+
+func (s *copyCountingSegment) Delete(identifier []byte, own bool) (rootSegment, bool, error) {
+	updated, changed, err := s.rootSegment.Delete(identifier, own)
+	if err != nil || updated == s.rootSegment {
+		return s, changed, err
+	}
+	*s.copies++
+	return &copyCountingSegment{rootSegment: updated, copies: s.copies}, changed, nil
+}
+
+// TestOwnerBatchCopiesASegmentOnce counts the copies instead of the time, so it doesn't depend on the machine.
+func TestOwnerBatchCopiesASegmentOnce(t *testing.T) {
+	owner, err := NewOwner(OwnerOptions{Lease: testLease{}, Path: t.TempDir(), CompactionThreshold: -1})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+	const segments, documentsPerSegment = 2, 500
+	for n := range segments {
+		require.NoError(t, owner.Batch(context.Background(), Batch{Documents: statusDocuments("stored", n*documentsPerSegment, (n+1)*documentsPerSegment)}))
+	}
+	prepared, err := prepareBatch(Batch{Documents: statusDocuments("updated", 0, segments*documentsPerSegment)}, false)
+	require.NoError(t, err)
+
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	published := owner.root
+	defer func() { owner.root = published }()
+	require.Len(t, published.segments, segments)
+	copies := make([]int, segments)
+	counting := &publishedRoot{generation: published.generation, nextNumber: published.nextNumber}
+	for n, segment := range published.segments {
+		counting.segments = append(counting.segments, &copyCountingSegment{rootSegment: segment, copies: &copies[n]})
+	}
+	owner.root = counting
+	next, err := owner.publishBatchLocked(prepared)
+	require.NoError(t, err)
+	defer next.release()
+	require.Equal(t, []int{1, 1}, copies, "a batch must copy the deleted documents of a segment once, not once per replaced document")
+	for _, segment := range next.segments[:segments] {
+		require.Len(t, segment.(*copyCountingSegment).rootSegment.(*memorySegment).deleted, documentsPerSegment)
+	}
+}
+
 func TestOwnerUpdatesLeavePinnedViewsUnchanged(t *testing.T) {
 	owner, err := NewOwner(OwnerOptions{Lease: testLease{}, Path: t.TempDir(), CompactionThreshold: -1})
 	require.NoError(t, err)
