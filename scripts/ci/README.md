@@ -28,6 +28,8 @@ The final required check runs even when dependencies fail or are skipped. It
 rejects failed/cancelled jobs and unexpectedly skipped selected jobs, while
 allowing intentional skips. Keep its dependency list and required-job selection
 in sync when adding jobs.
+No other workflow may report a check named `Continuous Integration`: GitHub would
+accept it as the required one, and a PR could merge while its tests still run.
 
 `.asf.yaml` retains required CI and one approving review, but sets
 `required_status_checks.strict: false`. This avoids an update-and-retest cycle
