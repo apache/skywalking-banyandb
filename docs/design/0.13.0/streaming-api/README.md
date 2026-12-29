@@ -32,7 +32,7 @@ below are not claims that this replacement has shipped. The new design takes
 precedence over their trace-specific whole-entry and equal-key-run rules.
 
 Status: **partially implemented on main for 0.13.0**. Native and BydbQL
-StreamQuery for trace and measure and `bydbctl query --stream` for trace are merged. Public
+StreamQuery and `bydbctl query --stream` for trace and measure are merged. Public
 stream-model StreamQuery remains pending. Decisions recorded in §13 on 2026-10-14
 and 2026-10-15; implementation status checked on 2026-12-25.
 
@@ -40,7 +40,7 @@ and 2026-10-15; implementation status checked on 2026-12-25.
 |---|---|
 | Shared streaming messages, handler infrastructure and native trace RPC/gateway | Implemented in [#1547](https://github.com/apache/skywalking-banyandb/pull/1547). |
 | BydbQL dispatcher and trace streaming | Implemented in [#1548](https://github.com/apache/skywalking-banyandb/pull/1548). |
-| `bydbctl query --stream`, YAML and NDJSON output | Implemented for trace in [#1549](https://github.com/apache/skywalking-banyandb/pull/1549). |
+| `bydbctl query --stream`, YAML and NDJSON output | Implemented for trace in [#1549](https://github.com/apache/skywalking-banyandb/pull/1549), and for measure. |
 | Native and BydbQL streaming for measure | Implemented in [#1555](https://github.com/apache/skywalking-banyandb/pull/1555) and [#1556](https://github.com/apache/skywalking-banyandb/pull/1556). |
 | Native and BydbQL streaming for the stream data model | Pending; public stream API work is open in [#1578](https://github.com/apache/skywalking-banyandb/pull/1578). Internal incremental multi-group merging is merged in [#1567](https://github.com/apache/skywalking-banyandb/pull/1567). |
 | Stream-model timestamp-window deduplication | Design only; not activated by the trace implementation. |
@@ -1042,7 +1042,7 @@ Observability:
 
 ## 10. Clients
 
-0.13.0 client scope (§1.1). BydbQL trace streaming and its bydbctl command are
+0.13.0 client scope (§1.1). BydbQL trace and measure streaming and their bydbctl command are
 implemented; the additional client features below remain proposals where marked.
 The historical 0.12.0 client scope was the `Write` rework of §5.3.
 

@@ -137,7 +137,7 @@ clients do not receive shard IDs, reducer partials, or internal ordering columns
 Implementation status: the protobufs, the dispatcher, the gateway route and the
 trace and measure paths are implemented. Stream statements return UNIMPLEMENTED
 until their model tracker adds a path. A client chooses streaming by calling this
-RPC (`bydbctl query --stream` does, for trace); unary `BydbQLService.Query` is
+RPC (`bydbctl query --stream` does, for trace and measure); unary `BydbQLService.Query` is
 unchanged and is removed later, as [README section 5.4](README.md#54-bydbql) plans.
 
 Add `BydbQLService.StreamQuery` in the same milestone as the model APIs. A user

@@ -59,12 +59,27 @@ type streamEvent struct {
 	TraceChunk *struct {
 		Traces []json.RawMessage `json:"traces"`
 	} `json:"traceChunk"`
+	MeasureChunk *struct {
+		DataPoints []json.RawMessage `json:"dataPoints"`
+	} `json:"measureChunk"`
 	Progress *json.RawMessage `json:"progress"`
 	Trailer  *struct {
 		Completion       string          `json:"completion"`
 		TraceQueryResult json.RawMessage `json:"traceQueryResult"`
 	} `json:"trailer"`
 }
+
+// streamedResult has the names that a query without --stream gives to the parts of a result.
+type streamedResult struct {
+	name           string
+	rows           string
+	executionTrace string
+}
+
+var (
+	traceResult   = streamedResult{name: "traceResult", rows: "traces", executionTrace: "traceQueryResult"}
+	measureResult = streamedResult{name: "measureResult", rows: "dataPoints", executionTrace: "trace"}
+)
 
 // streamQuery runs one request and prints its rows while they arrive. It returns nil only for a complete result.
 func streamQuery(ctx context.Context, w, errW io.Writer, index int, query []byte, output string) error {
@@ -126,6 +141,7 @@ func (e *streamError) asError() error {
 // prints, written piece by piece.
 type streamPrinter struct {
 	w             io.Writer
+	result        streamedResult
 	output        string
 	groupStatuses json.RawMessage
 	index         int
@@ -159,7 +175,12 @@ func (p *streamPrinter) relay(body io.Reader, errW io.Writer) error {
 		case event.Header != nil:
 			started = true
 			p.groupStatuses = event.Header.Header.GroupStatuses
-			if event.Header.ResultType != bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_TRACE.String() {
+			switch event.Header.ResultType {
+			case bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_TRACE.String():
+				p.result = traceResult
+			case bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_MEASURE.String():
+				p.result = measureResult
+			default:
 				return fmt.Errorf("this bydbctl cannot print the result type %q: %s", event.Header.ResultType, withoutStreamHint)
 			}
 			switch semantics := event.Header.Header.ResultSemantics; semantics {
@@ -169,8 +190,12 @@ func (p *streamPrinter) relay(body io.Reader, errW io.Writer) error {
 			default:
 				return fmt.Errorf("this bydbctl does not know the result semantics %q", semantics)
 			}
-		case event.TraceChunk != nil:
+		case event.TraceChunk != nil && p.result == traceResult:
 			if err := p.printRows(event.TraceChunk.Traces); err != nil {
+				return err
+			}
+		case event.MeasureChunk != nil && p.result == measureResult:
+			if err := p.printRows(event.MeasureChunk.DataPoints); err != nil {
 				return err
 			}
 		case event.Trailer != nil:
@@ -206,7 +231,7 @@ func (p *streamPrinter) open(rows string) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(p.w, "%straceResult:\n%s  traces:%s\n", separator, statuses, rows)
+	_, err = fmt.Fprintf(p.w, "%s%s:\n%s  %s:%s\n", separator, p.result.name, statuses, p.result.rows, rows)
 	return err
 }
 
@@ -260,7 +285,7 @@ func (p *streamPrinter) finish(executionTrace json.RawMessage) error {
 	if err := p.open(" []"); err != nil {
 		return err
 	}
-	text, err := yamlField("traceQueryResult", executionTrace)
+	text, err := yamlField(p.result.executionTrace, executionTrace)
 	if err != nil {
 		return err
 	}
