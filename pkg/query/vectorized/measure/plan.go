@@ -38,8 +38,8 @@ const aggEntrySize int64 = 512
 //     own keyIndex map produces per-group buckets and folds the agg slot;
 //     a separate BatchGroupBy would double the row materialization.
 //   - Agg set without GroupBy → scalar reduce: a BatchAggregation with no
-//     key columns. Every row maps to one group, so a single output row is
-//     emitted carrying the first-seen projected tags plus the agg result,
+//     key columns (map mode adds the shard). Every row maps to one group, so
+//     a single output row (one per shard in map mode) is emitted carrying the first-seen projected tags plus the agg result,
 //     matching the row path's aggAllIterator.
 //   - GroupBy set without Agg → raw GroupBy: a first-seen-row-per-group
 //     BatchGroupBy. The output preserves the input schema; one row per
@@ -123,7 +123,7 @@ func BuildOperators(
 	//
 	// keyIndices is empty for scalar reduce (Agg without GroupBy):
 	// BatchAggregation.computeKey then returns the same key for every
-	// row, so all rows collapse into a single output row carrying the
+	// row (of a shard, in map mode), so they collapse into one output row carrying the
 	// first-seen projected tags plus the agg result — the columnar
 	// equivalent of the row path's aggAllIterator.
 	spec := AggSpec{
@@ -133,36 +133,22 @@ func BuildOperators(
 		HideTag:             opts.Agg.HideTag,
 		TargetIndexResolved: opts.Agg.TargetIndexResolved,
 	}
-	// COUNT_DISTINCT's map-phase precondition (design §7.4 "De-duplicating
-	// the partials", part (a)). computeKey ignores shard id, and a node
-	// holding more than one shard emits one merged partial per group,
-	// labeled with whichever shard's row created it first — a hint, not
-	// an identity. Under replication, staggered shard placement
-	// (pkg/node/round_robin.go's roundRobinSelector) means no two nodes
-	// hold the same shard set, so two nodes' partials for the same group
-	// can collide on that incidental label. Depending on which of the
-	// colliding partials markDedupSeen's (shardID, groupKey) check keeps
-	// vs. drops, the result can either double-count (the survivor still
-	// includes a shard the dropped one also counted) or undercount (the
-	// dropped one carried a shard the survivor never had) — the design
-	// doc's worked 4-node/replicas=1 example walks both outcomes from the
-	// same topology. Forcing one group per (shard, GroupBy-key) makes the
-	// emitted shard_id exact rather than incidental, so only a genuine
-	// replica duplicate can ever share a dedup key.
-	//
-	// This same defect is latent in every distributed agg today, not only
-	// COUNT_DISTINCT — design §7.4 tracks that as a parallel, non-gating
-	// investigation (stage 4a) rather than fixing it here for every
-	// function.
-	if aggFn == AggCountDistinct && mode == AggModeMap {
-		if shardIdx := findShardIDIndex(schema); shardIdx >= 0 {
-			keyIndices = append(keyIndices, shardIdx)
-		}
+	if mode == AggModeMap {
+		keyIndices = appendShardKey(keyIndices, schema)
 	}
 	agg := NewBatchAggregation(schema, keyIndices, []AggSpec{spec},
 		mode, batchSize, tracker, aggEntrySize)
 	agg.SetAllKeysIndexResolved(allKeysIndexResolved)
 	return []vectorized.BreakerOperator{agg}, nil
+}
+
+// appendShardKey adds the shard to the group key of a partial aggregate. Nodes hold different sets of shards, so
+// the liaison can only drop the copies of a shard when a partial covers that shard alone (design §7.4).
+func appendShardKey(keyIndices []int, schema *vectorized.BatchSchema) []int {
+	if shardIdx := findShardIDIndex(schema); shardIdx >= 0 {
+		return append(keyIndices, shardIdx)
+	}
+	return keyIndices
 }
 
 // aggTargetName returns the name the agg result column inherits (design
@@ -223,14 +209,12 @@ func BuildTimeBucketOperator(
 		return nil, fmt.Errorf("vectorized.measure: time_bucket requires a RoleTimestamp column in the scan schema")
 	}
 	var specs []AggSpec
-	var aggFn AggFunc
 	if opts.Agg != nil {
 		inputIdx, inputErr := lookupAggInputColumnIndex(schema, opts.Agg)
 		if inputErr != nil {
 			return nil, inputErr
 		}
-		var fnErr error
-		aggFn, fnErr = protoAggFuncToInternal(opts.Agg.Func)
+		aggFn, fnErr := protoAggFuncToInternal(opts.Agg.Func)
 		if fnErr != nil {
 			return nil, fnErr
 		}
@@ -242,17 +226,8 @@ func BuildTimeBucketOperator(
 			TargetIndexResolved: opts.Agg.TargetIndexResolved,
 		}}
 	}
-	// Same COUNT_DISTINCT map-phase precondition as BuildOperators (see its
-	// comment for the full derivation): a data node's per-bucket aggregator
-	// can still see rows from more than one of its local shards in a
-	// single upstream batch, so the shard-id column must be part of the
-	// group key — otherwise BatchTimeBucket would merge those shards into
-	// one incidentally-labeled partial per bucket, exactly the shape the
-	// fix in BuildOperators exists to prevent for the unbucketed case.
-	if opts.Agg != nil && aggFn == AggCountDistinct && mode == AggModeMap {
-		if shardIdx := findShardIDIndex(schema); shardIdx >= 0 {
-			tagKeyIndices = append(tagKeyIndices, shardIdx)
-		}
+	if mode == AggModeMap {
+		tagKeyIndices = appendShardKey(tagKeyIndices, schema)
 	}
 	tb := opts.GroupBy.TimeBucket
 	bucket := NewBatchTimeBucket(upstream, schema, tagKeyIndices, timestampIdx, tb.WidthNanos,
