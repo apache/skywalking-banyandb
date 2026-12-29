@@ -179,12 +179,12 @@ function buildNode(samples: readonly Sample[], history: readonly Counters[], ide
 
 interface Publish {
   readonly t: number;
-  // Per data node address: sends started and their latency histogram, summed over the liaisons.
+  // Per data node address: sends started and their latency histogram.
   readonly targets: ReadonlyMap<string, { readonly started: number; readonly buckets: ReadonlyMap<number, number> }>;
   readonly errors: number;
 }
 
-// The liaisons' tier-2 publish of writes to each data node.
+// One liaison's tier-2 publish of writes to each data node.
 function readPublish(samples: readonly Sample[], t: number): Publish {
   const match = { operation: 'batch-write', remote_role: 'data' };
   const targets = new Map<string, { started: number; buckets: ReadonlyMap<number, number> }>();
@@ -200,19 +200,45 @@ function readPublish(samples: readonly Sample[], t: number): Publish {
   return { t, targets, errors: sumOf(samples, 'banyandb_queue_pub_total_err', { remote_role: 'data' }) ?? 0 };
 }
 
-function buildPublish(prev: Publish | undefined, cur: Publish) {
-  const seconds = prev && (cur.t - prev.t) / 1000;
-  const errors = prev && cur.errors >= prev.errors && seconds ? ((cur.errors - prev.errors) / seconds) * 60 : undefined;
+interface PublishSum {
+  perSecond?: number;
+  readonly before: Map<number, number>;
+  readonly after: Map<number, number>;
+}
+
+function addBuckets(sum: Map<number, number>, buckets: ReadonlyMap<number, number>) {
+  for (const [le, count] of buckets) sum.set(le, (sum.get(le) ?? 0) + count);
+}
+
+// Adds up what each liaison did since its own previous sample. Adding up their counters first would
+// make the sum drop when a liaison misses a scrape, and jump by its lifetime total when it returns.
+// A liaison without a previous sample, or restarted since, has no rate yet and is left out.
+function buildPublish(liaisons: readonly { readonly prev?: Publish; readonly cur: Publish }[]) {
+  const targets = new Map<string, PublishSum>();
+  let errorsPerMinute: number | undefined;
+  for (const { prev, cur } of liaisons) {
+    const seconds = prev ? (cur.t - prev.t) / 1000 : 0;
+    if (prev && cur.errors >= prev.errors) {
+      errorsPerMinute = (errorsPerMinute ?? 0) + ((cur.errors - prev.errors) / seconds) * 60;
+    }
+    for (const [node, p] of cur.targets) {
+      const sum: PublishSum = targets.get(node) ?? { before: new Map(), after: new Map() };
+      targets.set(node, sum);
+      // The counters appear with the first send, so a previous sample without them means none yet.
+      const before = prev?.targets.get(node) ?? { started: 0, buckets: new Map() };
+      if (!prev || p.started < before.started) continue;
+      sum.perSecond = (sum.perSecond ?? 0) + (p.started - before.started) / seconds;
+      addBuckets(sum.before, before.buckets);
+      addBuckets(sum.after, p.buckets);
+    }
+  }
   return {
-    targets: [...cur.targets].map(([node, p]) => {
-      const before = prev?.targets.get(node);
-      return {
-        node,
-        perSecond: before && seconds && p.started >= before.started ? (p.started - before.started) / seconds : undefined,
-        latency: { stat: 'p99' as const, ms: before ? toMs(quantileBetween(before.buckets, p.buckets, 0.99)) : undefined },
-      };
-    }),
-    errorsPerMinute: errors,
+    targets: [...targets].map(([node, { perSecond, before, after }]) => ({
+      node,
+      perSecond,
+      latency: { stat: 'p99' as const, ms: toMs(quantileBetween(before, after, 0.99)) },
+    })),
+    errorsPerMinute,
   };
 }
 
@@ -329,8 +355,7 @@ const ROLES: Readonly<Record<string, 'liaison' | 'data'>> = { ROLE_LIAISON: 'lia
 export async function registerMonitor(app: FastifyInstance, config: Config): Promise<void> {
   const standaloneHistory: Counters[] = [];
   // Per pod, so a pod that stops reporting can still be shown as not reporting for HISTORY_MS.
-  const pods = new Map<string, { role: 'liaison' | 'data'; history: Counters[] }>();
-  let lastPublish: Publish | undefined;
+  const pods = new Map<string, { role: 'liaison' | 'data'; history: Counters[]; lastPublish?: Publish }>();
   let latest: { readonly at: number; readonly result: Promise<{ failure?: Failure; snapshot?: object }> } | undefined;
 
   const standalone = async (): Promise<{ failure?: Failure; snapshot?: object }> => {
@@ -388,12 +413,18 @@ export async function registerMonitor(app: FastifyInstance, config: Config): Pro
       ({ ...identity(pod, role), down: { sinceSeconds }, disk: [], write: {}, query: {}, cpuHistory: [] });
 
     const nodes = [];
+    const publishes: { prev?: Publish; cur: Publish }[] = [];
     for (const [pod, samples] of byPod) {
       const role = ROLES[samples[0].labels.node_role];
       const entry = pods.get(pod) ?? { role, history: [] };
       pods.set(pod, entry);
       const counters = role === 'data' ? readDataCounters(samples, t) : readCounters(samples, t);
       nodes.push(buildNode(samples, appendTo(entry.history, counters), identity(pod, role)));
+      if (role !== 'liaison') continue;
+      const cur = readPublish(samples, t);
+      const last = entry.lastPublish;
+      publishes.push({ prev: last && t - last.t >= MIN_WINDOW_MS ? last : undefined, cur });
+      if (!last || t - last.t >= HISTORY_STEP_MS) entry.lastPublish = cur;
     }
     for (const [pod, entry] of pods) {
       if (byPod.has(pod)) continue;
@@ -407,10 +438,6 @@ export async function registerMonitor(app: FastifyInstance, config: Config): Pro
       if (!pods.has(pod)) nodes.push(notReporting(pod, role));
     }
 
-    const liaisonSamples = [...byPod.values()].filter(list => list[0].labels.node_role === 'ROLE_LIAISON').flat();
-    const publish = readPublish(liaisonSamples, t);
-    const prevPublish = lastPublish && t - lastPublish.t >= MIN_WINDOW_MS ? lastPublish : undefined;
-    if (!lastPublish || t - lastPublish.t >= HISTORY_STEP_MS) lastPublish = publish;
     return {
       snapshot: {
         mode: 'cluster' as const,
@@ -418,7 +445,7 @@ export async function registerMonitor(app: FastifyInstance, config: Config): Pro
         scrapedAt: t,
         nodes: nodes.sort((a, b) => a.role.localeCompare(b.role) || a.id.localeCompare(b.id)),
         groups: groupSizes([...byPod.values()].filter(list => list[0].labels.node_role === 'ROLE_DATA').flat()),
-        publish: buildPublish(prevPublish, publish),
+        publish: buildPublish(publishes),
       },
     };
   };
