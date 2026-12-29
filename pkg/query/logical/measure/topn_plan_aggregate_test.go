@@ -33,6 +33,7 @@ import (
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/banyand/measure"
 	"github.com/apache/skywalking-banyandb/pkg/encoding"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
@@ -86,12 +87,14 @@ type fakeTopNContext struct {
 	windows  [][]entityValue
 	shards   []uint32 // the shard of every window, 0 when nil
 	released int
+	number   int32 // the Number of the last query
 }
 
 func (f *fakeTopNContext) Query(_ context.Context, opts model.MeasureQueryOptions) (model.MeasureQueryResult, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
+	f.number = opts.Number
 	encoded := make([][]byte, 0, len(f.windows))
 	for _, window := range f.windows {
 		kept := append([]entityValue(nil), window...)
@@ -405,4 +408,19 @@ func TestToInternalTopNResponseGroupsTheItemsOfAShard(t *testing.T) {
 	}
 	assert.Equal(t, []uint32{1, 2}, order, "one entry per shard")
 	assert.Equal(t, map[uint32][]string{1: {"a", "c"}, 2: {"b"}}, got)
+}
+
+// TestTopNScanKeepsAllItemsOfAWindow checks that the storage merge does not trim to N. An item whose newer value is
+// trimmed would come back with the value of an older row of the window, also without an aggregation.
+func TestTopNScanKeepsAllItemsOfAWindow(t *testing.T) {
+	for _, agg := range []modelv1.AggregationFunction{
+		modelv1.AggregationFunction_AGGREGATION_FUNCTION_UNSPECIFIED,
+		modelv1.AggregationFunction_AGGREGATION_FUNCTION_MAX,
+	} {
+		t.Run(agg.String(), func(t *testing.T) {
+			ec := &fakeTopNContext{t: t, windows: [][]entityValue{{{entity: "a", value: 3}, {entity: "b", value: 2}, {entity: "c", value: 1}}}}
+			require.Len(t, executeTopNPlan(t, ec, agg, 2, 0, modelv1.Sort_SORT_DESC), 2)
+			require.Equal(t, int32(measure.MaxTopNValuesCount), ec.number)
+		})
+	}
 }

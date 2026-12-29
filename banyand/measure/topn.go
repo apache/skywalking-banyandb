@@ -521,6 +521,10 @@ func (t *topNStreamingProcessor[K]) writeStreamRecord(record flow.StreamRecord, 
 		}
 		topNValue.Reset()
 		topNValue.setMetadata(t.topNSchema.GetFieldName(), t.m.Entity.TagNames)
+		// A value with more items could not be read. The first tuples only correct items that have left the ranking.
+		if excess := len(tuples) - maxTopNValuesCount; excess > 0 {
+			tuples = tuples[excess:]
+		}
 		// A group batch mixes tuples of several source shards. They are still aggregated into one row: rows of
 		// one group and window share a series and a timestamp, so a row per source shard would overwrite each other.
 		for _, tuple := range tuples {
@@ -1290,6 +1294,13 @@ func mergeTopNBinaryValues[K streaming.TopSortKey](
 	defer ReleaseTopNValue(topNValue)
 
 	topNPostAggregator.Reset()
+
+	// The older value goes first, so that the newer one corrects its items before it adds others. Otherwise an item
+	// whose newer value is trimmed would come back with the older one.
+	if leftVersion > rightVersion {
+		left, right = right, left
+		leftVersion, rightVersion = rightVersion, leftVersion
+	}
 
 	var valueName string
 	var entityTagNames []string
