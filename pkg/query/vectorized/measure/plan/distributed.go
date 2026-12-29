@@ -103,6 +103,8 @@ func SupportsDistributedRows(req *measurev1.QueryRequest) bool {
 // decodes them into vectorized batches, and runs the liaison operators without
 // routing through the row-compatible logical distributedPlan.
 type DistributedPlan struct {
+	// unreplicated holds the groups without replicas in any stage.
+	unreplicated   map[string]bool
 	patterns       []model.IndexedPattern
 	queryTemplate  *measurev1.QueryRequest
 	nodeTemplate   *measurev1.QueryRequest
@@ -128,6 +130,10 @@ type DistributedPlan struct {
 	// here.
 	requiresSingleStage bool
 }
+
+// SetUnreplicated tells the plan which groups have no replicas. All partials of such a group are added up, because two
+// data nodes hold different points of a shard that moved. Points that both nodes hold are counted twice.
+func (p *DistributedPlan) SetUnreplicated(groups map[string]bool) { p.unreplicated = groups }
 
 // RequiresSingleStage reports whether p's Agg is a COUNT_DISTINCT that
 // must resolve to exactly one lifecycle stage (design §7.4). Callers that
@@ -650,7 +656,7 @@ func (p *DistributedPlan) executeAggStream(ctx context.Context, set *scanSet, re
 			}
 			frames++
 			// nolint:contextcheck // pure in-memory reducer; no cancelable I/O downstream
-			consumeErr := reducer.ConsumeScoped(batch, int64(src.group))
+			consumeErr := reducer.ConsumeScoped(batch, src.dedupScope)
 			batch.ReleaseOwners()
 			if consumeErr != nil {
 				return nil, p.failReduce(reduceSpan, fmt.Errorf("vec distributed plan: reduce raw frames: %w", consumeErr))

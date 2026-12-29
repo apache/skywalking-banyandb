@@ -122,6 +122,9 @@ var VerifyFn = func(innerGm gm.Gomega, sharedContext helpers.SharedContext, args
 		if err == nil {
 			g.Fail("expect error")
 		}
+		query.Trace = true
+		_, err = c.Query(ctx, query)
+		innerGm.Expect(err).To(gm.HaveOccurred(), "tracing must not hide the error")
 		return
 	}
 	innerGm.Expect(err).NotTo(gm.HaveOccurred(), query.String())
