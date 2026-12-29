@@ -26,6 +26,7 @@ import (
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/banyand/cloud"
+	"github.com/apache/skywalking-banyandb/banyand/queue/pub"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
@@ -338,11 +339,15 @@ func TestParseGroup_CloudStageBypass(t *testing.T) {
 			},
 		}
 
-		coldNodes := append(nodes, &databasev1.Node{
-			Metadata:    &commonv1.Metadata{Name: "data-cold-1"},
-			GrpcAddress: "127.0.0.1:37912",
-			Labels:      map[string]string{"type": "cold"},
-		})
+		coldNodes := []*databasev1.Node{
+			nodes[0],
+			nodes[1],
+			{
+				Metadata:    &commonv1.Metadata{Name: "data-cold-1"},
+				GrpcAddress: "127.0.0.1:37912",
+				Labels:      map[string]string{"type": "cold"},
+			},
+		}
 		gc, _, _, _, err := parseGroup(g, "127.0.0.1:37912", map[string]string{"type": "cold"}, coldNodes, l, nil, nil, nil, nil)
 		require.NoError(t, err)
 		assert.Nil(t, gc, "node matching explicit cloud stage selector must not fall back to Stages[0]")
@@ -381,5 +386,101 @@ func TestParseGroup_CloudStageBypass(t *testing.T) {
 		assert.Equal(t, "s3", gc.CloudStorage.Provider)
 		assert.Equal(t, "indexed-bucket", gc.CloudStorage.Target)
 		assert.Equal(t, "prod-cluster", gc.CloudStorage.Prefix)
+	})
+}
+
+func TestResolveGroupStage_PureStageSelectionAndDataNodeAgreement(t *testing.T) {
+	l := logger.GetLogger("test")
+
+	t.Run("missing_resource_opts_or_stages_errors", func(t *testing.T) {
+		_, err := resolveGroupStage(&commonv1.Group{Metadata: &commonv1.Metadata{Name: "g"}}, nil, l, nil)
+		require.ErrorContains(t, err, "no resource opts")
+
+		_, err = resolveGroupStage(&commonv1.Group{
+			Metadata:     &commonv1.Metadata{Name: "g"},
+			ResourceOpts: &commonv1.ResourceOpts{},
+		}, nil, l, nil)
+		require.ErrorContains(t, err, "no stages")
+	})
+
+	t.Run("invalid_node_selector_errors", func(t *testing.T) {
+		g := &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "g"},
+			ResourceOpts: &commonv1.ResourceOpts{
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages:          []*commonv1.LifecycleStage{stage(stageWarm, "=warm", 1, 7)},
+			},
+		}
+		_, err := resolveGroupStage(g, map[string]string{"type": "warm"}, l, nil)
+		require.ErrorContains(t, err, "failed to parse node selector")
+	})
+
+	t.Run("physical_stages_hot_warm_cold", func(t *testing.T) {
+		g := &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "sw_metric"},
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages: []*commonv1.LifecycleStage{
+					stage(stageWarm, selectorWarm, 5, 14),
+					stage(stageCold, selectorCold, 15, 30),
+				},
+			},
+		}
+
+		hotRes, err := resolveGroupStage(g, map[string]string{"type": "hot"}, l, nil)
+		require.NoError(t, err)
+		require.NotNil(t, hotRes)
+		assert.Equal(t, "hot", hotRes.sourceStage)
+		assert.Equal(t, stageWarm, hotRes.nextStage.Name)
+		assert.Equal(t, uint32(1), hotRes.segmentInterval.Num)
+		assert.Equal(t, uint32(5), hotRes.targetSegmentInterval.Num)
+		assert.Equal(t, uint32(7), hotRes.accumulatedTTL.Num)
+
+		warmRes, err := resolveGroupStage(g, map[string]string{"type": "warm"}, l, nil)
+		require.NoError(t, err)
+		require.NotNil(t, warmRes)
+		assert.Equal(t, stageWarm, warmRes.sourceStage)
+		assert.Equal(t, stageCold, warmRes.nextStage.Name)
+		assert.Equal(t, uint32(5), warmRes.segmentInterval.Num)
+		assert.Equal(t, uint32(15), warmRes.targetSegmentInterval.Num)
+		assert.Equal(t, uint32(21), warmRes.accumulatedTTL.Num)
+
+		coldRes, err := resolveGroupStage(g, map[string]string{"type": "cold"}, l, nil)
+		require.NoError(t, err)
+		assert.Nil(t, coldRes, "terminal physical stage has no next stage")
+	})
+
+	t.Run("agrees_with_data_node_ResolveStageResourceOpts_when_cloud_cold_has_empty_selector", func(t *testing.T) {
+		coldStage := stage(stageCold, "", 30, 90)
+		coldStage.Close = true
+		coldStage.CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold"}
+		g := &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "sw_metric"},
+			Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages: []*commonv1.LifecycleStage{
+					stage(stageWarm, selectorWarm, 10, 14),
+					coldStage,
+				},
+			},
+		}
+
+		for _, labels := range []map[string]string{{"type": "hot"}, {"type": "warm"}} {
+			dataNodeOpts, _, _, err := pub.ResolveStageResourceOpts(g.ResourceOpts, labels)
+			require.NoError(t, err)
+			lifecycleRes, err := resolveGroupStage(g, labels, l, nil)
+			require.NoError(t, err)
+			require.NotNil(t, lifecycleRes)
+			assert.Equal(t, dataNodeOpts.SegmentInterval.Num, lifecycleRes.segmentInterval.Num,
+				"source segment interval must match data node for %v", labels)
+			assert.Equal(t, dataNodeOpts.Ttl.Num, lifecycleRes.accumulatedTTL.Num,
+				"accumulated TTL must match data node for %v", labels)
+		}
 	})
 }

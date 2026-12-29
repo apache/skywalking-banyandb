@@ -64,7 +64,9 @@ func CompactParts(ctx context.Context, fileSystem fs.FileSystem, partPaths []str
 		partIDs = append(partIDs, id)
 	}
 	tst := &tsTable{pm: protector.Nop{}}
-	merged, dropped, mergeErr := tst.mergeParts(fileSystem, ctx.Done(), wrappers, dstPartID, dstRoot, nil, nil)
+	merged, dropped, mergeErr := tst.mergeParts( //nolint:contextcheck // mergeParts consumes ctx.Done() directly
+		fileSystem, ctx.Done(), wrappers, dstPartID, dstRoot, nil, nil,
+	)
 	releaseDroppedTraceIDs(dropped)
 	if mergeErr != nil {
 		return "", mergeErr

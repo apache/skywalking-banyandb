@@ -36,7 +36,7 @@ func CompactParts(ctx context.Context, fileSystem fs.FileSystem, partPaths []str
 		return "", errNoPartToMerge
 	}
 	wrappers := make([]*partWrapper, 0, len(partPaths))
-	defer func() {
+	defer func() { //nolint:contextcheck // reference counting cleanup does not require context
 		for _, pw := range wrappers {
 			pw.release()
 		}
@@ -61,6 +61,6 @@ func CompactParts(ctx context.Context, fileSystem fs.FileSystem, partPaths []str
 	if mergeErr != nil {
 		return "", mergeErr
 	}
-	merged.release()
+	merged.release() //nolint:contextcheck // reference counting cleanup does not require context
 	return partPath(dstRoot, dstPartID), nil
 }

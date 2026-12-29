@@ -225,7 +225,8 @@ func (l *lifecycleService) FlagSet() *run.FlagSet {
 	flagS.DurationVar(&l.samplingHost.Timeout, "trace-sampling-timeout", time.Second, "Maximum execution time for a migration sampling batch")
 
 	// Cloud offload routing & pre-upload compaction flags
-	flagS.StringVar(&l.cloudGroupsIndexPath, "cloud-groups-index-path", "", "Path to local cloud_groups_index.json (default: <property-root-path>/property/cloud/cloud_groups_index.json)")
+	flagS.StringVar(&l.cloudGroupsIndexPath, "cloud-groups-index-path", "",
+		"Path to local cloud_groups_index.json (default: <property-root-path>/property/cloud/cloud_groups_index.json)")
 	flagS.BoolVar(&l.preUploadCompact, "lifecycle-pre-upload-compact", true, "Compact sealed shard parts before cloud upload")
 	flagS.StringVar(&l.lifecycleScratchDir, "lifecycle-scratch-dir", "", "Scratch directory for pre-upload part compaction")
 
@@ -660,16 +661,7 @@ func (l *lifecycleService) action(ctx context.Context) (err error) {
 		return err
 	}
 	cloudIdx := l.loadCloudGroupsIndex(ctx, allGroups)
-
-	for index, group := range groups {
-		if pinned := recoveredGroups[group.Metadata.Name]; pinned != nil {
-			groups[index] = pinned
-			delete(recoveredGroups, group.Metadata.Name)
-		}
-	}
-	for _, pinned := range recoveredGroups {
-		groups = append(groups, pinned)
-	}
+	groups, pinnedGroups := mergePinnedGroups(groups, recoveredGroups)
 	l.l.Info().Msgf("starting migration for %d groups: %v", len(groups), getGroupNames(groups))
 
 	if len(groups) == 0 {
@@ -719,6 +711,7 @@ func (l *lifecycleService) action(ctx context.Context) (err error) {
 	labels := common.ParseNodeFlags()
 
 	for _, g := range groups {
+		groupIdx := groupCloudIndex(cloudIdx, pinnedGroups, g.Metadata.Name)
 		switch g.Catalog {
 		case commonv1.Catalog_CATALOG_STREAM:
 			if streamDir == "" {
@@ -726,21 +719,21 @@ func (l *lifecycleService) action(ctx context.Context) (err error) {
 				progress.MarkGroupCompleted(g.Metadata.Name)
 				continue
 			}
-			l.processStreamGroup(ctx, g, streamDir, nodes, labels, progress, cloudIdx)
+			l.processStreamGroup(ctx, g, streamDir, nodes, labels, progress, groupIdx)
 		case commonv1.Catalog_CATALOG_MEASURE:
 			if measureDir == "" {
 				l.l.Warn().Msgf("measure snapshot directory is not available, skipping group: %s", g.Metadata.Name)
 				progress.MarkGroupCompleted(g.Metadata.Name)
 				continue
 			}
-			l.processMeasureGroup(ctx, g, measureDir, nodes, labels, progress, cloudIdx)
+			l.processMeasureGroup(ctx, g, measureDir, nodes, labels, progress, groupIdx)
 		case commonv1.Catalog_CATALOG_TRACE:
 			if traceDir == "" {
 				l.l.Warn().Msgf("trace snapshot directory is not available, skipping group: %s", g.Metadata.Name)
 				progress.MarkGroupCompleted(g.Metadata.Name)
 				continue
 			}
-			l.processTraceGroup(ctx, g, traceDir, nodes, labels, progress, cloudIdx)
+			l.processTraceGroup(ctx, g, traceDir, nodes, labels, progress, groupIdx)
 		default:
 			l.l.Info().Msgf("group catalog: %s doesn't support lifecycle management", g.Catalog)
 		}
@@ -965,7 +958,7 @@ func (l *lifecycleService) buildSummaryStats(p *Progress) map[string]interface{}
 	completedGroups := 0
 	skippedGroups := 0
 	for _, name := range p.GroupsToProcess {
-		if p.SkippedGroups[name] {
+		if p.SkippedGroups[name] && !p.samplingOwnedGroups[name] {
 			skippedGroups++
 			continue
 		}
@@ -1216,6 +1209,35 @@ func (l *lifecycleService) rotateReportFiles(reportDir string) {
 	}
 }
 
+func mergePinnedGroups(
+	groups []*commonv1.Group, recoveredGroups map[string]*commonv1.Group,
+) ([]*commonv1.Group, map[string]bool) {
+	if len(recoveredGroups) == 0 {
+		return groups, nil
+	}
+	pinnedGroups := make(map[string]bool, len(recoveredGroups))
+	for groupName := range recoveredGroups {
+		pinnedGroups[groupName] = true
+	}
+	for index, group := range groups {
+		if pinned := recoveredGroups[group.Metadata.Name]; pinned != nil {
+			groups[index] = pinned
+			delete(recoveredGroups, group.Metadata.Name)
+		}
+	}
+	for _, pinned := range recoveredGroups {
+		groups = append(groups, pinned)
+	}
+	return groups, pinnedGroups
+}
+
+func groupCloudIndex(cloudIdx *cloud.GroupsIndex, pinnedGroups map[string]bool, groupName string) *cloud.GroupsIndex {
+	if pinnedGroups[groupName] {
+		return nil
+	}
+	return cloudIdx
+}
+
 func getGroupNames(groups []*commonv1.Group) []string {
 	names := make([]string, 0, len(groups))
 	for _, g := range groups {
@@ -1242,16 +1264,19 @@ func (l *lifecycleService) loadCloudGroupsIndex(ctx context.Context, allGroups [
 			return nil
 		}
 		idx = cloud.BuildIndex(allGroups, time.Now())
-		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).Dur("duration", time.Since(start)).Err(err).Msg("rebuilt cloud groups index in memory from metadata")
+		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).
+			Dur("duration", time.Since(start)).Err(err).Msg("rebuilt cloud groups index in memory from metadata")
 		return idx
 	}
 	if rebuilt {
-		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).Dur("duration", time.Since(start)).Msg("rebuilt cloud groups index from metadata")
+		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).
+			Dur("duration", time.Since(start)).Msg("rebuilt cloud groups index from metadata")
 		return idx
 	}
 	if allGroups != nil && !idx.MatchesGroups(allGroups) {
 		idx = cloud.BuildIndex(allGroups, time.Now())
-		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).Dur("duration", time.Since(start)).Msg("refreshed stale cloud groups index in memory from metadata")
+		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).
+			Dur("duration", time.Since(start)).Msg("refreshed stale cloud groups index in memory from metadata")
 	}
 	return idx
 }
@@ -1306,7 +1331,8 @@ func (l *lifecycleService) processStreamGroup(ctx context.Context, g *commonv1.G
 		return
 	}
 	if group.CloudStorage != nil {
-		l.l.Warn().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical stream migration for cloud storage stage; cloud upload not yet wired, retaining local segments")
+		l.l.Warn().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).
+			Msg("skipping physical stream migration for cloud storage stage; cloud upload not yet wired, retaining local segments")
 		progress.MarkGroupSkipped(g.Metadata.Name)
 		return
 	}
@@ -1438,7 +1464,8 @@ func (l *lifecycleService) processMeasureGroup(ctx context.Context, g *commonv1.
 		return
 	}
 	if group.CloudStorage != nil {
-		l.l.Warn().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical measure migration for cloud storage stage; cloud upload not yet wired, retaining local segments")
+		l.l.Warn().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).
+			Msg("skipping physical measure migration for cloud storage stage; cloud upload not yet wired, retaining local segments")
 		progress.MarkGroupSkipped(g.Metadata.Name)
 		return
 	}
@@ -1559,7 +1586,11 @@ func (l *lifecycleService) processTraceGroup(ctx context.Context, g *commonv1.Gr
 		return
 	}
 	if group.CloudStorage != nil {
-		l.l.Warn().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).Msg("skipping physical trace migration for cloud storage stage; cloud upload not yet wired, retaining local segments")
+		if !l.releaseTraceSamplingBeforeCloudSkip(group.SamplingHost.ArtifactRoot, g.Metadata.Name, progress) {
+			return
+		}
+		l.l.Warn().Str("group", g.Metadata.Name).Str("stage", group.TargetStage).
+			Msg("skipping physical trace migration for cloud storage stage; cloud upload not yet wired, retaining local segments")
 		progress.MarkGroupSkipped(g.Metadata.Name)
 		return
 	}
@@ -1589,8 +1620,47 @@ func (l *lifecycleService) processTraceGroup(ctx context.Context, g *commonv1.Gr
 			}
 		}
 	}
+	progress.clearSamplingOwnership(g.Metadata.Name)
 	progress.MarkGroupCompleted(g.Metadata.Name)
 	progress.Save(l.progressFilePath, l.l)
+}
+
+func (l *lifecycleService) releaseTraceSamplingBeforeCloudSkip(
+	artifactRoot, groupName string, progress *Progress,
+) bool {
+	if artifactRoot == "" {
+		progress.clearSamplingOwnership(groupName)
+		return true
+	}
+	artifactGroup := filepath.Join(artifactRoot, groupName)
+	_, statErr := os.Stat(artifactGroup)
+	if errors.Is(statErr, os.ErrNotExist) {
+		progress.clearSamplingOwnership(groupName)
+		return true
+	}
+	if statErr != nil {
+		l.l.Error().Err(statErr).Str("group", groupName).Msg("failed to stat sampling artifact before cloud skip")
+		return false
+	}
+	hasPrepared, prepErr := hasPreparedSampling(artifactRoot, groupName)
+	if prepErr != nil {
+		l.l.Error().Err(prepErr).Str("group", groupName).Msg("failed to inspect prepared sampling artifacts before cloud skip")
+		return false
+	}
+	if hasPrepared {
+		l.l.Error().Str("group", groupName).Msg("cannot skip cloud trace migration while prepared sampling artifacts remain")
+		return false
+	}
+	if cleanupErr := os.RemoveAll(artifactGroup); cleanupErr != nil {
+		l.l.Error().Err(cleanupErr).Str("group", groupName).Msg("sampling artifact cleanup before cloud skip failed")
+		return false
+	}
+	if cleanupErr := syncSamplingDirectory(artifactRoot); cleanupErr != nil {
+		l.l.Error().Err(cleanupErr).Str("group", groupName).Msg("sampling cleanup durability before cloud skip failed")
+		return false
+	}
+	progress.clearSamplingOwnership(groupName)
+	return true
 }
 
 func (l *lifecycleService) processTraceGroupFileBased(ctx context.Context, g *GroupConfig, traceDir string,

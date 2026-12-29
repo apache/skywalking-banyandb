@@ -21,22 +21,33 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/onsi/gomega"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
+	grpclib "google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/apache/skywalking-banyandb/api/common"
+	clusterv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/cluster/v1"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
+	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	metadataservice "github.com/apache/skywalking-banyandb/banyand/metadata/service"
+	"github.com/apache/skywalking-banyandb/banyand/observability"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/test"
 )
@@ -289,8 +300,8 @@ func TestProcessCloudGroup_SkipsWithoutCompletingAndWarns(t *testing.T) {
 	cases := []struct {
 		invoke  func(svc *lifecycleService, g *commonv1.Group, p *Progress)
 		deleted func(p *Progress, name string) bool
-		name    string
 		group   *commonv1.Group
+		name    string
 	}{
 		{
 			name:  "stream",
@@ -456,13 +467,27 @@ func (r *stubGroupRegistry) ListGroup(_ context.Context) ([]*commonv1.Group, err
 	return r.groups, nil
 }
 
+type stubNodeRegistry struct {
+	schema.Node
+	nodes []*databasev1.Node
+}
+
+func (r *stubNodeRegistry) ListNode(_ context.Context, _ databasev1.Role) ([]*databasev1.Node, error) {
+	return r.nodes, nil
+}
+
 type stubLifecycleMetaRepo struct {
 	metadata.Repo
 	groupReg schema.Group
+	nodeReg  schema.Node
 }
 
 func (m *stubLifecycleMetaRepo) GroupRegistry() schema.Group {
 	return m.groupReg
+}
+
+func (m *stubLifecycleMetaRepo) NodeRegistry() schema.Node {
+	return m.nodeReg
 }
 
 func TestGetGroupsToProcess_SkipsCompletedAndSkippedAcrossReload(t *testing.T) {
@@ -645,5 +670,226 @@ func TestBuildMigrationReport_SkippedCloudGroupIsCleanCycle(t *testing.T) {
 		require.Equal(t, 0, ms["completed_groups"])
 		require.Equal(t, 1, ms["skipped_groups"])
 		require.InDelta(t, 0.0, ms["completion_rate"], 1e-9)
+	})
+}
+
+type f30FakeLifecycleServer struct {
+	databasev1.UnimplementedSnapshotServiceServer
+	streamv1.UnimplementedStreamServiceServer
+	clusterv1.UnimplementedServiceServer
+	snapshotName      string
+	snapshotCalls     atomic.Int32
+	streamDeleteCalls atomic.Int32
+	traceDeleteCalls  atomic.Int32
+}
+
+func (s *f30FakeLifecycleServer) Snapshot(_ context.Context, _ *databasev1.SnapshotRequest) (*databasev1.SnapshotResponse, error) {
+	s.snapshotCalls.Add(1)
+	return &databasev1.SnapshotResponse{
+		Snapshots: []*databasev1.Snapshot{
+			{Name: s.snapshotName, Catalog: commonv1.Catalog_CATALOG_STREAM},
+			{Name: s.snapshotName, Catalog: commonv1.Catalog_CATALOG_TRACE},
+		},
+	}, nil
+}
+
+func (s *f30FakeLifecycleServer) DeleteExpiredSegments(_ context.Context, _ *streamv1.DeleteExpiredSegmentsRequest) (*streamv1.DeleteExpiredSegmentsResponse, error) {
+	s.streamDeleteCalls.Add(1)
+	return &streamv1.DeleteExpiredSegmentsResponse{}, nil
+}
+
+func (s *f30FakeLifecycleServer) HealthCheck(_ context.Context, _ *clusterv1.HealthCheckRequest) (*clusterv1.HealthCheckResponse, error) {
+	return &clusterv1.HealthCheckResponse{}, nil
+}
+
+type f30FakeTraceServer struct {
+	tracev1.UnimplementedTraceServiceServer
+	parent *f30FakeLifecycleServer
+}
+
+func (s *f30FakeTraceServer) DeleteExpiredSegments(_ context.Context, _ *tracev1.DeleteExpiredSegmentsRequest) (*tracev1.DeleteExpiredSegmentsResponse, error) {
+	s.parent.traceDeleteCalls.Add(1)
+	return &tracev1.DeleteExpiredSegmentsResponse{}, nil
+}
+
+func startF30FakeServer(t *testing.T, snapshotName string) (*f30FakeLifecycleServer, string) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := grpclib.NewServer()
+	fake := &f30FakeLifecycleServer{snapshotName: snapshotName}
+	databasev1.RegisterSnapshotServiceServer(srv, fake)
+	streamv1.RegisterStreamServiceServer(srv, fake)
+	tracev1.RegisterTraceServiceServer(srv, &f30FakeTraceServer{parent: fake})
+	clusterv1.RegisterServiceServer(srv, fake)
+	grpc_health_v1.RegisterHealthServer(srv, health.NewServer())
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		_ = lis.Close()
+	})
+	return fake, lis.Addr().String()
+}
+
+func TestCloudSkip_DoesNotStrandSamplingAttemptsAcrossCycles(t *testing.T) {
+	prevLabels := common.FlagNodeLabels
+	common.FlagNodeLabels = []string{"type=warm"}
+	t.Cleanup(func() { common.FlagNodeLabels = prevLabels })
+
+	newFixture := func(t *testing.T) (
+		svc *lifecycleService, fake *f30FakeLifecycleServer, oldTraceSnap string,
+		pinnedPhysicalTrace *commonv1.Group, liveCloudTrace *commonv1.Group,
+	) {
+		t.Helper()
+		fake, addr := startF30FakeServer(t, "snap-fresh")
+		root := t.TempDir()
+		streamRoot := filepath.Join(root, "stream-root")
+		traceRoot := filepath.Join(root, "trace-root")
+		require.NoError(t, os.MkdirAll(filepath.Join(streamRoot, "stream", "snapshots", "snap-fresh", "sw_stream"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(traceRoot, "trace", "snapshots", "snap-fresh", "sw_trace"), 0o755))
+
+		oldTraceSnap = filepath.Join(traceRoot, "trace", "snapshots", "snap-pinned")
+		require.NoError(t, os.MkdirAll(filepath.Join(oldTraceSnap, "sw_trace"), 0o755))
+
+		streamGroup := &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "sw_stream"},
+			Catalog:  commonv1.Catalog_CATALOG_STREAM,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages: []*commonv1.LifecycleStage{
+					stage(stageWarm, selectorWarm, 1, 14),
+					stage(stageCold, selectorCold, 1, 30),
+				},
+			},
+		}
+		pinnedPhysicalTrace = &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "sw_trace"},
+			Catalog:  commonv1.Catalog_CATALOG_TRACE,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages: []*commonv1.LifecycleStage{
+					stage(stageWarm, selectorWarm, 1, 14),
+					stage(stageCold, selectorCold, 1, 30),
+				},
+			},
+		}
+		cloudCold := stage(stageCold, selectorCold, 1, 30)
+		cloudCold.Close = true
+		cloudCold.CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "b-cold"}
+		liveCloudTrace = &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "sw_trace"},
+			Catalog:  commonv1.Catalog_CATALOG_TRACE,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages: []*commonv1.LifecycleStage{
+					stage(stageWarm, selectorWarm, 1, 14),
+					cloudCold,
+				},
+			},
+		}
+
+		indexPath := filepath.Join(root, cloud.DefaultCloudGroupsIndexFile)
+		require.NoError(t, cloud.WriteIndex(indexPath, cloud.BuildIndex([]*commonv1.Group{liveCloudTrace}, time.Now())))
+
+		nodes := []*databasev1.Node{
+			{Metadata: &commonv1.Metadata{Name: "data-warm-1"}, GrpcAddress: addr, Labels: map[string]string{"type": "warm"}},
+			{Metadata: &commonv1.Metadata{Name: "data-cold-1"}, GrpcAddress: addr, Labels: map[string]string{"type": "cold"}},
+		}
+		svc = &lifecycleService{
+			l:                    logger.GetLogger("test"),
+			gRPCAddr:             addr,
+			insecure:             true,
+			streamRoot:           streamRoot,
+			traceRoot:            traceRoot,
+			progressFilePath:     filepath.Join(root, "progress.json"),
+			reportDir:            filepath.Join(root, "reports"),
+			cloudGroupsIndexPath: indexPath,
+			clusterStateMgr:      &clusterStateManager{},
+			omr:                  observability.BypassRegistry,
+			metadata: &stubLifecycleMetaRepo{
+				groupReg: &stubGroupRegistry{groups: []*commonv1.Group{streamGroup, liveCloudTrace}},
+				nodeReg:  &stubNodeRegistry{nodes: nodes},
+			},
+		}
+		return svc, fake, oldTraceSnap, pinnedPhysicalTrace, liveCloudTrace
+	}
+
+	t.Run("pinned_physical_attempt_completes_against_pinned_schema_and_unblocks_next_cycle", func(t *testing.T) {
+		svc, fake, oldTraceSnap, pinnedPhysicalTrace, _ := newFixture(t)
+		artifactRoot := svc.progressFilePath + ".sampling"
+		artifactDir := filepath.Join(artifactRoot, "sw_trace")
+		require.NoError(t, makeSamplingDirectory(artifactDir))
+		encoded, err := proto.Marshal(pinnedPhysicalTrace)
+		require.NoError(t, err)
+		require.NoError(t, saveSamplingMode(filepath.Join(artifactDir, "mode.json"), samplingModeRecord{
+			Snapshot:    oldTraceSnap,
+			GroupConfig: encoded,
+			Sampled:     true,
+		}))
+
+		// Cycle 1: finishes pinned physical trace migration despite live cloud_groups_index.json,
+		// removes .sampling/sw_trace and progress.json.
+		require.NoError(t, svc.action(context.Background()))
+		require.Equal(t, int32(1), fake.traceDeleteCalls.Load(), "pinned physical trace attempt must finish")
+		_, statErr := os.Stat(artifactDir)
+		require.True(t, os.IsNotExist(statErr), "pinned sampling artifact must be cleaned up")
+
+		// Cycle 2: fresh snapshots run; ordinary stream group migrates while live cloud trace skips cleanly.
+		require.NoError(t, svc.action(context.Background()))
+		require.Equal(t, int32(1), fake.snapshotCalls.Load(), "cycle 2 must take fresh stream+trace snapshots")
+		require.Equal(t, int32(1), fake.streamDeleteCalls.Load(), "ordinary stream group must migrate on cycle 2")
+		require.Equal(t, int32(1), fake.traceDeleteCalls.Load(), "cloud trace group must skip deletion on cycle 2")
+	})
+
+	t.Run("mode_only_unpinned_sampling_artifact_is_cleaned_on_cloud_skip", func(t *testing.T) {
+		svc, fake, oldTraceSnap, _, _ := newFixture(t)
+		artifactRoot := svc.progressFilePath + ".sampling"
+		selected, err := selectSamplingMode(artifactRoot, "sw_trace", oldTraceSnap, false, true)
+		require.NoError(t, err)
+		require.True(t, selected)
+
+		// Cycle 1: unpinned group sees live cloud stage, removes mode-only .sampling/sw_trace, and skips.
+		require.NoError(t, svc.action(context.Background()))
+		require.Equal(t, int32(0), fake.traceDeleteCalls.Load())
+		_, statErr := os.Stat(filepath.Join(artifactRoot, "sw_trace"))
+		require.True(t, os.IsNotExist(statErr), "mode-only sampling artifact must be removed on cloud skip")
+
+		// Cycle 2: fresh snapshots run and stream group migrates.
+		require.NoError(t, svc.action(context.Background()))
+		require.Equal(t, int32(1), fake.snapshotCalls.Load())
+		require.Equal(t, int32(1), fake.streamDeleteCalls.Load())
+	})
+
+	t.Run("prepared_sampling_artifact_targeting_cloud_refuses_clean_cycle", func(t *testing.T) {
+		svc, _, oldTraceSnap, _, liveCloudTrace := newFixture(t)
+		artifactRoot := svc.progressFilePath + ".sampling"
+		selected, err := selectSamplingMode(artifactRoot, "sw_trace", oldTraceSnap, false, true)
+		require.NoError(t, err)
+		require.True(t, selected)
+
+		encoded, err := proto.Marshal(liveCloudTrace)
+		require.NoError(t, err)
+		manifest := samplingManifest{
+			Version:     samplingArtifactVersion,
+			Snapshot:    oldTraceSnap,
+			Group:       "sw_trace",
+			GroupConfig: encoded,
+		}
+		require.NoError(t, sealSamplingManifest(&manifest))
+		pubDir := filepath.Join(artifactRoot, "sw_trace", "published")
+		require.NoError(t, os.MkdirAll(pubDir, 0o700))
+		require.NoError(t, atomicSamplingJSON(filepath.Join(pubDir, "manifest.json"), &manifest))
+		require.NoError(t, registerPreparedSampling(artifactRoot, &preparedTraceMigration{directory: pubDir, manifest: manifest}))
+
+		err = svc.action(context.Background())
+		require.ErrorContains(t, err, "not fully completed")
+		_, statErr := os.Stat(filepath.Join(pubDir, "manifest.json"))
+		require.NoError(t, statErr, "prepared manifest must not be silently deleted")
 	})
 }

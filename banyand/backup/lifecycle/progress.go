@@ -117,11 +117,22 @@ func (p *Progress) AllGroupsNotFullyCompleted(groups []*commonv1.Group) []string
 
 	result := make([]string, 0)
 	for _, group := range groups {
-		if !p.CompletedGroups[group.Metadata.Name] && !p.SkippedGroups[group.Metadata.Name] {
-			result = append(result, group.Metadata.Name)
+		name := group.Metadata.Name
+		if p.CompletedGroups[name] {
+			continue
 		}
+		if p.SkippedGroups[name] && !p.samplingOwnedGroups[name] {
+			continue
+		}
+		result = append(result, name)
 	}
 	return result
+}
+
+func (p *Progress) clearSamplingOwnership(group string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.samplingOwnedGroups, group)
 }
 
 // NewProgress creates a new Progress tracker.

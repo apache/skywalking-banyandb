@@ -62,11 +62,14 @@ func ResolveStageResourceOpts(ro *commonv1.ResourceOpts, nodeLabels map[string]s
 			return nil, nil, -1, fmt.Errorf("ttl unit %v is not consistent with stage %s ttl unit %v",
 				ro.GetTtl().GetUnit(), st.GetName(), st.GetTtl().GetUnit())
 		}
+		ttlNum += st.GetTtl().GetNum()
+		if st.GetCloudStorage() != nil && st.GetNodeSelector() == "" {
+			continue
+		}
 		selector, parseErr := ParseLabelSelector(st.GetNodeSelector())
 		if parseErr != nil {
 			return nil, nil, -1, fmt.Errorf("failed to parse node selector %q: %w", st.GetNodeSelector(), parseErr)
 		}
-		ttlNum += st.GetTtl().GetNum()
 		if !selector.Matches(nodeLabels) {
 			continue
 		}
