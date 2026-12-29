@@ -294,7 +294,8 @@ func (o *Owner) introduceExternalSegment(ctx context.Context, stagedPath string)
 		external.release()
 		return fmt.Errorf("external native segment identifiers exhausted: %w", ErrInvalidDocument)
 	}
-	external.(*memorySegment).handle.id = o.nextSegmentID
+	handle := external.(*memorySegment).handle
+	handle.id, handle.publishedIn = o.nextSegmentID, o.root.generation+1
 	next := &publishedRoot{generation: o.root.generation + 1, segments: append([]rootSegment(nil), o.root.segments...), nextNumber: o.root.nextNumber}
 	next.refs.Store(1)
 	for _, current := range next.segments {

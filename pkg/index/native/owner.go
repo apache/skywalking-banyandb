@@ -291,7 +291,7 @@ type Owner struct {
 	persistMu         sync.Mutex
 	persistErr        error
 	// pendingCallbacks accumulates every PersistentCallback whose generation
-	// is not durable yet, oldest first. Multiple admissions that land before
+	// is not durable yet. Multiple admissions that land before
 	// the worker gets a turn share the single persist call that eventually
 	// flushes o.root, so their callbacks all fire together off that one call
 	// rather than one each.
@@ -393,9 +393,10 @@ type segmentHandle struct {
 	refs   atomic.Int64
 	count  uint64
 	id     uint64
-	// newestInput is set on a merge result: the newest ID among the segments
-	// its documents were written in. See newestID.
-	newestInput   uint64
+	// publishedIn is the generation that published the newest document of the
+	// segment. A merge keeps the one of its inputs. It is 0 for a segment
+	// loaded at the start.
+	publishedIn   uint64
 	size          uint64
 	timeMin       uint64
 	timeMax       uint64
@@ -421,16 +422,6 @@ type segmentHandle struct {
 type persistedPromotion struct {
 	original    *segmentHandle
 	replacement *segmentHandle
-}
-
-// newestID returns the newest ID a document of this segment was published
-// under: its own, unless it is a merge result. A segment below some ID holds
-// nothing that was not in the root before that ID was assigned.
-func (h *segmentHandle) newestID() uint64 {
-	if h.newestInput != 0 {
-		return h.newestInput
-	}
-	return h.id
 }
 
 // fieldNames returns this handle's complete field-name set -- every field the
@@ -817,14 +808,23 @@ func (o *Owner) takePendingCallbacks(generation uint64) []func(error) {
 	o.persistMu.Lock()
 	defer o.persistMu.Unlock()
 	var callbacks []func(error)
-	for _, pending := range o.pendingCallbacks {
+	o.pendingCallbacks = slices.DeleteFunc(o.pendingCallbacks, func(pending pendingCallback) bool {
 		if pending.generation > generation {
-			break
+			return false
 		}
 		callbacks = append(callbacks, pending.run)
-	}
-	o.pendingCallbacks = slices.Delete(o.pendingCallbacks, 0, len(callbacks))
+		return true
+	})
 	return callbacks
+}
+
+// addPendingCallback has callback called once generation is durable, or has
+// failed to become so. Called with o.mu held, so that generation cannot become
+// durable meanwhile.
+func (o *Owner) addPendingCallback(callback func(error), generation uint64) {
+	o.persistMu.Lock()
+	defer o.persistMu.Unlock()
+	o.pendingCallbacks = append(o.pendingCallbacks, pendingCallback{run: callback, generation: generation})
 }
 
 // runCallbacks keeps user callbacks outside the serial persistence worker. A
@@ -843,14 +843,12 @@ func runCallbacks(ctx context.Context, callbacks []func(error), persistErr error
 // admission into its next (or current) flush of o.root. Called with o.mu
 // held, after the new root has already been published.
 func (o *Owner) schedulePersistLocked(queue *persistenceQueue, callback func(error), compacted bool) {
-	if callback != nil || compacted {
+	if callback != nil {
+		o.addPendingCallback(callback, o.root.generation)
+	}
+	if compacted {
 		o.persistMu.Lock()
-		if callback != nil {
-			o.pendingCallbacks = append(o.pendingCallbacks, pendingCallback{run: callback, generation: o.root.generation})
-		}
-		if compacted {
-			o.pendingCompacted = true
-		}
+		o.pendingCompacted = true
 		o.persistMu.Unlock()
 	}
 	queue.requestPersist()
@@ -1088,7 +1086,7 @@ func (o *Owner) persistRoot(root *publishedRoot) error {
 		replacement := &segmentHandle{
 			reader: reader, count: handle.count, id: handle.id, size: handle.size,
 			timeMin: handle.timeMin, timeMax: handle.timeMax, hasTime: handle.hasTime,
-			indexedFields: append([]string(nil), handle.indexedFields...), newestInput: handle.newestInput,
+			indexedFields: append([]string(nil), handle.indexedFields...), publishedIn: handle.publishedIn,
 		}
 		replacement.persisted.Store(true)
 		promotions = append(promotions, persistedPromotion{original: handle, replacement: replacement})
@@ -1620,7 +1618,7 @@ func (o *Owner) compact(ctx context.Context, plan func([]mergeCandidate) []merge
 		handle := compacted.(*memorySegment).handle
 		handle.id = segmentID
 		for _, merged := range taskSegments {
-			handle.newestInput = max(handle.newestInput, merged.handle.newestID())
+			handle.publishedIn = max(handle.publishedIn, merged.handle.publishedIn)
 		}
 	}
 	// Under continuous sequential admission (for example bulk schema
@@ -1996,7 +1994,8 @@ func (o *Owner) publishBatchLocked(prepared preparedBatch) (*publishedRoot, erro
 		prepared.release()
 		return nil, fmt.Errorf("native document numbering exhausted: %w", ErrInvalidDocument)
 	}
-	prepared.segment.(*memorySegment).handle.id = o.nextSegmentID
+	handle := prepared.segment.(*memorySegment).handle
+	handle.id, handle.publishedIn = o.nextSegmentID, next.generation
 	o.nextSegmentID++
 	next.segments = append(next.segments, prepared.segment)
 	next.nextNumber += prepared.documents

@@ -589,6 +589,105 @@ func TestOwnerInsertIfAbsentWaitsForNoLaterPersistence(t *testing.T) {
 	require.ErrorIs(t, <-other, diskFull)
 }
 
+// TestOwnerInsertIfAbsentWaitsOnlyForWhatItFound inserts a document again while the persistence of another one is running,
+// which then fails.
+func TestOwnerInsertIfAbsentWaitsOnlyForWhatItFound(t *testing.T) {
+	diskFull := errors.New("disk full")
+	for _, test := range []struct {
+		name       string
+		cacheBytes int
+		durable    bool
+	}{
+		{name: "durable, found in the cache", durable: true, cacheBytes: 4 << 10},
+		{name: "durable, found by a search", durable: true},
+		{name: "being persisted, found in the cache", cacheBytes: 4 << 10},
+		{name: "being persisted, found by a search"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			entered, results := make(chan struct{}, 2), make(chan error, 2)
+			owner, err := NewOwner(OwnerOptions{Lease: testLease{}, PresenceCacheBytes: test.cacheBytes, Persist: func(context.Context, *ReadView) error {
+				entered <- struct{}{}
+				return <-results
+			}})
+			require.NoError(t, err)
+			defer func() {
+				close(results) // Close waits for the persistence
+				_ = owner.Close()
+			}()
+			insert := func(identifier string) chan error {
+				persisted := make(chan error, 1)
+				require.NoError(t, owner.Batch(context.Background(), Batch{
+					Mode: BatchInsertIfAbsent, Documents: []Document{{Identifier: []byte(identifier)}},
+					PersistentCallback: func(callbackErr error) { persisted <- callbackErr },
+				}))
+				return persisted
+			}
+			first := insert("a")
+			<-entered
+			if test.durable {
+				results <- nil
+				require.NoError(t, <-first)
+			}
+			other := insert("b")
+			again := insert("a")
+			if !test.durable {
+				require.Never(t, func() bool { return len(again) > 0 }, 50*time.Millisecond, 10*time.Millisecond, "a is not durable yet")
+				results <- nil
+			}
+			<-entered // the persistence of b is running
+			select {
+			case callbackErr := <-again:
+				require.NoError(t, callbackErr)
+			case <-time.After(5 * time.Second):
+				t.Error("a is durable, whatever becomes of b")
+			}
+			require.Empty(t, other, "b is not durable yet")
+			results <- diskFull
+			require.ErrorIs(t, <-other, diskFull)
+		})
+	}
+}
+
+// TestOwnerInsertIfAbsentKeepsTwoCopiesApart has a durable copy and a newer one that is not durable, each with other fields. A
+// batch finds the newer copy, then the presence cache knows the durable one, then it knows none. The durability of the one must
+// not be taken for that of the other.
+func TestOwnerInsertIfAbsentKeepsTwoCopiesApart(t *testing.T) {
+	options := OwnerOptions{
+		Lease: testLease{}, Path: t.TempDir(), PersistInterval: time.Hour, PresenceCacheBytes: 4 << 10, CompactionThreshold: -1,
+	}
+	document := func(field string) []Document {
+		return []Document{{Identifier: []byte("a"), Fields: []Field{{Name: field, Value: []byte("1"), Store: true, Index: true}}}}
+	}
+	owner, err := NewOwner(options)
+	require.NoError(t, err)
+	require.NoError(t, owner.Batch(context.Background(), Batch{Documents: document("durable")}))
+	require.NoError(t, owner.Close())
+	owner, err = NewOwner(options)
+	require.NoError(t, err)
+	defer func() { _ = owner.Close() }()
+	persistDocument(t, owner, "other") // the next persistence is an hour away
+	require.NoError(t, owner.Batch(context.Background(), Batch{Mode: BatchInsertOnly, Documents: document("new")}))
+
+	rounds, err := whileSearching(t, owner, Batch{
+		Mode: BatchInsertIfAbsent, Documents: []Document{{Identifier: []byte("a")}, {Identifier: []byte("b")}},
+	}, func(round int) {
+		if round == 0 {
+			documents := append(document("durable"), Document{Identifier: []byte("b")})
+			require.NoError(t, owner.Batch(context.Background(), Batch{Mode: BatchInsertIfAbsent, Documents: documents}))
+			return
+		}
+		owner.presenceCache.reset()
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, rounds)
+
+	persisted := make(chan error, 1)
+	require.NoError(t, owner.Batch(context.Background(), Batch{
+		Mode: BatchInsertIfAbsent, Documents: document("new"), PersistentCallback: func(callbackErr error) { persisted <- callbackErr },
+	}))
+	require.Never(t, func() bool { return len(persisted) > 0 }, 50*time.Millisecond, 10*time.Millisecond, "the copy with this field is not durable yet")
+}
+
 func TestOwnerInsertIfAbsentKeepsOneCopyUnderConcurrentChanges(t *testing.T) {
 	owner, err := NewOwner(OwnerOptions{
 		Lease: testLease{}, Path: t.TempDir(), PersistInterval: 5 * time.Millisecond, PresenceCacheBytes: 4 << 10, CompactionThreshold: 4,

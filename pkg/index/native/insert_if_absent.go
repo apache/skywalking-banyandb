@@ -43,25 +43,26 @@ const (
 
 // insertIfAbsentAdmission is the state of one InsertIfAbsent batch between its first look at the root and its publication.
 type insertIfAbsentAdmission struct {
-	// pinned is the root being searched without o.mu.
-	pinned     *publishedRoot
 	candidates []insertIfAbsentCandidate
 	presence   []presence
-	// covers holds, for each covered candidate that was searched, the copy that covers it.
+	// covers holds the copy that covers each covered candidate.
 	covers []liveCopy
 	// encoded lists the candidates prepared.segment holds.
 	encoded  []int
 	prepared preparedBatch
-	// searchedBelow is the segment ID all candidates with a known presence are searched up to.
-	searchedBelow uint64
+	// searchedUpTo is the generation up to which all candidates with a known presence are searched.
+	searchedUpTo uint64
 }
 
-// liveCopy is where a search found a live copy of a candidate.
+// liveCopy is a live copy of a candidate.
 type liveCopy struct {
-	// fields holds the field names of the segment. It is nil if there is no copy.
+	// fields holds the field names of the segment. It is nil if the copy is only known from the presence cache, which doesn't
+	// tell where it is.
 	fields    map[string]struct{}
 	segmentID uint64
 	document  uint64
+	// publishedIn is the generation that published the copy, or a later one if other documents were merged with it.
+	publishedIn uint64
 }
 
 // segmentSearch is one candidate and the segments to look for it in.
@@ -92,85 +93,102 @@ func (o *Owner) batchInsertIfAbsent(ctx context.Context, batch Batch) error {
 	admission := &insertIfAbsentAdmission{
 		candidates: candidates, presence: make([]presence, len(candidates)), covers: make([]liveCopy, len(candidates)),
 	}
-	for round := 0; ; round++ {
-		o.mu.Lock()
-		o.unpinAdmissionLocked(admission)
-		err := ctx.Err()
-		if err == nil {
-			err = o.admitChecksLocked(queue, batch.PersistentCallback != nil)
-		}
-		var searches []segmentSearch
-		if err == nil {
-			searches, err = o.planSearchesLocked(admission)
-		}
-		if err == nil && (len(searches) > 0 || !admission.isEncoded()) {
-			if round < maxUnlockedAdmissionRounds {
-				o.pinAdmissionLocked(admission)
-				o.mu.Unlock()
-				err = admission.searchAndEncode(searches, o.options.IdentifierDocValues)
-				if err == nil {
-					if admissionSearchedHook != nil {
-						admissionSearchedHook()
-					}
-					continue
-				}
-				o.mu.Lock()
-				o.unpinAdmissionLocked(admission)
-			} else {
-				err = admission.searchAndEncode(searches, o.options.IdentifierDocValues)
-			}
-		}
-		if err != nil {
-			o.mu.Unlock()
-			admission.prepared.release()
-			return finishCallback(batch.PersistentCallback, err)
-		}
-		if len(admission.encoded) == 0 && len(batch.Deletes) == 0 {
-			// Nothing admitted and nothing explicitly deleted: publish
-			// nothing rather than a root whose only change is a bumped
-			// generation and, for a wholly in-memory owner, an empty segment.
-			if batch.PersistentCallback != nil && o.root.generation > o.durable.Load() {
-				// Another batch can have published the documents just now, so
-				// they are not durable before the root is.
-				o.schedulePersistLocked(queue, batch.PersistentCallback, false)
-				o.mu.Unlock()
-				return nil
-			}
-			o.mu.Unlock()
-			return finishCallback(batch.PersistentCallback, nil)
-		}
-		return o.finishPreparedBatchLocked(queue, admission.toPublish(batch.Deletes), batch.PersistentCallback, func() {
-			// The admitted documents are now live with exactly their own
-			// field sets: cache that so a repeat InsertIfAbsent of the same
-			// identifier and field set -- the common series-index write
-			// pattern -- hits the cache instead of rescanning segments.
-			for _, index := range admission.encoded {
-				o.presenceCache.store(candidates[index].document.Identifier, candidates[index].fields)
-			}
-		})
+	o.mu.Lock()
+	if err := o.settleAdmissionLocked(ctx, admission, queue, batch.PersistentCallback != nil); err != nil {
+		o.mu.Unlock()
+		admission.prepared.release()
+		return finishCallback(batch.PersistentCallback, err)
 	}
+	if len(admission.encoded) == 0 && len(batch.Deletes) == 0 {
+		return o.finishUnchangedLocked(queue, admission, batch.PersistentCallback)
+	}
+	return o.finishPreparedBatchLocked(queue, admission.toPublish(batch.Deletes), batch.PersistentCallback, func() {
+		// The admitted documents are now live with exactly their own
+		// field sets: cache that so a repeat InsertIfAbsent of the same
+		// identifier and field set -- the common series-index write
+		// pattern -- hits the cache instead of rescanning segments.
+		for _, index := range admission.encoded {
+			o.presenceCache.store(candidates[index].document.Identifier, candidates[index].fields, o.root.generation)
+		}
+	})
+}
+
+// settleAdmissionLocked searches until the presence of every candidate is known for the current root and the candidates to
+// admit are encoded. It is called and returns with o.mu held. It releases o.mu for the searches, up to
+// maxUnlockedAdmissionRounds times.
+func (o *Owner) settleAdmissionLocked(ctx context.Context, admission *insertIfAbsentAdmission, queue *persistenceQueue, durable bool) error {
+	for round := 0; ; round++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := o.admitChecksLocked(queue, durable); err != nil {
+			return err
+		}
+		searches, err := o.planSearchesLocked(admission)
+		if err != nil {
+			return err
+		}
+		if len(searches) == 0 && admission.isEncoded() {
+			return nil
+		}
+		if round == maxUnlockedAdmissionRounds {
+			return admission.searchAndEncode(searches, o.options.IdentifierDocValues)
+		}
+		if err = o.searchWithoutLock(admission, searches); err != nil {
+			return err
+		}
+	}
+}
+
+// searchWithoutLock runs the searches and encodes the candidates to admit against the current root, which it pins. It is
+// called and returns with o.mu held, and releases it in between.
+func (o *Owner) searchWithoutLock(admission *insertIfAbsentAdmission, searches []segmentSearch) error {
+	root := o.root
+	o.pinAdmissionLocked(root)
+	o.mu.Unlock()
+	err := admission.searchAndEncode(searches, o.options.IdentifierDocValues)
+	if err == nil && admissionSearchedHook != nil {
+		admissionSearchedHook()
+	}
+	o.mu.Lock()
+	o.unpinAdmissionLocked(root)
+	return err
 }
 
 // admissionSearchedHook runs after each search without o.mu. Only tests set it, to publish something at that moment.
 var admissionSearchedHook func()
 
-// pinAdmissionLocked keeps the segments of the current root open until unpinAdmissionLocked, also if the owner is closed.
-func (o *Owner) pinAdmissionLocked(admission *insertIfAbsentAdmission) {
+// finishUnchangedLocked ends a batch whose documents are all present and that deletes nothing. It publishes nothing rather
+// than a root whose only change is a bumped generation and, for a wholly in-memory owner, an empty segment. Another batch can
+// have published the documents just now, so the callback waits until they are durable. A copy that was merged with newer
+// documents counts as published with them: the wait can then be longer than needed, but never too short. It is called with
+// o.mu held and releases it.
+func (o *Owner) finishUnchangedLocked(queue *persistenceQueue, admission *insertIfAbsentAdmission, callback func(error)) error {
+	var publishedIn uint64
+	for index := range admission.covers {
+		publishedIn = max(publishedIn, admission.covers[index].publishedIn)
+	}
+	if callback != nil && publishedIn > o.durable.Load() {
+		o.addPendingCallback(callback, publishedIn)
+		queue.requestPersist()
+		o.mu.Unlock()
+		return nil
+	}
+	o.mu.Unlock()
+	return finishCallback(callback, nil)
+}
+
+// pinAdmissionLocked keeps the segments of root open until unpinAdmissionLocked, also if the owner is closed.
+func (o *Owner) pinAdmissionLocked(root *publishedRoot) {
 	if o.admissionPins == nil {
 		o.admissionPins = make(map[*publishedRoot]int64)
 	}
-	admission.pinned = o.root
-	o.admissionPins[o.root]++
-	o.root.refs.Add(1)
+	o.admissionPins[root]++
+	root.refs.Add(1)
 	o.activeOps++
 }
 
-func (o *Owner) unpinAdmissionLocked(admission *insertIfAbsentAdmission) {
-	root := admission.pinned
-	if root == nil {
-		return
-	}
-	admission.pinned = nil
+func (o *Owner) unpinAdmissionLocked(root *publishedRoot) {
 	o.admissionPins[root]--
 	if o.admissionPins[root] == 0 {
 		delete(o.admissionPins, root)
@@ -210,84 +228,118 @@ func (o *Owner) admissionSegmentsLocked() map[uint64]struct{} {
 // candidate can have lost its copy: it is searched again unless the presence cache, which drops the identifiers of removed
 // documents, or the copy itself shows that it is still live.
 func (o *Owner) planSearchesLocked(admission *insertIfAbsentAdmission) ([]segmentSearch, error) {
-	// The segments are listed only for a candidate that needs them: most batches hold known series the presence cache answers.
-	var unindexed, unindexedSince []*memorySegment
-	listed := false
-	listUnindexed := func() error {
-		if listed {
-			return nil
-		}
-		listed = true
-		for _, current := range o.root.segments {
-			segment, ok := current.(*memorySegment)
-			if !ok {
-				return fmt.Errorf("resolve insert-if-absent: unsupported segment type %T", current)
-			}
-			if _, indexed := o.admittedSegments[segment.handle.id]; indexed {
-				continue
-			}
-			unindexed = append(unindexed, segment)
-			if segment.handle.newestID() >= admission.searchedBelow {
-				unindexedSince = append(unindexedSince, segment)
-			}
-		}
-		return nil
-	}
-	var positions map[uint64]int
-	segmentByID := func(segmentID uint64) *memorySegment {
-		if positions == nil {
-			positions = segmentPositions(o.root.segments)
-		}
-		if position, found := positions[segmentID]; found {
-			return o.root.segments[position].(*memorySegment)
-		}
-		return nil
-	}
+	root := &admissionRoot{owner: o, searchedUpTo: admission.searchedUpTo}
 	var searches []segmentSearch
 	for index := range admission.candidates {
-		candidate := &admission.candidates[index]
-		since, all := admission.searchedBelow, false
 		if state := admission.presence[index]; state == presenceUnknown || state == presenceCovered {
-			covered := o.presenceCache.lookup(candidate.document.Identifier, candidate.fields)
-			if found := admission.covers[index]; !covered && found.fields != nil {
-				if segment := segmentByID(found.segmentID); segment != nil {
-					_, deleted := segment.deleted[found.document]
-					covered = !deleted
-				}
-				if covered {
-					o.presenceCache.store(candidate.document.Identifier, found.fields)
-				}
-			}
-			if covered {
+			if o.isCoveredLocked(&admission.candidates[index], &admission.covers[index], root) {
 				admission.presence[index] = presenceCovered
 				continue
 			}
 			admission.presence[index], admission.covers[index] = presenceUnknown, liveCopy{}
-			since, all = 0, true
 		}
-		if err := listUnindexed(); err != nil {
+		unknown := admission.presence[index] == presenceUnknown
+		search, err := root.segmentsToSearch(admission.candidates[index].document.Identifier, unknown)
+		if err != nil {
 			return nil, err
 		}
-		search := segmentSearch{candidate: index, unindexed: unindexedSince}
-		if all {
-			search.unindexed = unindexed
-		}
-		for _, segmentID := range o.admittedIdentifiers[string(candidate.document.Identifier)] {
-			if segmentID < since {
-				continue
-			}
-			if segment := segmentByID(segmentID); segment != nil {
-				search.holders = append(search.holders, segment)
-			}
-		}
+		search.candidate = index
 		if len(search.holders)+len(search.unindexed) > 0 {
 			searches = append(searches, search)
-		} else if admission.presence[index] == presenceUnknown {
+		} else if unknown {
 			admission.presence[index] = presenceNone
 		}
 	}
-	admission.searchedBelow = o.nextSegmentID
+	admission.searchedUpTo = o.root.generation
 	return searches, nil
+}
+
+// isCoveredLocked reports whether the candidate has a live copy with all its fields, as far as that takes no search: the copy
+// found by an earlier search is still live, or the presence cache knows one.
+func (o *Owner) isCoveredLocked(candidate *insertIfAbsentCandidate, found *liveCopy, root *admissionRoot) bool {
+	if root.isLive(found) {
+		o.presenceCache.store(candidate.document.Identifier, found.fields, found.publishedIn)
+		return true
+	}
+	publishedIn, cached := o.presenceCache.lookup(candidate.document.Identifier, candidate.fields)
+	if cached {
+		*found = liveCopy{publishedIn: publishedIn} // it can be another copy than the one that was found
+	}
+	return cached
+}
+
+// admissionRoot looks up segments of the owner's current root for one plan, with o.mu held. It lists them only when a
+// candidate needs them: most batches hold known series, which the presence cache answers.
+type admissionRoot struct {
+	owner     *Owner
+	positions map[uint64]int
+	// unindexed holds the segments that admittedIdentifiers doesn't cover, and unindexedSince those of them published after
+	// generation searchedUpTo.
+	unindexed      []*memorySegment
+	unindexedSince []*memorySegment
+	searchedUpTo   uint64
+	listed         bool
+}
+
+func (r *admissionRoot) segmentByID(segmentID uint64) *memorySegment {
+	if r.positions == nil {
+		r.positions = segmentPositions(r.owner.root.segments)
+	}
+	if position, found := r.positions[segmentID]; found {
+		return r.owner.root.segments[position].(*memorySegment)
+	}
+	return nil
+}
+
+// isLive reports whether a copy that a search found is still live.
+func (r *admissionRoot) isLive(found *liveCopy) bool {
+	if found.fields == nil {
+		return false
+	}
+	segment := r.segmentByID(found.segmentID)
+	if segment == nil {
+		return false
+	}
+	_, deleted := segment.deleted[found.document]
+	return !deleted
+}
+
+func (r *admissionRoot) listUnindexed() error {
+	if r.listed {
+		return nil
+	}
+	r.listed = true
+	for _, current := range r.owner.root.segments {
+		segment, ok := current.(*memorySegment)
+		if !ok {
+			return fmt.Errorf("resolve insert-if-absent: unsupported segment type %T", current)
+		}
+		if _, indexed := r.owner.admittedSegments[segment.handle.id]; indexed {
+			continue
+		}
+		r.unindexed = append(r.unindexed, segment)
+		if segment.handle.publishedIn > r.searchedUpTo {
+			r.unindexedSince = append(r.unindexedSince, segment)
+		}
+	}
+	return nil
+}
+
+// segmentsToSearch returns the segments that can hold identifier: all of them, or those published after searchedUpTo.
+func (r *admissionRoot) segmentsToSearch(identifier []byte, all bool) (segmentSearch, error) {
+	if err := r.listUnindexed(); err != nil {
+		return segmentSearch{}, err
+	}
+	search := segmentSearch{unindexed: r.unindexedSince}
+	if all {
+		search.unindexed = r.unindexed
+	}
+	for _, segmentID := range r.owner.admittedIdentifiers[string(identifier)] {
+		if segment := r.segmentByID(segmentID); segment != nil && (all || segment.handle.publishedIn > r.searchedUpTo) {
+			search.holders = append(search.holders, segment)
+		}
+	}
+	return search, nil
 }
 
 // searchAndEncode runs the searches and encodes the candidates to admit. It only reads immutable segments.
@@ -335,7 +387,9 @@ func (a *insertIfAbsentAdmission) search(search *segmentSearch) error {
 			}
 			if fieldSetContainsAll(fields, candidate.fields) {
 				a.presence[search.candidate] = presenceCovered
-				a.covers[search.candidate] = liveCopy{fields: fields, segmentID: segment.handle.id, document: document}
+				a.covers[search.candidate] = liveCopy{
+					fields: fields, segmentID: segment.handle.id, document: document, publishedIn: segment.handle.publishedIn,
+				}
 				return nil
 			}
 			a.presence[search.candidate] = presenceOutdated
