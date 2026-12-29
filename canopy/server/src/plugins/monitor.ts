@@ -200,42 +200,57 @@ function readPublish(samples: readonly Sample[], t: number): Publish {
   return { t, targets, errors: sumOf(samples, 'banyandb_queue_pub_total_err', { remote_role: 'data' }) ?? 0 };
 }
 
-interface PublishSum {
-  perSecond?: number;
-  // Per second as well, or a liaison with a longer interval would weigh more in the p99.
-  readonly buckets: Map<number, number>;
+interface PublishRates {
+  readonly errorsPerMinute?: number;
+  // Per data node address. The buckets are per second as well, or a liaison with a longer interval
+  // would weigh more in the p99.
+  readonly targets: ReadonlyMap<string, { readonly perSecond: number; readonly buckets: ReadonlyMap<number, number> }>;
+}
+
+// What one liaison did between two of its own samples.
+function publishRates(prev: Publish, cur: Publish): PublishRates {
+  const seconds = (cur.t - prev.t) / 1000;
+  // A counter that went backwards means the liaison has restarted, so it has no rate yet.
+  const rate = (before: number, now: number) => (now < before ? undefined : (now - before) / seconds);
+  const errors = rate(prev.errors, cur.errors);
+  const targets = new Map<string, { perSecond: number; buckets: ReadonlyMap<number, number> }>();
+  for (const [node, { started, buckets }] of cur.targets) {
+    // The counters appear with the first send, so a previous sample without them means none yet.
+    const before = prev.targets.get(node);
+    const perSecond = rate(before?.started ?? 0, started);
+    if (perSecond === undefined) continue;
+    targets.set(node, {
+      perSecond,
+      buckets: new Map([...buckets].map(([le, count]) => [le, (count - (before?.buckets.get(le) ?? 0)) / seconds])),
+    });
+  }
+  return { errorsPerMinute: errors === undefined ? undefined : errors * 60, targets };
+}
+
+// Undefined when no liaison has a rate, which is not the same as a rate of 0.
+function addUp(rates: readonly (number | undefined)[]): number | undefined {
+  const known = rates.filter(r => r !== undefined);
+  return known.length ? known.reduce((sum, r) => sum + r, 0) : undefined;
 }
 
 // Adds up what each liaison did since its own previous sample. Adding up their counters first would
 // make the sum drop when a liaison misses a scrape, and jump by its lifetime total when it returns.
-// A liaison without a previous sample, or restarted since, has no rate yet and is left out.
+// A liaison without a previous sample has no rates yet, but its data nodes are still listed.
 function buildPublish(liaisons: readonly { readonly prev?: Publish; readonly cur: Publish }[]) {
-  const targets = new Map<string, PublishSum>();
-  let errorsPerMinute: number | undefined;
-  for (const { prev, cur } of liaisons) {
-    const seconds = prev ? (cur.t - prev.t) / 1000 : 0;
-    if (prev && cur.errors >= prev.errors) {
-      errorsPerMinute = (errorsPerMinute ?? 0) + ((cur.errors - prev.errors) / seconds) * 60;
-    }
-    for (const [node, p] of cur.targets) {
-      const sum: PublishSum = targets.get(node) ?? { buckets: new Map() };
-      targets.set(node, sum);
-      // The counters appear with the first send, so a previous sample without them means none yet.
-      const before = prev?.targets.get(node) ?? { started: 0, buckets: new Map<number, number>() };
-      if (!prev || p.started < before.started) continue;
-      sum.perSecond = (sum.perSecond ?? 0) + (p.started - before.started) / seconds;
-      for (const [le, count] of p.buckets) {
-        sum.buckets.set(le, (sum.buckets.get(le) ?? 0) + (count - (before.buckets.get(le) ?? 0)) / seconds);
-      }
-    }
-  }
+  const nodes = new Set(liaisons.flatMap(({ cur }) => [...cur.targets.keys()]));
+  const rates = liaisons.flatMap(({ prev, cur }) => (prev ? [publishRates(prev, cur)] : []));
   return {
-    targets: [...targets].map(([node, { perSecond, buckets }]) => ({
-      node,
-      perSecond,
-      latency: { stat: 'p99' as const, ms: toMs(quantileBetween(new Map(), buckets, 0.99)) },
-    })),
-    errorsPerMinute,
+    targets: [...nodes].map(node => {
+      const sends = rates.flatMap(r => r.targets.get(node) ?? []);
+      const buckets = new Map<number, number>();
+      for (const [le, count] of sends.flatMap(s => [...s.buckets])) buckets.set(le, (buckets.get(le) ?? 0) + count);
+      return {
+        node,
+        perSecond: addUp(sends.map(s => s.perSecond)),
+        latency: { stat: 'p99' as const, ms: toMs(quantileBetween(new Map(), buckets, 0.99)) },
+      };
+    }),
+    errorsPerMinute: addUp(rates.map(r => r.errorsPerMinute)),
   };
 }
 
