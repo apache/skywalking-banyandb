@@ -44,6 +44,8 @@ The trace benchmark receiver can enable per-merge JSONL recording for the primar
 Records classify actual sampler execution, preserve merge depth and input lineage, nest secondary-index work under its core
 merge, and expose reconciled low-cardinality aggregates plus serial-attribution resource deltas.
 
+Internal API usage: callers that need the connection manager's circuit breaker to observe a complete callback, including terminal stream receive, should use `grpchelper.ConnManager.ExecuteContext(ctx, node, fn)` and pass the same non-nil caller context that `fn` uses for its RPCs, so matching caller cancellation or deadlines are classified as neutral while live server failures still count.
+
 ## Contributing
 
 For developers who want to contribute to this project, see the [Contribution Guide](CONTRIBUTING.md).
