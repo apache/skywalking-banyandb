@@ -39,11 +39,8 @@ import (
 //     partial batch (one row per group) carrying the Partial state from
 //     aggregation.Map: Value for SUM/COUNT/MIN/MAX, plus a sidecar Count
 //     column (named "<output>__agg_count") for MEAN. The batch is prefixed
-//     with a RoleShardID column populated from the input batch's shard-id
-//     column at the first row that creates each group (matching the row
-//     path's incidental "first-idp" rule, measure_plan_aggregation.go:285);
-//     scalar reduce (len(keyIndices)==0) emits shard_id=0 (matching the row
-//     path's aggAllIterator.Current() at :364). The partial batch is then
+//     with a RoleShardID column. The planner makes the shard a group key, so
+//     each row covers exactly that shard. The partial batch is then
 //     serialized by pkg/query/vectorized/measure/frame.Encode for cluster
 //     transport.
 //   - AggModeReduce — coordinator's Reduce phase (G9f.3). Consumes the
@@ -163,6 +160,7 @@ type BatchAggregation struct {
 	tagOutOffset     int
 	mode             AggMode
 	shardIDIdx       int
+	shardKey         int
 	bucketIdx        int
 	entrySize        int64
 	reserved         int64
@@ -197,13 +195,8 @@ type BatchAggregation struct {
 // BatchAggregation.tagIndices (NOT just the GroupBy keys), so non-key
 // projected tags can be emitted as their first-seen value.
 //
-// shardID is captured by newGroup from the input batch's RoleShardID column
-// at the first row that created the group, matching the row path's
-// incidental "first-idp-of-group" rule (G9f.2.a; see
-// pkg/query/logical/measure/measure_plan_aggregation.go:285). It is only
-// read by AggModeMap emit; AggModeAll ignores it. Stays zero when
-// keyIndices is empty (scalar reduce) so the emitted partial matches the
-// row path's aggAllIterator.Current() hardcoding ShardId: 0.
+// shardID is captured by newGroup from the row that created the group. It is
+// only read by AggModeMap emit, where the shard is part of the group key.
 //
 // timeValue is captured by newGroup from the input batch's (already
 // bucket-floored) RoleTimestamp column at the group's creating row, exactly
@@ -298,6 +291,7 @@ func NewBatchAggregation(
 		outputTimeIdx:    layout.outputTimestampIdx,
 		tagOutOffset:     layout.tagOutOffset,
 		shardIDIdx:       findShardIDIndex(input),
+		shardKey:         shardKeyIndex(input, keyIndices),
 		bucketIdx:        bucketIdx,
 		aggInputCountIdx: buildAggInputCountIdx(input, aggs, mode),
 		mode:             mode,
@@ -331,7 +325,8 @@ func (a *BatchAggregation) SetAllKeysIndexResolved(allResolved bool) {
 // partials consumed next. Shard ids are only unique within a storage group,
 // so the liaison scopes each partial by the group it came from: two groups
 // reporting the same (shard, group key) are separate contributions, not
-// replicas. Defaults to 0, a single scope.
+// replicas. In a group without replicas every data node is a scope of its
+// own. Defaults to 0, a single scope.
 func (a *BatchAggregation) SetDedupScope(scope int64) {
 	a.dedupScope = scope
 }
@@ -354,10 +349,8 @@ func deriveAggValuePath(input *vectorized.BatchSchema, aggs []AggSpec) AggValueP
 
 // collectTagIndices returns every tag column index in input, in input
 // schema order, except those in exclude. When the schema has no RoleTag
-// columns at all (synthetic unit-test fixtures that pre-date the storage
-// bridge), fall back to keyIndices so the operator still produces the
-// keys-only output those tests expect. Production paths always have
-// RoleTag columns because BuildBatchSchema emits one per projected tag.
+// columns at all, it falls back to the keyIndices that are not already
+// leading columns of the output (shard and bucket).
 func collectTagIndices(input *vectorized.BatchSchema, keyIndices []int, exclude map[int]struct{}) []int {
 	hasTagCols := false
 	out := make([]int, 0, len(input.Columns))
@@ -372,7 +365,10 @@ func collectTagIndices(input *vectorized.BatchSchema, keyIndices []int, exclude 
 		out = append(out, i)
 	}
 	if !hasTagCols {
-		return slices.Clone(keyIndices)
+		return slices.DeleteFunc(slices.Clone(keyIndices), func(idx int) bool {
+			role := input.Columns[idx].Role
+			return role == vectorized.RoleShardID || role == vectorized.RoleTimestamp
+		})
 	}
 	return out
 }
@@ -506,7 +502,7 @@ func (a *BatchAggregation) Consume(_ context.Context, b *vectorized.RecordBatch)
 //
 // Series ID alone is not always a sufficient boundary: BuildOperators and
 // BuildTimeBucketOperator append the shard-ID column to keyIndices for
-// AggModeMap COUNT_DISTINCT (design §7.4's per-(shard, group) partial
+// AggModeMap (design §7.4's per-(shard, group) partial
 // requirement for replica dedup), and a series's shard assignment comes
 // from the sharding key via pkg/partition/route.go's ApplyLocators/Locate,
 // which is independent of the entity values a series ID hashes. A sharding
@@ -515,14 +511,12 @@ func (a *BatchAggregation) Consume(_ context.Context, b *vectorized.RecordBatch)
 // series ID yet belong to different (shard, group) partials — folding them
 // as one span under the first row's shard would merge two distinct
 // partials under one shard identity, corrupting AggModeMap's replica
-// dedup. When shard ID is not part of keyIndices (every other caller —
-// AggModeAll, and AggModeMap for every function but COUNT_DISTINCT),
-// shardCol stays nil and this degrades to the original series-ID-only
-// split, unchanged.
+// dedup. When shard ID is not part of keyIndices (AggModeAll), only series
+// boundaries split.
 func (a *BatchAggregation) consumeSeriesRuns(b *vectorized.RecordBatch, active []uint16, sids []int64) error {
 	var shardData []int64
 	hasShardKey := false
-	if a.shardIDIdx >= 0 && slices.Contains(a.keyIndices, a.shardIDIdx) {
+	if a.shardKey >= 0 {
 		if shardCol, ok := b.Columns[a.shardIDIdx].(*vectorized.TypedColumn[int64]); ok {
 			shardData = shardCol.Data()
 			hasShardKey = true
@@ -801,12 +795,7 @@ func (a *BatchAggregation) newGroup(b *vectorized.RecordBatch, rowIdx int, key s
 		slots[i] = slot
 	}
 	g := &aggGroup{key: key, tagCols: tagCols, slots: slots}
-	// Capture the first-fed-idp's shard for AggModeMap on grouped agg, mirroring
-	// the row path's incidental rule at measure_plan_aggregation.go:285 (the
-	// G9f.2.a semantic-repro requirement). Scalar reduce (len(keyIndices)==0)
-	// leaves shardID at zero — matching the row path's aggAllIterator.Current()
-	// hardcoding ShardId: 0 at :364. AggModeAll never reads the field.
-	if a.mode == AggModeMap && a.shardIDIdx >= 0 && len(a.keyIndices) > 0 {
+	if a.mode == AggModeMap && a.shardIDIdx >= 0 {
 		if shardCol, ok := b.Columns[a.shardIDIdx].(*vectorized.TypedColumn[int64]); ok {
 			data := shardCol.Data()
 			if rowIdx >= 0 && rowIdx < len(data) {
@@ -1185,8 +1174,7 @@ func buildAggOutputLayout(
 
 // findShardIDIndex returns the input-schema column index of the RoleShardID
 // column, or -1 when input has none (unit-test fixtures that pre-date the
-// storage bridge). AggModeMap consults this in newGroup to capture the
-// first-fed-idp shard per group (G9f.2.a).
+// storage bridge).
 func findShardIDIndex(schema *vectorized.BatchSchema) int {
 	for i, def := range schema.Columns {
 		if def.Role == vectorized.RoleShardID {

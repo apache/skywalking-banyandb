@@ -34,7 +34,8 @@ import (
 //   - GroupBy + Agg → BatchAggregation: key columns + one agg result
 //     column (schema-rewriting; timestamp dropped, per G7 decision D2).
 //   - Agg without GroupBy → scalar reduce: BatchAggregation with no key
-//     columns, a single output row (first-seen tags + agg result).
+//     columns, a single output row, or one per shard for a partial
+//     (first-seen tags + agg result).
 //   - GroupBy without Agg → raw GroupBy: a first-seen-row-per-group
 //     BatchGroupBy, schema-preserving.
 //
