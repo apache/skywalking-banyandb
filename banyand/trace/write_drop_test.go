@@ -318,3 +318,30 @@ func TestBuildRowTagsTimestampCardinality(t *testing.T) {
 	}
 	require.Empty(t, timestamps)
 }
+
+// TestWriteCallbackDropsATimestampIndexBeyondTheTags is a regression test for an
+// index-out-of-range panic in writeCallback.handle. A trace write whose tag_spec locates the
+// timestamp tag at an index past the number of tags actually sent must be dropped as an invalid
+// timestamp, exactly like any other bad-timestamp row, rather than panic the whole write batch.
+func TestWriteCallbackDropsATimestampIndexBeyondTheTags(t *testing.T) {
+	repo := &schemaRepo{Repository: dropRepository{}}
+	counter := meter.NewMockCounter(gomock.NewController(t))
+	counter.EXPECT().Inc(float64(1), heldGroup, string(common.DropReasonInvalidTimestamp)).Times(1)
+	w := &writeCallback{
+		l:          logger.GetLogger("test-trace-drop-spec"),
+		schemaRepo: repo,
+		drops:      common.NewWriteDrops[resourceSchema.Group](counter, repo),
+	}
+
+	// One tag is sent, but the spec names three tags with the timestamp tag "ts" last, so "ts"
+	// resolves to index 2 - past the single tag. Before the fix this indexed Tags out of range.
+	row := traceWrite(heldGroup, segment,
+		&modelv1.TagValue{Value: &modelv1.TagValue_Timestamp{Timestamp: timestamppb.New(time.Unix(1_800_000_000, 0))}},
+	)
+	row.Request.TagSpec = &tracev1.TagSpec{TagNames: []string{"trace_id", "span_id", "ts"}}
+
+	require.NotPanics(t, func() {
+		reply := w.Rev(context.Background(), bus.NewMessage(1, []any{row}))
+		require.Nil(t, reply.Data(), "counting a drop leaves the acknowledgement as it was")
+	})
+}

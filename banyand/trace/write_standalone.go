@@ -107,6 +107,10 @@ func (w *writeCallback) handle(dst map[string]*tracesInGroup, writeEvent *tracev
 	if err != nil {
 		return nil, err
 	}
+	if idx < 0 || idx >= len(writeEvent.Request.Tags) {
+		return nil, common.NewRowDropError(common.DropReasonInvalidTimestamp,
+			fmt.Errorf("timestamp tag %q is at index %d but the row carries %d tags", stm.schema.TimestampTagName, idx, len(writeEvent.Request.Tags)))
+	}
 	t := writeEvent.Request.Tags[idx].GetTimestamp().AsTime().Local()
 	if err = timestamp.Check(t); err != nil {
 		return nil, common.NewRowDropError(common.DropReasonInvalidTimestamp, fmt.Errorf("invalid timestamp: %w", err))
