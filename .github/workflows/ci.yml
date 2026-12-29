@@ -18,11 +18,6 @@ name: Continuous Integration
 
 on:
   pull_request:
-    paths-ignore:
-      - 'canopy/**'
-      - 'docs/**'
-      - '**.md'
-      - '.github/workflows/canopy.yml'
   push:
     branches:
       - main
@@ -35,8 +30,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Select checks
+    runs-on: ubuntu-24.04
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      build_system: ${{ steps.filter.outputs.build_system }}
+      fodc_e2e: ${{ steps.filter.outputs.fodc_e2e }}
+      trace_e2e: ${{ steps.filter.outputs.trace_e2e }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Test change selection
+        run: python3 -B -m unittest discover -s scripts/ci -p 'test_ci_changes.py'
+      - name: Select checks from the PR diff
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            python3 scripts/ci/ci_changes.py "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci/ci_changes.py --all >> "$GITHUB_OUTPUT"
+          fi
   prepare:
     name: Prepare (Generate)
+    needs: [changes]
+    if: needs.changes.outputs.backend == 'true'
     uses: ./.github/workflows/prepare.yml
   check:
     name: Check
@@ -51,24 +74,12 @@ jobs:
         uses: ./.github/actions/setup-build-env
         with:
           download-artifacts: 'true'
-          # The license artifacts below are generated in the pinned build
-          # environment, which needs a Buildx-capable builder. The default
-          # Docker driver cannot always export a local cache, so the canonical
-          # builder is requested explicitly.
-          setup-docker: 'true'
-          # Buildx only. The pinned image is amd64-only (PLATFORM is a constant in
-          # dockerize.mk, not an override) and the runner is amd64, so nothing here
-          # is ever emulated. QEMU is disabled deliberately: it needs a privileged
-          # container to install binfmt handlers, and adding a privileged step to
-          # the most important job in CI to support a platform we do not build is a
-          # bad trade.
-          setup-qemu: 'false'
       - name: Cache Tools
         uses: actions/cache@v6
         id: cache-tool
         with:
           path: bin
-          key: ${{ runner.os }}-${{ runner.arch }}-generate-tool-${{ hashFiles('scripts/build/version.mk', 'go.mod') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-check-tool-${{ hashFiles('scripts/build/version.mk', 'go.mod') }}
       - name: Run consistency check
         run: |
           if [ ! -z "`git status -s`" ]; then \
@@ -87,12 +98,54 @@ jobs:
         run: make license-check
       - name: Check requirements
         run: make check-req
+      - name: Check
+        run: make check-format
+  build:
+    name: Build and MCP tests
+    runs-on: ubuntu-24.04
+    needs: [prepare]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-tags: true
+      - uses: ./.github/actions/setup-build-env
       - name: Build binaries and MCP dist
         run: make build
       - name: Test MCP (Go validator tool + TypeScript safety layer)
         run: make -C mcp test
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    needs: [prepare]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-tags: true
+      - uses: ./.github/actions/setup-build-env
+      - name: Cache tools
+        uses: actions/cache@v6
+        with:
+          path: bin
+          key: ${{ runner.os }}-${{ runner.arch }}-lint-tool-${{ hashFiles('scripts/build/version.mk', 'go.mod') }}
       - name: Lint
         run: make lint
+  licenses:
+    name: Dependency licenses
+    runs-on: ubuntu-24.04
+    needs: [prepare]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-tags: true
+      - uses: ./.github/actions/setup-build-env
+        with:
+          setup-docker: 'true'
+          setup-qemu: 'false'
+      - name: Cache tools
+        uses: actions/cache@v6
+        with:
+          path: bin
+          key: ${{ runner.os }}-${{ runner.arch }}-licenses-tool-${{ hashFiles('scripts/build/version.mk', 'go.mod') }}
       # Both paths run, each snapshotted, then compared, so a broken image
       # cannot hide a license change and a license change cannot hide a broken
       # image. There is no cross-host matrix: `eol=lf` normalizes the checkout and
@@ -102,8 +155,7 @@ jobs:
       - name: Generate dependency licenses (native baseline)
         run: make license-dep
       - name: Capture the native manifest
-        # Written outside the worktree: an untracked file here would make the
-        # `make check-format` step below fail on a dirty `git status`.
+        # Keep temporary manifests outside the generated license tree.
         run: make license-manifest > ${{ runner.temp }}/native.manifest
       - name: Generate dependency licenses (Docker, canonical)
         run: make docker-license-dep
@@ -111,8 +163,8 @@ jobs:
         run: make license-manifest > ${{ runner.temp }}/canonical.manifest
       - name: Native and canonical output must be byte-identical
         run: diff -u ${{ runner.temp }}/native.manifest ${{ runner.temp }}/canonical.manifest
-      - name: Check
-        run: make check-format
+      - name: Verify generated license outputs against committed files
+        run: make check-license-outputs
   vuln-check:
     name: Vulnerability Scan
     runs-on: ubuntu-24.04
@@ -133,148 +185,77 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-vuln-tool-${{ hashFiles('scripts/build/version.mk', 'go.mod') }}
       - name: Run govulncheck (stdlib + dependency CVEs)
         run: make vuln-check
-  detect_fodc_e2e_changes:
-    name: Detect FODC E2E Changes
-    runs-on: ubuntu-24.04
-    needs: [prepare]
-    outputs:
-      should_run: ${{ steps.filter.outputs.should_run }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Detect changed files for FODC E2E
-        id: filter
-        run: |
-          set -euo pipefail
-
-          should_run=true
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            should_run=false
-            base_sha="${{ github.event.pull_request.base.sha }}"
-            head_sha="${{ github.event.pull_request.head.sha }}"
-            changed_files="$(git diff --name-only "${base_sha}" "${head_sha}")"
-            while IFS= read -r changed_file; do
-              case "${changed_file}" in
-                fodc/*|test/fodc/*|banyand/*|api/proto/*|scripts/build/*)
-                  should_run=true
-                  break
-                  ;;
-                .github/actions/setup-build-env/*|.github/workflows/test-fodc-e2e.yml|.github/workflows/prepare.yml|.github/workflows/ci.yml)
-                  should_run=true
-                  break
-                  ;;
-              esac
-            done <<< "${changed_files}"
-          fi
-
-          echo "should_run=${should_run}" >> "${GITHUB_OUTPUT}"
-  detect_trace_pipeline_e2e_changes:
-    name: Detect Trace Pipeline E2E Changes
-    runs-on: ubuntu-24.04
-    needs: [prepare]
-    outputs:
-      should_run: ${{ steps.filter.outputs.should_run }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Detect changed files for trace pipeline E2E
-        id: filter
-        run: |
-          set -euo pipefail
-
-          should_run=true
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            should_run=false
-            base_sha="${{ github.event.pull_request.base.sha }}"
-            head_sha="${{ github.event.pull_request.head.sha }}"
-            changed_files="$(git diff --name-only "${base_sha}" "${head_sha}")"
-            while IFS= read -r changed_file; do
-              case "${changed_file}" in
-                banyand/trace/*|pkg/pipeline/sdk/*|test/plugins/_latencystatussampler/*|test/cases/tracepipeline/*|test/e2e/tracepipeline/*)
-                  should_run=true
-                  break
-                  ;;
-                .github/actions/setup-build-env/*|.github/workflows/test-trace-pipeline-e2e.yml|.github/workflows/prepare.yml|.github/workflows/ci.yml)
-                  should_run=true
-                  break
-                  ;;
-              esac
-            done <<< "${changed_files}"
-          fi
-
-          echo "should_run=${should_run}" >> "${GITHUB_OUTPUT}"
-  test-gate:
-    name: Enable Tests
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    steps:
-      - run: echo 'Tests enabled'
   test-banyand:
     name: Test Banyand
-    needs: [prepare, test-gate]
+    needs: [prepare, changes]
+    if: github.event_name == 'pull_request'
     uses: ./.github/workflows/test-banyand.yml
   test-bydbctl:
     name: Test Bydbctl
-    needs: [prepare, test-gate]
+    needs: [prepare, changes]
+    if: github.event_name == 'pull_request'
     uses: ./.github/workflows/test-bydbctl.yml
   test-fodc:
     name: Test FODC
-    needs: [prepare, test-gate]
+    needs: [prepare, changes]
+    if: github.event_name == 'pull_request'
     uses: ./.github/workflows/test-fodc.yml
   build-system:
     name: Build System (Linux / macOS / Windows)
-    needs: [prepare, test-gate]
+    needs: [changes]
+    if: needs.changes.outputs.build_system == 'true'
     uses: ./.github/workflows/test-build-system.yml
   test-fodc-e2e:
     name: Test FODC E2E
-    needs: [prepare, detect_fodc_e2e_changes, test-gate]
+    needs: [prepare, changes]
+    if: github.event_name == 'pull_request'
     uses: ./.github/workflows/test-fodc-e2e.yml
     with:
-      should_run: ${{ github.event_name != 'pull_request' || needs.detect_fodc_e2e_changes.outputs.should_run == 'true' }}
+      should_run: ${{ needs.changes.outputs.fodc_e2e == 'true' }}
   test-trace-pipeline-e2e:
     name: Test Trace Pipeline E2E
-    needs: [prepare, detect_trace_pipeline_e2e_changes, test-gate]
+    needs: [prepare, changes]
+    if: github.event_name == 'pull_request'
     uses: ./.github/workflows/test-trace-pipeline-e2e.yml
     with:
-      should_run: ${{ github.event_name != 'pull_request' || needs.detect_trace_pipeline_e2e_changes.outputs.should_run == 'true' }}
+      should_run: ${{ needs.changes.outputs.trace_e2e == 'true' }}
   test-pkg:
     name: Test Pkg
-    needs: [prepare, test-gate]
+    needs: [prepare, changes]
+    if: github.event_name == 'pull_request'
     uses: ./.github/workflows/test-pkg.yml
   test-integration-standalone:
     name: Test Integration Standalone
-    needs: [prepare, test-gate]
+    needs: [prepare, changes]
+    if: github.event_name == 'pull_request'
     uses: ./.github/workflows/test-integration-standalone.yml
+    with:
+      timezones: '["UTC"]'
   test-integration-distributed:
     name: Test Integration Distributed
-    needs: [prepare, test-gate]
+    needs: [prepare, changes]
+    if: github.event_name == 'pull_request'
     uses: ./.github/workflows/test-integration-distributed.yml
+    with:
+      timezones: '["UTC"]'
   e2e:
     name: E2E Tests
-    needs: [prepare, test-gate]
+    needs: [prepare, changes]
+    if: github.event_name == 'pull_request'
     uses: ./.github/workflows/e2e.yml
 
   result:
     name: Continuous Integration
     runs-on: ubuntu-24.04
-    if: |
-      always() &&
-      needs.check.result == 'success' &&
-      needs.vuln-check.result == 'success' &&
-      needs.detect_fodc_e2e_changes.result == 'success' &&
-      needs.detect_trace_pipeline_e2e_changes.result == 'success' &&
-      (needs.test-gate.result == 'skipped' || success()) &&
-      needs.build-system.result == 'success'
+    if: always()
     needs:
+      - changes
+      - prepare
       - check
+      - build
+      - lint
+      - licenses
       - vuln-check
-      - detect_fodc_e2e_changes
-      - detect_trace_pipeline_e2e_changes
-      - test-gate
       - test-banyand
       - test-bydbctl
       - test-fodc
@@ -286,4 +267,37 @@ jobs:
       - test-integration-distributed
       - e2e
     steps:
-      - run: echo 'success'
+      - name: Check required job results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import sys
+
+          jobs = json.loads(os.environ['NEEDS'])
+          selected = jobs['changes']['outputs']
+          if any(selected.get(key) not in ('true', 'false')
+                 for key in ('backend', 'build_system', 'fodc_e2e', 'trace_e2e')):
+              sys.exit('::error::Change selection did not produce valid outputs')
+          required = {'changes'}
+          if selected.get('backend') == 'true':
+              required.update({'prepare', 'check', 'build', 'lint', 'licenses', 'vuln-check'})
+              if os.environ['EVENT_NAME'] == 'pull_request':
+                  required.update({
+                      'test-banyand', 'test-bydbctl', 'test-fodc', 'test-fodc-e2e',
+                      'test-trace-pipeline-e2e', 'test-pkg',
+                      'test-integration-standalone', 'test-integration-distributed', 'e2e',
+                  })
+          if selected.get('build_system') == 'true':
+              required.add('build-system')
+          failed = [name for name, job in jobs.items()
+                    if job['result'] in ('failure', 'cancelled')
+                    or (name in required and job['result'] != 'success')]
+          if failed:
+              print('::error::Required checks did not pass: ' + ', '.join(sorted(failed)))
+              sys.exit(1)
+          print('All selected checks passed')
+          PYTHON

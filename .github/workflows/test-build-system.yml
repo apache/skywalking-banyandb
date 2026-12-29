@@ -42,7 +42,7 @@ on:
   # -- and GitHub reports that as "this run likely failed because of a workflow
   # file issue" with no job output at all.
   # Called by ci.yml (jobs.build-system.uses) and gated from its result job, so it
-  # runs on every pull_request and on push to main exactly once. It previously
+  # runs for build-related PR changes and on push to main. It previously
   # ALSO carried its own pull_request and push triggers, which meant every PR ran
   # the whole matrix twice -- once standalone and once through the caller -- and
   # showed two sets of checks under the same names.
