@@ -202,12 +202,8 @@ function readPublish(samples: readonly Sample[], t: number): Publish {
 
 interface PublishSum {
   perSecond?: number;
-  readonly before: Map<number, number>;
-  readonly after: Map<number, number>;
-}
-
-function addBuckets(sum: Map<number, number>, buckets: ReadonlyMap<number, number>) {
-  for (const [le, count] of buckets) sum.set(le, (sum.get(le) ?? 0) + count);
+  // Per second as well, or a liaison with a longer interval would weigh more in the p99.
+  readonly buckets: Map<number, number>;
 }
 
 // Adds up what each liaison did since its own previous sample. Adding up their counters first would
@@ -222,21 +218,22 @@ function buildPublish(liaisons: readonly { readonly prev?: Publish; readonly cur
       errorsPerMinute = (errorsPerMinute ?? 0) + ((cur.errors - prev.errors) / seconds) * 60;
     }
     for (const [node, p] of cur.targets) {
-      const sum: PublishSum = targets.get(node) ?? { before: new Map(), after: new Map() };
+      const sum: PublishSum = targets.get(node) ?? { buckets: new Map() };
       targets.set(node, sum);
       // The counters appear with the first send, so a previous sample without them means none yet.
-      const before = prev?.targets.get(node) ?? { started: 0, buckets: new Map() };
+      const before = prev?.targets.get(node) ?? { started: 0, buckets: new Map<number, number>() };
       if (!prev || p.started < before.started) continue;
       sum.perSecond = (sum.perSecond ?? 0) + (p.started - before.started) / seconds;
-      addBuckets(sum.before, before.buckets);
-      addBuckets(sum.after, p.buckets);
+      for (const [le, count] of p.buckets) {
+        sum.buckets.set(le, (sum.buckets.get(le) ?? 0) + (count - (before.buckets.get(le) ?? 0)) / seconds);
+      }
     }
   }
   return {
-    targets: [...targets].map(([node, { perSecond, before, after }]) => ({
+    targets: [...targets].map(([node, { perSecond, buckets }]) => ({
       node,
       perSecond,
-      latency: { stat: 'p99' as const, ms: toMs(quantileBetween(before, after, 0.99)) },
+      latency: { stat: 'p99' as const, ms: toMs(quantileBetween(new Map(), buckets, 0.99)) },
     })),
     errorsPerMinute,
   };

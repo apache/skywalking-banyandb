@@ -928,17 +928,18 @@ describe('/monitor/snapshot in cluster mode', () => {
   });
 
   describe('with a second liaison', () => {
-    // liaison-1 publishes to the same data node; every send finished within 5 to 10 ms.
-    const liaison1 = (sent: number, errors: number) => {
-      const labels = 'pod_name="liaison-1",node_role="ROLE_LIAISON",operation="batch-write",remote_role="data",remote_node="10.0.5.21:17912"';
+    // A liaison's publish to the same data node: sends within 5 ms are fast, the others took 5 to 10 ms.
+    const publisher = (pod: string, sent: number, fast: number, errors: number) => {
+      const labels = `pod_name="${pod}",node_role="ROLE_LIAISON",operation="batch-write",remote_role="data",remote_node="10.0.5.21:17912"`;
       return [
         `banyandb_queue_pub_total_started{${labels}} ${sent}`,
         `banyandb_queue_pub_total_err{${labels},error_type="non_transient"} ${errors}`,
-        `banyandb_queue_pub_total_latency_bucket{${labels},le="0.005"} 0`,
+        `banyandb_queue_pub_total_latency_bucket{${labels},le="0.005"} ${fast}`,
         `banyandb_queue_pub_total_latency_bucket{${labels},le="0.01"} ${sent}`,
         `banyandb_queue_pub_total_latency_bucket{${labels},le="+Inf"} ${sent}`,
       ].join('\n');
     };
+    const liaison1 = (sent: number, errors: number) => publisher('liaison-1', sent, 0, errors);
     const nodes = topology([{ roles: ['ROLE_LIAISON'], labels: { pod_name: 'liaison-1' } }]);
     const publishAt = async (...bodies: string[]) => {
       scrapes(...bodies.map((body): [string, string] => [body, nodes]));
@@ -960,6 +961,17 @@ describe('/monitor/snapshot in cluster mode', () => {
       // liaison-1 adds 40 sends and 2 errors in the 20 s since its last sample.
       expect(returned.targets[0].perSecond).toBeCloseTo(3);
       expect(returned.errorsPerMinute).toBeCloseTo(6);
+    });
+
+    it('keeps the p99 of steady traffic when one liaison missed a scrape', async () => {
+      // Every 10 s, liaison-0 makes 990 fast sends and liaison-1 makes 10 slow ones.
+      const fast = (step: number) => publisher('liaison-0', 990 * step, 990 * step, 0);
+      const slow = (step: number) => `\n${publisher('liaison-1', 10 * step, 0, 0)}`;
+      const [, steady, , returned] = await publishAt(fast(1) + slow(1), fast(2) + slow(2), fast(3), fast(4) + slow(4));
+      for (const publish of [steady, returned]) {
+        expect(publish.targets[0].perSecond).toBeCloseTo(100);
+        expect(publish.targets[0].latency.ms).toBeCloseTo(5);
+      }
     });
 
     it('leaves out a liaison that is new or has restarted until its next scrape', async () => {
