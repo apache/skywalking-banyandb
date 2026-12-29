@@ -85,9 +85,10 @@ func mergeTopNParts(t *testing.T, rows []*measurev1.InternalWriteRequest) []*mea
 }
 
 // TestTopNRankingAfterPartMerges stores several results of a minute in parts of their own and merges every possible choice
-// of them. Whatever is merged, a query of the remaining results has to give the ranking of the last values.
+// of them. With a counter for each entity, a query of the remaining results has to give the ranking of the last values,
+// whatever is merged.
 func TestTopNRankingAfterPartMerges(t *testing.T) {
-	const entities, counters, rounds, minute = 200, 50, 5, 10
+	const entities, counters, ranks, rounds, minute = 200, 200, 50, 5, 10
 	for _, sort := range []modelv1.Sort{modelv1.Sort_SORT_DESC, modelv1.Sort_SORT_ASC} {
 		t.Run(sort.String(), func(t *testing.T) {
 			rnd := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // the test needs the same values in every run
@@ -97,10 +98,7 @@ func TestTopNRankingAfterPartMerges(t *testing.T) {
 				for i := range entities {
 					entries = append(entries, topNEntry{entity: fmt.Sprintf("endpoint-%d", i), value: rnd.Int64N(1_000_000)})
 				}
-				// The ranking forgets what it has pushed out, so it is exact only if the best values come last.
-				ranked := bestTopN(entries, entities, sort)
-				slices.Reverse(ranked)
-				for _, entry := range ranked {
+				for _, entry := range entries {
 					points = append(points, topNPoint{entity: entry.entity, minute: minute, value: entry.value, pause: 10 * time.Millisecond})
 				}
 				// longer than the flush interval of a minute, so each round is stored.
@@ -109,7 +107,7 @@ func TestTopNRankingAfterPartMerges(t *testing.T) {
 			points = append(points, topNPoint{entity: "last", minute: minute + 1})
 			rows := flushedTopNRows(t, counters, sort, minute, points)
 			require.Greater(t, len(rows), 2, "the test needs several results of the minute")
-			want := latestTopN(points, minute, counters, sort)
+			want := latestTopN(points, minute, ranks, sort)
 			for choice := range 1 << len(rows) {
 				var chosen, remaining []*measurev1.InternalWriteRequest
 				for i, row := range rows {
@@ -126,7 +124,7 @@ func TestTopNRankingAfterPartMerges(t *testing.T) {
 				slices.SortFunc(remaining, func(a, b *measurev1.InternalWriteRequest) int {
 					return cmp.Compare(b.Request.DataPoint.Version, a.Request.DataPoint.Version)
 				})
-				require.Equal(t, want, mergeTopNRows(t, remaining, MaxTopNValuesCount, counters, sort), "results merged on disk: %05b", choice)
+				require.Equal(t, want, mergeTopNRows(t, remaining, MaxTopNValuesCount, ranks, sort), "results merged on disk: %05b", choice)
 			}
 		})
 	}

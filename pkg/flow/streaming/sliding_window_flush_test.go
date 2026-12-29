@@ -438,9 +438,8 @@ func TestMixedWindowsStoreTheSameTopN(t *testing.T) {
 					minutes[result.TimestampMillis()] = ranks
 				}
 				for group, tuples := range result.Data().(map[string][]*Tuple2[int64]) {
-					// the items that have left come first, the ranking is complete in each result of a group.
 					values := make([]int64, 0, topNum)
-					for _, tuple := range tuples[max(0, len(tuples)-topNum):] {
+					for _, tuple := range tuples {
 						values = append(values, tuple.V1)
 					}
 					ranks[group] = values
@@ -512,51 +511,17 @@ func BenchmarkTopNWindows(b *testing.B) {
 	}
 }
 
-// TestTopNSnapshotHoldsItemsThatLeftTheRanking checks that each snapshot has the latest value of all items an earlier one has.
-func TestTopNSnapshotHoldsItemsThatLeftTheRanking(t *testing.T) {
-	record := func(key uint64, value int64) []flow.StreamRecord {
-		return []flow.StreamRecord{flow.NewStreamRecord(flow.Data{key, "service", value}, 0)}
-	}
-	for _, tt := range []struct {
-		name    string
-		updates [][2]int64
-		// want holds the values of the next snapshot by item, the items that have left the ranking first.
-		want [][2]int64
-	}{
-		{name: "pushed out by a better item", updates: [][2]int64{{1, 10}, {3, 80}}, want: [][2]int64{{1, 10}, {2, 90}, {3, 80}}},
-		{name: "updated after it was pushed out", updates: [][2]int64{{1, 10}, {3, 80}, {1, 5}}, want: [][2]int64{{1, 5}, {2, 90}, {3, 80}}},
-		{name: "back in the ranking", updates: [][2]int64{{1, 10}, {3, 80}, {1, 85}}, want: [][2]int64{{2, 90}, {1, 85}}},
-		{name: "pushed out before it was stored", updates: [][2]int64{{3, 95}, {4, 99}, {5, 101}}, want: [][2]int64{{2, 90}, {5, 101}, {1, 100}}},
-		{name: "pushed out unchanged", updates: [][2]int64{{3, 95}}, want: [][2]int64{{2, 90}, {1, 100}, {3, 95}}},
-		{name: "changed after it was pushed out", updates: [][2]int64{{3, 95}, {2, 50}}, want: [][2]int64{{2, 50}, {1, 100}, {3, 95}}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			aggregator := topNTestFactory(2)()
-			aggregator.Add(record(1, 100))
-			aggregator.Add(record(2, 90))
-			require.Len(t, aggregator.Snapshot().(map[string][]*Tuple2[int64])["service"], 2)
-			for _, update := range tt.updates {
-				aggregator.Add(record(uint64(update[0]), update[1]))
-			}
-			tuples := aggregator.Snapshot().(map[string][]*Tuple2[int64])["service"]
-			got := make([][2]int64, 0, len(tuples))
-			for _, tuple := range tuples {
-				got = append(got, [2]int64{int64(tuple.V2.Data().(flow.Data)[0].(uint64)), tuple.V1})
-			}
-			require.Len(t, got, len(tt.want))
-			left := len(tt.want) - 2
-			require.ElementsMatch(t, tt.want[:left], got[:left])
-			require.Equal(t, tt.want[left:], got[left:])
-
-			aggregator.Add(record(9, 1000))
-			next := make(map[int64]int64)
-			for _, tuple := range aggregator.Snapshot().(map[string][]*Tuple2[int64])["service"] {
-				next[int64(tuple.V2.Data().(flow.Data)[0].(uint64))] = tuple.V1
-			}
-			require.Len(t, next, len(got)+1)
-			for _, item := range got {
-				require.Equal(t, item[1], next[item[0]], "the next snapshot has to hold item %d too", item[0])
-			}
-		})
+// TestTopNSnapshotHoldsOnlyTheRanking checks that a snapshot never has more items than the ranking keeps, however many
+// have left it since an earlier snapshot.
+func TestTopNSnapshotHoldsOnlyTheRanking(t *testing.T) {
+	aggregator := topNTestFactory(2)()
+	for round := range uint64(5) {
+		for _, key := range []uint64{2 * round, 2*round + 1} {
+			aggregator.Add([]flow.StreamRecord{flow.NewStreamRecord(flow.Data{key, "service", int64(100 + key)}, 0)})
+		}
+		tuples := aggregator.Snapshot().(map[string][]*Tuple2[int64])["service"]
+		require.Len(t, tuples, 2)
+		require.Equal(t, int64(100+2*round+1), tuples[0].V1)
+		require.Equal(t, int64(100+2*round), tuples[1].V1)
 	}
 }

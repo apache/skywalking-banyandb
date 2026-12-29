@@ -521,10 +521,6 @@ func (t *topNStreamingProcessor[K]) writeStreamRecord(record flow.StreamRecord, 
 		}
 		topNValue.Reset()
 		topNValue.setMetadata(t.topNSchema.GetFieldName(), t.m.Entity.TagNames)
-		// A value with more items could not be read. The first tuples only correct items that have left the ranking.
-		if excess := len(tuples) - maxTopNValuesCount; excess > 0 {
-			tuples = tuples[excess:]
-		}
 		// A group batch mixes tuples of several source shards. They are still aggregated into one row: rows of
 		// one group and window share a series and a timestamp, so a row per source shard would overwrite each other.
 		for _, tuple := range tuples {
@@ -1347,7 +1343,10 @@ func mergeTopNBinaryValues[K streaming.TopSortKey](
 }
 
 func putEntitiesToAggregator[K streaming.TopSortKey](topNValue *TopNValue[K], aggregator PostProcessor[K], timestamp uint64, version int64) {
-	for i, entityList := range topNValue.entities {
+	// A stored ranking begins with its best item. The last one goes first, so that an item whose value got worse is
+	// corrected before a better one needs its place.
+	for i := len(topNValue.entities) - 1; i >= 0; i-- {
+		entityList := topNValue.entities[i]
 		entityValues := make(pbv1.EntityValues, len(entityList))
 		copy(entityValues, entityList)
 		aggregator.Put(entityValues, topNValue.values[i], timestamp, version)

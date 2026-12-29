@@ -84,26 +84,9 @@ type topNAggregatorGroup[K TopSortKey] struct {
 type topNAggregator[K TopSortKey] struct {
 	group *topNAggregatorGroup[K]
 	heap  *topNHeap[K]
-	dict  map[uint64]topNItem[K]
-	// left holds the items that an earlier snapshot contains and that are not in the ranking now, with their latest value.
-	// Every snapshot contains them. A query merges the stored snapshots of a window by item, and a merge of parts keeps
-	// only the newest of its snapshots, so an old value stays visible unless each newer snapshot corrects it.
-	left  map[uint64]topNLeft[K]
+	dict  map[uint64]K
 	name  string
 	dirty bool
-}
-
-// topNItem is an item in the ranking.
-type topNItem[K TopSortKey] struct {
-	sortKey K
-	// stored tells that an earlier snapshot contains the item.
-	stored bool
-}
-
-// topNLeft is an item that has left the ranking.
-type topNLeft[K TopSortKey] struct {
-	sortKey K
-	record  flow.StreamRecord
 }
 
 // topNConfig holds configuration for TopN aggregation.
@@ -154,18 +137,15 @@ func (t *topNAggregatorGroup[K]) Add(input []flow.StreamRecord) {
 		sortKey := t.sortKeyExtractor(item)
 		groupKey := t.config.groupKeyExtractor(item)
 		aggregator := t.getOrCreateGroup(groupKey)
-		ranked := aggregator.removeExistedItem(key)
-		ranked.sortKey = sortKey
+		aggregator.removeExistedItem(key)
 		if aggregator.checkSortKeyInBufferRange(sortKey) {
 			if t.config.l != nil {
 				if e := t.config.l.Debug(); e.Enabled() {
 					e.Str("group", groupKey).Uint64("key", key).Time("elem_ts", time.Unix(0, item.TimestampMillis()*int64(time.Millisecond))).Msg("put into topN buffer")
 				}
 			}
-			aggregator.put(key, ranked, item)
+			aggregator.put(key, sortKey, item)
 			aggregator.doCleanUp()
-		} else if ranked.stored {
-			aggregator.leave(key, sortKey, item)
 		}
 	}
 }
@@ -174,23 +154,13 @@ func (t *topNAggregatorGroup[K]) Snapshot() interface{} {
 	groupRanks := make(map[string][]*Tuple2[K], len(t.dirtyGroups))
 	for _, aggregator := range t.dirtyGroups {
 		aggregator.dirty = false
-		// the items that have left come first: a value that is too long to be stored loses its first items.
-		all := make([]*Tuple2[K], 0, len(aggregator.left)+aggregator.heap.totalRecords())
-		for _, item := range aggregator.left {
-			all = append(all, &Tuple2[K]{V1: item.sortKey, V2: item.record})
-		}
-		for _, entry := range aggregator.heap.iterAll() {
+		entries := aggregator.heap.iterAll()
+		items := make([]*Tuple2[K], 0, aggregator.heap.totalRecords())
+		for _, entry := range entries {
 			for _, record := range entry.records {
-				all = append(all, &Tuple2[K]{V1: entry.sortKey, V2: record})
+				items = append(items, &Tuple2[K]{V1: entry.sortKey, V2: record})
 			}
 		}
-		for key, item := range aggregator.dict {
-			if !item.stored {
-				item.stored = true
-				aggregator.dict[key] = item
-			}
-		}
-		items := all[len(aggregator.left):]
 		// Sort items based on sort order
 		if t.config.sort == ASC {
 			sort.Slice(items, func(i, j int) bool {
@@ -201,7 +171,7 @@ func (t *topNAggregatorGroup[K]) Snapshot() interface{} {
 				return items[i].V1 > items[j].V1
 			})
 		}
-		groupRanks[aggregator.name] = all
+		groupRanks[aggregator.name] = items
 	}
 	t.dirtyGroups = t.dirtyGroups[:0]
 	if len(groupRanks) > 0 {
@@ -240,7 +210,7 @@ func (t *topNAggregatorGroup[K]) getOrCreateGroup(group string) *topNAggregator[
 	t.aggregatorGroup[group] = &topNAggregator[K]{
 		group: t,
 		heap:  newTopNHeap(lessFn),
-		dict:  make(map[uint64]topNItem[K]),
+		dict:  make(map[uint64]K),
 		name:  group,
 	}
 	return t.aggregatorGroup[group]
@@ -255,12 +225,7 @@ func (t *topNAggregator[K]) doCleanUp() {
 		return
 	}
 	l := worst.records
-	evicted := l[len(l)-1]
-	key := t.group.config.keyExtractor(evicted)
-	if item := t.dict[key]; item.stored {
-		t.leave(key, item.sortKey, evicted)
-	}
-	delete(t.dict, key)
+	delete(t.dict, t.group.config.keyExtractor(l[len(l)-1]))
 	if len(l) <= 1 {
 		t.heap.popWorst()
 	} else {
@@ -268,19 +233,10 @@ func (t *topNAggregator[K]) doCleanUp() {
 	}
 }
 
-func (t *topNAggregator[K]) put(key uint64, item topNItem[K], data flow.StreamRecord) {
+func (t *topNAggregator[K]) put(key uint64, sortKey K, data flow.StreamRecord) {
 	t.markDirty()
-	t.heap.put(item.sortKey, data)
-	t.dict[key] = item
-}
-
-// leave keeps an item that an earlier snapshot contains and that is not in the ranking.
-func (t *topNAggregator[K]) leave(key uint64, sortKey K, record flow.StreamRecord) {
-	t.markDirty()
-	if t.left == nil {
-		t.left = make(map[uint64]topNLeft[K])
-	}
-	t.left[key] = topNLeft[K]{record: record, sortKey: sortKey}
+	t.heap.put(sortKey, data)
+	t.dict[key] = sortKey
 }
 
 func (t *topNAggregator[K]) markDirty() {
@@ -310,21 +266,15 @@ func (t *topNAggregator[K]) checkSortKeyInBufferRange(sortKey K) bool {
 	return t.size() < t.group.config.cacheSize
 }
 
-// removeExistedItem removes the item from the ranking, or from the items that have left it. It returns the item, or the
-// zero value if it is in neither.
-func (t *topNAggregator[K]) removeExistedItem(key uint64) topNItem[K] {
-	if item, left := t.left[key]; left {
-		delete(t.left, key)
-		return topNItem[K]{sortKey: item.sortKey, stored: true}
-	}
-	existed, ok := t.dict[key]
+func (t *topNAggregator[K]) removeExistedItem(key uint64) {
+	existedSortKey, ok := t.dict[key]
 	if !ok {
-		return existed
+		return
 	}
 	delete(t.dict, key)
-	entry := t.heap.get(existed.sortKey)
+	entry := t.heap.get(existedSortKey)
 	if entry == nil {
-		return existed
+		return
 	}
 	l := entry.records
 	for idx := range l {
@@ -334,11 +284,10 @@ func (t *topNAggregator[K]) removeExistedItem(key uint64) topNItem[K] {
 		}
 	}
 	if len(l) == 0 {
-		t.heap.remove(existed.sortKey)
+		t.heap.remove(existedSortKey)
 	} else {
-		t.heap.update(existed.sortKey, l)
+		t.heap.update(existedSortKey, l)
 	}
-	return existed
 }
 
 func (t *topNAggregator[K]) size() int {

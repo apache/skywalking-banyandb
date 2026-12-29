@@ -139,11 +139,10 @@ func latestTopN(points []topNPoint, minute int64, counters int32, sort modelv1.S
 	return bestTopN(entries, counters, sort)
 }
 
-// TestTopNResultsHoldTheLatestValues lets the values of more entities than the ranking keeps rise and fall while their
-// minute is written, so entities leave the ranking after a result has been stored. The merge of the results has to give
-// the ranking of the last values.
+// TestTopNResultsHoldTheLatestValues lets the values of the entities rise and fall while their minute is written, with a
+// counter for each of them. The merge of the results has to give the ranking of the last values.
 func TestTopNResultsHoldTheLatestValues(t *testing.T) {
-	const entities, counters, rounds, minute = 200, 50, 4, 10
+	const entities, counters, ranks, rounds, minute = 200, 200, 50, 4, 10
 	for _, tt := range []struct {
 		name string
 		sort modelv1.Sort
@@ -163,10 +162,7 @@ func TestTopNResultsHoldTheLatestValues(t *testing.T) {
 				for i := range entities {
 					entries = append(entries, topNEntry{entity: fmt.Sprintf("endpoint-%d", i), value: rnd.Int64N(1_000_000)})
 				}
-				// The ranking forgets what it has pushed out, so it is exact only if the best values come last.
-				ranked := bestTopN(entries, entities, tt.sort)
-				slices.Reverse(ranked)
-				for _, entry := range ranked {
+				for _, entry := range entries {
 					points = append(points, topNPoint{entity: entry.entity, minute: minute, value: entry.value, pause: 10 * time.Millisecond})
 					if round >= rounds-tt.lateRounds {
 						points = append(points, topNPoint{entity: entry.entity, minute: minute + 1, value: entry.value, pause: 10 * time.Millisecond})
@@ -179,38 +175,12 @@ func TestTopNResultsHoldTheLatestValues(t *testing.T) {
 
 			rows := flushedTopNRows(t, counters, tt.sort, minute, points)
 			require.Greater(t, len(rows), 2, "the test needs several results of the minute")
-			want := latestTopN(points, minute, counters, tt.sort)
-			require.Equal(t, want, mergeTopNRows(t, rows, counters, counters, tt.sort), "merged and trimmed, oldest first")
+			want := latestTopN(points, minute, ranks, tt.sort)
+			require.Equal(t, want, mergeTopNRows(t, rows, counters, ranks, tt.sort), "merged and trimmed, oldest first")
 			slices.Reverse(rows)
-			require.Equal(t, want, mergeTopNRows(t, rows, MaxTopNValuesCount, counters, tt.sort), "merged by an aggregated query, newest first")
+			require.Equal(t, want, mergeTopNRows(t, rows, MaxTopNValuesCount, ranks, tt.sort), "merged by an aggregated query, newest first")
 		})
 	}
-}
-
-// TestTopNResultStaysReadable writes a result with more items than a stored value may have. The corrections at its
-// beginning give way, the ranking stays complete.
-func TestTopNResultStaysReadable(t *testing.T) {
-	const ranking, corrections = 100_000, 50_000
-	publisher := &capturePublisher{}
-	proc := newTopNStreamingProcessor[int64](
-		&databasev1.Measure{Entity: &databasev1.Entity{TagNames: []string{"endpoint_id"}}},
-		logger.GetLogger("topn-flush-test"), time.Minute,
-		&databasev1.TopNAggregation{Metadata: &commonv1.Metadata{Name: "topn", Group: "g"}, FieldName: "value", CountersNumber: ranking},
-		modelv1.Sort_SORT_DESC, nil, nil, &captureClient{publisher: publisher}, "", func(string) uint32 { return 2 },
-	)
-	tuples := make([]*streaming.Tuple2[int64], 0, corrections+ranking)
-	for i := range corrections {
-		tuples = append(tuples, topNTuple(fmt.Sprintf("left-%d", i), 1))
-	}
-	for i := range ranking {
-		tuples = append(tuples, topNTuple(fmt.Sprintf("ranked-%d", i), int64(2+ranking-i)))
-	}
-	require.NoError(t, proc.writeStreamRecord(flow.NewStreamRecord(map[string][]*streaming.Tuple2[int64]{"g": tuples}, 0), nil))
-	require.Len(t, publisher.rows, 1)
-	stored := mergeTopNRows(t, publisher.rows, MaxTopNValuesCount, MaxTopNValuesCount, modelv1.Sort_SORT_DESC)
-	require.Len(t, stored, MaxTopNValuesCount)
-	require.Equal(t, topNEntry{entity: fmt.Sprintf("ranked-%d", ranking-1), value: 3}, stored[ranking-1])
-	require.Equal(t, int64(1), stored[ranking].value)
 }
 
 // TestMergeTopNKeepsTheNewerValue merges and trims a result with an older one that still holds a value corrected since. The
@@ -223,7 +193,7 @@ func TestMergeTopNKeepsTheNewerValue(t *testing.T) {
 		{entity: "b", minute: 10, value: 80},
 		{entity: "last", minute: 11},
 	}
-	rows := flushedTopNRows(t, 1, modelv1.Sort_SORT_DESC, 10, points)
+	rows := flushedTopNRows(t, 2, modelv1.Sort_SORT_DESC, 10, points)
 	require.Len(t, rows, 2)
 	want := []topNEntry{{entity: "b", value: 80}}
 	require.Equal(t, want, mergeTopNRows(t, rows, 1, 1, modelv1.Sort_SORT_DESC))
