@@ -136,8 +136,7 @@ func (s *bucketReduceSource) fold(src int, batch *vectorized.RecordBatch, rows [
 		s.buckets++
 	}
 	part := &vectorized.RecordBatch{Schema: batch.Schema, Columns: batch.Columns, Len: batch.Len, Selection: rows}
-	// Shard ids are only unique within a storage group, so replicas are deduplicated per group.
-	if err := reducer.ConsumeScopedWithScratch(part, int64(s.set.sources[src].group), int64(src), &s.scratch); err != nil {
+	if err := reducer.ConsumeScopedWithScratch(part, s.set.sources[src].dedupScope, int64(src), &s.scratch); err != nil {
 		return err
 	}
 	if s.outSchema == nil {
