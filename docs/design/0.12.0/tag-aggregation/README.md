@@ -834,7 +834,7 @@ Replicas of a shard hold identical data, so selecting one copy per replica set i
 mechanism. It needs two fixes to be correct, because today's deduped unit is neither a shard nor
 a stage.
 
-**(a) Today's partial is per-node, and its shard label is a hint.** `computeKey`
+**(a) Before this design the partial was per-node, and its shard label a hint.** `computeKey`
 (`aggregation.go:523`) builds the group key from `keyIndices` — the group-by tags only — and
 `newGroup` stamps the group with the shard id of the *first row that created it*. A node holding
 shards 1 and 2 emits **one** partial for group `g` covering both, labelled with whichever shard
@@ -871,7 +871,8 @@ row carried. If `n1` labels itself `s0` the answer is right by luck; if it label
 `s0` is counted twice. Same data, same topology, different answer depending on row order.
 
 At `replicas=0` the table collapses to one row, node sets are disjoint, every shard is covered
-exactly once and the dedup never fires — consistent with this not having been observed.
+exactly once and the dedup never fires, except without a `GROUP BY`, where every partial was
+labelled shard 0.
 
 > **Fix:** in the map phase, add the shard-id column index to `keyIndices`. Each emitted row is
 > then exactly one shard's contribution, by construction rather than by labelling. The shard is
@@ -915,29 +916,13 @@ the stage prepended and the guarantee from (a) that the shard field is exact.
 values live on 3 shards emits 3 rows, not `shard_num` rows. Wire volume is therefore independent
 of cardinality: 1M distinct values cost at most `shard_num` integers per group.
 
-> ⚠️ **The fix ships with this work; the investigation runs alongside it.** Both (a) and (b)
-> describe today's `SUM`/`COUNT`/`MEAN` reduce, not something `COUNT_DISTINCT` introduces — so if
-> the analysis holds, a replicated cluster (`replicas ≥ 1`) is already mis-aggregating every
-> distributed `agg` query, silently and non-deterministically.
->
-> That does **not** make it a sequencing blocker. Making the partial per-shard is a small,
-> self-contained change that is correct whether or not the defect reproduces today: it costs one
-> extra entry in `keyIndices` and bounded extra partial rows, and it is the precondition that
-> makes replica dedup mean what it says. Build it as part of stage 5 rather than waiting on an
-> investigation to authorise it.
->
-> Run the experiment in parallel, because its outcome decides something the code change does not
-> — whether this is *also* a live defect that existing deployments need told about:
->
-> - stand up 4 data nodes, 4 shards, `replicas=1`, write a known dataset, and compare
->   `SUM(value)` from a distributed `agg` query against the same sum computed from a raw
->   (non-agg) scan of the same range;
-> - repeat at `replicas=0`, where the analysis predicts agreement.
->
-> Divergence at 1 and agreement at 0 confirms it. If it reproduces, the per-shard change is not
-> merely a refinement — it is a correctness fix for `SUM`/`COUNT`/`MEAN` that warrants its own
-> entry in `CHANGES.md`, and possibly a patch release, independently of this design. Same code
-> either way; a materially different thing to communicate.
+> **Status:** the experiment (4 data nodes, 4 shards) confirmed (a) for `SUM`/`COUNT`/`MEAN`/`MIN`/`MAX`, see
+> [apache/skywalking#14495](https://github.com/apache/skywalking/issues/14495): they could be wrong at `replicas=1`,
+> and without a `GROUP BY` even at `replicas=0`. All partials are per-shard now,
+> except those of index-mode measures, whose rows carry no shard id yet. In a group without replicas in any stage,
+> each data node is its own dedup scope: nothing is dropped when a shard moves or a query reads several stages, but
+> points that two nodes hold are counted twice. (b) is still open for groups with replicas, and `COUNT_DISTINCT` still
+> keeps only one node's count for a shard that moved, and for an index-mode measure.
 
 #### Composition and touch points
 
@@ -1243,9 +1228,8 @@ engine, and each new shape's validation lives directly in its analyzer
   `time_bucket`, and never receive a `COUNT_DISTINCT` response.
 - **No new configuration.** `COUNT_DISTINCT` either pushes down or the request is rejected, so
   there is no flag, no default to choose and no second path to keep warm. The §7.4 per-shard
-  partial ships as part of that single path rather than behind a gate, and is correct on its own
-  terms; only the question of whether it *also* fixes a live defect in `SUM`/`COUNT` is deferred
-  to the parallel experiment.
+  partial ships as part of that single path rather than behind a gate, and also fixes the
+  other aggregates.
 - **Mixed-version clusters.** A liaison that sends a `COUNT_DISTINCT` request to an older data
   node gets the node's existing unknown-function error rather than a wrong number, because
   `protoAggFuncToInternal` (`plan.go:167`) rejects enum values it does not know. **`time_bucket`
@@ -1350,8 +1334,7 @@ and `distributed.go`'s row-merge path.
     check that the partition arithmetic is right.
   - **Replicated-topology agreement** (§7.4): the same query and fixture must return the same
     number at `replicas=0` and `replicas=1`. This is the regression test the per-shard partial
-    exists for, and it is the one that would have caught the defect the 4a experiment is
-    investigating — so it belongs in the suite permanently, not just in the investigation.
+    exists for (`test/integration/distributed/replica_aggregation`).
 - **Bucketing needs its own unit coverage**, and two properties matter more than the happy path:
   - `bucketStart` agrees with `getWindowStart` (`sliding_window.go:302`) across a table of
     timestamps and widths, including a boundary timestamp (`ts % width == 0` stays put) and a
@@ -1460,7 +1443,7 @@ Each stage compiles and is testable on its own.
 | 2 | Time bucketing: `bucketStart`, `BatchTimeBucket`, streaming close + monotonicity guard on the part path, non-streaming map for index mode, conditional D2 reversal | `vectorized/measure/{aggregation,plan}.go`, `plan/analyzer.go`, new bucket operator |
 | 3 | Time bucketing distributed: bucket key in the node template, then the liaison k-way merge on bucket | `plan/distributed.go`, `reduce.go` |
 | 4 | `COUNT_DISTINCT` single node, with the per-value memory charge | `pkg/query/aggregation/distinct.go`, `aggregation.go`, `groupby.go` |
-| 4a | **Runs in parallel with 5, does not gate it**: the 4-node/`replicas=1` experiment (§7.4). Its outcome decides whether stage 5's per-shard partial is also a correctness fix for existing `SUM`/`COUNT`/`MEAN` — i.e. whether it needs a `CHANGES.md` entry and a possible patch release | test harness; `CHANGES.md` if confirmed |
+| 4a | **Done**: the 4-node/`replicas=1` experiment (§7.4) confirmed the defect for the existing aggregates | `test/integration/distributed/replica_aggregation`, `CHANGES.md` |
 | 5 | `COUNT_DISTINCT` distributed: push-down condition + rejection, shard in the map-phase key, `(stage, shard, group)` dedup, SUM reduce | `plan/analyzer.go`, `plan.go`, `aggregation.go`, `aggregation_reduce.go`, `plan/distributed.go` |
 | 6 | Guards: §5.3 width resolution, §6 matrix, multi-stage rejection, ambiguous-tag rejection, TopN, the `time_bucket` staleness check — no row-path rejection: that package was deleted (#1326) before this design was even merged, so there is no row path left to guard | `plan/analyzer.go` |
 | 7 | BydbQL (`COUNT(DISTINCT …)`, `TIME_BUCKET(…)`) and the `bydbctl` planner | `pkg/bydbql/{grammar,transformer}.go`, `bydbctl/internal/tui/planner/plan_types.go` |
@@ -1471,8 +1454,7 @@ Each stage compiles and is testable on its own.
 Stages 2–3 (time bucketing) and 4–5 (`COUNT_DISTINCT`) are independent of each other and both
 build on stage 1. Either pair can ship first; the ordering above front-loads bucketing because it
 is the smaller change and because it exercises the conditional-D2 output schema that stage 5 also
-depends on. Nothing in the table waits on 4a: the per-shard partial it concerns is built in
-stage 5 on its own merits, and 4a only determines how the result is *communicated*.
+depends on.
 
 Generated protobuf code is gitignored and rebuilt by `make -C api generate`. The full gate is
 `make pre-push`.
