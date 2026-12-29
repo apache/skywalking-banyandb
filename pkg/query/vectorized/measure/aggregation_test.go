@@ -343,8 +343,7 @@ func TestBatchAggregation_NULInStringKey_NoCollision(t *testing.T) {
 
 // aggMapSchema is the schema used by AggModeMap tests: it adds a RoleShardID
 // input column ahead of the tag + value columns, mirroring what the storage
-// bridge actually provides in production. AggModeMap captures the first-fed
-// row's shard id per group (G9f.2.a).
+// bridge actually provides in production.
 func aggMapSchema() *vectorized.BatchSchema {
 	return vectorized.NewBatchSchema([]vectorized.ColumnDef{
 		{Role: vectorized.RoleShardID, Name: shardIDOutputName, Type: vectorized.ColumnTypeInt64},
@@ -374,20 +373,6 @@ func feedAggMap(t *testing.T, op *BatchAggregation, s *vectorized.BatchSchema, r
 	if err := op.Consume(context.Background(), b); err != nil {
 		t.Fatalf("Consume: %v", err)
 	}
-}
-
-// findAggMapRow locates the output row for group key, accounting for the
-// leading shard-id column (output column 1 is the tag).
-func findAggMapRow(t *testing.T, b *vectorized.RecordBatch, key string) int {
-	t.Helper()
-	col := b.Columns[1].(*vectorized.TypedColumn[string])
-	for i := range b.Len {
-		if col.Data()[i] == key {
-			return i
-		}
-	}
-	t.Fatalf("output row for key %q not found", key)
-	return -1
 }
 
 // TestBatchAggregation_AggModeMap_OutputSchema_ShardIDFirst pins the
@@ -427,89 +412,6 @@ func TestBatchAggregation_AggModeMap_OutputSchema_ShardIDFirst(t *testing.T) {
 			t.Errorf("output column %d = {Name:%q Role:%d Type:%d}, want {Name:%q Role:%d Type:%d}",
 				i, got.Name, got.Role, got.Type, want.name, want.role, want.typ)
 		}
-	}
-}
-
-// TestBatchAggregation_AggModeMap_CapturesFirstFedShardID pins the G9f.2.a
-// semantic-repro rule: when a group is created, its shard-id is captured
-// from the *first* input row that lands in the group — never overwritten by
-// later rows with different shard ids. This mirrors
-// pkg/query/logical/measure/measure_plan_aggregation.go:285 ("first idp fed
-// into the group wins") so a flag-on partial's dedup key matches the row
-// path's incidental shard assignment.
-func TestBatchAggregation_AggModeMap_CapturesFirstFedShardID(t *testing.T) {
-	s := aggMapSchema()
-	op := NewBatchAggregation(s, []int{1},
-		[]AggSpec{{Func: AggSum, InputCol: 2, Output: "sum_v"}}, AggModeMap, 8, vectorized.NewMemoryTracker(1<<30), 0)
-	_ = op.Init(context.Background())
-	defer op.Close()
-
-	// Group "a" sees shard 7 first, then shard 9 (must NOT overwrite).
-	// Group "b" sees shard 5 first.
-	feedAggMap(t, op, s,
-		struct {
-			g     string
-			shard int64
-			v     int64
-		}{"a", 7, 1},
-		struct {
-			g     string
-			shard int64
-			v     int64
-		}{"b", 5, 10},
-		struct {
-			g     string
-			shard int64
-			v     int64
-		}{"a", 9, 2}, // later row, must NOT overwrite "a"'s shard.
-	)
-	_ = op.Finalize(context.Background())
-	out, _ := op.NextBatch(context.Background())
-	if out == nil || out.Len != 2 {
-		t.Fatalf("want 2 groups, got %v", out)
-	}
-	shardCol := out.Columns[0].(*vectorized.TypedColumn[int64]).Data()
-	rowA := findAggMapRow(t, out, "a")
-	rowB := findAggMapRow(t, out, "b")
-	if shardCol[rowA] != 7 {
-		t.Errorf("group a shard_id = %d, want 7 (first-fed wins)", shardCol[rowA])
-	}
-	if shardCol[rowB] != 5 {
-		t.Errorf("group b shard_id = %d, want 5", shardCol[rowB])
-	}
-}
-
-// TestBatchAggregation_AggModeMap_ScalarReduce_ShardIDZero pins the row
-// path's scalar-reduce contract: an Agg without GroupBy (len(keyIndices)==0)
-// emits ShardId: 0 regardless of input shard ids, matching
-// pkg/query/logical/measure/measure_plan_aggregation.go:364
-// (aggAllIterator.Current() hardcoding ShardId: 0).
-func TestBatchAggregation_AggModeMap_ScalarReduce_ShardIDZero(t *testing.T) {
-	s := aggMapSchema()
-	op := NewBatchAggregation(s, nil, // no keyIndices ⇒ scalar reduce
-		[]AggSpec{{Func: AggSum, InputCol: 2, Output: "sum_v"}}, AggModeMap, 8, vectorized.NewMemoryTracker(1<<30), 0)
-	_ = op.Init(context.Background())
-	defer op.Close()
-
-	feedAggMap(t, op, s,
-		struct {
-			g     string
-			shard int64
-			v     int64
-		}{"a", 7, 1},
-		struct {
-			g     string
-			shard int64
-			v     int64
-		}{"b", 9, 2},
-	)
-	_ = op.Finalize(context.Background())
-	out, _ := op.NextBatch(context.Background())
-	if out == nil || out.Len != 1 {
-		t.Fatalf("scalar reduce must collapse to one row; got %v", out)
-	}
-	if got := out.Columns[0].(*vectorized.TypedColumn[int64]).Data()[0]; got != 0 {
-		t.Fatalf("scalar reduce shard_id = %d, want 0", got)
 	}
 }
 

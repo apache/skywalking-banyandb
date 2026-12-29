@@ -123,7 +123,8 @@ func (b *runsBatch) build(schema *vectorized.BatchSchema, fast bool) *vectorized
 	inst := out.Columns[runsColInst].(*vectorized.TypedColumn[int64])
 	for _, r := range b.rows {
 		ts.Append(r.ts)
-		shard.Append(r.inst % 3)
+		// A series can span shards when the sharding key is not its entity.
+		shard.Append((r.inst + r.ts/10000) % 3)
 		note.Append(r.note)
 		svc.Append(r.svc)
 		inst.Append(r.inst)
@@ -367,6 +368,9 @@ func TestBatchAggregationRunsMatchPerRow(t *testing.T) {
 		"inst,svc": {keys: []int{runsColInst, runsColSvc}, wantRuns: true},
 		"note":     {keys: []int{runsColNote}, wantRuns: false},
 		"svc,note": {keys: []int{runsColSvc, runsColNote}, wantRuns: false},
+		// The keys of a partial, which the planner extends with the shard.
+		"shard":     {keys: []int{runsColShard}, wantRuns: true},
+		"svc,shard": {keys: []int{runsColSvc, runsColShard}, wantRuns: true},
 	}
 	shapes := map[string]func(rng *rand.Rand) []runsBatch{
 		"asc pages": func(rng *rand.Rand) []runsBatch { return runsTimeline(rng, 600, false, 300) },
@@ -407,6 +411,22 @@ func TestBatchAggregationRunsMatchPerRow(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestRunsFallBackWhenShardsInterleave cuts runs at shard changes only while the runs stay long enough to pay off.
+func TestRunsFallBackWhenShardsInterleave(t *testing.T) {
+	schema := runsSchema()
+	for rowsPerShard, wantRuns := range map[int64]bool{1: false, 100: true} {
+		batch := runsBatch{order: vectorized.TimeOrderAsc}
+		for i := int64(0); i < 300; i++ {
+			batch.rows = append(batch.rows, runsRow{svc: "a", ts: i / rowsPerShard * 10000, vi: i})
+		}
+		_, gotRuns := runAggregation(t, schema, []int{runsColShard}, AggModeMap, []runsBatch{batch}, true)
+		require.Equal(t, wantRuns, gotRuns > 0, "aggregation, %d rows per shard", rowsPerShard)
+		_, errText, gotBatches := runTimeBucket(t, schema, []int{runsColShard}, AggModeMap, false, []runsBatch{batch}, true)
+		require.Empty(t, errText)
+		require.Equal(t, wantRuns, gotBatches > 0, "time bucket, %d rows per shard", rowsPerShard)
 	}
 }
 
@@ -460,6 +480,8 @@ func TestBatchTimeBucketRunsMatchPerRow(t *testing.T) {
 		"bucket only": nil,
 		"svc":         {runsColSvc},
 		"svc,inst":    {runsColSvc, runsColInst},
+		"shard":       {runsColShard},
+		"svc,shard":   {runsColSvc, runsColShard},
 	}
 	shapes := map[string]struct {
 		build func(rng *rand.Rand) []runsBatch
