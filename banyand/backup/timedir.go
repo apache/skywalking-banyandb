@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -35,13 +36,17 @@ import (
 
 // NewTimeDirCommand creates a new time-dir command.
 func NewTimeDirCommand() *cobra.Command {
+	return newTimeDirCommand(nil)
+}
+
+func newTimeDirCommand(transport http.RoundTripper) *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:   "timedir",
 		Short: "Manage 'time-dir' files for backup and restoration",
 	}
 
 	// Register subcommands.
-	rootCmd.AddCommand(newListCmd())
+	rootCmd.AddCommand(newListCmd(transport))
 	rootCmd.AddCommand(newCreateCmd())
 	rootCmd.AddCommand(newReadCmd())
 	rootCmd.AddCommand(newDeleteCmd())
@@ -49,7 +54,7 @@ func NewTimeDirCommand() *cobra.Command {
 	return rootCmd
 }
 
-func newListCmd() *cobra.Command {
+func newListCmd(transport http.RoundTripper) *cobra.Command {
 	var (
 		dest     string
 		fsConfig remoteconfig.FsConfig
@@ -58,6 +63,7 @@ func newListCmd() *cobra.Command {
 	// Initialize nested structs to avoid nil pointer when binding flags
 	fsConfig.S3 = &remoteconfig.S3Config{}
 	fsConfig.Azure = &remoteconfig.AzureConfig{}
+	fsConfig.Azure.Transport = transport
 	fsConfig.GCP = &remoteconfig.GCPConfig{}
 
 	cmd := &cobra.Command{
