@@ -497,17 +497,21 @@ func mergeTwoBlocks(target, left, right *blockPointer) {
 	var topNSort modelv1.Sort
 	var topNFieldType databasev1.FieldType
 
-	if isTopNBlock(left) {
-		sort, limit, ft, err := parseTopNMeta(left)
-		if err != nil {
-			log.Error().Err(err).Msg("failed to parse TopN metadata, falling back to normal merge")
-			isTopN = false
-		} else {
-			isTopN = true
-			topNLimit = limit
-			topNSort = sort
-			topNFieldType = ft
+	// Both blocks belong to one series, so one with the tags is enough: parts of older versions don't have them.
+	for _, b := range []*blockPointer{left, right} {
+		if !isTopNBlock(b) {
+			continue
 		}
+		sort, limit, ft, err := parseTopNMeta(b)
+		if err != nil {
+			log.Error().Err(err).Msg("failed to parse TopN metadata")
+			continue
+		}
+		isTopN = true
+		topNLimit = limit
+		topNSort = sort
+		topNFieldType = ft
+		break
 	}
 
 	for {
@@ -519,6 +523,7 @@ func mergeTwoBlocks(target, left, right *blockPointer) {
 		if i > left.idx && left.timestamps[i-1] == ts2 {
 			if isTopN {
 				target.append(left, i-1)
+				left.idx = i - 1 // the rows before it are in target, with their tags
 				target.mergeAndAppendTopN(left, i-1, right, right.idx, topNLimit, topNSort, topNFieldType)
 			} else {
 				if left.versions[i-1] >= right.versions[right.idx] {
@@ -561,9 +566,18 @@ func isTopNBlock(b *blockPointer) bool {
 func parseTopNMeta(b *blockPointer) (modelv1.Sort, int32, databasev1.FieldType, error) {
 	tf := b.tagFamilies[0]
 
-	sortVal := mustDecodeTagValue(tf.columns[1].valueType, tf.columns[1].values[b.idx])
+	// A row merged from a part of an older version has no tags. The others all have the same ones.
+	row := b.idx
+	for row < len(tf.columns[3].values) && len(tf.columns[3].values[row]) == 0 {
+		row++
+	}
+	if row == len(tf.columns[3].values) {
+		return modelv1.Sort_SORT_UNSPECIFIED, 0, databasev1.FieldType_FIELD_TYPE_UNSPECIFIED, errors.New("no row has the topN parameters")
+	}
 
-	paramsVal := mustDecodeTagValue(tf.columns[3].valueType, tf.columns[3].values[b.idx])
+	sortVal := mustDecodeTagValue(tf.columns[1].valueType, tf.columns[1].values[row])
+
+	paramsVal := mustDecodeTagValue(tf.columns[3].valueType, tf.columns[3].values[row])
 	paramStr := paramsVal.GetStr().Value
 	params, err := ParseTopNParameters(paramStr)
 	if err != nil {

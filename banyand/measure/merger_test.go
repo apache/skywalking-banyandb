@@ -608,6 +608,7 @@ func Test_mergeTwoBlocks(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			target := &blockPointer{}
 			mergeTwoBlocks(target, tt.left, tt.right)
+			target.topNVersions = nil // only used while merging
 			if !reflect.DeepEqual(target, tt.want) {
 				t.Errorf("mergeTwoBlocks() = %v, want %v", target, tt.want)
 			}

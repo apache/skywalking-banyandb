@@ -1274,18 +1274,43 @@ func MergeTopNBinaryValues(
 	left, right []byte, topN int32, sort modelv1.Sort, decoder *encoding.BytesBlockDecoder,
 	timestamp uint64, leftVersion, rightVersion int64, fieldType databasev1.FieldType,
 ) ([]byte, error) {
+	merged, _, err := mergeVersionedTopNBinaryValues(left, right, topN, sort, decoder, timestamp,
+		topNVersions{row: leftVersion}, topNVersions{row: rightVersion}, fieldType)
+	return merged, err
+}
+
+// topNVersions tells how recent the entries of a TopN value are.
+type topNVersions struct {
+	// entries has the version of each entry of a merged value, whose entries come from several rows.
+	entries []int64
+	// row is the version of all the entries of a value that is not merged.
+	row int64
+}
+
+func (v topNVersions) at(i int) int64 {
+	if i < len(v.entries) {
+		return v.entries[i]
+	}
+	return v.row
+}
+
+// mergeVersionedTopNBinaryValues also returns the version of each entry of the merged value.
+func mergeVersionedTopNBinaryValues(
+	left, right []byte, topN int32, sort modelv1.Sort, decoder *encoding.BytesBlockDecoder,
+	timestamp uint64, leftVersions, rightVersions topNVersions, fieldType databasev1.FieldType,
+) ([]byte, []int64, error) {
 	if fieldType == databasev1.FieldType_FIELD_TYPE_FLOAT {
 		topNPostAggregator := CreateTopNPostProcessorFloat(topN, sort)
-		return mergeTopNBinaryValues[float64](left, right, topNPostAggregator, decoder, timestamp, leftVersion, rightVersion)
+		return mergeTopNBinaryValues[float64](left, right, topNPostAggregator, decoder, timestamp, leftVersions, rightVersions)
 	}
 	topNPostAggregator := CreateTopNPostProcessorInt(topN, sort)
-	return mergeTopNBinaryValues[int64](left, right, topNPostAggregator, decoder, timestamp, leftVersion, rightVersion)
+	return mergeTopNBinaryValues[int64](left, right, topNPostAggregator, decoder, timestamp, leftVersions, rightVersions)
 }
 
 func mergeTopNBinaryValues[K streaming.TopSortKey](
 	left, right []byte, topNPostAggregator PostProcessor[K], decoder *encoding.BytesBlockDecoder,
-	timestamp uint64, leftVersion, rightVersion int64,
-) ([]byte, error) {
+	timestamp uint64, leftVersions, rightVersions topNVersions,
+) ([]byte, []int64, error) {
 	topNValue := GenerateTopNValue[K]()
 	defer ReleaseTopNValue(topNValue)
 
@@ -1300,7 +1325,7 @@ func mergeTopNBinaryValues[K streaming.TopSortKey](
 	} else {
 		valueName = topNValue.valueName
 		entityTagNames = topNValue.entityTagNames
-		putEntitiesToAggregator(topNValue, topNPostAggregator, timestamp, leftVersion)
+		putEntitiesToAggregator(topNValue, topNPostAggregator, timestamp, leftVersions)
 		hasValidData = true
 	}
 
@@ -1312,12 +1337,12 @@ func mergeTopNBinaryValues[K streaming.TopSortKey](
 			valueName = topNValue.valueName
 			entityTagNames = topNValue.entityTagNames
 		}
-		putEntitiesToAggregator(topNValue, topNPostAggregator, timestamp, rightVersion)
+		putEntitiesToAggregator(topNValue, topNPostAggregator, timestamp, rightVersions)
 		hasValidData = true
 	}
 
 	if !hasValidData {
-		return []byte{}, nil
+		return []byte{}, nil, nil
 	}
 
 	topNValue.Reset()
@@ -1325,21 +1350,24 @@ func mergeTopNBinaryValues[K streaming.TopSortKey](
 
 	items, err := topNPostAggregator.Flush()
 	if err != nil {
-		return nil, fmt.Errorf("failed to flush aggregator: %w", err)
+		return nil, nil, fmt.Errorf("failed to flush aggregator: %w", err)
 	}
 
+	versions := make([]int64, 0, len(items))
 	for _, item := range items {
 		topNValue.addValue(item.val, item.values)
+		versions = append(versions, item.version)
 	}
 
-	return topNValue.marshal(make([]byte, 0, 128))
+	merged, err := topNValue.marshal(make([]byte, 0, 128))
+	return merged, versions, err
 }
 
-func putEntitiesToAggregator[K streaming.TopSortKey](topNValue *TopNValue[K], aggregator PostProcessor[K], timestamp uint64, version int64) {
+func putEntitiesToAggregator[K streaming.TopSortKey](topNValue *TopNValue[K], aggregator PostProcessor[K], timestamp uint64, versions topNVersions) {
 	for i, entityList := range topNValue.entities {
 		entityValues := make(pbv1.EntityValues, len(entityList))
 		copy(entityValues, entityList)
-		aggregator.Put(entityValues, topNValue.values[i], timestamp, version)
+		aggregator.Put(entityValues, topNValue.values[i], timestamp, versions.at(i))
 	}
 }
 
