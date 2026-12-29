@@ -353,83 +353,83 @@ func (o *expressionOperator) compile(expr *Expression) (*expressionNode, error) 
 	return node, nil
 }
 
-func (node *expressionNode) selectEvaluator(expr *Expression, compactMembership bool) error {
+func (n *expressionNode) selectEvaluator(expr *Expression, compactMembership bool) error {
 	switch expr.Op {
 	case "literal":
-		node.scalarValue = expressionVector{typ: expr.Type, scale: expr.Scale, constant: true, literal: expr.Literal}
-		node.eval = node.literal
+		n.scalarValue = expressionVector{typ: expr.Type, scale: expr.Scale, constant: true, literal: expr.Literal}
+		n.eval = n.literal
 	case "column":
-		return node.bindColumn(expr)
+		return n.bindColumn(expr)
 	case "call":
-		return node.compileCall(expr)
+		return n.compileCall(expr)
 	case "+", "-", "*", "/", "%":
-		node.eval = node.arithmetic(expr.Op)
+		n.eval = n.arithmetic(expr.Op)
 	case "cast":
-		node.eval = node.cast(expr.Args[0].Type, expr.Type)
+		n.eval = n.cast(expr.Args[0].Type, expr.Type)
 	case "time_bucket":
-		node.eval = node.timeBucket(expr.Literal.Int64)
+		n.eval = n.timeBucket(expr.Literal.Int64)
 	case "negate", "positive":
-		node.eval = node.unary(expr.Op)
+		n.eval = n.unary(expr.Op)
 	default:
-		return node.selectLogical(expr, compactMembership)
+		return n.selectLogical(expr, compactMembership)
 	}
 	return nil
 }
 
-func (node *expressionNode) bindColumn(expr *Expression) error {
-	o := node.op
-	node.index = sourceIndex(o.source.OutputSchema(), expr.Source)
-	if node.index < 0 {
+func (n *expressionNode) bindColumn(expr *Expression) error {
+	o := n.op
+	n.index = sourceIndex(o.source.OutputSchema(), expr.Source)
+	if n.index < 0 {
 		return expressionError("source column %q is absent", expr.Source.Name)
 	}
-	actual := o.source.OutputSchema().Columns[node.index].Type
+	actual := o.source.OutputSchema().Columns[n.index].Type
 	if actual != expr.Source.Type && actual != vectorized.ColumnTypeTagValue && actual != vectorized.ColumnTypeFieldValue {
 		return expressionError("source column %q has an incompatible type", expr.Source.Name)
 	}
-	node.eval = node.column
+	n.eval = n.column
 	return nil
 }
 
-func (node *expressionNode) selectLogical(expr *Expression, compactMembership bool) error {
+func (n *expressionNode) selectLogical(expr *Expression, compactMembership bool) error {
 	switch expr.Op {
 	case "=", "!=", "<", "<=", ">", ">=", "in", "not_in":
-		node.eval = node.compareExpression(expr, compactMembership)
+		n.eval = n.compareExpression(expr, compactMembership)
 	case "contains", "not_contains":
-		node.eval = node.contains(expr.Op == "not_contains", expr.Args[0].Type, expr.Args[1].Type)
+		n.eval = n.contains(expr.Op == "not_contains", expr.Args[0].Type, expr.Args[1].Type)
 	case "and", "or":
-		node.eval = node.boolean(expr.Op == "and")
+		n.eval = n.boolean(expr.Op == "and")
 	case "not", "is_null", "is_not_null":
-		node.eval = node.unaryBoolean(expr.Op)
+		n.eval = n.unaryBoolean(expr.Op)
 	case "case", "simple_case", "coalesce":
-		node.eval = node.conditional(expr.Op)
+		n.eval = n.conditional(expr.Op)
 	default:
 		return expressionError("unsupported expression %s", expr.Op)
 	}
 	return nil
 }
 
-func (node *expressionNode) wrapEvaluation(expr *Expression) {
-	o := node.op
-	evaluate := node.eval
+func (n *expressionNode) wrapEvaluation(expr *Expression) {
+	o := n.op
+	evaluate := n.eval
 	if expressionConstant(expr) {
-		node.eval = func(ctx context.Context, _ *vectorized.RecordBatch, _ []uint16) (*expressionVector, error) {
-			if node.scalarReady {
-				return &node.scalarValue, nil
+		n.eval = func(ctx context.Context, _ *vectorized.RecordBatch, _ []uint16) (*expressionVector, error) {
+			if n.scalarReady {
+				return &n.scalarValue, nil
 			}
 			payloadBefore := o.payloadBytes
 			value, evalErr := evaluate(ctx, &vectorized.RecordBatch{Len: 1}, nil)
 			if evalErr != nil {
 				return nil, evalErr
 			}
-			node.scalarValue = expressionVector{typ: expr.Type, scale: expr.Scale, constant: true, literal: value.scalarAt(0)}
-			node.scalarReady = true
+			n.scalarValue = expressionVector{typ: expr.Type, scale: expr.Scale, constant: true, literal: value.scalarAt(0)}
+			n.scalarReady = true
 			o.payloadBytes = payloadBefore
 			o.stats.ScalarEvaluations++
 			o.recordWork(ExpressionStats{ScalarEvaluations: 1})
-			return &node.scalarValue, nil
+			return &n.scalarValue, nil
 		}
 	} else {
-		node.eval = func(ctx context.Context, batch *vectorized.RecordBatch, mask []uint16) (*expressionVector, error) {
+		n.eval = func(ctx context.Context, batch *vectorized.RecordBatch, mask []uint16) (*expressionVector, error) {
 			if evalErr := ctx.Err(); evalErr != nil {
 				return nil, evalErr
 			}

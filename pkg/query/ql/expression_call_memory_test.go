@@ -92,7 +92,7 @@ func TestCallBudgetFailures(t *testing.T) {
 			_, pullErr := operator.NextBatch(limited)
 			require.ErrorIs(t, pullErr, vectorized.ErrMemoryBudgetExceeded)
 			require.Equal(t, 1, src.closes)
-			checkCallClosed(t, limited, src, operator)
+			checkCallClosed(limited, t, src, operator)
 		}
 		require.Equal(t, 1, src.closes)
 		require.Zero(t, budget.Used())
@@ -110,7 +110,7 @@ func TestCallBudgetFailures(t *testing.T) {
 		} else {
 			require.ErrorIs(t, pullErr, vectorized.ErrMemoryBudgetExceeded)
 		}
-		checkCallClosed(t, limited, src, operator)
+		checkCallClosed(limited, t, src, operator)
 	}
 }
 
@@ -133,7 +133,7 @@ func TestCallBufferReplacementBudget(t *testing.T) {
 	require.NoError(t, err)
 	_, err = growing.NextBatch(limited)
 	require.ErrorIs(t, err, vectorized.ErrMemoryBudgetExceeded)
-	checkCallClosed(t, limited, small, growing)
+	checkCallClosed(limited, t, small, growing)
 }
 
 func TestCallCancellation(t *testing.T) {
@@ -168,7 +168,7 @@ func TestCallCancellation(t *testing.T) {
 	require.Positive(t, calls)
 	require.LessOrEqual(t, calls, 1024)
 	require.Equal(t, 1, src.closes)
-	checkCallClosed(t, active, src, op)
+	checkCallClosed(active, t, src, op)
 }
 
 type callLease struct {
@@ -193,5 +193,5 @@ func TestCallLeaseRejection(t *testing.T) {
 	_, err = op.NextBatch(ctx)
 	require.ErrorIs(t, err, lease.rejection)
 	require.NotErrorIs(t, err, ErrInvalidExpression)
-	checkCallClosed(t, ctx, src, op)
+	checkCallClosed(ctx, t, src, op)
 }

@@ -213,7 +213,7 @@ func compileMeasureExpressionRecipe(
 	return recipe.compile(expression, columns, resolveLeaf, resolveSubtree...)
 }
 
-func (recipe *measureExpression) compile(
+func (m *measureExpression) compile(
 	expression *GrammarExpression, columns *measureColumns, resolveLeaf func(*GrammarExpression) (ql.Expression, error),
 	resolveSubtree ...func(*GrammarExpression) (*measureExpression, bool, error),
 ) (*measureExpression, error) {
@@ -222,8 +222,8 @@ func (recipe *measureExpression) compile(
 		if err != nil {
 			return nil, err
 		}
-		recipe.value.Literal.Int64 = int64(width)
-		recipe.value.Literal.String = ""
+		m.value.Literal.Int64 = int64(width)
+		m.value.Literal.String = ""
 		name := "time"
 		argument, err := compileMeasureExpressionRecipe(&GrammarExpression{Op: "column", Identifier: &GrammarIdentifierPath{
 			First: &GrammarIdentifierPart{Ident: &name},
@@ -231,30 +231,30 @@ func (recipe *measureExpression) compile(
 		if err != nil {
 			return nil, fmt.Errorf("TIME_BUCKET: %w", err)
 		}
-		recipe.args = []*measureExpression{argument}
-		return recipe, nil
+		m.args = []*measureExpression{argument}
+		return m, nil
 	}
 	if expression.Op == "time_compare" {
-		return recipe, nil
+		return m, nil
 	}
 	if expression.Op == "column" || expression.Aggregate != nil {
 		var err error
-		recipe.value, err = resolveLeaf(expression)
-		return recipe, err
+		m.value, err = resolveLeaf(expression)
+		return m, err
 	}
 	for _, child := range expression.Args {
 		next, err := compileMeasureExpressionRecipe(child, columns, resolveLeaf, resolveSubtree...)
 		if err != nil {
 			return nil, err
 		}
-		recipe.args = append(recipe.args, next)
+		m.args = append(m.args, next)
 	}
-	return recipe.compileMembership(expression, columns)
+	return m.compileMembership(expression, columns)
 }
 
-func (recipe *measureExpression) compileMembership(expression *GrammarExpression, columns *measureColumns) (*measureExpression, error) {
+func (m *measureExpression) compileMembership(expression *GrammarExpression, columns *measureColumns) (*measureExpression, error) {
 	if expression.Op == "contains" || expression.Op == "not_contains" {
-		if len(recipe.args) < 2 || recipe.args[0].value.Op != "column" || recipe.args[0].value.Source.Role != vectorized.RoleTag {
+		if len(m.args) < 2 || m.args[0].value.Op != "column" || m.args[0].value.Source.Role != vectorized.RoleTag {
 			return nil, fmt.Errorf("membership requires a source tag")
 		}
 		leaf := expression.Args[0]
@@ -266,10 +266,10 @@ func (recipe *measureExpression) compileMembership(expression *GrammarExpression
 		if err != nil {
 			return nil, err
 		}
-		recipe.membershipTag = columns.tagSpecs[source.TagFamily+"."+source.Name]
-		recipe.membershipList = expression.MembershipList
+		m.membershipTag = columns.tagSpecs[source.TagFamily+"."+source.Name]
+		m.membershipList = expression.MembershipList
 	}
-	return recipe, nil
+	return m, nil
 }
 
 func measureBucketWidth(raw string, intervals []string) (time.Duration, error) {

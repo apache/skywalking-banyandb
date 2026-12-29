@@ -114,12 +114,12 @@ func startCallOperator(t *testing.T, source *rawSource, registry *FunctionRegist
 	ctx := vectorized.WithQueryMemoryTracker(t.Context(), 1<<20)
 	op, err := WrapExpressionsWithRegistry(ctx, source, plan, registry)
 	require.NoError(t, err)
-	t.Cleanup(func() { checkCallClosed(t, ctx, source, op) })
+	t.Cleanup(func() { checkCallClosed(ctx, t, source, op) })
 	require.NoError(t, op.Init(ctx))
 	return ctx, op
 }
 
-func checkCallClosed(t *testing.T, ctx context.Context, source *rawSource, op vectorized.PullOperator) {
+func checkCallClosed(ctx context.Context, t *testing.T, source *rawSource, op vectorized.PullOperator) {
 	t.Helper()
 	require.NoError(t, op.Close())
 	require.NoError(t, op.Close())
