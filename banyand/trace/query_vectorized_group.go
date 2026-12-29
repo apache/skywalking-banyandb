@@ -118,6 +118,10 @@ func (l *traceGroupLoader) refill(ctx context.Context) error {
 	for l.next >= len(l.order) && l.source != nil && !l.source.done {
 		// Every cursor of the last window is used up.
 		l.window.Release()
+		// The source gives back the bytes of the IDs it forgets while it selects the next window, so nothing here may
+		// refer to them any longer, also not the unused capacity of a slice.
+		clear(l.order)
+		l.order, l.next, l.keys = l.order[:0], 0, nil
 		batch, err := l.source.next(ctx)
 		if err != nil {
 			return err
@@ -207,8 +211,9 @@ func decodedSpanBytes(tags int) uint64 {
 	return uint64(query.DecodedSpanBytes + tags*query.DecodedTagBytes)
 }
 
-// chargeTraces hands the charge for the content of the traces over to them, and charges what else they take. The content was
-// charged before it was read, so a trace whose content does not fit has failed already.
+// chargeTraces hands the charge for the content of the traces over to them, and charges what else they take, their IDs among
+// it: a result may be kept after the scan has forgotten its ID. The content was charged before it was read, so a trace whose
+// content does not fit has failed already.
 //
 // The rest falls short only when one trace takes what is left of the lease. That fails a public stream. A data node of a
 // cluster cannot tell one from a query that collects its result, which was never charged for the rest and must not fail for
@@ -222,7 +227,7 @@ func chargeTraces(ctx context.Context, results []*model.TraceResult, charged uin
 		// The block metadata, which the charge follows, may differ a little from the spans.
 		content = min(content, charged)
 		charged -= content
-		extra := uint64(len(result.SpanIDs)) * decodedSpanBytes(len(result.Tags))
+		extra := uint64(len(result.TID)) + uint64(len(result.SpanIDs))*decodedSpanBytes(len(result.Tags))
 		if !query.PublicStream(ctx) {
 			extra = query.ChargeAvailable(ctx, extra)
 		} else if err := query.Charge(ctx, extra); err != nil {
