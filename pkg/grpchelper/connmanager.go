@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health/grpc_health_v1"
 
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
@@ -72,13 +73,14 @@ type ConnManagerConfig[C Client] struct {
 // ConnManager manages gRPC connections with health checking, circuit breaking, and eviction.
 type ConnManager[C Client] struct {
 	handler             ConnectionHandler[C]
-	log                 *logger.Logger
-	registered          map[string]*databasev1.Node
+	cbStates            map[string]*circuitState
+	breakerNow          func() time.Time
 	active              map[string]*managedNode[C]
 	evictable           map[string]*connectionAttempt
 	pending             map[string]*connectionAttempt
-	cbStates            map[string]*circuitState
+	log                 *logger.Logger
 	closer              *run.Closer
+	registered          map[string]*databasev1.Node
 	dialOpts            []grpc.DialOption
 	healthCheckTimeout  time.Duration
 	healthCheckInterval time.Duration
@@ -100,6 +102,63 @@ type connectionAttempt struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	node   *databasev1.Node
+}
+
+type requestOutcome int
+
+const (
+	requestOutcomeNeutral requestOutcome = iota
+	requestOutcomeSuccess
+	requestOutcomeFailure
+)
+
+// requestAttempt binds one manager-owned callback to the active client,
+// breaker state and epoch that admitted it. Pass by pointer only.
+type requestAttempt[C Client] struct {
+	manager  *ConnManager[C]
+	node     *managedNode[C]
+	state    *circuitState
+	name     string
+	epoch    uint64
+	probe    bool
+	finished bool
+}
+
+type breakerFinishEvent struct {
+	opened   bool
+	reopened bool
+	failures int
+}
+
+func classifyRPCResult(callerErr, rpcErr error) requestOutcome {
+	if rpcErr == nil {
+		return requestOutcomeSuccess
+	}
+	if callerErr != nil && matchesCallerError(callerErr, rpcErr) {
+		return requestOutcomeNeutral
+	}
+	if IsTransientError(rpcErr) || IsInternalError(rpcErr) {
+		return requestOutcomeFailure
+	}
+	return requestOutcomeNeutral
+}
+
+func matchesCallerError(callerErr, rpcErr error) bool {
+	if errors.Is(rpcErr, callerErr) {
+		return true
+	}
+	code, ok := statusCodeFromError(rpcErr)
+	if !ok {
+		return false
+	}
+	switch {
+	case errors.Is(callerErr, context.Canceled):
+		return code == codes.Canceled
+	case errors.Is(callerErr, context.DeadlineExceeded):
+		return code == codes.DeadlineExceeded
+	default:
+		return false
+	}
 }
 
 // NewConnManager creates a new ConnManager.
@@ -128,6 +187,7 @@ func NewConnManager[C Client](cfg ConnManagerConfig[C]) *ConnManager[C] {
 		dialOpts:            dialOpts,
 		healthCheckTimeout:  healthCheckTimeout,
 		healthCheckInterval: cfg.HealthCheckInterval,
+		breakerNow:          time.Now,
 	}
 	if m.healthCheckInterval > 0 && m.closer.AddRunning() {
 		run.GoOrDie(context.Background(), "grpchelper.connmanager.health-check", m.log, func(_ context.Context) {
@@ -237,9 +297,8 @@ func (m *ConnManager[C]) connect(attempt *connectionAttempt) {
 		return
 	}
 	m.active[name] = mn
+	m.installFreshClosedBreaker(name)
 	m.handler.OnActive(name, client)
-	// Initialize or reset circuit breaker state to closed
-	m.RecordSuccess(name)
 	m.log.Info().Str("status", m.dump()).Stringer("node", attempt.node).Msg("new node is healthy, add it to active queue")
 }
 
@@ -313,6 +372,7 @@ func (m *ConnManager[C]) removeDeletedNode(name string, mn *managedNode[C]) bool
 	}
 	_ = mn.conn.Close()
 	delete(m.active, name)
+	m.invalidateOwnedProbeSlot(name)
 	m.handler.OnInactive(name, mn.client)
 	m.log.Info().Str("node", name).Msg("remove unhealthy node after discovery deletion")
 	return true
@@ -330,22 +390,174 @@ func (m *ConnManager[C]) GetClient(name string) (C, bool) {
 	return mn.client, true
 }
 
+// beginRequest atomically admits one manager-owned callback against the current
+// active client incarnation, breaker state and epoch.
+func (m *ConnManager[C]) beginRequest(node string) (*requestAttempt[C], error) {
+	m.mu.RLock()
+	m.cbMu.Lock()
+	if m.stopped {
+		m.cbMu.Unlock()
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("%w for node %s", ErrClientNotFound, node)
+	}
+	cb := m.cbStates[node]
+	allowed, claimedProbe, transitioned := m.allowRequestLocked(cb, true)
+	if !allowed {
+		m.cbMu.Unlock()
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("%w for node %s", ErrCircuitBreakerOpen, node)
+	}
+	mn := m.active[node]
+	if mn == nil {
+		if claimedProbe {
+			cb.clearProbeReservation()
+		}
+		m.cbMu.Unlock()
+		m.mu.RUnlock()
+		if transitioned {
+			m.log.Info().Str("node", node).Msg("circuit breaker transitioned to half-open")
+		}
+		return nil, fmt.Errorf("%w for node %s", ErrClientNotFound, node)
+	}
+	if cb == nil {
+		cb = &circuitState{state: StateClosed}
+		m.cbStates[node] = cb
+	}
+	attempt := &requestAttempt[C]{
+		manager: m,
+		name:    node,
+		node:    mn,
+		state:   cb,
+		epoch:   cb.epoch,
+		probe:   claimedProbe,
+	}
+	m.cbMu.Unlock()
+	m.mu.RUnlock()
+	if transitioned {
+		m.log.Info().Str("node", node).Msg("circuit breaker transitioned to half-open")
+	}
+	return attempt, nil
+}
+
+func (a *requestAttempt[C]) finish(outcome requestOutcome) {
+	a.manager.logBreakerEvent(a.name, a.applyFinish(outcome))
+}
+
+func (m *ConnManager[C]) logBreakerEvent(node string, event breakerFinishEvent) {
+	if event.opened {
+		m.log.Warn().Str("node", node).Int("failures", event.failures).Msg("circuit breaker opened")
+	}
+	if event.reopened {
+		m.log.Warn().Str("node", node).Msg("circuit breaker reopened after half-open failure")
+	}
+}
+
+func (a *requestAttempt[C]) applyFinish(outcome requestOutcome) breakerFinishEvent {
+	m := a.manager
+	m.mu.RLock()
+	m.cbMu.Lock()
+	if a.finished {
+		m.cbMu.Unlock()
+		m.mu.RUnlock()
+		return breakerFinishEvent{}
+	}
+	a.finished = true
+	if m.stopped || a.node == nil || m.active[a.name] != a.node || a.state == nil || m.cbStates[a.name] != a.state {
+		m.cbMu.Unlock()
+		m.mu.RUnlock()
+		return breakerFinishEvent{}
+	}
+	cb := a.state
+	if cb.epoch != a.epoch {
+		m.cbMu.Unlock()
+		m.mu.RUnlock()
+		return breakerFinishEvent{}
+	}
+	if a.probe {
+		if cb.state != StateHalfOpen || !cb.halfOpenProbeInFlight || cb.probeOwner != a.epoch {
+			m.cbMu.Unlock()
+			m.mu.RUnlock()
+			return breakerFinishEvent{}
+		}
+	} else if cb.state != StateClosed {
+		m.cbMu.Unlock()
+		m.mu.RUnlock()
+		return breakerFinishEvent{}
+	}
+	var event breakerFinishEvent
+	switch outcome {
+	case requestOutcomeSuccess:
+		if a.probe {
+			cb.advanceEpoch()
+		}
+		cb.resetClosed()
+	case requestOutcomeNeutral:
+		if a.probe {
+			cb.clearProbeReservation()
+		}
+	case requestOutcomeFailure:
+		event = cb.recordFailureLocked(m.breakerNow())
+	}
+	m.cbMu.Unlock()
+	m.mu.RUnlock()
+	return event
+}
+
+// installFreshClosedBreaker installs a new closed breaker state for an active publication.
+// The caller must hold mu for writing.
+func (m *ConnManager[C]) installFreshClosedBreaker(name string) {
+	m.cbMu.Lock()
+	m.cbStates[name] = &circuitState{state: StateClosed}
+	m.cbMu.Unlock()
+}
+
+// invalidateOwnedProbeSlot clears a reservation and advances the epoch while
+// preserving detached state for legacy missing-client behavior.
+// The caller must hold mu for writing.
+func (m *ConnManager[C]) invalidateOwnedProbeSlot(name string) {
+	m.cbMu.Lock()
+	if cb, ok := m.cbStates[name]; ok {
+		cb.clearProbeReservation()
+		cb.advanceEpoch()
+	}
+	m.cbMu.Unlock()
+}
+
+func (m *ConnManager[C]) execute(ctx context.Context, node string, fn func(C) error) error {
+	attempt, err := m.beginRequest(node)
+	if err != nil {
+		return err
+	}
+	outcome := requestOutcomeNeutral
+	defer func() {
+		attempt.finish(outcome)
+	}()
+	callbackErr := fn(attempt.node.client)
+	callerErr := ctx.Err()
+	outcome = classifyRPCResult(callerErr, callbackErr)
+	return callbackErr
+}
+
+// ExecuteContext scopes an admitted callback to ctx for health classification.
+// ctx must be non-nil and should be the context captured by fn. Admission runs first
+// even when ctx is already canceled, and a breaker denial or missing client returns
+// the same wrapped sentinel as Execute. On admission fn is invoked exactly once with
+// its captured client; no cancellation monitor interrupts it, and ctx supplies health
+// evidence observed once when fn returns. Matching caller cancellation or deadline is
+// neutral; separate Unavailable or Internal evidence still counts as a failure.
+func (m *ConnManager[C]) ExecuteContext(ctx context.Context, node string, fn func(C) error) error {
+	if ctx == nil {
+		panic("grpchelper: ExecuteContext called with nil context")
+	}
+	return m.execute(ctx, node, fn)
+}
+
 // Execute checks the circuit breaker, gets the client, calls fn, and records success or failure.
+// Execute has no caller context; use ExecuteContext for context-bearing callbacks.
+//
+//nolint:contextcheck // Execute is the legacy context-free entry point; ExecuteContext carries caller context.
 func (m *ConnManager[C]) Execute(node string, fn func(C) error) error {
-	if !m.IsRequestAllowed(node) {
-		return fmt.Errorf("%w for node %s", ErrCircuitBreakerOpen, node)
-	}
-	c, ok := m.GetClient(node)
-	if !ok {
-		m.ReleaseHalfOpenProbe(node)
-		return fmt.Errorf("%w for node %s", ErrClientNotFound, node)
-	}
-	if callbackErr := fn(c); callbackErr != nil {
-		m.RecordFailure(node, callbackErr)
-		return callbackErr
-	}
-	m.RecordSuccess(node)
-	return nil
+	return m.execute(context.Background(), node, fn)
 }
 
 // ActiveNames returns the names of all active nodes.
@@ -467,6 +679,7 @@ func (m *ConnManager[C]) ReconnectAll() {
 		if mn, ok := m.active[name]; ok {
 			_ = mn.conn.Close()
 			delete(m.active, name)
+			m.invalidateOwnedProbeSlot(name)
 			m.handler.OnInactive(name, mn.client)
 		}
 		if attempt := m.startConnection(node); attempt != nil {
@@ -498,6 +711,13 @@ func (m *ConnManager[C]) GracefulStop() {
 		_ = mn.conn.Close()
 	}
 	m.active = nil
+	m.cbMu.Lock()
+	for _, cb := range m.cbStates {
+		if cb.ownedProbeOccupied() {
+			cb.clearProbeReservation()
+		}
+	}
+	m.cbMu.Unlock()
 	m.mu.Unlock()
 }
 
@@ -537,6 +757,7 @@ func (m *ConnManager[C]) registerNode(node *databasev1.Node) {
 	if mn, ok := m.active[name]; ok {
 		_ = mn.conn.Close()
 		delete(m.active, name)
+		m.invalidateOwnedProbeSlot(name)
 		m.handler.OnInactive(name, mn.client)
 		m.log.Info().Str("status", m.dump()).Str("node", name).Msg("node is removed from active queue by the new gRPC address updated event")
 	}
@@ -546,6 +767,7 @@ func (m *ConnManager[C]) registerNode(node *databasev1.Node) {
 func (m *ConnManager[C]) evict(name string, mn *managedNode[C]) {
 	_ = mn.conn.Close()
 	delete(m.active, name)
+	m.invalidateOwnedProbeSlot(name)
 	m.handler.OnInactive(name, mn.client)
 	if m.registered[name] == nil || !m.closer.AddRunning() {
 		return
@@ -602,9 +824,9 @@ func (m *ConnManager[C]) reconnect(en *connectionAttempt) bool {
 		return false
 	}
 	m.active[name] = &managedNode[C]{conn: conn, client: client, node: en.node}
+	m.installFreshClosedBreaker(name)
 	m.handler.OnActive(name, client)
 	delete(m.evictable, name)
-	m.RecordSuccess(name)
 	keep = true
 	m.log.Info().Str("status", m.dump()).Stringer("node", en.node).Msg("node is healthy, move it back to active queue")
 	return true
