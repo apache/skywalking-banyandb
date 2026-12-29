@@ -338,15 +338,14 @@ func (o *Owner) maskExternalDuplicates(existing []rootSegment, external rootSegm
 	case ExternalDedupNone:
 		return external, nil
 	case ExternalDedupPreferIncoming:
+		masks := make(deletionMasks)
 		for _, identifier := range identifiers {
-			for index, current := range existing {
-				updated, changed, err := current.Delete(identifier)
+			for index := range existing {
+				changed, err := masks.delete(existing, index, identifier)
 				if err != nil {
 					return external, err
 				}
 				if changed {
-					current.release()
-					existing[index] = updated
 					// The existing copy just stopped being live: a cached
 					// positive InsertIfAbsent decision for it is now stale.
 					o.presenceCache.invalidate(identifier)
@@ -355,24 +354,20 @@ func (o *Owner) maskExternalDuplicates(existing []rootSegment, external rootSegm
 		}
 		return external, nil
 	case ExternalDedupKeepExisting:
+		incoming, masks := []rootSegment{external}, make(deletionMasks)
 		for _, identifier := range identifiers {
 			live, err := o.identifierLiveLocked(existing, identifier)
 			if err != nil {
-				return external, err
+				return incoming[0], err
 			}
 			if !live {
 				continue
 			}
-			updated, changed, err := external.Delete(identifier)
-			if err != nil {
-				return external, err
-			}
-			if changed {
-				external.release()
-				external = updated
+			if _, err = masks.delete(incoming, 0, identifier); err != nil {
+				return incoming[0], err
 			}
 		}
-		return external, nil
+		return incoming[0], nil
 	default:
 		return external, fmt.Errorf("external dedup mode %d: %w", o.options.ExternalDedup, ErrInvalidDocument)
 	}

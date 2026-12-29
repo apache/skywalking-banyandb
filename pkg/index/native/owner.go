@@ -343,7 +343,10 @@ func (r *publishedRoot) release() {
 }
 
 type rootSegment interface {
-	Delete(identifier []byte) (rootSegment, bool, error)
+	// Delete masks the live documents of identifier. The first deletion returns a new segment, as a
+	// published root may share the receiver; with own set, the receiver is not published yet and is
+	// changed in place.
+	Delete(identifier []byte, own bool) (rootSegment, bool, error)
 	Lookup(context.Context, []byte) (Document, bool, error)
 	VisitIdentifiers(context.Context, func([]byte) bool) error
 	MatchTerms(context.Context, MatchRequest) (MatchResult, error)
@@ -2019,18 +2022,11 @@ func (o *Owner) publishBatchLocked(prepared preparedBatch) (*publishedRoot, erro
 		current.retain()
 	}
 	var positions map[uint64]int
+	masks := make(deletionMasks)
 	for _, identifier := range prepared.deletes {
 		deleteAt := func(segmentIndex int) error {
-			current := next.segments[segmentIndex]
-			updated, changed, deleteErr := current.Delete(identifier)
-			if deleteErr != nil {
-				return deleteErr
-			}
-			if changed {
-				current.release()
-				next.segments[segmentIndex] = updated
-			}
-			return nil
+			_, err := masks.delete(next.segments, segmentIndex, identifier)
+			return err
 		}
 		var deleteErr error
 		if holders := o.admittedIdentifiers[string(identifier)]; len(holders) > 0 {
@@ -2288,34 +2284,53 @@ func newSegmentFromFile(path string, metadata nativeice.SnapshotSegment, segment
 	return &memorySegment{handle: handle}, nil
 }
 
-func cloneSegmentWithDelete(source *memorySegment, documentIndex uint64) *memorySegment {
-	deleted := make(map[uint64]struct{}, len(source.deleted)+1)
-	for number := range source.deleted {
-		deleted[number] = struct{}{}
+// deletionMasks applies the deletions of one batch to the segments of a root that is not published
+// yet. It holds the segments which got their own copy of the deleted documents for this root: a
+// segment's set is copied once per batch, not once per deleted document, because the batch is
+// published under the owner's lock.
+type deletionMasks map[rootSegment]struct{}
+
+// delete masks identifier in segments[index] and reports whether a live document was masked.
+func (m deletionMasks) delete(segments []rootSegment, index int, identifier []byte) (bool, error) {
+	current := segments[index]
+	_, own := m[current]
+	updated, changed, err := current.Delete(identifier, own)
+	if err != nil || !changed {
+		return false, err
 	}
-	deleted[documentIndex] = struct{}{}
+	if updated != current {
+		current.release()
+		segments[index] = updated
+		m[updated] = struct{}{}
+	}
+	return true, nil
+}
+
+func cloneSegmentForDeletes(source *memorySegment) *memorySegment {
+	deleted := maps.Clone(source.deleted)
+	if deleted == nil {
+		deleted = make(map[uint64]struct{})
+	}
 	source.handle.refs.Add(1)
 	return &memorySegment{handle: source.handle, deleted: deleted}
 }
 
 //nolint:contextcheck // nativeice performs a bounded synchronous dictionary lookup.
-func (s *memorySegment) Delete(identifier []byte) (rootSegment, bool, error) {
+func (s *memorySegment) Delete(identifier []byte, own bool) (rootSegment, bool, error) {
 	posting, found, err := s.handle.reader.TermPosting(identifierField, identifier)
 	if err != nil || !found {
 		return s, false, err
 	}
 	changed := false
-	ownedClone := false
 	for _, documentIndex := range postingDocuments(posting) {
 		if _, deleted := s.deleted[documentIndex]; deleted {
 			continue
 		}
-		updated := cloneSegmentWithDelete(s, documentIndex)
-		if ownedClone {
-			s.release()
+		if !own {
+			s = cloneSegmentForDeletes(s)
+			own = true
 		}
-		s = updated
-		ownedClone = true
+		s.deleted[documentIndex] = struct{}{}
 		changed = true
 	}
 	return s, changed, nil
