@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -390,6 +391,28 @@ type blockCursorBuilder struct {
 	maxKey  int64
 	hasMin  bool
 	hasMax  bool
+	desc    bool
+}
+
+// row returns the index in the block of the n-th row to visit. The rows are visited in the direction of the scan, so that of
+// the rows with the same data the one the scan meets first is kept: the smallest key ascending, the largest one descending.
+func (b *blockCursorBuilder) row(n int) int {
+	if b.desc {
+		return len(b.block.userKeys) - 1 - n
+	}
+	return n
+}
+
+// restoreKeyOrder puts the kept rows in ascending key order, which a block cursor has whatever the direction of the scan.
+func (b *blockCursorBuilder) restoreKeyOrder() {
+	if !b.desc {
+		return
+	}
+	slices.Reverse(b.bc.userKeys)
+	slices.Reverse(b.bc.data)
+	for _, tags := range b.bc.tags {
+		slices.Reverse(tags)
+	}
 }
 
 func (b *blockCursorBuilder) processWithFilter(req QueryRequest, log *logger.Logger) error {
@@ -401,7 +424,8 @@ func (b *blockCursorBuilder) processWithFilter(req QueryRequest, log *logger.Log
 	decoder := req.TagFilter.GetDecoder()
 	orderedTagNames := b.orderedTagNamesForFilter(req.TagProjection, req.FilterTagNames)
 
-	for i := 0; i < len(b.block.userKeys); i++ {
+	for n := range len(b.block.userKeys) {
+		i := b.row(n)
 		dataBytes := b.block.data[i]
 		hash, duplicate := b.checkDuplicate(dataBytes, true)
 		if duplicate {
@@ -426,7 +450,8 @@ func (b *blockCursorBuilder) processWithFilter(req QueryRequest, log *logger.Log
 }
 
 func (b *blockCursorBuilder) processWithoutFilter() {
-	for i := 0; i < len(b.block.userKeys); i++ {
+	for n := range len(b.block.userKeys) {
+		i := b.row(n)
 		dataBytes := b.block.data[i]
 		hash, duplicate := b.checkDuplicate(dataBytes, false)
 		if duplicate {
@@ -639,6 +664,7 @@ func loadBlockCursor(l *logger.Logger, bc *blockCursor, tmpBlock *block, bs bloc
 		maxKey:  maxKey,
 		metrics: metrics,
 		seen:    make(map[uint64][][]byte),
+		desc:    !extractOrdering(req),
 	}
 
 	if req.TagFilter != nil {
@@ -648,6 +674,7 @@ func loadBlockCursor(l *logger.Logger, bc *blockCursor, tmpBlock *block, bs bloc
 	} else {
 		builder.processWithoutFilter()
 	}
+	builder.restoreKeyOrder()
 
 	if metrics != nil {
 		metrics.outputElementsEmitted.Add(int64(len(bc.userKeys)))
