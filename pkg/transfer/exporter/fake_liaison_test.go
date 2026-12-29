@@ -57,6 +57,7 @@ type fakeLiaison struct {
 	databasev1.UnimplementedClusterStateServiceServer
 	exportUnits map[string][]*transferv1.ExportRequest // target node -> unit frames received
 	canceled    map[string]bool                        // target node -> its stream was canceled
+	startedAt   map[string]int64                       // data node -> when it began the snapshot of the session, listed once it holds it
 	summary     *transferv1.PlanSummary                // the plan summary; nil names every data node answered
 	self        *databasev1.Node
 	// exportScript answers one Export stream after init; nil uses defaultExport.
@@ -85,6 +86,7 @@ type fakeLiaison struct {
 	mu                  sync.Mutex
 	hbCode              codes.Code
 	readCode            codes.Code // a Plan{read} fails with this code when set
+	listCode            codes.Code // an ACTION_LIST fails with this code when set
 	failAfterFirstFrame bool
 	hangAfterCreated    bool // a create announces the id and then waits for the client to go away
 	failGetClusterState bool
@@ -173,6 +175,13 @@ func (f *fakeLiaison) Sessions(req *transferv1.SessionsRequest, stream transferv
 	switch req.GetAction() {
 	case transferv1.SessionsRequest_ACTION_LIST:
 		frames, perNode = f.listed, noneFrame
+		for node, at := range f.startedAt {
+			if slices.Contains(f.sessionNodes, node) {
+				frames = append(frames, &transferv1.SessionsResponse{NodeId: node, Outcome: &transferv1.SessionsResponse_Session{
+					Session: &transferv1.SessionLease{SessionId: f.sessionID, StartedAt: at},
+				}})
+			}
+		}
 	case transferv1.SessionsRequest_ACTION_HEARTBEAT:
 		frames = f.hbFrames
 	case transferv1.SessionsRequest_ACTION_RELEASE:
@@ -180,12 +189,16 @@ func (f *fakeLiaison) Sessions(req *transferv1.SessionsRequest, stream transferv
 		frames = f.releaseFrames
 	}
 	hbCode := f.hbCode
+	listCode := f.listCode
 	holders := f.sessionNodes
 	expired := slices.Clone(f.expiredNodes)
 	onRelease := f.onRelease
 	f.mu.Unlock()
 	if req.GetAction() == transferv1.SessionsRequest_ACTION_RELEASE && onRelease != nil {
 		onRelease()
+	}
+	if req.GetAction() == transferv1.SessionsRequest_ACTION_LIST && listCode != codes.OK {
+		return status.Error(listCode, "the sessions cannot be listed (injected)")
 	}
 	if req.GetAction() == transferv1.SessionsRequest_ACTION_HEARTBEAT && hbCode != codes.OK {
 		return status.Errorf(hbCode, "data node data-b:17912: export session %s (injected)", req.GetSessionId())
