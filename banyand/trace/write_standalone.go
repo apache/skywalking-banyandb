@@ -211,7 +211,12 @@ func traceSpanIDs(stm *trace, req *tracev1.WriteRequest, specMap map[string]int)
 	if traceIDIdx >= len(req.Tags) || spanIDIdx >= len(req.Tags) {
 		return "", "", fmt.Errorf("%s has %d tags, but the trace ID and span ID are at %d and %d", req.Metadata, len(req.Tags), traceIDIdx, spanIDIdx)
 	}
-	return req.Tags[traceIDIdx].GetStr().GetValue(), req.Tags[spanIDIdx].GetStr().GetValue(), nil
+	traceID := req.Tags[traceIDIdx].GetStr().GetValue()
+	if traceID == "" {
+		// Empty, or not a string. Stored without its ID, the span would fail every ordered query that reads its index entry.
+		return "", "", fmt.Errorf("the trace ID of %s must be a non-empty string", req.Metadata)
+	}
+	return traceID, req.Tags[spanIDIdx].GetStr().GetValue(), nil
 }
 
 func validateTags(stm *trace, req *tracev1.WriteRequest, spec *tracev1.TagSpec) error {
