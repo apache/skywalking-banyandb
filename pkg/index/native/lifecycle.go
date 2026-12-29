@@ -81,6 +81,7 @@ func (o *Owner) Reset() error {
 	next.refs.Store(1)
 	old := o.root
 	o.root = next
+	o.syncStateLocked()
 	o.admittedIdentifiers, o.admittedSegments = nil, nil
 	// Reset drops every document, so no cached presence may survive it.
 	o.presenceCache.reset()
