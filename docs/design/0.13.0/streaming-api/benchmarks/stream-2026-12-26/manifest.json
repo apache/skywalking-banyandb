@@ -1,0 +1,75 @@
+{
+  "pr": 1578,
+  "docker_image": "sha256:98fe87179903b8eae8ce09bd621d4bb3795bd677fd9e7d14cba7ca651df88fac",
+  "go_version": "go1.27.5",
+  "host": "32 logical CPUs, AMD EPYC 7B13, 32 GiB RAM",
+  "container": "4 CPUs, 6 GiB RAM, 6 GiB memory plus swap limit (no additional swap)",
+  "server_allowance_bytes": 1610612736,
+  "host_contention": "Other development checks ran on the host. The comparison ran while the separate large-scan container was loading its first fixture. This was not an isolated-host measurement.",
+  "comparison": {
+    "revision": "c309059c556ce0a469c32f08fa3f8f118c2166d8",
+    "binary_sha256": "9297cd1f7976bd454a31406c9fd322cb4682c50196d154682a71168a09456dd3",
+    "test": "TestStreamStreamCompare",
+    "environment": {
+      "DQB_IN_CONTAINER": "1",
+      "DQB_STREAM_COMPARE": "1",
+      "DQB_CARDINALITIES": "10000,100000",
+      "DQB_STREAM_REPEATS": "3",
+      "DQB_STREAM_CASE_SECONDS": "5"
+    }
+  },
+  "large_before_fix": {
+    "revision": "d6bfa81dc67cddeb200cb70956a0859222df04a9",
+    "binary_sha256": "0048d79c59e5a5bb5f3c388f99a610314d5a60926ac6dd5f86d0e2fc5816a706",
+    "revision_note": "The later dca8ba157 change fixes the indexed-order missing-value sweep; the unfiltered timestamp-order path measured here is unchanged.",
+    "test": "TestStreamStreamLarge",
+    "environment": {
+      "DQB_IN_CONTAINER": "1",
+      "DQB_STREAM_LARGE": "1",
+      "DQB_STREAM_LARGE_SPANS": "10000000",
+      "DQB_STREAM_REPEATS": "3"
+    },
+    "completed_repetitions": 1,
+    "status": "Streaming hit the per-query memory limit; remaining repetitions were stopped for diagnosis."
+  },
+  "large_window_before_cap": {
+    "revision": "0ff6bfdd77fba54866a4c5afd7ddb99bd7b46993",
+    "binary_sha256": "add68427ed81b81bc2f9a6f5a42ff92a7747390493884808358ceb88568a16b8",
+    "test": "TestStreamStreamLarge",
+    "environment": {
+      "DQB_IN_CONTAINER": "1",
+      "DQB_STREAM_LARGE": "1",
+      "DQB_STREAM_LARGE_SPANS": "10000000",
+      "DQB_STREAM_REPEATS": "3"
+    },
+    "status": "First repetition returned all 10M rows correctly but exceeded 64 MiB query heap; remaining repetitions stopped.",
+    "completed_repetitions": 1
+  },
+  "comparison_before_cap": {
+    "revision": "0ff6bfdd77fba54866a4c5afd7ddb99bd7b46993",
+    "binary_sha256": "add68427ed81b81bc2f9a6f5a42ff92a7747390493884808358ceb88568a16b8",
+    "test": "TestStreamStreamCompare",
+    "environment": {
+      "DQB_IN_CONTAINER": "1",
+      "DQB_STREAM_COMPARE": "1",
+      "DQB_CARDINALITIES": "10000,100000",
+      "DQB_STREAM_REPEATS": "3",
+      "DQB_STREAM_CASE_SECONDS": "5"
+    }
+  },
+  "large_after_fix": {
+    "revision": "c309059c556ce0a469c32f08fa3f8f118c2166d8",
+    "binary_sha256": "9297cd1f7976bd454a31406c9fd322cb4682c50196d154682a71168a09456dd3",
+    "test": "TestStreamStreamLarge",
+    "environment": {
+      "DQB_IN_CONTAINER": "1",
+      "DQB_STREAM_LARGE": "1",
+      "DQB_STREAM_LARGE_SPANS": "10000000",
+      "DQB_STREAM_REPEATS": "3"
+    },
+    "completed_repetitions": 3,
+    "status": "Pass: all three 10M scans are correct, every server meets heap and RSS limits, and unary is cleanly refused with no OOM kills.",
+    "elapsed_seconds": 9134.85,
+    "revision_note": "The benchmark binary remains frozen at the recorded revision. Later upstream merges only add data-export locking and remove unused XOR encoding code; neither changes the measured streaming path."
+  }
+}

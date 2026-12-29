@@ -132,6 +132,11 @@ dataset seed, hardware, container limits and actual flag values with each run.
 | Variable-size point | Raw points with a fixed deterministic mix of small values and 8 MiB string tags, binary values, typed-array tags and string/binary fields. Also use a point whose many small values collectively exceed the cap. Tags can be the only large value. Preserve types, nulls, empty values, float semantics and exact projected content. |
 | Metadata boundary | Large identities and schema/projection/control records, with splits within UTF-8, array entries and nested length prefixes. No first-fragment tag requirement; fragmented headers must complete before data. |
 | Version and finality | Conflicting replica versions, indexed/non-indexed rows, multiple groups, offset/limit and a bucket crossing fragments. Emit only the chosen version/final point, exactly once; never expose a partial aggregate as a final DataPoint. |
+| Native ordering prefix | Order by a hidden tag or field with large later tags held behind a barrier. The liaison must establish each source head from the sort key and timestamp/version/sid/shard prefix. Report candidate bytes retained until an equal-key window closes; budget exhaustion must fail, not change winners. |
+| Partial aggregates | Oversized group tags over several shards, replicas, groups and buckets, with SUM, COUNT, MIN, MAX, MEAN and Top. Check reduction against an independent oracle; record reducer memory separately from framing buffers. |
+| Public decoding | Concatenate the fragments of one point and decode with the standard `measure.v1.DataPoint` decoder, including zero sid/version, nulls and empty values. Compare decoded messages, not marshaler bytes. |
+| Coalescing | Fifty small tags plus one 8 MiB tag, blocked before the large value. Small tags arrive before release; report messages per point. |
+| Execution diagnostics | `trace=true` with EXHAUSTED, LIMIT_REACHED, client cancellation and node failure, pausing inside data and diagnostic records. Assert the [outcome table](shared-fragmentation.md#execution-diagnostics-limit-cancellation-and-failure). |
 | Hop ceilings | Sweep 1 KiB, 256 KiB and 2 MiB caps, unequal native/public caps, low receiver limits and both compression settings. Verify every complete native/public/BydbQL message and HTTP event, including exact wrapper and JSON/base64/delimiter bytes. |
 | Slow value producer | Hold later bytes of one large value behind a deterministic barrier. The first useful fragment must reach the client before release when the storage decode unit allows it. Also pause later scan/bucket batches independently to prove progressive execution of eligible plans. |
 | Backpressure and failure | Slow client, low memory credit, cancellation during identity/tag/field fragments, malformed offsets/lengths and mid-record EOF. Require bounded retained capacity, prompt cleanup and no success trailer/status for an incomplete record. |
@@ -143,6 +148,8 @@ same shared `--streaming-max-frame-bytes` and
 `max_chunk_bytes` is a hard data-message ceiling; control records retain their
 separate credit and shared server/transport ceiling. Incremental transcoding at
 the liaison and gateway must not rebuild a whole point or whole JSON event.
+Partial-aggregate group keys and state that the reducer retains are operator
+memory and are reported as such.
 
 For the transport boundary test, set the receiver to 1 MiB with compression off:
 one unsplit 8 MiB record must fail, while messages no larger than 256 KiB deliver
@@ -162,7 +169,8 @@ or gateway reassembly.
 
 Keep concurrency, source count, operator cardinality and frame ceilings fixed
 while increasing individual values, for example from 64 KiB through 8 MiB to
-32 MiB. Report first-fragment latency, first-complete-point latency, completion,
+32 MiB. For partial aggregates, also sweep group cardinality and group-tag size
+separately. Report first-fragment latency, first-complete-point latency, completion,
 throughput, CPU, allocations, peak heap/RSS and retained buffer capacity per role.
 Report separately the admitted storage decode unit, exact identity/version state,
 aggregate state and input/encode/output overlap. Framing buffers must remain

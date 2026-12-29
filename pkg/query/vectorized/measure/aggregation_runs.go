@@ -85,8 +85,16 @@ func (a *BatchAggregation) consumeRuns(b *vectorized.RecordBatch) (bool, error) 
 	if a.keyEntity == nil {
 		a.keyEntity = keyEntityFlags(a.inputSchema, a.keyIndices)
 	}
-	series, ok := keyConstancy(b, a.keyIndices, a.keyEntity, -1)
-	if !ok || (series && tooFragmented(b)) {
+	series, ok := keyConstancy(b, a.keyIndices, a.keyEntity, -1, a.shardKey)
+	if !ok {
+		return false, nil
+	}
+	changes := shardChanges(b, a.shardKey)
+	cuts := changes
+	if series {
+		cuts += len(b.Hints.SeriesEnds)
+	}
+	if tooFragmented(b, cuts) {
 		return false, nil
 	}
 	n := b.ActiveLen()
@@ -101,7 +109,7 @@ func (a *BatchAggregation) consumeRuns(b *vectorized.RecordBatch) (bool, error) 
 	}
 	a.runScratch = runs
 	start := 0
-	for _, end := range runs {
+	for _, end := range splitRunsAtShard(b, runs, a.shardKey, changes) {
 		if foldErr := a.foldRun(b, start, end, 0); foldErr != nil {
 			return true, foldErr
 		}

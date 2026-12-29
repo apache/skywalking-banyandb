@@ -75,8 +75,8 @@ func buildAggInputCountIdx(input *vectorized.BatchSchema, aggs []AggSpec, mode A
 // measure_plan_distributed.go: same shard + same group ⇒ duplicate;
 // different shards with the same group are preserved (their keys differ
 // in the shardID prefix and Combine into the same group bucket without
-// being dedup'd). The scope keeps storage groups apart (SetDedupScope),
-// since each group numbers its shards from 0.
+// being dedup'd). The scope (SetDedupScope) keeps apart storage groups,
+// which number their shards from 0, and the nodes of a group without replicas.
 //
 // When the input schema has no RoleShardID column (shardIDIdx == -1 — a
 // degenerate fixture that pre-dates the storage bridge), dedup falls back
