@@ -60,8 +60,9 @@ func semanticMessage(grammar *corebydbql.Grammar, schema *session.SchemaSnapshot
 	if resourceMessage := validateResourceIdentity(grammar, schema); resourceMessage != "" {
 		return resourceMessage
 	}
-	if schema.Type == session.ResourceTypeMeasure && grammar.Select != nil && grammar.Select.Projection.TopN == nil {
-		return validateMeasureSelect(grammar.Select, schema)
+	if stmt := grammar.Select; stmt != nil && stmt.Projection.TopN == nil &&
+		strings.EqualFold(stmt.From.ResourceType, session.ResourceTypeMeasure.String()) {
+		return validateMeasureSelect(stmt, schema)
 	}
 	if message := validateQueryBounds(grammar); message != "" {
 		return message

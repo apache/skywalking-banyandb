@@ -67,6 +67,7 @@ func TestSemanticValidatorQueryBounds(t *testing.T) {
 		selectTop = "SELECT TOP 5 latency DESC FROM MEASURE m IN g "
 		recent    = "TIME > '-1h' "
 	)
+	noActiveSchema := &session.SchemaSnapshot{}
 	metrics := &session.SchemaSnapshot{Type: session.ResourceTypeMeasure, Tags: []string{"service_id"}, Fields: []string{"latency"}}
 	logs := &session.SchemaSnapshot{
 		Type:    session.ResourceTypeStream,
@@ -86,6 +87,13 @@ func TestSemanticValidatorQueryBounds(t *testing.T) {
 		schema           *session.SchemaSnapshot
 		query, wantError string
 	}{
+		{noActiveSchema, measure + "WHERE time >= '2026-01-01T00:00:00Z' LIMIT 10", ""},
+		{noActiveSchema, "select * from measure m in g where time >= ? limit ?", ""},
+		{noActiveSchema, "SELECT * FROM g.m WHERE time >= ? AND latency::FIELD > 1 LIMIT 10", ""},
+		{noActiveSchema, measure + "WHERE time >= ?", wantLimit},
+		{noActiveSchema, measure + "WHERE service_id = 'TIME' LIMIT 10", wantTime},
+		{noActiveSchema, selectTop + "WHERE time >= ? LIMIT 10", wantTime},
+		{noActiveSchema, stream + "WHERE time >= ? LIMIT 10", wantTime},
 		{metrics, measure + recent + "LIMIT ?", ""},
 		{metrics, measure + "WHERE time >= ? LIMIT ?", ""},
 		{metrics, measure + "WHERE time >= ? AND latency::FIELD > 1 LIMIT ?", ""},
