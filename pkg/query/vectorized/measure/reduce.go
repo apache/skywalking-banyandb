@@ -106,7 +106,7 @@ func ReduceRawFrames(
 // partials happen to arrive, decides the reduced layout. A nil target
 // requires every partial to share one layout, like ReduceRawFrames.
 // scopes, when set, holds one replica-dedup scope per frame, in the same
-// order as frames (its storage group, see BatchAggregation.SetDedupScope);
+// order as frames (see BatchAggregation.SetDedupScope);
 // len(scopes) must equal len(frames). nil puts every frame in one scope.
 func ReduceRawFramesToSchema(
 	frames [][]byte,
@@ -242,7 +242,7 @@ func (r *PartialReducer) Consume(b *vectorized.RecordBatch) error {
 	return r.consume(b, r.partials, 0, 0, nil)
 }
 
-// ConsumeScoped is Consume for a partial from the replica-dedup scope given (its storage group, see
+// ConsumeScoped is Consume for a partial from the replica-dedup scope given (see
 // BatchAggregation.SetDedupScope). Shard ids are only unique within a group, so partials of different groups must
 // not be taken for replicas of one another.
 func (r *PartialReducer) ConsumeScoped(b *vectorized.RecordBatch, scope int64) error {
