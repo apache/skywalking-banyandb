@@ -19,6 +19,7 @@ package trace
 
 import (
 	"context"
+	"io"
 	"math"
 	"testing"
 	"time"
@@ -33,8 +34,10 @@ import (
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
+	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/index"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 	vtrace "github.com/apache/skywalking-banyandb/pkg/query/vectorized/trace"
@@ -204,4 +207,55 @@ func TestProcessTracesOmitsBinaryTagFromSidxRequests(t *testing.T) {
 	}
 	require.Len(t, binaryValues, 1, "the projected binary tag must be returned from core storage")
 	require.Equal(t, binaryPayload, binaryValues[0].GetBinaryData())
+}
+
+// tsdbGroup is a group that only supplies its database.
+type tsdbGroup struct {
+	resourceSchema.Group
+	db io.Closer
+}
+
+func (g tsdbGroup) SupplyTSDB() io.Closer { return g.db }
+
+// tsdbRepository serves one trace, stored in db.
+type tsdbRepository struct {
+	processingRepository
+	db io.Closer
+}
+
+func (r tsdbRepository) LoadGroup(name string) (resourceSchema.Group, bool) {
+	return tsdbGroup{db: r.db}, name == heldGroup
+}
+
+// TestWriteDoesNotRewriteAKnownSeries writes spans of one series in several batches. Replacing the unchanged series with every
+// batch would hold up all other writes of the group, as the index applies one batch after the other.
+func TestWriteDoesNotRewriteAKnownSeries(t *testing.T) {
+	fixture := newCrossSegmentFixture(t, heldGroup)
+	defer fixture.cleanup()
+	_, stm, _, _ := newProcessingBatch(t) //nolint:dogsled // only the trace is needed
+	w := &writeCallback{
+		l:          logger.GetLogger("test-trace-write"),
+		schemaRepo: &schemaRepo{Repository: tsdbRepository{processingRepository: processingRepository{trace: stm}, db: fixture.tsdb}},
+	}
+	written := fixture.boundary.Add(time.Hour)
+	write := func(spanID string) (series, size int64) {
+		row := processingRow(spanID)
+		row.Request.Tags[0] = &modelv1.TagValue{Value: &modelv1.TagValue_Timestamp{Timestamp: timestamppb.New(written)}}
+		recorder := common.NewWriteRecorder(time.Time{})
+		w.Rev(common.WithWriteRecorder(context.Background(), recorder), bus.NewMessage(1, []any{row}))
+		require.Empty(t, recorder.Failures())
+		require.Empty(t, recorder.RowFailures())
+		segment, err := fixture.tsdb.CreateSegmentIfNotExist(written)
+		require.NoError(t, err)
+		defer segment.DecRef()
+		return segment.IndexDB().Stats()
+	}
+	series, size := write("span-1")
+	require.Equal(t, int64(1), series)
+	require.Positive(t, size)
+	for _, spanID := range []string{"span-2", "span-3"} {
+		seriesAfter, sizeAfter := write(spanID)
+		require.Equal(t, series, seriesAfter)
+		require.Equal(t, size, sizeAfter, "a batch of a known series must not write to the series index")
+	}
 }
