@@ -129,6 +129,7 @@ type BatchTimeBucket struct {
 	widthNanos    int64
 	currentBucket int64
 	timestampIdx  int
+	shardKey      int
 	batchSize     int
 	entrySize     int64
 	runBatches    int64
@@ -188,6 +189,7 @@ func NewBatchTimeBucket(
 		aggs:          slices.Clone(aggs),
 		widthNanos:    widthNanos,
 		timestampIdx:  timestampIdx,
+		shardKey:      shardKeyIndex(input, aggKeyIndices),
 		batchSize:     batchSize,
 		entrySize:     entrySize,
 		mode:          mode,

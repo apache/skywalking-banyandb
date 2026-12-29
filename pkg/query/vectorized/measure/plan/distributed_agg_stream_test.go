@@ -222,6 +222,37 @@ func TestBucketWatermarkCountsAReplicatedShardOnce(t *testing.T) {
 	require.Equal(t, []bucketPartial{{bucket: 1000, svc: "x", sum: 4}, {bucket: 2000, svc: "x", sum: 6}}, rows)
 }
 
+// TestUnreplicatedGroupCountsAShardHeldByTwoNodes covers a shard that moved after a data node joined: each node holds
+// other points of it. The streamed reduce and the one after the scan must both count them all.
+func TestUnreplicatedGroupCountsAShardHeldByTwoNodes(t *testing.T) {
+	for _, indexMode := range []bool{false, true} {
+		for unreplicated, want := range map[bool]int64{true: 14, false: 4} {
+			t.Run(fmt.Sprintf("streamed=%v/unreplicated=%v", !indexMode, unreplicated), func(t *testing.T) {
+				cluster := &scriptedCluster{streams: []*chunkStream{
+					nodeStreamOf("a", bucketPartialChunk(t, bucketPartial{svc: "x", shard: 2, bucket: 1000, sum: 4})),
+					nodeStreamOf("b", bucketPartialChunk(t, bucketPartial{svc: "x", shard: 2, bucket: 1000, sum: 10})),
+				}}
+				plan := bucketedPlan(t, indexMode)
+				plan.SetUnreplicated(map[string]bool{plan.queryTemplate.GetGroups()[0]: unreplicated})
+				rows, _ := runBucketed(t, plan, cluster)
+				require.Equal(t, []bucketPartial{{bucket: 1000, svc: "x", sum: want}}, rows)
+			})
+		}
+	}
+}
+
+func TestCountDistinctCountsAShardHeldByTwoNodesOnce(t *testing.T) {
+	cluster := &scriptedCluster{streams: []*chunkStream{
+		nodeStreamOf("a", bucketPartialChunk(t, bucketPartial{svc: "x", shard: 2, bucket: 1000, sum: 1})),
+		nodeStreamOf("b", bucketPartialChunk(t, bucketPartial{svc: "x", shard: 2, bucket: 1000, sum: 1})),
+	}}
+	plan := bucketedPlan(t, false)
+	plan.requiresSingleStage = true
+	plan.SetUnreplicated(map[string]bool{plan.queryTemplate.GetGroups()[0]: true})
+	rows, _ := runBucketed(t, plan, cluster)
+	require.Equal(t, []bucketPartial{{bucket: 1000, svc: "x", sum: 1}}, rows)
+}
+
 func TestBucketWatermarkWaitsForNodeWithNoRowsToEndAndSkipsEmptyBuckets(t *testing.T) {
 	cluster := &scriptedCluster{streams: []*chunkStream{
 		nodeStreamOf("empty"),
