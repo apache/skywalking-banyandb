@@ -284,7 +284,7 @@ func (r *SchemaRegistry) OnInit(_ []schema.Kind) (bool, []int64) {
 	return false, nil
 }
 
-func (r *SchemaRegistry) broadcastAll(fn func(nodeName string, c *schemaClient) error) error {
+func (r *SchemaRegistry) broadcastAll(ctx context.Context, fn func(nodeName string, c *schemaClient) error) error {
 	names := r.connMgr.ActiveNames()
 	if len(names) == 0 {
 		return errNoActiveServers
@@ -297,7 +297,7 @@ func (r *SchemaRegistry) broadcastAll(fn func(nodeName string, c *schemaClient) 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			execErr := r.connMgr.Execute(currentNode, func(c *schemaClient) error {
+			execErr := r.connMgr.ExecuteContext(ctx, currentNode, func(c *schemaClient) error {
 				return fn(currentNode, c)
 			})
 			if execErr != nil {
@@ -325,7 +325,7 @@ func (r *SchemaRegistry) broadcastInsert(ctx context.Context, prop *propertyv1.P
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			execErr := r.connMgr.Execute(currentNode, func(c *schemaClient) error {
+			execErr := r.connMgr.ExecuteContext(ctx, currentNode, func(c *schemaClient) error {
 				_, rpcErr := c.management.InsertSchema(ctx, &schemav1.InsertSchemaRequest{Property: prop})
 				return rpcErr
 			})
@@ -402,7 +402,7 @@ func (r *SchemaRegistry) collectSchemas(ctx context.Context,
 	propMap = make(map[string]*propInfo)
 	respondedNodes = make(map[string]bool)
 	var mu sync.Mutex
-	broadcastErr := r.broadcastAll(func(currentNode string, c *schemaClient) error {
+	broadcastErr := r.broadcastAll(ctx, func(currentNode string, c *schemaClient) error {
 		schemas, queryErr := r.querySchemasFromClient(ctx, c.management, query)
 		if queryErr != nil {
 			return queryErr
@@ -472,7 +472,7 @@ func (r *SchemaRegistry) repairInconsistentNodes(ctx context.Context,
 		bestProp := info.best.property
 		bestDelTime := info.best.deleteTime
 		for _, nodeName := range nodesToRepair {
-			repairErr := r.connMgr.Execute(nodeName, func(c *schemaClient) error {
+			repairErr := r.connMgr.ExecuteContext(ctx, nodeName, func(c *schemaClient) error {
 				_, rpcErr := c.management.RepairSchema(ctx, &schemav1.RepairSchemaRequest{
 					Property:   bestProp,
 					DeleteTime: bestDelTime,
@@ -523,7 +523,7 @@ func (r *SchemaRegistry) broadcastDelete(ctx context.Context, kind schema.Kind, 
 	deleteTime := time.Now().UnixNano()
 	req := buildDeleteRequest(kind, group, name, deleteTime)
 	var found atomic.Bool
-	writeErr := r.broadcastAll(func(_ string, c *schemaClient) error {
+	writeErr := r.broadcastAll(ctx, func(_ string, c *schemaClient) error {
 		resp, rpcErr := c.management.DeleteSchema(ctx, req)
 		if rpcErr != nil {
 			return rpcErr
@@ -715,7 +715,7 @@ func updateResource[T proto.Message](ctx context.Context, r *SchemaRegistry,
 	if propErr != nil {
 		return 0, propErr
 	}
-	if broadcastErr := r.broadcastAll(func(_ string, c *schemaClient) error {
+	if broadcastErr := r.broadcastAll(ctx, func(_ string, c *schemaClient) error {
 		_, rpcErr := c.management.UpdateSchema(ctx, &schemav1.UpdateSchemaRequest{Property: prop})
 		return rpcErr
 	}); broadcastErr != nil {
