@@ -381,7 +381,10 @@ fragments when their tags are large. Consumers incrementally decode typed fields
 and may write values to a file; rebuilding an entire Span is an explicitly
 budgeted consumer choice. No server adapter may marshal or reassemble the whole
 span merely to split it again. Oversized logical schema/control records use the
-same framing layer.
+same framing layer. Public spans use the TraceSpan record kind and native spans
+NativeTraceSpan; flush the record appender before any storage read that may block.
+Oversized public controls other than headers and trailers still need an appended
+[record kind](shared-fragmentation.md#record-kinds).
 
 Use at most one open fragmented span per active trace, with a bounded number of
 active traces. Within that trace, finish the open span before starting another
