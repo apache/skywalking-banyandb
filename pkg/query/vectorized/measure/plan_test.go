@@ -19,8 +19,11 @@ package measure
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
@@ -327,6 +330,89 @@ func TestBuildTimeBucketOperator_CountDistinctMapMode_SeparatesShards(t *testing
 	for shard, wantCount := range want {
 		if got := gotByShard[shard]; got != wantCount {
 			t.Errorf("shard %d distinct count = %d, want %d", shard, got, wantCount)
+		}
+	}
+}
+
+// TestPartialAggregates_StaggeredReplicas places shard s and its copy on nodes s and s+1, so no two nodes hold the
+// same shards, and expects the reduced result to count every shard once.
+func TestPartialAggregates_StaggeredReplicas(t *testing.T) {
+	schema := vectorized.NewBatchSchema([]vectorized.ColumnDef{
+		{Role: vectorized.RoleTimestamp, Type: vectorized.ColumnTypeInt64},
+		{Role: vectorized.RoleShardID, Name: shardIDOutputName, Type: vectorized.ColumnTypeInt64},
+		{Role: vectorized.RoleTag, TagFamily: "default", Name: "svc", Type: vectorized.ColumnTypeString},
+		{Role: vectorized.RoleField, Name: "value", Type: vectorized.ColumnTypeInt64},
+	})
+	shardValues := []int64{10, 20, 40, 90}
+	nodeShards := map[string][][]int64{
+		"replicas=0": {{0, 1}, {2, 3}},
+		"replicas=1": {{0, 3}, {1, 0}, {2, 1}, {3, 2}},
+		// With one label per node, both holders of shard 3 lose to a node that came earlier.
+		"replicas=1, other row order": {{0, 1}, {2, 1}, {2, 3}, {0, 3}},
+	}
+	funcs := []struct {
+		proto modelv1.AggregationFunction
+		agg   AggFunc
+		want  int64
+	}{
+		{modelv1.AggregationFunction_AGGREGATION_FUNCTION_SUM, AggSum, 160},
+		{modelv1.AggregationFunction_AGGREGATION_FUNCTION_COUNT, AggCount, 4},
+		{modelv1.AggregationFunction_AGGREGATION_FUNCTION_MEAN, AggMean, 40},
+		{modelv1.AggregationFunction_AGGREGATION_FUNCTION_MIN, AggMin, 10},
+		{modelv1.AggregationFunction_AGGREGATION_FUNCTION_MAX, AggMax, 90},
+	}
+	for topology, nodes := range nodeShards {
+		for _, fn := range funcs {
+			for _, groupBy := range []string{"none", "svc", "svc and bucket"} {
+				t.Run(fmt.Sprintf("%s/%s/group by %s", topology, fn.proto, groupBy), func(t *testing.T) {
+					tracker := vectorized.NewMemoryTracker(1 << 20)
+					opts := model.MeasureQueryOptions{Agg: &model.MeasureAgg{FieldName: "value", Func: fn.proto}}
+					var keys []string
+					if groupBy != "none" {
+						keys = []string{"svc"}
+						opts.GroupBy = &model.MeasureGroupBy{TagFamily: "default", TagNames: keys}
+					}
+					bucketed := groupBy == "svc and bucket"
+					var partials []*vectorized.RecordBatch
+					for _, shards := range nodes {
+						b := vectorized.NewRecordBatch(schema, len(shards))
+						for _, shard := range shards {
+							b.Columns[0].(*vectorized.TypedColumn[int64]).Append(5)
+							b.Columns[1].(*vectorized.TypedColumn[int64]).Append(shard)
+							b.Columns[2].(*vectorized.TypedColumn[string]).Append("a")
+							b.Columns[3].(*vectorized.TypedColumn[int64]).Append(shardValues[shard])
+						}
+						b.Len = len(shards)
+						var op vectorized.PullOperator
+						if bucketed {
+							opts.GroupBy.TimeBucket = &model.MeasureTimeBucket{WidthNanos: 1000}
+							upstream := &fakeBucketUpstream{schema: schema, batches: []*vectorized.RecordBatch{b}}
+							bucket, err := BuildTimeBucketOperator(upstream, opts, schema, tracker, 8, AggModeMap)
+							require.NoError(t, err)
+							require.NoError(t, bucket.Init(t.Context()))
+							op = bucket
+						} else {
+							ops, err := BuildOperators(opts, schema, tracker, 8, AggModeMap)
+							require.NoError(t, err)
+							require.NoError(t, ops[0].Init(t.Context()))
+							require.NoError(t, ops[0].Consume(t.Context(), b))
+							require.NoError(t, ops[0].Finalize(t.Context()))
+							op = ops[0]
+						}
+						partial, err := op.NextBatch(t.Context())
+						require.NoError(t, err)
+						partials = append(partials, partial)
+						defer op.Close()
+					}
+					out, _, err := ReducePartialBatches(partials, "default", keys, bucketed,
+						[]AggReduceSpec{{OutputName: "value", Func: fn.agg}}, 8, tracker)
+					require.NoError(t, err)
+					require.Len(t, out, 1)
+					require.Equal(t, 1, out[0].Len)
+					value := out[0].Columns[len(out[0].Columns)-1].(*vectorized.TypedColumn[int64])
+					require.Equal(t, fn.want, value.Data()[0])
+				})
+			}
 		}
 	}
 }
