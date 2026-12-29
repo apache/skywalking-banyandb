@@ -42,7 +42,7 @@ When an operator designates a lifecycle stage (e.g., `cold`) with S3 storage, th
 1. **Native Metadata Architecture**: All group schemas, retention TTLs, and stage definitions are managed 100% within BanyanDB’s native schema repository (`banyand/metadata`) and node-local configurations with zero external dependencies.
 2. **Strict Lifecycle Staged Scope**: Ingestion, active MemTables, and real-time query paths remain untouched on local NVMe. Offloading activates strictly when closed segments transition into an S3-marked stage. Continuous hot-node streaming offloading is explicitly deferred.
 3. **Cloud-Agnostic `CloudStorage` Marker**: Adds a clean sub-message (`provider`, `target`, `identity`, `prefix`) to `LifecycleStage`. Authenticates via standard ambient IAM roles (AWS SDK v2 default provider chain) with zero plaintext keys stored in schemas.
-4. **Local Cloud Groups Index (`cloud_groups_index.json`)**: A local on-disk fast-lookup index allows the offloader agent to target only cloud-marked groups directly, skipping non-cloud groups with zero directory traversal overhead.
+4. **Local Cloud Groups Index (`cloud_groups_index.json`)**: A local on-disk fast-lookup index loaded on every lifecycle cycle so cloud-stage routing resolves `(group, cloud_stage)` transitions directly while keeping non-cloud groups out of cloud offload traversal (while physical-tier stages continue normal node-to-node migration).
 5. **CRC32C Part Checksums & Anti-PUT Compaction**: Local pre-compaction slashes cloud PUT requests by 90%+. Formal durability requires byte-length match and hardware-accelerated CRC32C checksum verification before local NVMe files are unlinked.
 6. **Thanos-Style Crash Recovery Switch**: Checkpoint tracking (`cloud_offload_progress.json`) paired with a 3-mode switch (`auto`, `restart`, `halt-and-alert`) ensures unattended Kubernetes pods never hang on interactive prompts after power cuts or restarts.
 7. **Zero-Staging HTTP Range-GET Query Path**: Data nodes never download multi-gigabyte segment archives. Columnar slices (`timestamps.bin`, `fv.bin`) stream on demand via an L1 RAM / L2 NVMe block cache (`FileCache`).
@@ -156,7 +156,7 @@ To ensure the Cloud Offload Agent never has to traverse the entire catalog or in
 }
 ```
 - **Lifecycle**: Synced on startup via `GroupRegistry().ListGroup` and rewritten atomically using `pkg/fs.FileSystem.WriteAtomic` (temporary file, file sync, rename, parent-directory sync) on every cloud-backed group create/update/delete (skipping disk writes for non-cloud groups). Groups with multiple cloud stages emit one deterministically sorted entry per `(group, cloud_stage)`.
-- **Single-Writer Ownership & Agent Fallback**: `IndexService` on the data/standalone node is the sole on-disk writer of `cloud_groups_index.json`. On every offload cycle, the lifecycle agent reads `cloud_groups_index.json` read-only and targets marked groups directly. If the file is missing or unreadable, the agent builds an **in-memory** fallback via `GroupRegistry().ListGroup` + `BuildIndex` and never writes `cloud_groups_index.json` or its `.tmp` sibling, preventing stale overwrites or rename races with `IndexService`.
+- **Single-Writer Ownership & Agent Fallback**: `IndexService` on the data/standalone node is the sole on-disk writer of `cloud_groups_index.json`. On every lifecycle cycle, the unified lifecycle agent still lists staged groups for physical-tier (`node_selector`) migrations and reads `cloud_groups_index.json` read-only to resolve `(group, cloud_stage)` transitions into the cloud offload path. If the file is missing, unreadable, or momentarily behind live metadata, the agent builds or refreshes an **in-memory** fallback via `GroupRegistry().ListGroup` + `BuildIndex` and never writes `cloud_groups_index.json` or its `.tmp` sibling, preventing stale overwrites or rename races with `IndexService`.
 
 #### Step 4: Schema Validation Guardrails
 Before accepting a group creation or schema update (`bydbctl group create/apply` or schema import), `api/validate` (`validateStageCloudStorage`, `GroupUpdate`), `banyand/metadata/schema/property/client.go` (`UpdateGroup`), and `pkg/transfer/importer/schemadiff.go` (`updateRejection`) enforce strict policy rules:
@@ -205,9 +205,9 @@ The Agent for Cloud Offloading is the **one-way data migration engine** embedded
 ### 2. How the Design Actually Works
 
 #### Step 1: Stage Resolution via Fast-Lookup Index
-1. The lifecycle agent reads the index at the same configured `--cloud-groups-index-path` (default `<property-root-path>/property/cloud/cloud_groups_index.json`) on startup and on every scheduled cycle.
-2. It immediately targets only the groups marked with `cloud_storage != nil`, bypassing all non-cloud groups with zero directory traversal overhead.
-3. For each marked group, it inspects local closed segments (`seg-YYYYMMDD`). When a segment's time boundary exceeds its current stage TTL, the agent branches to the **Agent for Cloud Offloading**.
+1. On every scheduled lifecycle cycle, the unified lifecycle agent reads the index at `--cloud-groups-index-path` (default `<property-root-path>/property/cloud/cloud_groups_index.json`) read-only, refreshing it in memory without writing to disk if missing, unreadable, or lagging live group metadata.
+2. Ordinary physical-tier stages (`cloud_storage == nil`) continue through standard `node_selector` routing. For each staged group whose next stage matches an entry in the loaded `GroupsIndex` (`LookupStage(group, target_stage)`), `parseGroup` bypasses `NewStageSelector` / `QueueClient` discovery and routes the group into the cloud offload path, keeping non-cloud groups out of cloud offload traversal.
+3. For each cloud-routed group, it inspects local closed segments (`seg-YYYYMMDD`). When a segment's time boundary exceeds its current stage TTL, the agent branches to the **Agent for Cloud Offloading**.
 
 #### Step 2: Pre-Upload Part Compaction (Default: Enabled)
 To prevent S3 PUT bill shock, the agent runs BanyanDB's native LSM merger locally on the sealed segment before hitting the network:

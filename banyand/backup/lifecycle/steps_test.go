@@ -25,6 +25,7 @@ import (
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
@@ -87,7 +88,7 @@ func TestParseGroup_RejectsMissingIntervals(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			g := makeGroup(c.mutate)
-			_, _, _, _, err := parseGroup(g, "", map[string]string{"type": "warm"}, nil, nil, nil, nil, nil)
+			_, _, _, _, err := parseGroup(g, "", map[string]string{"type": "warm"}, nil, nil, nil, nil, nil, nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), c.errFrag)
 		})
@@ -219,7 +220,7 @@ func TestParseGroup_CloudStageBypass(t *testing.T) {
 			},
 		}
 
-		gc, senderNode, senderRole, senderTier, err := parseGroup(g, "127.0.0.1:17912", map[string]string{"type": "hot"}, nodes, l, nil, nil, nil)
+		gc, senderNode, senderRole, senderTier, err := parseGroup(g, "127.0.0.1:17912", map[string]string{"type": "hot"}, nodes, l, nil, nil, nil, nil)
 		require.NoError(t, err)
 		require.NotNil(t, gc)
 		assert.Nil(t, gc.NodeSelector)
@@ -254,7 +255,7 @@ func TestParseGroup_CloudStageBypass(t *testing.T) {
 			},
 		}
 
-		gc, senderNode, _, senderTier, err := parseGroup(g, "127.0.0.1:27912", map[string]string{"type": "warm"}, nodes, l, nil, nil, nil)
+		gc, senderNode, _, senderTier, err := parseGroup(g, "127.0.0.1:27912", map[string]string{"type": "warm"}, nodes, l, nil, nil, nil, nil)
 		require.NoError(t, err)
 		require.NotNil(t, gc)
 		assert.Equal(t, stageWarm, gc.SourceStage)
@@ -285,7 +286,7 @@ func TestParseGroup_CloudStageBypass(t *testing.T) {
 			},
 		}
 
-		gc, _, _, _, err := parseGroup(g, "127.0.0.1:27912", map[string]string{"type": "warm"}, nodes, l, nil, nil, nil)
+		gc, _, _, _, err := parseGroup(g, "127.0.0.1:27912", map[string]string{"type": "warm"}, nodes, l, nil, nil, nil, nil)
 		require.NoError(t, err)
 		require.NotNil(t, gc)
 		assert.Equal(t, stageWarm, gc.SourceStage)
@@ -313,7 +314,7 @@ func TestParseGroup_CloudStageBypass(t *testing.T) {
 			},
 		}
 
-		gc, _, _, _, err := parseGroup(g, "127.0.0.1:27912", map[string]string{"type": "warm"}, nodes, l, nil, nil, nil)
+		gc, _, _, _, err := parseGroup(g, "127.0.0.1:27912", map[string]string{"type": "warm"}, nodes, l, nil, nil, nil, nil)
 		require.NoError(t, err)
 		require.NotNil(t, gc)
 		assert.Equal(t, stageWarm, gc.SourceStage)
@@ -342,8 +343,43 @@ func TestParseGroup_CloudStageBypass(t *testing.T) {
 			GrpcAddress: "127.0.0.1:37912",
 			Labels:      map[string]string{"type": "cold"},
 		})
-		gc, _, _, _, err := parseGroup(g, "127.0.0.1:37912", map[string]string{"type": "cold"}, coldNodes, l, nil, nil, nil)
+		gc, _, _, _, err := parseGroup(g, "127.0.0.1:37912", map[string]string{"type": "cold"}, coldNodes, l, nil, nil, nil, nil)
 		require.NoError(t, err)
 		assert.Nil(t, gc, "node matching explicit cloud stage selector must not fall back to Stages[0]")
+	})
+
+	t.Run("routes_via_cloud_groups_index_lookup", func(t *testing.T) {
+		coldStage := stage(stageCold, "", 1, 30)
+		coldStage.Close = true
+		g := &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "sw_indexed"},
+			Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: dayInterval(1),
+				Ttl:             dayInterval(7),
+				Stages:          []*commonv1.LifecycleStage{coldStage},
+			},
+		}
+		cloudIdx := &cloud.GroupsIndex{
+			Groups: []cloud.GroupEntry{{
+				Name:       "sw_indexed",
+				Catalog:    commonv1.Catalog_CATALOG_MEASURE.String(),
+				CloudStage: stageCold,
+				Provider:   "s3",
+				Target:     "indexed-bucket",
+				Prefix:     "prod-cluster",
+			}},
+		}
+
+		gc, _, _, _, err := parseGroup(g, "127.0.0.1:17912", map[string]string{"type": "hot"}, nodes, l, nil, nil, nil, cloudIdx)
+		require.NoError(t, err)
+		require.NotNil(t, gc)
+		assert.Nil(t, gc.NodeSelector)
+		assert.Nil(t, gc.QueueClient)
+		require.NotNil(t, gc.CloudStorage)
+		assert.Equal(t, "s3", gc.CloudStorage.Provider)
+		assert.Equal(t, "indexed-bucket", gc.CloudStorage.Target)
+		assert.Equal(t, "prod-cluster", gc.CloudStorage.Prefix)
 	})
 }

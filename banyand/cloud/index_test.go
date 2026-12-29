@@ -229,3 +229,46 @@ func TestLoadOrRebuildIndex(t *testing.T) {
 		require.ErrorContains(t, err, "registry down")
 	})
 }
+
+func TestGroupsIndexLookupStageAndMatchesGroups(t *testing.T) {
+	var nilIdx *GroupsIndex
+	_, ok := nilIdx.LookupStage("sw_metric", "cold")
+	require.False(t, ok)
+	require.False(t, nilIdx.MatchesGroups(nil))
+
+	cloudGroup := makeTestGroup("sw_metric", commonv1.Catalog_CATALOG_MEASURE,
+		&commonv1.LifecycleStage{Name: "warm"},
+		&commonv1.LifecycleStage{Name: "cold", CloudStorage: &commonv1.CloudStorage{Provider: "s3", Target: "b-cold", Prefix: "prod"}},
+	)
+	localGroup := makeTestGroup("sw_local", commonv1.Catalog_CATALOG_STREAM,
+		&commonv1.LifecycleStage{Name: "warm"},
+	)
+
+	idx := BuildIndex([]*commonv1.Group{cloudGroup, localGroup}, time.Unix(100, 0))
+
+	entry, ok := idx.LookupStage("sw_metric", "cold")
+	require.True(t, ok)
+	require.Equal(t, GroupEntry{
+		Name:       "sw_metric",
+		Catalog:    commonv1.Catalog_CATALOG_MEASURE.String(),
+		CloudStage: "cold",
+		Provider:   "s3",
+		Target:     "b-cold",
+		Prefix:     "prod",
+	}, entry)
+
+	_, ok = idx.LookupStage("sw_metric", "warm")
+	require.False(t, ok)
+	_, ok = idx.LookupStage("sw_local", "warm")
+	require.False(t, ok)
+	_, ok = idx.LookupStage("", "cold")
+	require.False(t, ok)
+
+	require.True(t, idx.MatchesGroups([]*commonv1.Group{localGroup, cloudGroup}))
+
+	extraCloud := makeTestGroup("sw_trace", commonv1.Catalog_CATALOG_TRACE,
+		&commonv1.LifecycleStage{Name: "cold", CloudStorage: &commonv1.CloudStorage{Provider: "s3", Target: "b-trace"}},
+	)
+	require.False(t, idx.MatchesGroups([]*commonv1.Group{cloudGroup, extraCloud}))
+	require.False(t, idx.MatchesGroups([]*commonv1.Group{localGroup}))
+}

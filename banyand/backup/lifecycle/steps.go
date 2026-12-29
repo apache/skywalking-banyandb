@@ -32,6 +32,7 @@ import (
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/banyand/backup/snapshot"
+	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/banyand/liaison/grpc"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
@@ -280,11 +281,32 @@ func cloneCloudStorage(cs *commonv1.CloudStorage) *commonv1.CloudStorage {
 	return proto.Clone(cs).(*commonv1.CloudStorage)
 }
 
+func isCloudStage(groupName string, st *commonv1.LifecycleStage, cloudIdx *cloud.GroupsIndex) bool {
+	if _, ok := cloudIdx.LookupStage(groupName, st.Name); ok {
+		return true
+	}
+	return st.CloudStorage != nil
+}
+
+func resolveCloudTarget(groupName string, nst *commonv1.LifecycleStage, cloudIdx *cloud.GroupsIndex) *commonv1.CloudStorage {
+	if entry, ok := cloudIdx.LookupStage(groupName, nst.Name); ok {
+		cs := cloneCloudStorage(nst.CloudStorage)
+		if cs == nil {
+			cs = &commonv1.CloudStorage{}
+		}
+		cs.Provider = entry.Provider
+		cs.Target = entry.Target
+		cs.Prefix = entry.Prefix
+		return cs
+	}
+	return cloneCloudStorage(nst.CloudStorage)
+}
+
 //nolint:contextcheck // health check goroutine uses context.Background()
 func parseGroup(
 	g *commonv1.Group, selfGRPCAddr string, nodeLabels map[string]string, nodes []*databasev1.Node,
 	l *logger.Logger, metadata metadata.Repo, clusterStateMgr *clusterStateManager,
-	omr observability.MetricsRegistry,
+	omr observability.MetricsRegistry, cloudIdx *cloud.GroupsIndex,
 ) (group *GroupConfig, senderNode, senderRole, senderTier string, err error) {
 	ro := g.ResourceOpts
 	if ro == nil {
@@ -315,7 +337,8 @@ func parseGroup(
 	var sourceStage string
 	for i, st := range ro.Stages {
 		ttlTime.Num += st.Ttl.Num
-		if st.CloudStorage != nil && st.NodeSelector == "" {
+		cloudStage := isCloudStage(g.Metadata.Name, st, cloudIdx)
+		if cloudStage && st.NodeSelector == "" {
 			continue
 		}
 		selector, parseErr := pub.ParseLabelSelector(st.NodeSelector)
@@ -325,7 +348,7 @@ func parseGroup(
 		if !selector.Matches(nodeLabels) {
 			continue
 		}
-		if st.CloudStorage != nil {
+		if cloudStage {
 			l.Info().Msgf("no next stage for group %s at cloud stage %s", g.Metadata.Name, st.Name)
 			return nil, "", "", "", nil
 		}
@@ -361,7 +384,7 @@ func parseGroup(
 	if resolvedOK {
 		senderRole = lifecycleRoleName
 	}
-	if nst.CloudStorage != nil {
+	if cloudStorage := resolveCloudTarget(g.Metadata.Name, nst, cloudIdx); cloudStorage != nil {
 		return &GroupConfig{
 			Group:                 g,
 			TargetShardNum:        nst.ShardNum,
@@ -371,7 +394,7 @@ func parseGroup(
 			TargetSegmentInterval: targetSegmentInterval,
 			SourceStage:           sourceStage,
 			TargetStage:           nst.Name,
-			CloudStorage:          cloneCloudStorage(nst.CloudStorage),
+			CloudStorage:          cloudStorage,
 			SelfNodeID:            senderNode,
 		}, senderNode, senderRole, senderTier, nil
 	}

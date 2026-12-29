@@ -654,12 +654,12 @@ func (l *lifecycleService) action(ctx context.Context) (err error) {
 	}
 	progress.ClearErrors()
 
-	groups, err := l.getGroupsToProcess(ctx, progress)
+	groups, allGroups, err := l.getGroupsToProcess(ctx, progress)
 	if err != nil {
 		l.l.Error().Err(err).Msg("failed to get groups to process")
 		return err
 	}
-	_ = l.loadCloudGroupsIndex(ctx)
+	cloudIdx := l.loadCloudGroupsIndex(ctx, allGroups)
 
 	for index, group := range groups {
 		if pinned := recoveredGroups[group.Metadata.Name]; pinned != nil {
@@ -726,21 +726,21 @@ func (l *lifecycleService) action(ctx context.Context) (err error) {
 				progress.MarkGroupCompleted(g.Metadata.Name)
 				continue
 			}
-			l.processStreamGroup(ctx, g, streamDir, nodes, labels, progress)
+			l.processStreamGroup(ctx, g, streamDir, nodes, labels, progress, cloudIdx)
 		case commonv1.Catalog_CATALOG_MEASURE:
 			if measureDir == "" {
 				l.l.Warn().Msgf("measure snapshot directory is not available, skipping group: %s", g.Metadata.Name)
 				progress.MarkGroupCompleted(g.Metadata.Name)
 				continue
 			}
-			l.processMeasureGroup(ctx, g, measureDir, nodes, labels, progress)
+			l.processMeasureGroup(ctx, g, measureDir, nodes, labels, progress, cloudIdx)
 		case commonv1.Catalog_CATALOG_TRACE:
 			if traceDir == "" {
 				l.l.Warn().Msgf("trace snapshot directory is not available, skipping group: %s", g.Metadata.Name)
 				progress.MarkGroupCompleted(g.Metadata.Name)
 				continue
 			}
-			l.processTraceGroup(ctx, g, traceDir, nodes, labels, progress)
+			l.processTraceGroup(ctx, g, traceDir, nodes, labels, progress, cloudIdx)
 		default:
 			l.l.Info().Msgf("group catalog: %s doesn't support lifecycle management", g.Catalog)
 		}
@@ -1224,7 +1224,7 @@ func getGroupNames(groups []*commonv1.Group) []string {
 	return names
 }
 
-func (l *lifecycleService) loadCloudGroupsIndex(ctx context.Context) *cloud.GroupsIndex {
+func (l *lifecycleService) loadCloudGroupsIndex(ctx context.Context, allGroups []*commonv1.Group) *cloud.GroupsIndex {
 	if l.cloudGroupsIndexPath == "" {
 		return nil
 	}
@@ -1237,20 +1237,30 @@ func (l *lifecycleService) loadCloudGroupsIndex(ctx context.Context) *cloud.Grou
 	idxLogger := logger.GetLogger("cloud", "index")
 	idx, rebuilt, err := cloud.LoadOrRebuildIndex(ctx, l.cloudGroupsIndexPath, lister)
 	if err != nil {
-		idxLogger.Error().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Dur("duration", time.Since(start)).Err(err).Msg("failed to load cloud groups index")
-		return nil
+		if allGroups == nil {
+			idxLogger.Error().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Dur("duration", time.Since(start)).Err(err).Msg("failed to load cloud groups index")
+			return nil
+		}
+		idx = cloud.BuildIndex(allGroups, time.Now())
+		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).Dur("duration", time.Since(start)).Err(err).Msg("rebuilt cloud groups index in memory from metadata")
+		return idx
 	}
 	if rebuilt {
 		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).Dur("duration", time.Since(start)).Msg("rebuilt cloud groups index from metadata")
+		return idx
+	}
+	if allGroups != nil && !idx.MatchesGroups(allGroups) {
+		idx = cloud.BuildIndex(allGroups, time.Now())
+		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).Dur("duration", time.Since(start)).Msg("refreshed stale cloud groups index in memory from metadata")
 	}
 	return idx
 }
 
-func (l *lifecycleService) getGroupsToProcess(ctx context.Context, progress *Progress) ([]*commonv1.Group, error) {
+func (l *lifecycleService) getGroupsToProcess(ctx context.Context, progress *Progress) ([]*commonv1.Group, []*commonv1.Group, error) {
 	gg, err := l.metadata.GroupRegistry().ListGroup(ctx)
 	if err != nil {
 		l.l.Error().Err(err).Msg("failed to list groups")
-		return nil, err
+		return nil, nil, err
 	}
 	allGroupNames := getGroupNames(gg)
 
@@ -1272,13 +1282,13 @@ func (l *lifecycleService) getGroupsToProcess(ctx context.Context, progress *Pro
 	}
 	l.l.Info().Msgf("found groups needs to do lifecycle processing: %v, all groups: %v", getGroupNames(groups), allGroupNames)
 
-	return groups, nil
+	return groups, gg, nil
 }
 
 func (l *lifecycleService) processStreamGroup(ctx context.Context, g *commonv1.Group,
-	streamDir string, nodes []*databasev1.Node, labels map[string]string, progress *Progress,
+	streamDir string, nodes []*databasev1.Node, labels map[string]string, progress *Progress, cloudIdx *cloud.GroupsIndex,
 ) {
-	group, senderNode, senderRole, senderTier, err := parseGroup(g, l.gRPCAddr, labels, nodes, l.l, l.metadata, l.clusterStateMgr, l.omr)
+	group, senderNode, senderRole, senderTier, err := parseGroup(g, l.gRPCAddr, labels, nodes, l.l, l.metadata, l.clusterStateMgr, l.omr, cloudIdx)
 	if err != nil {
 		l.l.Error().Err(err).Msgf("failed to parse group %s", g.Metadata.Name)
 		return
@@ -1405,9 +1415,9 @@ func (l *lifecycleService) deleteExpiredStreamSegments(ctx context.Context, g *c
 }
 
 func (l *lifecycleService) processMeasureGroup(ctx context.Context, g *commonv1.Group, measureDir string,
-	nodes []*databasev1.Node, labels map[string]string, progress *Progress,
+	nodes []*databasev1.Node, labels map[string]string, progress *Progress, cloudIdx *cloud.GroupsIndex,
 ) {
-	group, senderNode, senderRole, senderTier, err := parseGroup(g, l.gRPCAddr, labels, nodes, l.l, l.metadata, l.clusterStateMgr, l.omr)
+	group, senderNode, senderRole, senderTier, err := parseGroup(g, l.gRPCAddr, labels, nodes, l.l, l.metadata, l.clusterStateMgr, l.omr, cloudIdx)
 	if err != nil {
 		l.l.Error().Err(err).Msgf("failed to parse group %s", g.Metadata.Name)
 		return
@@ -1522,9 +1532,9 @@ func (l *lifecycleService) deleteExpiredTraceSegments(ctx context.Context, g *co
 }
 
 func (l *lifecycleService) processTraceGroup(ctx context.Context, g *commonv1.Group, traceDir string,
-	nodes []*databasev1.Node, labels map[string]string, progress *Progress,
+	nodes []*databasev1.Node, labels map[string]string, progress *Progress, cloudIdx *cloud.GroupsIndex,
 ) {
-	group, senderNode, senderRole, senderTier, err := parseGroup(g, l.gRPCAddr, labels, nodes, l.l, l.metadata, l.clusterStateMgr, l.omr)
+	group, senderNode, senderRole, senderTier, err := parseGroup(g, l.gRPCAddr, labels, nodes, l.l, l.metadata, l.clusterStateMgr, l.omr, cloudIdx)
 	if err != nil {
 		l.l.Error().Err(err).Msgf("failed to parse group %s", g.Metadata.Name)
 		return

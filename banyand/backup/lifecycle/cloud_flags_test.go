@@ -20,12 +20,14 @@ package lifecycle
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/onsi/gomega"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
@@ -34,7 +36,9 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
+	metadataservice "github.com/apache/skywalking-banyandb/banyand/metadata/service"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	"github.com/apache/skywalking-banyandb/pkg/test"
 )
 
 func TestCloudOffloadFlagsWithCobra(t *testing.T) {
@@ -116,7 +120,7 @@ func TestCloudOffloadFlagValidation(t *testing.T) {
 
 func TestLoadCloudGroupsIndex(t *testing.T) {
 	svc := &lifecycleService{l: logger.GetLogger("test")}
-	require.Nil(t, svc.loadCloudGroupsIndex(context.Background()))
+	require.Nil(t, svc.loadCloudGroupsIndex(context.Background(), nil))
 
 	indexPath := filepath.Join(t.TempDir(), cloud.DefaultCloudGroupsIndexFile)
 	g := &commonv1.Group{
@@ -131,7 +135,7 @@ func TestLoadCloudGroupsIndex(t *testing.T) {
 	require.NoError(t, cloud.WriteIndex(indexPath, cloud.BuildIndex([]*commonv1.Group{g}, time.Unix(100, 0))))
 
 	svc.cloudGroupsIndexPath = indexPath
-	idx := svc.loadCloudGroupsIndex(context.Background())
+	idx := svc.loadCloudGroupsIndex(context.Background(), []*commonv1.Group{g})
 	require.NotNil(t, idx)
 	require.Len(t, idx.Groups, 1)
 	require.Equal(t, "sw_metric", idx.Groups[0].Name)
@@ -145,10 +149,31 @@ func TestLoadCloudGroupsIndex(t *testing.T) {
 		require.NoError(t, defaultSvc.FlagSet().Parse([]string{"--property-root-path=" + propRoot}))
 		require.NoError(t, defaultSvc.Validate())
 
-		got := defaultSvc.loadCloudGroupsIndex(context.Background())
+		got := defaultSvc.loadCloudGroupsIndex(context.Background(), []*commonv1.Group{g})
 		require.NotNil(t, got)
 		require.Len(t, got.Groups, 1)
 		require.Equal(t, "sw_metric", got.Groups[0].Name)
+	})
+
+	t.Run("refreshes_stale_on_disk_index_in_memory_without_writing_disk", func(t *testing.T) {
+		sink := attachLifecycleLogSink(t)
+		stalePath := filepath.Join(t.TempDir(), cloud.DefaultCloudGroupsIndexFile)
+		require.NoError(t, cloud.WriteIndex(stalePath, cloud.BuildIndex(nil, time.Unix(100, 0))))
+
+		staleSvc := &lifecycleService{l: logger.GetLogger("test"), cloudGroupsIndexPath: stalePath}
+		got := staleSvc.loadCloudGroupsIndex(context.Background(), []*commonv1.Group{g})
+		require.NotNil(t, got)
+		entry, ok := got.LookupStage("sw_metric", "cold")
+		require.True(t, ok)
+		require.Equal(t, "bucket-1", entry.Target)
+
+		onDisk, err := cloud.ReadIndex(stalePath)
+		require.NoError(t, err)
+		require.Empty(t, onDisk.Groups, "stale refresh must stay in-memory and never overwrite IndexService file")
+
+		records := sink.matching("CLOUD.INDEX")
+		require.NotEmpty(t, records)
+		require.Equal(t, zerolog.InfoLevel, records[len(records)-1].level)
 	})
 }
 
@@ -211,7 +236,7 @@ func TestLoadCloudGroupsIndex_CorruptOrUnreadableReturnsNilAndLogsError(t *testi
 		require.NoError(t, os.WriteFile(badPath, []byte("{not-json"), 0o600))
 
 		svc := &lifecycleService{l: logger.GetLogger("test"), cloudGroupsIndexPath: badPath}
-		require.Nil(t, svc.loadCloudGroupsIndex(context.Background()))
+		require.Nil(t, svc.loadCloudGroupsIndex(context.Background(), nil))
 
 		records := sink.matching("CLOUD.INDEX")
 		require.NotEmpty(t, records)
@@ -228,7 +253,7 @@ func TestLoadCloudGroupsIndex_CorruptOrUnreadableReturnsNilAndLogsError(t *testi
 			l:                    logger.GetLogger("test"),
 			cloudGroupsIndexPath: filepath.Join(fileAsParent, cloud.DefaultCloudGroupsIndexFile),
 		}
-		require.Nil(t, svc.loadCloudGroupsIndex(context.Background()))
+		require.Nil(t, svc.loadCloudGroupsIndex(context.Background(), nil))
 
 		records := sink.matching("CLOUD.INDEX")
 		require.NotEmpty(t, records)
@@ -271,7 +296,7 @@ func TestProcessCloudGroup_SkipsWithoutCompletingAndWarns(t *testing.T) {
 			name:  "stream",
 			group: newCloudGroup("sw_stream_cloud", commonv1.Catalog_CATALOG_STREAM),
 			invoke: func(svc *lifecycleService, g *commonv1.Group, p *Progress) {
-				svc.processStreamGroup(context.Background(), g, t.TempDir(), nodes, labels, p)
+				svc.processStreamGroup(context.Background(), g, t.TempDir(), nodes, labels, p, cloud.BuildIndex([]*commonv1.Group{g}, time.Now()))
 			},
 			deleted: func(p *Progress, name string) bool { return p.IsStreamGroupDeleted(name) },
 		},
@@ -279,7 +304,7 @@ func TestProcessCloudGroup_SkipsWithoutCompletingAndWarns(t *testing.T) {
 			name:  "measure",
 			group: newCloudGroup("sw_measure_cloud", commonv1.Catalog_CATALOG_MEASURE),
 			invoke: func(svc *lifecycleService, g *commonv1.Group, p *Progress) {
-				svc.processMeasureGroup(context.Background(), g, t.TempDir(), nodes, labels, p)
+				svc.processMeasureGroup(context.Background(), g, t.TempDir(), nodes, labels, p, cloud.BuildIndex([]*commonv1.Group{g}, time.Now()))
 			},
 			deleted: func(p *Progress, name string) bool { return p.IsMeasureGroupDeleted(name) },
 		},
@@ -287,7 +312,7 @@ func TestProcessCloudGroup_SkipsWithoutCompletingAndWarns(t *testing.T) {
 			name:  "trace",
 			group: newCloudGroup("sw_trace_cloud", commonv1.Catalog_CATALOG_TRACE),
 			invoke: func(svc *lifecycleService, g *commonv1.Group, p *Progress) {
-				svc.processTraceGroup(context.Background(), g, t.TempDir(), nodes, labels, p)
+				svc.processTraceGroup(context.Background(), g, t.TempDir(), nodes, labels, p, cloud.BuildIndex([]*commonv1.Group{g}, time.Now()))
 			},
 			deleted: func(p *Progress, name string) bool { return p.IsTraceGroupDeleted(name) },
 		},
@@ -364,7 +389,7 @@ func TestCloudGroupDoesNotBlockLaterCyclesOfOtherGroups(t *testing.T) {
 	// Cycle 1: ordinary group completes and cloud group skips.
 	p1 := LoadProgress(progressPath, l)
 	p1.MarkGroupCompleted(ordinaryGroup.Metadata.Name)
-	svc.processStreamGroup(context.Background(), cloudGroup, t.TempDir(), nodes, labels, p1)
+	svc.processStreamGroup(context.Background(), cloudGroup, t.TempDir(), nodes, labels, p1, cloud.BuildIndex([]*commonv1.Group{cloudGroup}, time.Now()))
 	p1.Save(progressPath, l)
 
 	allGroups := []*commonv1.Group{ordinaryGroup, cloudGroup}
@@ -413,9 +438,9 @@ func TestProcessGroup_TerminalCloudStageHandlesNilConfig(t *testing.T) {
 	traceG := makeGroup("sw_trace_cold", commonv1.Catalog_CATALOG_TRACE)
 
 	require.NotPanics(t, func() {
-		svc.processStreamGroup(context.Background(), streamG, t.TempDir(), nodes, labels, p)
-		svc.processMeasureGroup(context.Background(), measureG, t.TempDir(), nodes, labels, p)
-		svc.processTraceGroup(context.Background(), traceG, t.TempDir(), nodes, labels, p)
+		svc.processStreamGroup(context.Background(), streamG, t.TempDir(), nodes, labels, p, nil)
+		svc.processMeasureGroup(context.Background(), measureG, t.TempDir(), nodes, labels, p, nil)
+		svc.processTraceGroup(context.Background(), traceG, t.TempDir(), nodes, labels, p, nil)
 	})
 	require.True(t, p.IsGroupCompleted(streamG.Metadata.Name))
 	require.True(t, p.IsGroupCompleted(measureG.Metadata.Name))
@@ -477,15 +502,114 @@ func TestGetGroupsToProcess_SkipsCompletedAndSkippedAcrossReload(t *testing.T) {
 	require.True(t, reloaded.IsGroupCompleted(completed.Metadata.Name))
 	require.True(t, reloaded.IsGroupSkipped(cloudSkipped.Metadata.Name))
 
-	got, err := svc.getGroupsToProcess(context.Background(), reloaded)
+	got, allGot, err := svc.getGroupsToProcess(context.Background(), reloaded)
 	require.NoError(t, err)
 	require.Equal(t, []string{ordinary.Metadata.Name}, getGroupNames(got))
+	require.Len(t, allGot, 3)
 
 	reloaded.Remove(progressPath, l)
 	fresh := LoadProgress(progressPath, l)
-	gotAfterRemove, err := svc.getGroupsToProcess(context.Background(), fresh)
+	gotAfterRemove, _, err := svc.getGroupsToProcess(context.Background(), fresh)
 	require.NoError(t, err)
 	require.Equal(t, []string{ordinary.Metadata.Name, completed.Metadata.Name, cloudSkipped.Metadata.Name}, getGroupNames(gotAfterRemove))
+}
+
+func TestCloudGroupsIndex_EndToEndWithMetadataAndIndexService(t *testing.T) {
+	gomega.RegisterFailHandler(func(message string, _ ...int) { t.Fatalf("%s", message) })
+
+	ctx := context.Background()
+	metaSvc, err := metadataservice.NewService()
+	require.NoError(t, err)
+	indexSvc := cloud.NewIndexService(metaSvc, nil)
+
+	metaPath, metaCleanup, err := test.NewSpace()
+	require.NoError(t, err)
+	defer metaCleanup()
+	ports, err := test.AllocateFreePorts(1)
+	require.NoError(t, err)
+
+	indexPath := filepath.Join(t.TempDir(), cloud.DefaultCloudGroupsIndexFile)
+	stopModules := test.SetupModules(
+		[]string{
+			"--schema-server-root-path=" + metaPath,
+			fmt.Sprintf("--schema-server-grpc-port=%d", ports[0]),
+			"--schema-server-grpc-host=127.0.0.1",
+			"--cloud-groups-index-path=" + indexPath,
+		},
+		metaSvc,
+		indexSvc,
+	)
+	defer stopModules()
+
+	coldStage := stage(stageCold, "", 1, 30)
+	coldStage.Close = true
+	coldStage.CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "live-bucket", Prefix: "prod"}
+	_, err = metaSvc.GroupRegistry().CreateGroup(ctx, &commonv1.Group{
+		Metadata: &commonv1.Metadata{Name: "sw_cloud_live"},
+		Catalog:  commonv1.Catalog_CATALOG_STREAM,
+		ResourceOpts: &commonv1.ResourceOpts{
+			ShardNum:        1,
+			SegmentInterval: dayInterval(1),
+			Ttl:             dayInterval(7),
+			Stages:          []*commonv1.LifecycleStage{coldStage},
+		},
+	})
+	require.NoError(t, err)
+
+	_, err = metaSvc.GroupRegistry().CreateGroup(ctx, &commonv1.Group{
+		Metadata: &commonv1.Metadata{Name: "sw_physical_live"},
+		Catalog:  commonv1.Catalog_CATALOG_STREAM,
+		ResourceOpts: &commonv1.ResourceOpts{
+			ShardNum:        1,
+			SegmentInterval: dayInterval(1),
+			Ttl:             dayInterval(7),
+			Stages:          []*commonv1.LifecycleStage{stage(stageWarm, selectorWarm, 1, 14)},
+		},
+	})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		idx, readErr := cloud.ReadIndex(indexPath)
+		if readErr != nil {
+			return false
+		}
+		_, ok := idx.LookupStage("sw_cloud_live", stageCold)
+		return ok && len(idx.Groups) == 1
+	}, 10*time.Second, 25*time.Millisecond, "IndexService must write cloud_groups_index.json for cloud group")
+
+	svc := &lifecycleService{
+		l:                    logger.GetLogger("lifecycle"),
+		metadata:             metaSvc,
+		cloudGroupsIndexPath: indexPath,
+		gRPCAddr:             "127.0.0.1:17912",
+		progressFilePath:     filepath.Join(t.TempDir(), "progress.json"),
+	}
+	p := NewProgress(svc.progressFilePath, svc.l)
+
+	groups, allGroups, err := svc.getGroupsToProcess(ctx, p)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"sw_cloud_live", "sw_physical_live"}, getGroupNames(groups))
+
+	cloudIdx := svc.loadCloudGroupsIndex(ctx, allGroups)
+	require.NotNil(t, cloudIdx)
+	entry, ok := cloudIdx.LookupStage("sw_cloud_live", stageCold)
+	require.True(t, ok)
+	require.Equal(t, "live-bucket", entry.Target)
+	_, ok = cloudIdx.LookupStage("sw_physical_live", stageWarm)
+	require.False(t, ok)
+
+	nodes := []*databasev1.Node{
+		{Metadata: &commonv1.Metadata{Name: "data-hot-1"}, GrpcAddress: "127.0.0.1:17912", Labels: map[string]string{"type": "hot"}},
+	}
+	labels := map[string]string{"type": "hot"}
+
+	for _, g := range groups {
+		if g.Metadata.Name == "sw_cloud_live" {
+			svc.processStreamGroup(ctx, g, t.TempDir(), nodes, labels, p, cloudIdx)
+		}
+	}
+	require.True(t, p.IsGroupSkipped("sw_cloud_live"))
+	require.False(t, p.IsGroupCompleted("sw_cloud_live"))
 }
 
 func TestBuildMigrationReport_SkippedCloudGroupIsCleanCycle(t *testing.T) {

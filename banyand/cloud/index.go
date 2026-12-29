@@ -50,6 +50,38 @@ type GroupsIndex struct {
 	UpdatedAtNanos int64        `json:"updated_at_nanos"`
 }
 
+// LookupStage returns the indexed GroupEntry matching (groupName, stageName), if present.
+func (idx *GroupsIndex) LookupStage(groupName, stageName string) (GroupEntry, bool) {
+	if idx == nil || groupName == "" || stageName == "" {
+		return GroupEntry{}, false
+	}
+	for _, entry := range idx.Groups {
+		if entry.Name == groupName && entry.CloudStage == stageName {
+			return entry, true
+		}
+	}
+	return GroupEntry{}, false
+}
+
+// MatchesGroups reports whether idx contains the exact cloud-stage entries present in groups.
+func (idx *GroupsIndex) MatchesGroups(groups []*commonv1.Group) bool {
+	if idx == nil {
+		return false
+	}
+	want := BuildIndex(groups, time.Time{})
+	if len(idx.Groups) != len(want.Groups) {
+		return false
+	}
+	got := append([]GroupEntry(nil), idx.Groups...)
+	sortEntries(got)
+	for i := range want.Groups {
+		if got[i] != want.Groups[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // GroupLister lists groups from BanyanDB's metadata registry for fallback index rebuilds.
 type GroupLister interface {
 	ListGroup(ctx context.Context) ([]*commonv1.Group, error)
