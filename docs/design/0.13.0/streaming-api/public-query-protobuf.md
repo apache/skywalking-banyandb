@@ -335,8 +335,8 @@ message StreamStats {
 // StreamTrailer is the final application event on successful completion only.
 message StreamTrailer {
   StreamStats stats = 1;
-  // Present only when QueryRequest.trace is true. Early cancellation can leave
-  // data-node execution traces incomplete; this is diagnostic, not result data.
+  // Present only when QueryRequest.trace is true. Reaching the limit can omit
+  // the traces of canceled data-node scans; this is diagnostic, not result data.
   common.v1.Trace trace_query_result = 2;
   StreamCompletion completion = 3;
 }
@@ -379,6 +379,11 @@ node failures use the appropriate `UNAVAILABLE` or `INTERNAL` status. No in-band
 error event competes with the transport status. A consumer accepts a completed
 result only after both a valid trailer and final gRPC OK; a received trailer alone
 cannot hide a subsequent transport failure.
+
+For execution diagnostics, the shared
+[LIMIT, cancellation and failure contract](shared-fragmentation.md#execution-diagnostics-limit-cancellation-and-failure)
+applies: only an exhausted result requires every data node's trace, a reached limit
+may omit canceled scans, and a canceled or failed query promises none.
 
 Rows already delivered before an error form an incomplete result. Clients may
 show them as partial, but must not label the query complete. There is no automatic
@@ -463,8 +468,15 @@ timestamp, typed tags, fields and projected nulls. Split a batch between points
 first; if one point still exceeds the effective ceiling, incrementally encode it
 using the [shared RecordFragment contract](shared-fragmentation.md). A large tag,
 binary/string field, array or combined collection of small values may cross
-fragments. Oversized schema/projection records use the shared control record kind.
+fragments. Oversized native schema/projection records use the control record kind.
 No tag, field or metadata value must fit the first fragment.
+
+The record is encoded as a valid `DataPoint` with timestamp, sid and version
+before tag families and fields, keeping the existing field numbers. A normal
+protobuf decoder accepts the reassembled bytes. Native data-node hops use a
+canonical record with the sort key and timestamp/version/sid/shard first, and
+partial aggregates use a separate native kind that never reaches a public client.
+See the [measure integration contract](shared-fragmentation.md#measure-integration-contract).
 
 Choose replica/version winners and finalize the point before exposing any of its
 fragments. Native partial aggregates retain their internal meaning; transporting
