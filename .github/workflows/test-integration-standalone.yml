@@ -34,9 +34,15 @@ on:
         required: false
         type: string
         default: ''
+      packages:
+        description: 'Space-separated test packages to run in one job instead of the lanes; empty runs the lanes'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   test-integration-standalone:
+    if: inputs.packages == ''
     strategy:
       fail-fast: false
       matrix:
@@ -53,5 +59,19 @@ jobs:
         ${{ matrix.lane == 'Query' && './test/integration/standalone/query/... ./test/integration/standalone/query_budget/...'
         || matrix.lane == 'Multi Segments' && './test/integration/standalone/multi_segments/...'
         || './test/integration/standalone/...' }}
+      coverage-flag: integration-standalone
+      timezone: ${{ matrix.tz }}
+  selected:
+    if: inputs.packages != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        tz: ${{ fromJSON(inputs.timezones) }}
+    uses: ./.github/workflows/test.yml
+    with:
+      test-name: Integration Standalone - Selected
+      options: --vv --fail-fast --tags querymetrics --label-filter \\!slow
+      timeout-minutes: 60
+      pkg: ${{ inputs.packages }}
       coverage-flag: integration-standalone
       timezone: ${{ matrix.tz }}

@@ -52,9 +52,14 @@ jobs:
       build_system: ${{ steps.filter.outputs.build_system }}
       fodc_e2e: ${{ steps.filter.outputs.fodc_e2e }}
       trace_e2e: ${{ steps.filter.outputs.trace_e2e }}
-      integration: ${{ steps.filter.outputs.integration }}
-      integration_query: ${{ steps.filter.outputs.integration_query }}
       integration_transfer: ${{ steps.filter.outputs.integration_transfer }}
+      test_banyand: ${{ steps.filter.outputs.test_banyand }}
+      test_pkg: ${{ steps.filter.outputs.test_pkg }}
+      test_bydbctl: ${{ steps.filter.outputs.test_bydbctl }}
+      test_fodc: ${{ steps.filter.outputs.test_fodc }}
+      standalone: ${{ steps.filter.outputs.standalone }}
+      distributed: ${{ steps.filter.outputs.distributed }}
+      e2e: ${{ steps.filter.outputs.e2e }}
       full: ${{ steps.tests.outputs.full }}
     steps:
       - uses: actions/checkout@v7
@@ -223,17 +228,19 @@ jobs:
   test-banyand:
     name: Test Banyand
     needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.test_banyand != 'none'
     uses: ./.github/workflows/test-banyand.yml
+    with:
+      packages: ${{ needs.changes.outputs.test_banyand != 'all' && needs.changes.outputs.test_banyand || '' }}
   test-bydbctl:
     name: Test Bydbctl
     needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.test_bydbctl != 'none'
     uses: ./.github/workflows/test-bydbctl.yml
   test-fodc:
     name: Test FODC
     needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.test_fodc != 'none'
     uses: ./.github/workflows/test-fodc.yml
   build-system:
     name: Build System (Linux / macOS / Windows)
@@ -257,35 +264,37 @@ jobs:
   test-pkg:
     name: Test Pkg
     needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.test_pkg != 'none'
     uses: ./.github/workflows/test-pkg.yml
+    with:
+      packages: ${{ needs.changes.outputs.test_pkg != 'all' && needs.changes.outputs.test_pkg || '' }}
   test-integration-standalone:
     name: Test Integration Standalone
     needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.integration == 'true'
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.standalone != 'none'
     uses: ./.github/workflows/test-integration-standalone.yml
     with:
       timezones: '["UTC"]'
-      lanes: >-
-        ${{ needs.changes.outputs.integration_query == 'true' && '["Query", "Multi Segments", "Remainder"]' || '["Remainder"]' }}
+      packages: ${{ needs.changes.outputs.standalone != 'all' && needs.changes.outputs.standalone || '' }}
       skip-packages: >-
         ${{ needs.changes.outputs.integration_transfer != 'true' && ',/backup,/data_collect,/data_export,/data_import,/lifecycle' || '' }}
   test-integration-distributed:
     name: Test Integration Distributed
     needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.integration == 'true'
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.distributed != 'none'
     uses: ./.github/workflows/test-integration-distributed.yml
     with:
       timezones: '["UTC"]'
-      lanes: >-
-        ${{ needs.changes.outputs.integration_query == 'true' && '["Query", "Multi Segments", "Streaming", "Remainder"]' || '["Streaming", "Remainder"]' }}
+      packages: ${{ needs.changes.outputs.distributed != 'all' && needs.changes.outputs.distributed || '' }}
       skip-packages: >-
         ${{ needs.changes.outputs.integration_transfer != 'true' && ',/backup,/data_collect,/data_export,/data_import,/lifecycle' || '' }}
   e2e:
     name: E2E Tests
     needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.e2e != 'none'
     uses: ./.github/workflows/e2e.yml
+    with:
+      cases: ${{ needs.changes.outputs.e2e != 'all' && needs.changes.outputs.e2e || '' }}
 
   result:
     name: Continuous Integration
@@ -322,20 +331,19 @@ jobs:
 
           jobs = json.loads(os.environ['NEEDS'])
           selected = jobs['changes']['outputs']
-          if any(selected.get(key) not in ('true', 'false')
-                 for key in ('backend', 'build_system', 'fodc_e2e', 'trace_e2e', 'integration',
-                             'integration_query', 'integration_transfer', 'full')):
+          flags = ('backend', 'build_system', 'fodc_e2e', 'trace_e2e', 'integration_transfer', 'full')
+          selections = {'test_banyand': 'test-banyand', 'test_pkg': 'test-pkg', 'test_bydbctl': 'test-bydbctl',
+                        'test_fodc': 'test-fodc', 'standalone': 'test-integration-standalone',
+                        'distributed': 'test-integration-distributed', 'e2e': 'e2e'}
+          if (any(selected.get(key) not in ('true', 'false') for key in flags)
+                  or any(not selected.get(key) for key in selections)):
               sys.exit('::error::Change selection did not produce valid outputs')
           required = {'changes'}
           if selected.get('backend') == 'true':
               required.update({'prepare', 'check', 'build', 'lint', 'licenses', 'vuln-check'})
               if selected.get('full') == 'true':
-                  required.update({
-                      'test-banyand', 'test-bydbctl', 'test-fodc', 'test-fodc-e2e',
-                      'test-trace-pipeline-e2e', 'test-pkg', 'e2e',
-                  })
-                  if selected.get('integration') == 'true':
-                      required.update({'test-integration-standalone', 'test-integration-distributed'})
+                  required.update({'test-fodc-e2e', 'test-trace-pipeline-e2e'})
+                  required.update(job for key, job in selections.items() if selected[key] != 'none')
           if selected.get('build_system') == 'true':
               required.add('build-system')
           failed = [name for name, job in jobs.items()

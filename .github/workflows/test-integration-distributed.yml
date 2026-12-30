@@ -34,9 +34,15 @@ on:
         required: false
         type: string
         default: ''
+      packages:
+        description: 'Space-separated test packages to run in one job instead of the lanes; empty runs the lanes'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   test-integration-distributed:
+    if: inputs.packages == ''
     strategy:
       fail-fast: false
       matrix:
@@ -54,5 +60,19 @@ jobs:
         || matrix.lane == 'Multi Segments' && './test/integration/distributed/multi_segments/...'
         || matrix.lane == 'Streaming' && format('./test/integration/distributed/stream_stream/... ./test/integration/distributed/trace_stream/... ./test/integration/distributed/measure_stream/... ./test/integration/distributed/capacity/...{0}', inputs.skip-packages == '' && ' ./test/integration/distributed/backup/...' || '')
         || './test/integration/distributed/...' }}
+      coverage-flag: integration-distributed
+      timezone: ${{ matrix.tz }}
+  selected:
+    if: inputs.packages != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        tz: ${{ fromJSON(inputs.timezones) }}
+    uses: ./.github/workflows/test.yml
+    with:
+      test-name: Integration Distributed - Selected
+      options: --vv --fail-fast --tags querymetrics --label-filter \\!slow
+      timeout-minutes: 60
+      pkg: ${{ inputs.packages }}
       coverage-flag: integration-distributed
       timezone: ${{ matrix.tz }}
