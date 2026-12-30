@@ -200,6 +200,19 @@ function readPublish(samples: readonly Sample[], t: number): Publish {
   return { t, targets, errors: sumOf(samples, 'banyandb_queue_pub_total_err', { remote_role: 'data' }) ?? 0 };
 }
 
+interface PublishPair {
+  readonly prev?: Publish;
+  readonly cur: Publish;
+}
+
+function samplePublish(entry: { lastPublish?: Publish }, samples: readonly Sample[], t: number): PublishPair {
+  const cur = readPublish(samples, t);
+  const last = entry.lastPublish;
+  const prev = last && t - last.t >= MIN_WINDOW_MS ? last : undefined;
+  if (!last || t - last.t >= HISTORY_STEP_MS) entry.lastPublish = cur;
+  return { prev, cur };
+}
+
 interface PublishRates {
   readonly errorsPerMinute?: number;
   // Per data node address. The buckets are per second as well, or a liaison with a longer interval
@@ -236,7 +249,7 @@ function addUp(rates: readonly (number | undefined)[]): number | undefined {
 // Adds up what each liaison did since its own previous sample. Adding up their counters first would
 // make the sum drop when a liaison misses a scrape, and jump by its lifetime total when it returns.
 // A liaison without a previous sample has no rates yet, but its data nodes are still listed.
-function buildPublish(liaisons: readonly { readonly prev?: Publish; readonly cur: Publish }[]) {
+function buildPublish(liaisons: readonly PublishPair[]) {
   const nodes = new Set(liaisons.flatMap(({ cur }) => [...cur.targets.keys()]));
   const rates = liaisons.flatMap(({ prev, cur }) => (prev ? [publishRates(prev, cur)] : []));
   return {
@@ -425,18 +438,14 @@ export async function registerMonitor(app: FastifyInstance, config: Config): Pro
       ({ ...identity(pod, role), down: { sinceSeconds }, disk: [], write: {}, query: {}, cpuHistory: [] });
 
     const nodes = [];
-    const publishes: { prev?: Publish; cur: Publish }[] = [];
+    const publishes: PublishPair[] = [];
     for (const [pod, samples] of byPod) {
       const role = ROLES[samples[0].labels.node_role];
       const entry = pods.get(pod) ?? { role, history: [] };
       pods.set(pod, entry);
       const counters = role === 'data' ? readDataCounters(samples, t) : readCounters(samples, t);
       nodes.push(buildNode(samples, appendTo(entry.history, counters), identity(pod, role)));
-      if (role !== 'liaison') continue;
-      const cur = readPublish(samples, t);
-      const last = entry.lastPublish;
-      publishes.push({ prev: last && t - last.t >= MIN_WINDOW_MS ? last : undefined, cur });
-      if (!last || t - last.t >= HISTORY_STEP_MS) entry.lastPublish = cur;
+      if (role === 'liaison') publishes.push(samplePublish(entry, samples, t));
     }
     for (const [pod, entry] of pods) {
       if (byPod.has(pod)) continue;
