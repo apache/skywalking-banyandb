@@ -63,22 +63,26 @@ func (s *streamService) StreamQuery(request *streamv1.StreamQueryRequest, stream
 	if req == nil {
 		return status.Error(codes.InvalidArgument, "query request is nil")
 	}
-	options := request.GetOptions()
-	if options.GetStreamDeduplicationWindow() != nil && req.GetOrderBy().GetIndexRuleName() != "" {
+	return s.streamQuery(stream.Context(), req, newStreamCall(start, request.GetOptions(), streamStreamEvents, stream.Send))
+}
+
+// streamQuery runs an authorized query and sends its events with the call.
+func (s *streamService) streamQuery(ctx context.Context, req *streamv1.QueryRequest, call streamCall[*streamv1.Element]) error {
+	if call.options.GetStreamDeduplicationWindow() != nil && req.GetOrderBy().GetIndexRuleName() != "" {
 		return status.Error(codes.InvalidArgument, "stream_deduplication_window requires timestamp order")
 	}
 	if req.GetTimeRange() == nil {
 		req.TimeRange = timestamp.DefaultTimeRange
 	}
-	return runStreamQuery(stream.Context(), s.streamDeps(), streamQuery[*streamv1.Element]{
-		streamCall:       newStreamCall(start, options, streamStreamEvents, stream.Send),
+	return runStreamQuery(ctx, s.streamDeps(), streamQuery[*streamv1.Element]{
+		streamCall:       call,
 		req:              req,
 		model:            "stream",
 		defaultLimit:     logical_stream.DefaultLimit,
 		defaultRows:      defaultStreamStreamRows,
 		allowDedupWindow: true,
 	}, func(runCtx context.Context, out *resultStream[*streamv1.Element]) error {
-		return s.streamElements(runCtx, req, options, out)
+		return s.streamElements(runCtx, req, out)
 	})
 }
 
@@ -89,17 +93,16 @@ func (s *streamService) streamDeps() streamQueryDeps {
 	}
 }
 
-func (s *streamService) streamElements(ctx context.Context, req *streamv1.QueryRequest,
-	options *modelv1.StreamOptions, out *resultStream[*streamv1.Element],
-) error {
+func (s *streamService) streamElements(ctx context.Context, req *streamv1.QueryRequest, out *resultStream[*streamv1.Element]) error {
 	if req.Trace {
 		out.startTrace(ctx, req, "stream-grpc", "response_element_count")
 	}
 	gatedStatuses, shortCircuit := s.gateQuery(req, rpcLabelStreamStreamQuery)
 	semantics := modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT
-	if options.GetStreamDeduplicationWindow() != nil {
+	if out.settings.dedupWindow != nil {
 		semantics = modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_STREAM_TIMESTAMP_WINDOW
 	}
+	// Native limit=0 resolves to DefaultLimit in runStreamQuery, so out.limit == 0 only occurs for BydbQL LIMIT 0.
 	if shortCircuit || out.limit == 0 || s.applyClamp(req) {
 		return out.shortCircuit(ctx, gatedStatuses)
 	}

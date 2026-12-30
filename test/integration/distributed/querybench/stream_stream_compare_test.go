@@ -39,6 +39,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
@@ -296,6 +297,13 @@ func runStreamModelCompare(t *testing.T, dir string, total, repeat int, report *
 	for i := range cases {
 		for _, mode := range compareModes(repeat) {
 			samples = append(samples, runStreamCompareCase(ctx, t, cluster, cases[i].run(client, mode), mode, total, repeat, report.CaseSeconds))
+		}
+	}
+	qlClient := bydbqlStreamClient{client: bydbqlv1.NewBydbQLServiceClient(cluster.conn)}
+	qlCases := bydbqlStreamCases(cases)
+	for i := range qlCases {
+		for _, mode := range compareModes(repeat) {
+			samples = append(samples, runStreamCompareCase(ctx, t, cluster, qlCases[i].run(qlClient, mode), mode, total, repeat, report.CaseSeconds))
 		}
 	}
 	return samples

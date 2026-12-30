@@ -73,30 +73,11 @@ jobs:
           done
           exit "$status"
 
-  # ── Required-check shims for markdown-only PRs ──────────────────────────────
-  # Branch protection requires the Go pipeline's aggregate checks ("Continuous
-  # Integration" from ci.yml and "push-banyandb-image" from publish-docker.yml).
-  # Those workflows are `paths-ignore: '**.md'`, so on a markdown-only PR they
-  # never run and GitHub parks the required checks as "Expected", blocking
-  # merge even though the change touches no Go code. This workflow DOES run
-  # for markdown changes (and is itself ignored by ci.yml/publish-docker.yml),
-  # so report the same check contexts here as trivially-successful
-  # placeholders — the same pattern canopy.yml uses for canopy-only PRs.
-  # A PR that also touches Go code triggers the real workflows, which report
-  # these contexts for real.
+  # publish-docker.yml ignores '**.md', so it never reports "push-banyandb-image" on a markdown-only PR. Report it
+  # here, as canopy.yml does. Don't add a job named "Continuous Integration": ci.yml reports that required check for
+  # every PR, and a second one with the same name would let a PR merge before its tests finish.
   #
-  # Restricted to pull_request: on a push to main this workflow runs for EVERY
-  # commit, and so do the real ci.yml / publish-docker.yml. Two workflows
-  # reporting the same check context on one commit would let these no-op jobs
-  # mask a genuine failure of the real ones. Branch protection only evaluates
-  # required checks on PRs, so gating here costs nothing.
-  continuous-integration:
-    name: Continuous Integration
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    steps:
-      - run: echo "Markdown-only change — Go CI (ci.yml) skipped via paths-ignore; required check satisfied."
-
+  # Only for pull requests: on a push to main the real job reports this check, and this one could hide its failure.
   push-banyandb-image:
     name: push-banyandb-image
     if: github.event_name == 'pull_request'

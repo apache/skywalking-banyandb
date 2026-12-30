@@ -294,7 +294,8 @@ func (o *Owner) introduceExternalSegment(ctx context.Context, stagedPath string)
 		external.release()
 		return fmt.Errorf("external native segment identifiers exhausted: %w", ErrInvalidDocument)
 	}
-	external.(*memorySegment).handle.id = o.nextSegmentID
+	handle := external.(*memorySegment).handle
+	handle.id, handle.publishedIn = o.nextSegmentID, o.root.generation+1
 	next := &publishedRoot{generation: o.root.generation + 1, segments: append([]rootSegment(nil), o.root.segments...), nextNumber: o.root.nextNumber}
 	next.refs.Store(1)
 	for _, current := range next.segments {
@@ -338,15 +339,14 @@ func (o *Owner) maskExternalDuplicates(existing []rootSegment, external rootSegm
 	case ExternalDedupNone:
 		return external, nil
 	case ExternalDedupPreferIncoming:
+		masks := make(deletionMasks)
 		for _, identifier := range identifiers {
-			for index, current := range existing {
-				updated, changed, err := current.Delete(identifier)
+			for index := range existing {
+				changed, err := masks.delete(existing, index, identifier)
 				if err != nil {
 					return external, err
 				}
 				if changed {
-					current.release()
-					existing[index] = updated
 					// The existing copy just stopped being live: a cached
 					// positive InsertIfAbsent decision for it is now stale.
 					o.presenceCache.invalidate(identifier)
@@ -355,24 +355,20 @@ func (o *Owner) maskExternalDuplicates(existing []rootSegment, external rootSegm
 		}
 		return external, nil
 	case ExternalDedupKeepExisting:
+		incoming, masks := []rootSegment{external}, make(deletionMasks)
 		for _, identifier := range identifiers {
 			live, err := o.identifierLiveLocked(existing, identifier)
 			if err != nil {
-				return external, err
+				return incoming[0], err
 			}
 			if !live {
 				continue
 			}
-			updated, changed, err := external.Delete(identifier)
-			if err != nil {
-				return external, err
-			}
-			if changed {
-				external.release()
-				external = updated
+			if _, err = masks.delete(incoming, 0, identifier); err != nil {
+				return incoming[0], err
 			}
 		}
-		return external, nil
+		return incoming[0], nil
 	default:
 		return external, fmt.Errorf("external dedup mode %d: %w", o.options.ExternalDedup, ErrInvalidDocument)
 	}
