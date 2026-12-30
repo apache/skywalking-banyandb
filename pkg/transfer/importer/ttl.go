@@ -24,7 +24,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
@@ -93,20 +92,13 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%dh", d/time.Hour)
 }
 
-// Segment suffix layouts, as the storage layer names segment directories
-// (banyand/internal/storage/storage.go hourFormat and dayFormat).
-const (
-	segmentHourLayout = "2006010215"
-	segmentDayLayout  = "20060102"
-)
-
 // segmentBounds returns the start and the exclusive end of a source segment: its suffix parsed
 // in the source node's time zone, plus the source stage's segment interval ("1d", "3h"), the
 // way the storage layer opens and advances segments. An empty time zone is UTC.
 func segmentBounds(suffix, timezone, segmentInterval string) (start, end time.Time, err error) {
 	loc := time.UTC
 	if timezone != "" {
-		if loc = loadLocation(timezone); loc == nil {
+		if loc = transfer.LoadLocation(timezone); loc == nil {
 			return time.Time{}, time.Time{}, fmt.Errorf("time zone %q does not load", timezone)
 		}
 	}
@@ -114,23 +106,13 @@ func segmentBounds(suffix, timezone, segmentInterval string) (start, end time.Ti
 	if err != nil {
 		return time.Time{}, time.Time{}, err
 	}
-	if start, err = parseSegmentSuffix(suffix, unit, loc); err != nil {
+	if start, err = transfer.ParseSegmentSuffix(suffix, unit, loc); err != nil {
 		return time.Time{}, time.Time{}, fmt.Errorf("segment suffix %q: %w", suffix, err)
 	}
 	if unit == commonv1.IntervalRule_UNIT_HOUR {
 		return start, start.Add(time.Duration(num) * time.Hour), nil
 	}
 	return start, start.AddDate(0, 0, num), nil
-}
-
-// parseSegmentSuffix parses a segment suffix in loc: an hour layout for an hourly interval unit,
-// a day layout otherwise.
-func parseSegmentSuffix(suffix string, unit commonv1.IntervalRule_Unit, loc *time.Location) (time.Time, error) {
-	layout := segmentDayLayout
-	if unit == commonv1.IntervalRule_UNIT_HOUR {
-		layout = segmentHourLayout
-	}
-	return time.ParseInLocation(layout, suffix, loc)
 }
 
 // parseIntervalLabel parses the manifest's interval labels "<n>d" and "<n>h".
@@ -210,31 +192,11 @@ func itemLocation(item *WorkItem) *time.Location {
 // firstLocation is the location of the first of items whose zone name is set and loads, else nil.
 func firstLocation[T any](items []T, zone func(T) string) *time.Location {
 	for _, it := range items {
-		if loc := loadLocation(zone(it)); loc != nil {
+		if loc := transfer.LoadLocation(zone(it)); loc != nil {
 			return loc
 		}
 	}
 	return nil
-}
-
-// locations caches time.LoadLocation by zone name, nil for a name that does not load: loading
-// reads the zoneinfo database every time.
-var locations sync.Map
-
-// loadLocation is the location of a zone name, nil for an empty name or one that does not load.
-func loadLocation(name string) *time.Location {
-	if name == "" {
-		return nil
-	}
-	if v, ok := locations.Load(name); ok {
-		return v.(*time.Location)
-	}
-	loc, err := time.LoadLocation(name)
-	if err != nil {
-		loc = nil
-	}
-	locations.Store(name, loc)
-	return loc
 }
 
 // gridLocation is the time zone the target cuts an item's segments in. A native item keeps the

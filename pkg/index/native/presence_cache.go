@@ -53,6 +53,9 @@ type presenceCache struct {
 	// cached decision instead of rescanning segments.
 	hits   atomic.Uint64
 	misses atomic.Uint64
+	// metrics and report, when set, receive lookups and footprint changes.
+	metrics OwnerMetrics
+	report  func(entries, bytes, maxBytes int64)
 }
 
 // presenceCacheEntry records that identifier is live with a field set
@@ -80,9 +83,15 @@ func (c *presenceCache) lookup(identifier []byte, want map[string]struct{}) (pub
 	c.mu.Unlock()
 	if !found || !fieldSetContainsAll(entry.fields, want) {
 		c.misses.Add(1)
+		if c.metrics != nil {
+			c.metrics.PresenceLookup(false)
+		}
 		return 0, false
 	}
 	c.hits.Add(1)
+	if c.metrics != nil {
+		c.metrics.PresenceLookup(true)
+	}
 	return entry.publishedIn, true
 }
 
@@ -105,19 +114,43 @@ func (c *presenceCache) store(identifier []byte, fields map[string]struct{}, pub
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	entriesBefore, bytesBefore := len(c.entries), c.usedBytes
 	key := string(identifier)
 	if existing, found := c.entries[key]; found {
 		c.usedBytes -= existing.size
+		delete(c.entries, key)
 	}
+	evicted := 0
 	for c.usedBytes+size > c.maxBytes && len(c.entries) > 0 {
 		for evictKey, evictEntry := range c.entries {
 			delete(c.entries, evictKey)
 			c.usedBytes -= evictEntry.size
+			evicted++
 			break
 		}
 	}
 	c.entries[key] = presenceCacheEntry{fields: fields, size: size, publishedIn: publishedIn}
 	c.usedBytes += size
+	c.reportStoreLocked(evicted, entriesBefore, bytesBefore)
+}
+
+// reportStoreLocked reports one stored entry, the entries evicted to make room
+// for it, and the footprint change since the given before values.
+func (c *presenceCache) reportStoreLocked(evicted, entriesBefore, bytesBefore int) {
+	if c.metrics != nil {
+		c.metrics.PresenceStored()
+		if evicted > 0 {
+			c.metrics.PresenceEvicted(evicted)
+		}
+	}
+	c.reportLocked(entriesBefore, bytesBefore)
+}
+
+// reportLocked reports the footprint change since the given before values.
+func (c *presenceCache) reportLocked(entriesBefore, bytesBefore int) {
+	if c.report != nil {
+		c.report(int64(len(c.entries)-entriesBefore), int64(c.usedBytes-bytesBefore), 0)
+	}
 }
 
 // invalidate drops the cached entry for identifier, if any. Callers must
@@ -129,12 +162,14 @@ func (c *presenceCache) invalidate(identifier []byte) {
 		return
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	key := string(identifier)
 	if entry, found := c.entries[key]; found {
+		entriesBefore, bytesBefore := len(c.entries), c.usedBytes
 		delete(c.entries, key)
 		c.usedBytes -= entry.size
+		c.reportLocked(entriesBefore, bytesBefore)
 	}
-	c.mu.Unlock()
 }
 
 // reset drops every memoized entry without touching admitted data.
@@ -143,9 +178,11 @@ func (c *presenceCache) reset() {
 		return
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	entriesBefore, bytesBefore := len(c.entries), c.usedBytes
 	c.entries = make(map[string]presenceCacheEntry)
 	c.usedBytes = 0
-	c.mu.Unlock()
+	c.reportLocked(entriesBefore, bytesBefore)
 }
 
 // ResetPresenceCache drops every memoized InsertIfAbsent presence entry. It

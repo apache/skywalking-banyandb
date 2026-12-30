@@ -44,13 +44,12 @@ var (
 //
 //nolint:govet // callback and owner fields are intentionally kept together.
 type nativePropertyStore struct {
-	owner   *native.Owner
-	wait    bool
-	observe func(int64, int64)
+	owner *native.Owner
+	wait  bool
 }
 
 func newNativePropertyStore(
-	path string, lease native.PathRootLease, wait bool, persistInterval time.Duration, observe func(int64, int64),
+	path string, lease native.PathRootLease, wait bool, persistInterval time.Duration, ownerMetrics native.OwnerMetrics,
 	prepareMerge native.PrepareMergeCallback,
 ) (*nativePropertyStore, error) {
 	if lease == nil {
@@ -58,7 +57,7 @@ func newNativePropertyStore(
 	}
 	// NewOwner is a synchronous constructor and has no context-bearing API.
 	//nolint:contextcheck // construction does not perform cancellable I/O
-	ownerOptions := native.OwnerOptions{Lease: lease, Path: path, PrepareMergeCallback: prepareMerge}
+	ownerOptions := native.OwnerOptions{Lease: lease, Path: path, PrepareMergeCallback: prepareMerge, Metrics: ownerMetrics}
 	if !wait {
 		// Nobody waits for durability, so space persists like the legacy
 		// engine's persister nap and let compaction merge a burst first.
@@ -68,15 +67,7 @@ func newNativePropertyStore(
 	if err != nil {
 		return nil, err
 	}
-	return &nativePropertyStore{owner: owner, wait: wait, observe: observe}, nil
-}
-
-func (s *nativePropertyStore) collectMetrics() {
-	if s == nil || s.owner == nil || s.observe == nil {
-		return
-	}
-	count, size := s.owner.Stats()
-	s.observe(count, size)
+	return &nativePropertyStore{owner: owner, wait: wait}, nil
 }
 
 func (s *nativePropertyStore) takeFileSnapshot(destination string) error {

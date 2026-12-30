@@ -39,6 +39,7 @@ import (
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	transferv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/transfer/v1"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/cluster"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/format/artifactpath"
@@ -149,7 +150,8 @@ type nodeExport struct {
 	schema   *schemasync.Result // nil when the schema is not exported
 	idle     *idleTimer
 	progress *nodeProgress
-	track    *tracker // records the units in the progress file; nil records nothing
+	track    *tracker   // records the units in the progress file; nil records nothing
+	guard    *unitGuard // holds the node to its selection and limits; nil for an export without them
 	log      io.Writer
 	root     string // <output>/nodes/<node-dir>
 	relRoot  string // nodes/<node-dir>
@@ -297,6 +299,11 @@ func (n *nodeExport) openOnce(ctx context.Context, via *cluster.Liaison) (transf
 	if resp.GetReady() == nil {
 		return nil, exitcode.Exit(exitcode.ExitRuntime, "node %s: the first export frame must be ready, got %T", n.job.nodeID, resp.GetFrame())
 	}
+	if n.guard != nil {
+		if err = checkConfirmed(n.init, resp.GetReady()); err != nil {
+			return nil, err
+		}
+	}
 	n.idle.touch()
 	return stream, nil
 }
@@ -315,6 +322,8 @@ func (n *nodeExport) receiveUnit(stream transferv1.ExportService_ExportClient, u
 	orderErr := func(frame any) error {
 		return exitcode.Exit(exitcode.ExitRuntime, "node %s unit %s: unexpected %T frame", n.job.nodeID, u.label(), frame)
 	}
+	// The switch checks the order of the frames. What a frame may hold is checked by the method it
+	// goes to, which asks the guard before it writes or keeps anything.
 	for {
 		resp, recvErr := stream.Recv()
 		if recvErr != nil {
@@ -330,52 +339,115 @@ func (n *nodeExport) receiveUnit(stream transferv1.ExportService_ExportClient, u
 				return orderErr(f)
 			}
 			started, start = true, time.Now()
-			// The session Plan inventoried the same snapshot, so a different part count means a
-			// part vanished from it (or appeared) in between: a consistency check, not a guarantee.
-			if got, want := f.UnitStarted.GetTotalParts(), u.plannedParts(); u.segment != nil && got != want {
-				return exitcode.Exit(exitcode.ExitRuntime, "node %s unit %s: the snapshot holds %d parts, the session plan counted %d; export again",
-					n.job.nodeID, u.label(), got, want)
+			if err = n.receiveUnitStarted(u, f.UnitStarted); err != nil {
+				return err
 			}
-			n.progress.unitStarted(u, f.UnitStarted.GetTotalShards(), f.UnitStarted.GetTotalParts())
 		case *transferv1.ExportResponse_FileStarted:
 			if !started || cur != nil {
 				return orderErr(f)
 			}
-			if cur, err = n.startFile(u, f.FileStarted); err != nil {
+			if cur, err = n.receiveFileStarted(u, f.FileStarted); err != nil {
 				return err
 			}
-			n.progress.fileStarted(cur.rel, f.FileStarted.GetShardId(), f.FileStarted.GetShardIndex(), f.FileStarted.GetSegmentLevel())
 		case *transferv1.ExportResponse_Chunk:
 			if cur == nil {
 				return orderErr(f)
 			}
-			if err = cur.write(f.Chunk.GetContent()); err != nil {
-				return fmt.Errorf("node %s: write %s: %w", n.job.nodeID, cur.tmp, err)
+			if err = n.receiveChunk(u, cur, f.Chunk); err != nil {
+				return err
 			}
-			n.progress.chunk(len(f.Chunk.GetContent()), f.Chunk.GetRows())
 		case *transferv1.ExportResponse_FileFinished:
 			if cur == nil {
 				return orderErr(f)
 			}
-			rf, finishErr := n.finishFile(u, cur, f.FileFinished)
-			if finishErr != nil {
-				return finishErr
+			if err = n.receiveFileFinished(u, cur, f.FileFinished); err != nil {
+				return err
 			}
 			cur = nil
-			u.files = append(u.files, rf)
-			n.progress.fileFinished(rf.rowCounts, rf.file.Bytes)
 		case *transferv1.ExportResponse_UnitFinished:
 			if !started || cur != nil {
 				return orderErr(f)
 			}
-			u.warnings = append(u.warnings, f.UnitFinished.GetWarnings()...)
-			u.elapsed = time.Since(start)
-			n.progress.unitFinished(u.elapsed)
-			return nil
+			return n.receiveUnitFinished(u, f.UnitFinished, start)
 		default:
 			return orderErr(f)
 		}
 	}
+}
+
+// refused is the failure of a unit whose frame the guard did not let through: a limit of the
+// client, or a node that sent what it had confirmed not to send.
+func (n *nodeExport) refused(u *plannedUnit, guardErr error) error {
+	var exceeded *allowance.ExceededError
+	if errors.As(guardErr, &exceeded) {
+		return exitcode.Exit(exitcode.ExitRuntime, "node %s unit %s: %w", n.job.nodeID, u.label(), guardErr)
+	}
+	return exitcode.Exit(exitcode.ExitRuntime, "node %s unit %s: the node confirmed the selection and the limits but sent %w", n.job.nodeID, u.label(), guardErr)
+}
+
+func (n *nodeExport) receiveUnitStarted(u *plannedUnit, f *transferv1.UnitStarted) error {
+	// The session Plan inventoried the same snapshot, so a different part count means a
+	// part vanished from it (or appeared) in between: a consistency check, not a guarantee.
+	if got, want := f.GetTotalParts(), u.plannedParts(); u.segment != nil && got != want {
+		return exitcode.Exit(exitcode.ExitRuntime, "node %s unit %s: the snapshot holds %d parts, the session plan counted %d; export again",
+			n.job.nodeID, u.label(), got, want)
+	}
+	n.progress.unitStarted(u, f.GetTotalShards(), f.GetTotalParts())
+	return nil
+}
+
+// receiveFileStarted opens the file that the frame starts, after the guard let the frame through.
+func (n *nodeExport) receiveFileStarted(u *plannedUnit, f *transferv1.FileStarted) (*partialFile, error) {
+	if err := n.guard.startFile(u, f); err != nil {
+		return nil, n.refused(u, err)
+	}
+	cur, err := n.startFile(u, f)
+	if err != nil {
+		return nil, err
+	}
+	n.progress.fileStarted(cur.rel, f.GetShardId(), f.GetShardIndex(), f.GetSegmentLevel())
+	return cur, nil
+}
+
+// receiveChunk writes a chunk to the file being received, after the guard let it through.
+func (n *nodeExport) receiveChunk(u *plannedUnit, cur *partialFile, f *transferv1.DataChunk) error {
+	if err := n.guard.addChunk(len(f.GetContent())); err != nil {
+		return n.refused(u, err)
+	}
+	if err := cur.write(f.GetContent()); err != nil {
+		return fmt.Errorf("node %s: write %s: %w", n.job.nodeID, cur.tmp, err)
+	}
+	n.progress.chunk(len(f.GetContent()), f.GetRows())
+	return nil
+}
+
+// receiveFileFinished puts the received file in its place, after the guard let the frame through.
+func (n *nodeExport) receiveFileFinished(u *plannedUnit, cur *partialFile, f *transferv1.FileFinished) error {
+	if err := n.guard.finishFile(f); err != nil {
+		return n.refused(u, err)
+	}
+	rf, err := n.finishFile(u, cur, f)
+	if err != nil {
+		return err
+	}
+	u.files = append(u.files, rf)
+	n.progress.fileFinished(rf.rowCounts, rf.file.Bytes)
+	return nil
+}
+
+// receiveUnitFinished ends a unit that started at start, after the guard let its result and its
+// warnings through.
+func (n *nodeExport) receiveUnitFinished(u *plannedUnit, f *transferv1.UnitFinished, start time.Time) error {
+	if err := n.guard.finishUnit(f.GetSelection()); err != nil {
+		return n.refused(u, err)
+	}
+	if err := n.guard.addWarnings(n.job.nodeID, u, f.GetWarnings()); err != nil {
+		return n.refused(u, err)
+	}
+	u.warnings = append(u.warnings, f.GetWarnings()...)
+	u.elapsed = time.Since(start)
+	n.progress.unitFinished(u.elapsed)
+	return nil
 }
 
 // partialFile is the .tmp file being received.

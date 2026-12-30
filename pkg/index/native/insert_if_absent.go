@@ -416,7 +416,7 @@ func (a *insertIfAbsentAdmission) isEncoded() bool {
 // toPublish returns the encoded batch with its deletes: the explicit ones, and the identifiers of the outdated copies.
 func (a *insertIfAbsentAdmission) toPublish(explicitDeletes [][]byte) preparedBatch {
 	prepared := a.prepared
-	prepared.deletes = slices.Clone(explicitDeletes)
+	prepared.deletes, prepared.explicitDeletes = slices.Clone(explicitDeletes), len(explicitDeletes)
 	for index, state := range a.presence {
 		if state == presenceOutdated {
 			prepared.deletes = append(prepared.deletes, a.candidates[index].document.Identifier)
