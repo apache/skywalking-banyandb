@@ -66,6 +66,7 @@ func NewStore(path string, lease RootLease, options SearcherOptions) (*Store, er
 		// this -- its file rollback is already proven without it.
 		IdentifierDocValues: true,
 		TimeMetrics:         options.TimeMetrics,
+		Metrics:             options.Metrics,
 	}
 	if options.AsyncPersistence {
 		ownerOptions.PersistInterval = options.PersistInterval
@@ -161,14 +162,6 @@ func (s *Store) Stats() (int64, int64) {
 		return 0, 0
 	}
 	return s.Owner.Stats()
-}
-
-// Activity returns the owner's admitted-document and acquired-view counters.
-func (s *Store) Activity() (uint64, uint64) {
-	if s == nil || s.Owner == nil {
-		return 0, 0
-	}
-	return s.Owner.Activity()
 }
 
 // Close drains native persistence and releases the owner lease reference.

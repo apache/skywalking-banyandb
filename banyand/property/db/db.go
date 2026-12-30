@@ -44,7 +44,6 @@ import (
 	propertyv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/property/v1"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/banyand/observability"
-	obsservice "github.com/apache/skywalking-banyandb/banyand/observability/services"
 	"github.com/apache/skywalking-banyandb/banyand/property/gossip"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/index/native"
@@ -213,7 +212,6 @@ func OpenDB(ctx context.Context, cfg Config, omr observability.MetricsRegistry, 
 		return nil, err
 	}
 	db.logger.Info().Str("path", loc).Msg("initialized")
-	obsservice.MetricsCollector.Register(loc, db.collect)
 	opened = true
 	return db, nil
 }
@@ -532,30 +530,6 @@ func (db *database) Close() error {
 	})
 	db.releaseNativeLease(&err)
 	return err
-}
-
-func (db *database) collect() {
-	if db.closed.Load() {
-		return
-	}
-	db.mu.RLock()
-	defer db.mu.RUnlock()
-	if db.closed.Load() {
-		return
-	}
-	db.groups.Range(func(_, value any) bool {
-		gs := value.(*groupShards)
-		sLst := gs.shards.Load()
-		if sLst == nil {
-			return true
-		}
-		for _, s := range *sLst {
-			if s.nativeStore != nil {
-				s.nativeStore.collectMetrics()
-			}
-		}
-		return true
-	})
 }
 
 func (db *database) Repair(ctx context.Context, id []byte, shardID uint64, property *propertyv1.Property, deleteTime int64) error {

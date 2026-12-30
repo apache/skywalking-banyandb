@@ -217,22 +217,21 @@ as the original bug — so `countGoroutines` now returns an error for anything
 matching neither shape, and `pprof-grab` prints `unknown` rather than `0`.
 `TestCountGoroutinesRejectsUnreadableBodies` pins it.
 
-## F4 — the native engine does not publish most of its own index metrics
+## F4 — the native engine did not publish most of its own index metrics
 
-`pkg/index/metrics/metrics.go` defines 26 metrics, but a standalone server
-exports only a subset. Confirmed absent from `/metrics` on a running container:
+**Status: addressed.** The soak first found these absent from `/metrics` on a
+running container: `total_mem_segments`, `total_file_segments`,
+`cur_on_disk_bytes`, the four merge metrics and `total_errors`. The native
+owner now updates a defined set at the event it measures (see "Native Index
+Metrics" in `docs/operation/observability/metrics.md`) and exports every one of
+them at 0 on a healthy index. The legacy analysis, index-time, merge and cache
+names are retired and stay absent. `native_time_segments_total` and
+`native_time_candidates_pruned_total` still appear only after a query has run.
 
-- `inverted_index_total_mem_segments`
-- `inverted_index_total_file_segments`
-- `inverted_index_cur_on_disk_bytes`
-- `inverted_index_total_merge_started` / `_finished` / `_latency` / `_errors`
-- `native_time_segments_total` and `native_time_candidates_pruned_total` are
-  **absent until at least one query has run** (they are registered lazily), so
-  a scrape taken before any traffic reads all zeros.
-
-The soak therefore gates on `native_snapshot_bytes` (which is published) and on
-`.seg` file counts on disk, and treats the missing ones as unavailable rather
-than as zeros.
+`index_no_errors` used to read a missing metric as 0 and could not fail. The
+soak harness now prints an empty cell for an absent series, and
+`index_no_errors`, `index_no_merge_failures` and `index_disk_footprint_observed`
+fail when their series was never scraped: unavailable is not healthy.
 
 Also note there are **two independent index scopes** and they must not be summed
 or conflated:

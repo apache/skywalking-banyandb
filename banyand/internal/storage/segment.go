@@ -311,10 +311,6 @@ func (s *segment[T, O]) collectOpenMetrics(shardMetrics Metrics) bool {
 			sh.table.Collect(shardMetrics)
 		}
 	}
-	// The native owner reports its document count, payload size and activity
-	// counters; the retired engine's other gauges (merge counts, analysis
-	// time, cache hit/miss, ...) have no native equivalent and stay unset.
-	s.index.collectMetrics()
 	return true
 }
 

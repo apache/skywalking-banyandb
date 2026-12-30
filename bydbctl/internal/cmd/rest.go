@@ -18,6 +18,7 @@
 package cmd
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -94,8 +95,7 @@ func parseFromYAML(tryParseGroup bool, reader io.Reader) (requests []reqBody, er
 		if err != nil {
 			return nil, err
 		}
-		var data map[string]interface{}
-		err = json.Unmarshal(j, &data)
+		data, err := decodeJSONObject(j)
 		if err != nil {
 			return nil, err
 		}
@@ -259,8 +259,7 @@ func parseFromYAMLForProperty(reader io.Reader) (requests []reqBody, err error) 
 		if err != nil {
 			return nil, err
 		}
-		var data map[string]interface{}
-		err = json.Unmarshal(j, &data)
+		data, err := decodeJSONObject(j)
 		if err != nil {
 			return nil, err
 		}
@@ -300,6 +299,14 @@ func parseFromYAMLForProperty(reader io.Reader) (requests []reqBody, err error) 
 		})
 	}
 	return requests, nil
+}
+
+// decodeJSONObject keeps numbers as written, because a float64 cannot hold every int64.
+func decodeJSONObject(j []byte) (data map[string]interface{}, err error) {
+	decoder := json.NewDecoder(bytes.NewReader(j))
+	decoder.UseNumber()
+	err = decoder.Decode(&data)
+	return data, err
 }
 
 type printer func(w io.Writer, index int, reqBody reqBody, body []byte) error
