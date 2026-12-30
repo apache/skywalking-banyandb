@@ -17,7 +17,9 @@
 
 """Regression tests for CI selection and Git diff handling."""
 
+import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -89,6 +91,34 @@ class ClassifyTests(unittest.TestCase):
 
     def test_mixed_changes_accumulate(self):
         self.assertEqual(classify(["README.md", "pkg/query/query.go", "go.mod"]), dict.fromkeys(CHECKS, True))
+
+
+class IntegrationLaneTests(unittest.TestCase):
+    def test_every_suite_runs_in_exactly_one_lane(self):
+        root = Path(__file__).resolve().parents[2]
+        for mode in ("distributed", "standalone"):
+            with self.subTest(mode=mode):
+                workflow = (root / f".github/workflows/test-integration-{mode}.yml").read_text()
+                lanes = json.loads(re.search(r"default: '(\[\"Query.*\])'", workflow)[1])
+                pkgs = dict(re.findall(r"matrix\.lane == '([^']+)' && '(\./[^']+)'", workflow))
+                skip_lane, skips = re.search(
+                    r"matrix\.lane == '([^']+)' && format\('--skip-package=([^']+)\{0\}'", workflow).groups()
+                # The catch-all lane takes the whole tree, so that a new suite runs.
+                self.assertEqual(set(lanes), {*pkgs, skip_lane})
+                self.assertNotIn(skip_lane, pkgs)
+                pkgs[skip_lane] = re.search(rf"\|\| '(\./test/integration/{mode}/\.\.\.)'", workflow)[1]
+                for directory in {f.parent for f in (root / "test/integration" / mode).rglob("*_test.go")}:
+                    package = "./" + directory.relative_to(root).as_posix()
+                    selected = [
+                        lane for lane in lanes
+                        # ginkgo's --skip-package drops every path that contains an entry.
+                        if not (lane == skip_lane and any(skip in package for skip in skips.split(",")))
+                        and any(
+                            package == arg.removesuffix("/...")
+                            or (arg.endswith("/...") and package.startswith(arg.removesuffix("...")))
+                            for arg in pkgs[lane].split())
+                    ]
+                    self.assertEqual(len(selected), 1, f"{package} is selected by {selected}")
 
 
 class GitDiffTests(unittest.TestCase):

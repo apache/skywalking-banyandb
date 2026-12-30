@@ -278,7 +278,7 @@ jobs:
     with:
       timezones: '["UTC"]'
       lanes: >-
-        ${{ needs.changes.outputs.integration_query == 'true' && '["Query", "Multi Segments", "Remainder"]' || '["Remainder"]' }}
+        ${{ needs.changes.outputs.integration_query == 'true' && '["Query", "Multi Segments", "Streaming", "Remainder"]' || '["Streaming", "Remainder"]' }}
       skip-packages: >-
         ${{ needs.changes.outputs.integration_transfer != 'true' && ',/backup,/data_collect,/data_export,/data_import,/lifecycle' || '' }}
   e2e:
