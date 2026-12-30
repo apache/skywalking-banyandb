@@ -125,6 +125,24 @@ class IntegrationLaneTests(unittest.TestCase):
                     self.assertEqual(len(selected), 1, f"{package} is selected by {selected}")
 
 
+class FlakyLaneTests(unittest.TestCase):
+    def test_every_integration_suite_runs_in_exactly_one_lane(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/flaky-test.yml").read_text()
+        lanes = re.findall(r"- lane: (\S+)\n\s+pkg: (.+)\n(?:\s+extra-options: --skip-package=(\S+)\n)?", workflow)
+        for directory in {f.parent for f in (root / "test/integration").rglob("*_test.go")}:
+            package = "./" + directory.relative_to(root).as_posix()
+            selected = [
+                lane for lane, args, skips in lanes
+                if not (skips and any(skip in package for skip in skips.split(",")))
+                and any(
+                    package == arg.removesuffix("/...")
+                    or (arg.endswith("/...") and package.startswith(arg.removesuffix("...")))
+                    for arg in args.split())
+            ]
+            self.assertEqual(len(selected), 1, f"{package} is selected by {selected}")
+
+
 class GitDiffTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
