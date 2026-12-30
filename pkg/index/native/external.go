@@ -66,6 +66,7 @@ func (o *Owner) EnableExternalSegments() (ExternalSegmentStreamer, error) {
 		return nil, ErrPersistenceConfiguration
 	}
 	if err := o.validateLease(); err != nil {
+		o.recordRefusal(err)
 		return nil, fmt.Errorf("validate native root lease: %w", err)
 	}
 	o.mu.Lock()
@@ -80,7 +81,23 @@ func (o *Owner) EnableExternalSegments() (ExternalSegmentStreamer, error) {
 	return streamer, nil
 }
 
+// recordRefusal reports a segment the owner did not take, once per segment: a
+// failed chunk leaves the segment unusable, so the steps after it return
+// ErrExternalSegmentState, which is also what a wrong call order returns.
+func (s *externalSegmentStreamer) recordRefusal(err error) {
+	if errors.Is(err, ErrExternalSegmentState) {
+		return
+	}
+	s.owner.recordRefusal(err)
+}
+
 func (s *externalSegmentStreamer) StartSegment() error {
+	err := s.startSegment()
+	s.recordRefusal(err)
+	return err
+}
+
+func (s *externalSegmentStreamer) startSegment() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.started || s.completing {
@@ -116,6 +133,12 @@ func (s *externalSegmentStreamer) StartSegment() error {
 }
 
 func (s *externalSegmentStreamer) WriteChunk(chunk []byte) error {
+	err := s.writeChunk(chunk)
+	s.recordRefusal(err)
+	return err
+}
+
+func (s *externalSegmentStreamer) writeChunk(chunk []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.started || s.completing || s.status != "receiving" || s.file == nil {
@@ -159,6 +182,7 @@ func (s *externalSegmentStreamer) CompleteSegment() error {
 	}
 	s.mu.Unlock()
 	if closeErr != nil {
+		s.recordRefusal(closeErr)
 		_ = fileSystem.DeleteFile(stagedPath)
 		s.owner.removeExternalStreamer(s)
 		return closeErr
@@ -314,6 +338,7 @@ func (o *Owner) introduceExternalSegment(ctx context.Context, stagedPath string)
 	o.root = next
 	o.roots[next] = struct{}{}
 	o.nextSegmentID++
+	o.syncStateLocked()
 	old.release()
 	o.pruneRootsLocked()
 	o.schedulePersistLocked(queue, nil, false)

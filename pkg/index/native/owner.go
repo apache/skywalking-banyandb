@@ -238,6 +238,10 @@ type OwnerOptions struct {
 	// counts from every query this owner serves. Nil, the default, drops
 	// every count.
 	TimeMetrics TimeMetrics
+	// Metrics receives the owner's lifecycle events and state changes as they
+	// happen. Nil, the default, drops them. NewOwner takes it over: it is
+	// closed by Owner.Close, or by NewOwner itself when the owner cannot open.
+	Metrics OwnerMetrics
 }
 
 // Owner serializes mutation admission and publishes immutable roots. A root
@@ -284,10 +288,11 @@ type Owner struct {
 	persistenceTask   *run.Task
 	durable           atomic.Uint64
 	// admittedDocuments and acquiredViews are monotonic activity counters
-	// reported through Activity: documents accepted by Batch, and read views
+	// reported through Activity: documents admitted by Batch, and read views
 	// pinned by Acquire (one per searcher).
 	admittedDocuments atomic.Uint64
 	acquiredViews     atomic.Uint64
+	mstate            metricsState
 	persistMu         sync.Mutex
 	persistErr        error
 	// pendingCallbacks accumulates every PersistentCallback whose generation
@@ -460,6 +465,17 @@ type ReadView struct {
 // lease is required even for an empty owner, making ownership an executable
 // invariant.
 func NewOwner(options OwnerOptions) (*Owner, error) {
+	owner, err := openOwner(options)
+	if err != nil {
+		if options.Metrics != nil {
+			options.Metrics.Closed()
+		}
+		return nil, err
+	}
+	return owner, nil
+}
+
+func openOwner(options OwnerOptions) (*Owner, error) {
 	if options.Lease == nil {
 		return nil, ErrLeaseUnavailable
 	}
@@ -515,7 +531,12 @@ func NewOwner(options OwnerOptions) (*Owner, error) {
 	owner.durable.Store(durableGeneration)
 	if options.PresenceCacheBytes > 0 {
 		owner.presenceCache = newPresenceCache(options.PresenceCacheBytes)
+		owner.presenceCache.metrics = options.Metrics
+		owner.presenceCache.report = owner.reportPresence
+		owner.reportPresence(0, 0, int64(options.PresenceCacheBytes))
 	}
+	owner.syncState()
+	owner.refreshDisk()
 	if options.Persist != nil || options.Path != "" {
 		queue := &persistenceQueue{wake: make(chan struct{}, 1)}
 		owner.persistQ = queue
@@ -770,6 +791,7 @@ func (o *Owner) drainPersistence(ctx context.Context, interval time.Duration) {
 			}
 		}
 		_ = view.Close()
+		persistElapsed := time.Since(persistStarted)
 		o.mu.Lock()
 		if persistErr == nil {
 			for {
@@ -778,6 +800,10 @@ func (o *Owner) drainPersistence(ctx context.Context, interval time.Duration) {
 					break
 				}
 			}
+			if o.options.Metrics != nil {
+				o.options.Metrics.Persisted(persistElapsed)
+				o.syncStateLocked()
+			}
 		}
 		// Taken together with the change of o.durable, so that a batch either
 		// finds its documents durable or has its callback called here.
@@ -785,7 +811,9 @@ func (o *Owner) drainPersistence(ctx context.Context, interval time.Duration) {
 		// A collection requested while this held the root could not run.
 		o.collectKeptForAdmissionsLocked()
 		o.mu.Unlock()
-		if persistErr != nil && len(callbacks) == 0 {
+		if persistErr == nil {
+			o.refreshDisk()
+		} else if len(callbacks) == 0 {
 			o.persistMu.Lock()
 			if o.persistErr == nil {
 				o.persistErr = persistErr
@@ -870,6 +898,9 @@ func (o *Owner) markPersistenceFailure(err error) error {
 	o.mu.Lock()
 	if o.durabilityFault == nil {
 		o.durabilityFault = fmt.Errorf("%w: %w", ErrPersistenceFailed, err)
+		if o.options.Metrics != nil {
+			o.options.Metrics.Refused()
+		}
 	}
 	fault := o.durabilityFault
 	o.mu.Unlock()
@@ -1149,6 +1180,7 @@ func (o *Owner) promotePersistedHandles(promotions []persistedPromotion) {
 	old := o.root
 	o.root = next
 	o.roots[next] = struct{}{}
+	o.syncStateLocked()
 	old.release()
 	o.pruneRootsLocked()
 	o.mu.Unlock()
@@ -1176,6 +1208,9 @@ func (o *Owner) Acquire(ctx context.Context) (*ReadView, error) {
 	}
 	o.root.refs.Add(1)
 	o.acquiredViews.Add(1)
+	if o.options.Metrics != nil {
+		o.options.Metrics.ViewAcquired()
+	}
 	return &ReadView{owner: o, root: o.root}, nil
 }
 
@@ -1193,10 +1228,20 @@ func (o *Owner) Batch(ctx context.Context, batch Batch) error {
 	} else {
 		err = o.batch(batch)
 	}
-	if err == nil {
-		o.admittedDocuments.Add(uint64(len(batch.Documents)))
+	if err != nil {
+		o.recordRefusal(err)
 	}
 	return err
+}
+
+// recordAdmission reports a published batch: the documents in its segment and
+// its explicit deletes. Documents an InsertIfAbsent batch found already live,
+// and earlier values of an identifier the batch repeats, were not admitted.
+func (o *Owner) recordAdmission(prepared preparedBatch) {
+	o.admittedDocuments.Add(prepared.documents)
+	if o.options.Metrics != nil {
+		o.options.Metrics.Admitted(int(prepared.documents), prepared.explicitDeletes)
+	}
 }
 
 func (o *Owner) batch(batch Batch) error {
@@ -1258,6 +1303,7 @@ func (o *Owner) finishPreparedBatchLocked(queue *persistenceQueue, prepared prep
 	if err == nil {
 		old := o.root
 		o.root = next
+		o.syncStateLocked()
 		old.release() // release the owner-held reference to the old root
 		o.pruneRootsLocked()
 		if prepared.segment != nil {
@@ -1274,6 +1320,7 @@ func (o *Owner) finishPreparedBatchLocked(queue *persistenceQueue, prepared prep
 		if onPublished != nil {
 			onPublished()
 		}
+		o.recordAdmission(prepared)
 	}
 	if err != nil {
 		o.mu.Unlock()
@@ -1483,7 +1530,7 @@ func (o *Owner) forceMergeAll(ctx context.Context) error {
 }
 
 //nolint:gocyclo // admission, merge, and stale-root checks are kept explicit.
-func (o *Owner) compact(ctx context.Context, plan func([]mergeCandidate) []mergeTask) error {
+func (o *Owner) compactTask(ctx context.Context, plan func([]mergeCandidate) []mergeTask, onMergeStart func()) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1538,6 +1585,7 @@ func (o *Owner) compact(ctx context.Context, plan func([]mergeCandidate) []merge
 		return fmt.Errorf("validate native root lease: %w", err)
 	}
 	task := tasks[0]
+	onMergeStart()
 
 	inputs := make([]nativeice.MergeInput, 0, len(task.candidates))
 	taskSegments := make(map[uint64]*memorySegment, len(task.candidates))
@@ -1673,6 +1721,7 @@ func (o *Owner) compact(ctx context.Context, plan func([]mergeCandidate) []merge
 	o.root = next
 	o.roots[next] = struct{}{}
 	o.nextSegmentID++
+	o.syncStateLocked()
 	old.release()
 	o.pruneRootsLocked()
 	for mergedID := range taskSegments {
@@ -1744,6 +1793,8 @@ func (o *Owner) CollectGarbage(ctx context.Context) error {
 		o.mu.Unlock()
 	}()
 	defer root.release()
+	// Obsolete files leave the directory below; re-measure it afterwards.
+	defer o.refreshDisk()
 	// Segments released before this collection may still be being closed;
 	// let that finish so no file is deleted under an open descriptor.
 	segmentDisposals.wait()
@@ -1858,6 +1909,9 @@ type preparedBatch struct {
 	deletes     [][]byte
 	identifiers [][]byte
 	documents   uint64
+	// explicitDeletes counts the identifiers in deletes that the batch itself
+	// asked to delete; the others are earlier copies its documents replace.
+	explicitDeletes int
 }
 
 func (p preparedBatch) release() {
@@ -1882,7 +1936,7 @@ func prepareBatch(batch Batch, identifierDocValues bool) (preparedBatch, error) 
 			}
 		}
 	}
-	prepared := preparedBatch{deletes: make([][]byte, 0, len(batch.Deletes)+len(batch.Documents))}
+	prepared := preparedBatch{deletes: make([][]byte, 0, len(batch.Deletes)+len(batch.Documents)), explicitDeletes: len(batch.Deletes)}
 	for _, identifier := range batch.Deletes {
 		if len(identifier) == 0 {
 			return preparedBatch{}, fmt.Errorf("delete has no identifier: %w", ErrInvalidDocument)
@@ -2705,6 +2759,9 @@ func (v *ReadView) Close() error {
 	}
 	v.root.release()
 	if v.owner != nil {
+		if v.owner.options.Metrics != nil {
+			v.owner.options.Metrics.ViewReleased()
+		}
 		v.owner.requestGarbageCollection()
 	}
 	return nil
@@ -2778,6 +2835,8 @@ func (o *Owner) Close() error {
 	o.mu.Lock()
 	oldRoot := o.root
 	o.root = nil
+	o.syncStateLocked()
+	defer o.releaseMetricsState()
 	o.admittedIdentifiers, o.admittedSegments = nil, nil
 	oldRoot.release()
 	o.pruneRootsLocked()

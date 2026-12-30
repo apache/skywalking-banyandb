@@ -319,12 +319,14 @@ RES_PID=$!
 # 4. Native-index metrics scraper. This is the index-specific evidence the
 #    G5d harness never records.
 METRICS_CSV="${DIST}/index-metrics.csv"
-METRICS_HEADER="ts_utc,sidx_doc_count,idx_doc_count,sidx_snapshot_bytes,idx_snapshot_bytes,time_disjoint,time_contained,time_overlap_trie,time_overlap_fallback,candidates_pruned,idx_updates,idx_errors"
+METRICS_HEADER="ts_utc,sidx_doc_count,idx_doc_count,sidx_snapshot_bytes,idx_snapshot_bytes,time_disjoint,time_contained,time_overlap_trie,time_overlap_fallback,candidates_pruned,idx_updates,idx_errors,idx_merge_failed,idx_disk_bytes"
 echo "${METRICS_HEADER}" > "${METRICS_CSV}"
-# metric_value <name-substring> — sums every matching sample line's value.
+# metric_value <name-substring> — sums every matching sample line's value. It
+# prints NOTHING when no sample matches: an absent series is "unavailable", and
+# the gates fail on a required column that is empty instead of reading it as 0.
 metric_value() {
   docker exec "${BANYANDB_CONTAINER_NAME}" sh -c "wget -qO- http://127.0.0.1:2121/metrics" 2>/dev/null \
-    | grep -E "$1" | awk '{s+=$NF} END{printf "%d", s+0}'
+    | grep -E "$1" | awk '{s+=$NF; n++} END{if (n>0) printf "%d", s}'
 }
 metric_value_class() {
   docker exec "${BANYANDB_CONTAINER_NAME}" sh -c "wget -qO- http://127.0.0.1:2121/metrics" 2>/dev/null \
@@ -335,7 +337,7 @@ metric_value_class() {
     TS_NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     S="banyandb_stream_storage_"
     E="banyandb_stream_tst_"
-    echo "${TS_NOW},$(metric_value "${S}inverted_index_total_doc_count"),$(metric_value "${E}inverted_index_total_doc_count"),$(metric_value "${S}inverted_index_native_snapshot_bytes"),$(metric_value "${E}inverted_index_native_snapshot_bytes"),$(metric_value_class disjoint),$(metric_value_class contained),$(metric_value_class overlap_trie),$(metric_value_class overlap_fallback),$(metric_value "${S}native_time_candidates_pruned_total"),$(metric_value "${E}inverted_index_total_updates"),$(metric_value "${E}inverted_index_total_errors")" >> "${METRICS_CSV}" || true
+    echo "${TS_NOW},$(metric_value "${S}inverted_index_total_doc_count"),$(metric_value "${E}inverted_index_total_doc_count"),$(metric_value "${S}inverted_index_native_snapshot_bytes"),$(metric_value "${E}inverted_index_native_snapshot_bytes"),$(metric_value_class disjoint),$(metric_value_class contained),$(metric_value_class overlap_trie),$(metric_value_class overlap_fallback),$(metric_value "${S}native_time_candidates_pruned_total"),$(metric_value "${E}inverted_index_total_updates"),$(metric_value "${E}inverted_index_total_errors"),$(metric_value "${E}native_merge_failed_total"),$(metric_value "${E}inverted_index_cur_on_disk_bytes")" >> "${METRICS_CSV}" || true
     sleep "${RESOURCE_INTERVAL_SEC}"
   done
 ) &
