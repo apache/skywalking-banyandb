@@ -182,6 +182,8 @@ func (q *queryService) parseNodeSelector(stages []string, resource *commonv1.Res
 
 	var nodeSelectors []string
 	for _, sn := range stages {
+		// A stage has one selector, so that its nodes are never taken for two stages.
+		var selector string
 		for _, stage := range resource.Stages {
 			if strings.EqualFold(sn, stage.Name) {
 				ns := stage.NodeSelector
@@ -189,12 +191,18 @@ func (q *queryService) parseNodeSelector(stages []string, resource *commonv1.Res
 				if ns == "" {
 					continue
 				}
-				nodeSelectors = append(nodeSelectors, ns)
+				selector = ns
 				break
 			}
 		}
-		if strings.EqualFold(sn, hotStageName) && q.hotStageNodeSelector != "" {
-			nodeSelectors = append(nodeSelectors, q.hotStageNodeSelector)
+		if hot := strings.TrimSpace(q.hotStageNodeSelector); strings.EqualFold(sn, hotStageName) && hot != "" && hot != selector {
+			if selector != "" {
+				selector += bus.NodeSelectorOr
+			}
+			selector += hot
+		}
+		if selector != "" {
+			nodeSelectors = append(nodeSelectors, selector)
 		}
 	}
 	if len(nodeSelectors) == 0 {

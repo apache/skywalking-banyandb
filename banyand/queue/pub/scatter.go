@@ -69,6 +69,7 @@ func (p *pub) Scatter(ctx context.Context, topic bus.Topic, message bus.Message,
 			}
 			return nil, fmt.Errorf("failed to open a scan to %s: %w", n, openErr)
 		}
+		ns.stage = names[n]
 		streams = append(streams, ns)
 	}
 	return streams, nil
@@ -191,6 +192,7 @@ type nodeStream struct {
 	tier         string
 	topic        bus.Topic
 	prefetch     int
+	stage        int
 	idleTimeout  time.Duration
 	// largestCharge is the charge of the largest chunk so far. Only the receive loop uses it.
 	largestCharge uint64
@@ -202,6 +204,9 @@ type nodeStream struct {
 
 // Node implements queue.NodeStream.
 func (n *nodeStream) Node() string { return n.node }
+
+// Stage implements queue.NodeStream.
+func (n *nodeStream) Stage() int { return n.stage }
 
 // Next implements queue.NodeStream.
 func (n *nodeStream) Next(ctx context.Context) (bus.Message, error) {

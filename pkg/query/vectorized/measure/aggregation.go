@@ -322,10 +322,10 @@ func (a *BatchAggregation) SetAllKeysIndexResolved(allResolved bool) {
 }
 
 // SetDedupScope sets the scope AggModeReduce's replica dedup applies to the
-// partials consumed next. Shard ids are only unique within a storage group,
-// so the liaison scopes each partial by the group it came from: two groups
-// reporting the same (shard, group key) are separate contributions, not
-// replicas. In a group without replicas every data node is a scope of its
+// partials consumed next. Shard ids are only unique within a lifecycle stage
+// of a storage group, so the liaison scopes each partial by the stage and group
+// it came from: two of them reporting the same (shard, group key) are separate
+// contributions, not replicas. In a group without replicas every data node is a scope of its
 // own. Defaults to 0, a single scope.
 func (a *BatchAggregation) SetDedupScope(scope int64) {
 	a.dedupScope = scope
