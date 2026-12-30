@@ -49,7 +49,9 @@ func (ps *PreparedStatement) MeasureSources() []MeasureSource {
 	return result
 }
 
-// BindParams binds against the template's own immutable prepared statement.
+// BindParams uses the template's immutable prepared statement and the default function registry.
+// For calls compiled with a custom registry, use PreparedStatement.Bind followed by
+// BindMeasure on the Transformer that compiled the template.
 // It remains valid when the independent prepared-statement cache evicts or reparses a query.
 func (m *MeasureTemplate) BindParams(params []*modelv1.TagValue, now time.Time) (*MeasureExecution, error) {
 	if m == nil {

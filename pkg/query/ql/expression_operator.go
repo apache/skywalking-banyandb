@@ -94,6 +94,7 @@ func (v *expressionVector) stringAt(row int) string {
 type expressionNode struct {
 	eval        func(context.Context, *vectorized.RecordBatch, []uint16) (*expressionVector, error)
 	args        []*expressionNode
+	inputs      []*expressionVector
 	value       expressionVector
 	op          *expressionOperator
 	mask        []uint16
@@ -106,6 +107,7 @@ type expressionNode struct {
 }
 
 type expressionOperator struct {
+	functions    *FunctionRegistry
 	source       vectorized.PullOperator
 	tracker      *vectorized.MemoryTracker
 	metrics      *operatorMetrics
@@ -122,12 +124,19 @@ type expressionOperator struct {
 }
 
 // WrapExpressions owns source on every return path and lends projected batches until the next pull.
-func WrapExpressions(ctx context.Context, source vectorized.PullOperator, plan *ExpressionPlan) (_ vectorized.PullOperator, err error) {
-	return wrapExpressions(ctx, source, plan, &projectionMetrics, 0)
+func WrapExpressions(ctx context.Context, source vectorized.PullOperator, plan *ExpressionPlan) (vectorized.PullOperator, error) {
+	return WrapExpressionsWithRegistry(ctx, source, plan, nil)
+}
+
+// WrapExpressionsWithRegistry is like WrapExpressions but resolves projection expressions with functions.
+func WrapExpressionsWithRegistry(
+	ctx context.Context, source vectorized.PullOperator, plan *ExpressionPlan, functions *FunctionRegistry,
+) (vectorized.PullOperator, error) {
+	return wrapExpressions(ctx, source, plan, &projectionMetrics, 0, functions)
 }
 
 func wrapExpressions(ctx context.Context, source vectorized.PullOperator, plan *ExpressionPlan,
-	metrics *operatorMetrics, keyOutputs int,
+	metrics *operatorMetrics, keyOutputs int, functions *FunctionRegistry,
 ) (_ vectorized.PullOperator, err error) {
 	defer func() {
 		if err != nil && source != nil {
@@ -140,53 +149,68 @@ func wrapExpressions(ctx context.Context, source vectorized.PullOperator, plan *
 	if source == nil || source.OutputSchema() == nil || plan == nil {
 		return nil, expressionError("source schema and plan are required")
 	}
-	op := &expressionOperator{source: source, tracker: vectorized.QueryMemoryTracker(ctx, 256<<20), metrics: metrics}
+	op := &expressionOperator{functions: functions, source: source, tracker: vectorized.QueryMemoryTracker(ctx, 256<<20), metrics: metrics}
 	defer func() {
 		if err != nil {
 			op.release()
 		}
 	}()
-	if err = op.reserve(2048 + int64(len(plan.Outputs)+len(source.OutputSchema().Columns))*1024); err != nil {
+	if err = op.initProjection(plan, keyOutputs); err != nil {
 		return nil, err
 	}
-	defs := make([]vectorized.ColumnDef, 0, len(plan.Outputs)+len(source.OutputSchema().Columns))
+	return op, nil
+}
+
+func (o *expressionOperator) initProjection(plan *ExpressionPlan, keyOutputs int) error {
+	if err := o.reserve(2048 + int64(len(plan.Outputs)+len(o.source.OutputSchema().Columns))*1024); err != nil {
+		return err
+	}
+	defs := make([]vectorized.ColumnDef, 0, len(plan.Outputs)+len(o.source.OutputSchema().Columns))
 	for index, output := range plan.Outputs {
-		bytes, boundErr := expressionCloneBound(output.Expr, 0)
-		if boundErr != nil {
-			return nil, boundErr
-		}
-		if reserveErr := op.reserve(bytes); reserveErr != nil {
-			return nil, reserveErr
-		}
-		resolved, resolveErr := ResolveExpression(output.Expr)
-		if resolveErr != nil {
-			return nil, resolveErr
-		}
-		if resolved.Type == ExpressionBool {
-			return nil, expressionError("projected BOOLEAN requires an explicit cast")
-		}
-		node, nodeErr := op.compile(resolved)
-		if nodeErr != nil {
-			return nil, nodeErr
+		resolved, node, err := o.compileOutput(output.Expr)
+		if err != nil {
+			return err
 		}
 		if index < keyOutputs {
-			node.eval = op.groupKeyEvaluator(node.eval)
+			node.eval = o.groupKeyEvaluator(node.eval)
 		}
-		op.outputs = append(op.outputs, node)
+		o.outputs = append(o.outputs, node)
 		def := output.Column
 		def.Type = expressionStorageType(resolved.Type)
 		def.Scale = resolved.Scale
 		defs = append(defs, def)
 	}
-	for index, def := range source.OutputSchema().Columns {
+	for index, def := range o.source.OutputSchema().Columns {
 		if def.Role != vectorized.RoleField && def.Role != vectorized.RoleTag {
-			op.metadata = append(op.metadata, index)
+			o.metadata = append(o.metadata, index)
 			defs = append(defs, def)
 		}
 	}
-	op.schema = vectorized.NewBatchSchema(defs)
-	op.view = vectorized.RecordBatch{Schema: op.schema, Columns: make([]vectorized.Column, len(defs)), Lent: true}
-	return op, nil
+	o.schema = vectorized.NewBatchSchema(defs)
+	o.view = vectorized.RecordBatch{Schema: o.schema, Columns: make([]vectorized.Column, len(defs)), Lent: true}
+	return nil
+}
+
+func (o *expressionOperator) compileOutput(expr *Expression) (*Expression, *expressionNode, error) {
+	bytes, boundErr := expressionCloneBound(expr, 0)
+	if boundErr != nil {
+		return nil, nil, boundErr
+	}
+	if reserveErr := o.reserve(bytes); reserveErr != nil {
+		return nil, nil, reserveErr
+	}
+	resolved, resolveErr := ResolveExpressionWithRegistry(expr, o.functions)
+	if resolveErr != nil {
+		return nil, nil, resolveErr
+	}
+	if resolved.Type == ExpressionBool {
+		return nil, nil, expressionError("projected BOOLEAN requires an explicit cast")
+	}
+	node, nodeErr := o.compile(resolved)
+	if nodeErr != nil {
+		return nil, nil, nodeErr
+	}
+	return resolved, node, nil
 }
 
 func (o *expressionOperator) groupKeyEvaluator(
@@ -312,6 +336,7 @@ func (o *expressionOperator) compile(expr *Expression) (*expressionNode, error) 
 	if compactMembership {
 		arguments = arguments[:1]
 	}
+	node.args = make([]*expressionNode, 0, len(arguments))
 	for _, arg := range arguments {
 		child, err := o.compile(arg)
 		if err != nil {
@@ -319,73 +344,101 @@ func (o *expressionOperator) compile(expr *Expression) (*expressionNode, error) 
 		}
 		node.args = append(node.args, child)
 	}
-	switch expr.Op {
-	case "literal":
-		node.scalarValue = expressionVector{typ: expr.Type, scale: expr.Scale, constant: true, literal: expr.Literal}
-		node.eval = node.literal
-	case "column":
-		node.index = sourceIndex(o.source.OutputSchema(), expr.Source)
-		if node.index < 0 {
-			return nil, expressionError("source column %q is absent", expr.Source.Name)
-		}
-		actual := o.source.OutputSchema().Columns[node.index].Type
-		if actual != expr.Source.Type && actual != vectorized.ColumnTypeTagValue && actual != vectorized.ColumnTypeFieldValue {
-			return nil, expressionError("source column %q has an incompatible type", expr.Source.Name)
-		}
-		node.eval = node.column
-	case "+", "-", "*", "/", "%":
-		node.eval = node.arithmetic(expr.Op)
-	case "cast":
-		node.eval = node.cast(expr.Args[0].Type, expr.Type)
-	case "time_bucket":
-		node.eval = node.timeBucket(expr.Literal.Int64)
-	case "negate", "positive":
-		node.eval = node.unary(expr.Op)
-	case "=", "!=", "<", "<=", ">", ">=", "in", "not_in":
-		node.eval = node.compareExpression(expr, compactMembership)
-	case "contains", "not_contains":
-		node.eval = node.contains(expr.Op == "not_contains", expr.Args[0].Type, expr.Args[1].Type)
-	case "and", "or":
-		node.eval = node.boolean(expr.Op == "and")
-	case "not", "is_null", "is_not_null":
-		node.eval = node.unaryBoolean(expr.Op)
-	case "case", "simple_case", "coalesce":
-		node.eval = node.conditional(expr.Op)
-	default:
-		return nil, expressionError("unsupported expression %s", expr.Op)
+	if err := node.selectEvaluator(expr, compactMembership); err != nil {
+		return nil, err
 	}
 	if expr.Op != "literal" && expr.Op != "column" {
-		evaluate := node.eval
-		if expressionConstant(expr) {
-			node.eval = func(ctx context.Context, _ *vectorized.RecordBatch, _ []uint16) (*expressionVector, error) {
-				if node.scalarReady {
-					return &node.scalarValue, nil
-				}
-				payloadBefore := o.payloadBytes
-				value, evalErr := evaluate(ctx, &vectorized.RecordBatch{Len: 1}, nil)
-				if evalErr != nil {
-					return nil, evalErr
-				}
-				node.scalarValue = expressionVector{typ: expr.Type, scale: expr.Scale, constant: true, literal: value.scalarAt(0)}
-				node.scalarReady = true
-				o.payloadBytes = payloadBefore
-				o.stats.ScalarEvaluations++
-				o.recordWork(ExpressionStats{ScalarEvaluations: 1})
-				return &node.scalarValue, nil
-			}
-		} else {
-			node.eval = func(ctx context.Context, batch *vectorized.RecordBatch, mask []uint16) (*expressionVector, error) {
-				if evalErr := ctx.Err(); evalErr != nil {
-					return nil, evalErr
-				}
-				rows := uint64(expressionRows(batch, mask))
-				o.stats.VectorRows += rows
-				o.recordWork(ExpressionStats{VectorRows: rows})
-				return evaluate(ctx, batch, mask)
-			}
-		}
+		node.wrapEvaluation(expr)
 	}
 	return node, nil
+}
+
+func (n *expressionNode) selectEvaluator(expr *Expression, compactMembership bool) error {
+	switch expr.Op {
+	case "literal":
+		n.scalarValue = expressionVector{typ: expr.Type, scale: expr.Scale, constant: true, literal: expr.Literal}
+		n.eval = n.literal
+	case "column":
+		return n.bindColumn(expr)
+	case "call":
+		return n.compileCall(expr)
+	case "+", "-", "*", "/", "%":
+		n.eval = n.arithmetic(expr.Op)
+	case "cast":
+		n.eval = n.cast(expr.Args[0].Type, expr.Type)
+	case "time_bucket":
+		n.eval = n.timeBucket(expr.Literal.Int64)
+	case "negate", "positive":
+		n.eval = n.unary(expr.Op)
+	default:
+		return n.selectLogical(expr, compactMembership)
+	}
+	return nil
+}
+
+func (n *expressionNode) bindColumn(expr *Expression) error {
+	o := n.op
+	n.index = sourceIndex(o.source.OutputSchema(), expr.Source)
+	if n.index < 0 {
+		return expressionError("source column %q is absent", expr.Source.Name)
+	}
+	actual := o.source.OutputSchema().Columns[n.index].Type
+	if actual != expr.Source.Type && actual != vectorized.ColumnTypeTagValue && actual != vectorized.ColumnTypeFieldValue {
+		return expressionError("source column %q has an incompatible type", expr.Source.Name)
+	}
+	n.eval = n.column
+	return nil
+}
+
+func (n *expressionNode) selectLogical(expr *Expression, compactMembership bool) error {
+	switch expr.Op {
+	case "=", "!=", "<", "<=", ">", ">=", "in", "not_in":
+		n.eval = n.compareExpression(expr, compactMembership)
+	case "contains", "not_contains":
+		n.eval = n.contains(expr.Op == "not_contains", expr.Args[0].Type, expr.Args[1].Type)
+	case "and", "or":
+		n.eval = n.boolean(expr.Op == "and")
+	case "not", "is_null", "is_not_null":
+		n.eval = n.unaryBoolean(expr.Op)
+	case "case", "simple_case", "coalesce":
+		n.eval = n.conditional(expr.Op)
+	default:
+		return expressionError("unsupported expression %s", expr.Op)
+	}
+	return nil
+}
+
+func (n *expressionNode) wrapEvaluation(expr *Expression) {
+	o := n.op
+	evaluate := n.eval
+	if expressionConstant(expr) {
+		n.eval = func(ctx context.Context, _ *vectorized.RecordBatch, _ []uint16) (*expressionVector, error) {
+			if n.scalarReady {
+				return &n.scalarValue, nil
+			}
+			payloadBefore := o.payloadBytes
+			value, evalErr := evaluate(ctx, &vectorized.RecordBatch{Len: 1}, nil)
+			if evalErr != nil {
+				return nil, evalErr
+			}
+			n.scalarValue = expressionVector{typ: expr.Type, scale: expr.Scale, constant: true, literal: value.scalarAt(0)}
+			n.scalarReady = true
+			o.payloadBytes = payloadBefore
+			o.stats.ScalarEvaluations++
+			o.recordWork(ExpressionStats{ScalarEvaluations: 1})
+			return &n.scalarValue, nil
+		}
+	} else {
+		n.eval = func(ctx context.Context, batch *vectorized.RecordBatch, mask []uint16) (*expressionVector, error) {
+			if evalErr := ctx.Err(); evalErr != nil {
+				return nil, evalErr
+			}
+			rows := uint64(expressionRows(batch, mask))
+			o.stats.VectorRows += rows
+			o.recordWork(ExpressionStats{VectorRows: rows})
+			return evaluate(ctx, batch, mask)
+		}
+	}
 }
 
 func expressionConstant(expr *Expression) bool {
@@ -606,6 +659,7 @@ func (o *expressionOperator) release() {
 	if o.reserved != 0 {
 		o.unreserve(o.reserved)
 	}
+	o.payloadBytes = 0
 	o.nodes = nil
 	o.outputs = nil
 	o.view.Columns = nil
@@ -624,6 +678,10 @@ func (o *expressionOperator) Close() error {
 func (o *expressionOperator) clearBatch() {
 	clear(o.view.Columns)
 	for _, node := range o.nodes {
+		clear(node.inputs)
+		if node.index >= 0 {
+			node.value = expressionVector{typ: node.value.typ, scale: node.value.scale}
+		}
 		if node.capacity > 0 {
 			clear(node.bufferValue.strings)
 			clear(node.bufferValue.bytes)
