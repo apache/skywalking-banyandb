@@ -43,8 +43,6 @@ Release Notes.
 - Fix `ImportRows` returning `Unavailable`, `Internal` or success instead of `Canceled` when the stream is canceled while batches are being published, and fix the flaky active series test that read the cluster twice per poll after a liaison rejoined.
 - Bind `grpchelper` circuit breaker attempts to the active client, breaker epoch and a single completion so a stale result from an earlier connection or half-open probe cannot reset or reopen a recovered node; migrate the property schema client's complete RPC callbacks to `ExecuteContext` so caller cancellation and deadlines are neutral while live server failures still count, preventing stale schema results after recovery or client replacement from corrupting node health. Ref [apache/skywalking#14407](https://github.com/apache/skywalking/issues/14407).
 - Fix measure `SUM`, `COUNT`, `MEAN`, `MIN` and `MAX` returning wrong values in a cluster when the group has replicas or the query has no `GROUP BY`. A data node now sends one partial per shard. Can still be wrong: index-mode measures with replicas; groups with replicas that are queried over several lifecycle stages or after a shard moved to another data node; `COUNT_DISTINCT` after a shard moved, or over an index-mode measure. Without replicas, points that two data nodes hold are counted twice, e.g. a point written again after its shard moved, or after `replicas` was lowered to 0. Fixes [apache/skywalking#14495](https://github.com/apache/skywalking/issues/14495).
-- Use the Azure Blob account endpoint for SAS authentication when backup or restore omits the endpoint.
-- Remove the Azure SAS token from the errors of failed backup and restore requests.
 
 ### Features
 
