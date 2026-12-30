@@ -624,7 +624,12 @@ export function readTagValue(v: unknown): number | string | undefined {
   // to preserve 64-bit precision; unwrapScalar also accepts the bare-scalar form.
   if (o.str !== undefined) return unwrapScalar(o.str as never);
   if (o.strArray !== undefined) return unwrapArray(o.strArray as never).join(', ');
-  if (o.int !== undefined) return Number(unwrapScalar(o.int as never));
+  if (o.int !== undefined) {
+    // Rounding int64 tags can merge distinct groups in a measure chart.
+    const raw = unwrapScalar(o.int as never);
+    const n = Number(raw);
+    return Number.isSafeInteger(n) ? n : raw;
+  }
   if (o.intArray !== undefined) return unwrapArray(o.intArray as never).join(', ');
   if (o.binaryData !== undefined) return String(o.binaryData);
   // TIMESTAMP tags are transmitted as {"timestamp": "2026-07-13T...Z"}.
