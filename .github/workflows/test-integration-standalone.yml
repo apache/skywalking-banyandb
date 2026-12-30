@@ -24,6 +24,16 @@ on:
         required: false
         type: string
         default: '["UTC", "America/Los_Angeles"]'
+      lanes:
+        description: 'JSON list of the lanes to run: Query, Multi Segments, Remainder'
+        required: false
+        type: string
+        default: '["Query", "Multi Segments", "Remainder"]'
+      skip-packages:
+        description: 'Comma-led list of more packages that the Remainder lane skips'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   test-integration-standalone:
@@ -31,21 +41,17 @@ jobs:
       fail-fast: false
       matrix:
         tz: ${{ fromJSON(inputs.timezones) }}
-        lane:
-          - name: Query
-            pkg: ./test/integration/standalone/query/...
-            extra-options: ''
-          - name: Multi Segments
-            pkg: ./test/integration/standalone/multi_segments/...
-            extra-options: ''
-          - name: Remainder
-            pkg: ./test/integration/standalone/...
-            extra-options: --skip-package=/query,/multi_segments
+        lane: ${{ fromJSON(inputs.lanes) }}
     uses: ./.github/workflows/test.yml
     with:
-      test-name: Integration Standalone - ${{ matrix.lane.name }}
-      options: --vv --fail-fast --tags querymetrics --label-filter \\!slow ${{ matrix.lane.extra-options }}
+      test-name: Integration Standalone - ${{ matrix.lane }}
+      options: >-
+        --vv --fail-fast --tags querymetrics --label-filter \\!slow
+        ${{ matrix.lane == 'Remainder' && format('--skip-package=/query,/multi_segments{0}', inputs.skip-packages) || '' }}
       timeout-minutes: 60
-      pkg: ${{ matrix.lane.pkg }}
+      pkg: >-
+        ${{ matrix.lane == 'Query' && './test/integration/standalone/query/...'
+        || matrix.lane == 'Multi Segments' && './test/integration/standalone/multi_segments/...'
+        || './test/integration/standalone/...' }}
       coverage-flag: integration-standalone
       timezone: ${{ matrix.tz }}

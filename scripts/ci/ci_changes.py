@@ -23,8 +23,22 @@ from pathlib import PurePosixPath
 import subprocess
 
 
-CHECKS = ("backend", "build_system", "fodc_e2e", "trace_e2e")
+CHECKS = (
+    "backend",
+    "build_system",
+    "fodc_e2e",
+    "trace_e2e",
+    "integration",
+    "integration_query",
+    "integration_transfer",
+)
 RUNTIME_DIRS = ("api/", "banyand/", "bydbctl/", "fodc/", "mcp/", "pkg/", "test/")
+# The server integration suites do not import these components.
+NO_INTEGRATION = ("bydbctl/", "mcp/", "fodc/", "test/fodc/")
+# Backup and data transfer are not used by the query engine.
+TRANSFER_ONLY = ("banyand/backup/", "banyand/transfer/", "pkg/transfer/")
+# The query engine is not used by the backup and data transfer suites.
+QUERY_ONLY = ("banyand/dquery/", "banyand/query/", "pkg/bydbql/", "pkg/query/")
 
 
 def shared_input(path):
@@ -61,6 +75,12 @@ def classify(paths):
             selected["fodc_e2e"] = True
         if not path.startswith(("bydbctl/", "mcp/", "fodc/", "test/fodc/")):
             selected["trace_e2e"] = True
+        if not path.startswith(NO_INTEGRATION):
+            selected["integration"] = True
+            if not path.startswith(TRANSFER_ONLY):
+                selected["integration_query"] = True
+            if not path.startswith(QUERY_ONLY):
+                selected["integration_transfer"] = True
     return selected
 
 

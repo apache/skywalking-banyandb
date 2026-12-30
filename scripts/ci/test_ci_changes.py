@@ -66,11 +66,26 @@ class ClassifyTests(unittest.TestCase):
                 self.assertEqual(classify([path]), {
                     "backend": True, "build_system": False,
                     "fodc_e2e": False, "trace_e2e": False,
+                    "integration": False, "integration_query": False, "integration_transfer": False,
                 })
         self.assertTrue(classify(["fodc/agent/main.go"])["fodc_e2e"])
         self.assertFalse(classify(["fodc/agent/main.go"])["trace_e2e"])
         self.assertTrue(classify(["test/e2e/tracepipeline/test.go"])["trace_e2e"])
         self.assertFalse(classify(["test/e2e/tracepipeline/test.go"])["fodc_e2e"])
+
+    def test_integration_selection(self):
+        for paths, expected in (
+            (["fodc/agent/main.go", "test/fodc/agent_test.go"], (False, False, False)),
+            (["pkg/transfer/segment.go", "banyand/backup/lifecycle/steps.go"], (True, False, True)),
+            (["pkg/query/query.go", "pkg/bydbql/parser.go"], (True, True, False)),
+            (["pkg/transfer/segment.go", "pkg/query/query.go"], (True, True, True)),
+            (["banyand/measure/write.go"], (True, True, True)),
+            (["api/proto/schema.proto"], (True, True, True)),
+        ):
+            with self.subTest(paths=paths):
+                selected = classify(paths)
+                self.assertEqual(
+                    (selected["integration"], selected["integration_query"], selected["integration_transfer"]), expected)
 
     def test_mixed_changes_accumulate(self):
         self.assertEqual(classify(["README.md", "pkg/query/query.go", "go.mod"]), dict.fromkeys(CHECKS, True))

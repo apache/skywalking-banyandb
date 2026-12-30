@@ -17,10 +17,12 @@
 name: Continuous Integration
 
 on:
+  # A push to a pull request runs the light checks only. The merge queue runs the
+  # tests. To run them on a pull request too, add the "ci:full" label and then
+  # re-run the workflow.
   pull_request:
-  # The merge queue tests a pull request on the main it will land on. It must run
-  # the same checks as the pull request, tests included: "Continuous Integration"
-  # is all the queue waits for.
+  # The merge queue tests a pull request on the main it will land on. It runs the
+  # tests: "Continuous Integration" is all the queue waits for.
   merge_group:
     types: [checks_requested]
   push:
@@ -32,6 +34,7 @@ on:
 permissions:
   contents: read
   packages: read
+  pull-requests: read
 
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: 5
@@ -49,12 +52,33 @@ jobs:
       build_system: ${{ steps.filter.outputs.build_system }}
       fodc_e2e: ${{ steps.filter.outputs.fodc_e2e }}
       trace_e2e: ${{ steps.filter.outputs.trace_e2e }}
+      integration: ${{ steps.filter.outputs.integration }}
+      integration_query: ${{ steps.filter.outputs.integration_query }}
+      integration_transfer: ${{ steps.filter.outputs.integration_transfer }}
+      full: ${{ steps.tests.outputs.full }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Test change selection
         run: python3 -B -m unittest discover -s scripts/ci -p 'test_ci_changes.py'
+      - name: Decide whether to run the tests
+        id: tests
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        # The labels are read from the API because a re-run keeps the labels of
+        # the event that started the run.
+        run: |
+          full=false
+          if [ "$EVENT_NAME" = merge_group ]; then
+            full=true
+          elif [ "$EVENT_NAME" = pull_request ]; then
+            labels=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')
+            if grep -qx 'ci:full' <<< "$labels"; then full=true; fi
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
       - name: Select checks from the diff
         id: filter
         env:
@@ -199,17 +223,17 @@ jobs:
   test-banyand:
     name: Test Banyand
     needs: [prepare, changes]
-    if: github.event_name != 'push'
+    if: needs.changes.outputs.full == 'true'
     uses: ./.github/workflows/test-banyand.yml
   test-bydbctl:
     name: Test Bydbctl
     needs: [prepare, changes]
-    if: github.event_name != 'push'
+    if: needs.changes.outputs.full == 'true'
     uses: ./.github/workflows/test-bydbctl.yml
   test-fodc:
     name: Test FODC
     needs: [prepare, changes]
-    if: github.event_name != 'push'
+    if: needs.changes.outputs.full == 'true'
     uses: ./.github/workflows/test-fodc.yml
   build-system:
     name: Build System (Linux / macOS / Windows)
@@ -219,40 +243,48 @@ jobs:
   test-fodc-e2e:
     name: Test FODC E2E
     needs: [prepare, changes]
-    if: github.event_name != 'push'
+    if: needs.changes.outputs.full == 'true'
     uses: ./.github/workflows/test-fodc-e2e.yml
     with:
       should_run: ${{ needs.changes.outputs.fodc_e2e == 'true' }}
   test-trace-pipeline-e2e:
     name: Test Trace Pipeline E2E
     needs: [prepare, changes]
-    if: github.event_name != 'push'
+    if: needs.changes.outputs.full == 'true'
     uses: ./.github/workflows/test-trace-pipeline-e2e.yml
     with:
       should_run: ${{ needs.changes.outputs.trace_e2e == 'true' }}
   test-pkg:
     name: Test Pkg
     needs: [prepare, changes]
-    if: github.event_name != 'push'
+    if: needs.changes.outputs.full == 'true'
     uses: ./.github/workflows/test-pkg.yml
   test-integration-standalone:
     name: Test Integration Standalone
     needs: [prepare, changes]
-    if: github.event_name != 'push'
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.integration == 'true'
     uses: ./.github/workflows/test-integration-standalone.yml
     with:
       timezones: '["UTC"]'
+      lanes: >-
+        ${{ needs.changes.outputs.integration_query == 'true' && '["Query", "Multi Segments", "Remainder"]' || '["Remainder"]' }}
+      skip-packages: >-
+        ${{ needs.changes.outputs.integration_transfer != 'true' && ',/backup,/data_collect,/data_export,/data_import,/lifecycle' || '' }}
   test-integration-distributed:
     name: Test Integration Distributed
     needs: [prepare, changes]
-    if: github.event_name != 'push'
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.integration == 'true'
     uses: ./.github/workflows/test-integration-distributed.yml
     with:
       timezones: '["UTC"]'
+      lanes: >-
+        ${{ needs.changes.outputs.integration_query == 'true' && '["Query", "Multi Segments", "Remainder"]' || '["Remainder"]' }}
+      skip-packages: >-
+        ${{ needs.changes.outputs.integration_transfer != 'true' && ',/backup,/data_collect,/data_export,/data_import,/lifecycle' || '' }}
   e2e:
     name: E2E Tests
     needs: [prepare, changes]
-    if: github.event_name != 'push'
+    if: needs.changes.outputs.full == 'true'
     uses: ./.github/workflows/e2e.yml
 
   result:
@@ -291,17 +323,19 @@ jobs:
           jobs = json.loads(os.environ['NEEDS'])
           selected = jobs['changes']['outputs']
           if any(selected.get(key) not in ('true', 'false')
-                 for key in ('backend', 'build_system', 'fodc_e2e', 'trace_e2e')):
+                 for key in ('backend', 'build_system', 'fodc_e2e', 'trace_e2e', 'integration',
+                             'integration_query', 'integration_transfer', 'full')):
               sys.exit('::error::Change selection did not produce valid outputs')
           required = {'changes'}
           if selected.get('backend') == 'true':
               required.update({'prepare', 'check', 'build', 'lint', 'licenses', 'vuln-check'})
-              if os.environ['EVENT_NAME'] != 'push':
+              if selected.get('full') == 'true':
                   required.update({
                       'test-banyand', 'test-bydbctl', 'test-fodc', 'test-fodc-e2e',
-                      'test-trace-pipeline-e2e', 'test-pkg',
-                      'test-integration-standalone', 'test-integration-distributed', 'e2e',
+                      'test-trace-pipeline-e2e', 'test-pkg', 'e2e',
                   })
+                  if selected.get('integration') == 'true':
+                      required.update({'test-integration-standalone', 'test-integration-distributed'})
           if selected.get('build_system') == 'true':
               required.add('build-system')
           failed = [name for name, job in jobs.items()
