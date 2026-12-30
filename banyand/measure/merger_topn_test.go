@@ -86,7 +86,8 @@ func writeTopNPart(t *testing.T, fileSystem fs.FileSystem, root string, partID u
 
 // readTopNPart returns the entities of each window.
 func readTopNPart(t *testing.T, pw *partWrapper) map[int64]map[string]int64 {
-	pmi := &partMergeIter{}
+	pmi := generatePartMergeIter()
+	defer releasePartMergeIter(pmi)
 	pmi.mustInitFromPart(pw.p)
 	reader := &blockReader{}
 	reader.init([]*partMergeIter{pmi})
@@ -103,7 +104,9 @@ func readTopNPart(t *testing.T, pw *partWrapper) map[int64]map[string]int64 {
 			require.NoError(t, value.Unmarshal(reader.block.field.columns[0].values[i], valuesDecoder))
 			got[ts] = make(map[string]int64)
 			for j, entity := range value.entities {
-				got[ts][entity[0].GetStr().GetValue()] = value.values[j]
+				name := entity[0].GetStr().GetValue()
+				require.NotContains(t, got[ts], name, "duplicate entity at timestamp %d", ts)
+				got[ts][name] = value.values[j]
 			}
 		}
 	}
@@ -225,6 +228,64 @@ func Test_mergeParts_topN_again(t *testing.T) {
 	}
 	defer merged.decRef()
 	require.Equal(t, want, readTopNPart(t, merged))
+}
+
+func Test_mergeParts_topN_keepTagsFromOlderRow(t *testing.T) {
+	root, cleanUp := test.Space(require.New(t))
+	defer cleanUp()
+	fileSystem := fs.NewLocalFileSystem()
+	tst := &tsTable{pm: protector.Nop{}}
+	// Only the oldest row carries the parameters needed to recognize the next merge as TopN.
+	first := writeTopNPart(t, fileSystem, root, 1, 3, true, []topNRow{{timestamp: 1, version: 10, entities: map[string]int64{"a": 1}}})
+	defer first.decRef()
+	second := writeTopNPart(t, fileSystem, root, 2, 3, false, []topNRow{{timestamp: 1, version: 20, entities: map[string]int64{"b": 2}}})
+	defer second.decRef()
+	third := writeTopNPart(t, fileSystem, root, 3, 3, false, []topNRow{{timestamp: 1, version: 30, entities: map[string]int64{"c": 3}}})
+	defer third.decRef()
+	merged, err := tst.mergeParts(fileSystem, make(chan struct{}), []*partWrapper{first, second}, 4, root)
+	require.NoError(t, err)
+	defer merged.decRef()
+	result, err := tst.mergeParts(fileSystem, make(chan struct{}), []*partWrapper{merged, third}, 5, root)
+	require.NoError(t, err)
+	defer result.decRef()
+	require.Equal(t, map[int64]map[string]int64{1: {"a": 1, "b": 2, "c": 3}}, readTopNPart(t, result))
+}
+
+func TestMergeTopNVersionsBeforeTrimming(t *testing.T) {
+	for _, sort := range []modelv1.Sort{modelv1.Sort_SORT_DESC, modelv1.Sort_SORT_ASC} {
+		t.Run(sort.String(), func(t *testing.T) {
+			decoder := GenerateTopNValuesDecoder()
+			defer ReleaseTopNValuesDecoder(decoder)
+			sign := 1.0
+			if sort == modelv1.Sort_SORT_ASC {
+				sign = -1
+			}
+			ranking := func(names string, values ...float64) []byte {
+				value := &TopNValue[float64]{}
+				value.setMetadata("value", []string{"entity_id"})
+				for i, v := range values {
+					value.addValue(sign*v, []*modelv1.TagValue{strTagValue(names[i : i+1])})
+				}
+				data, err := value.marshal(nil)
+				require.NoError(t, err)
+				return data
+			}
+			const fieldType = databasev1.FieldType_FIELD_TYPE_FLOAT
+			// A's correction at version 20 must still apply if C pushes it out of the heap.
+			first, versions, err := mergeVersionedTopNBinaryValues(ranking("a", 100.5), ranking("c", 110.5), 2, sort, decoder, 1,
+				topNVersions{row: 10}, topNVersions{row: 30}, fieldType, true)
+			require.NoError(t, err)
+			merged, versions, err := mergeVersionedTopNBinaryValues(first, ranking("ba", 50.5, 10.5), 2, sort, decoder, 1,
+				topNVersions{row: 30, entries: versions}, topNVersions{row: 20}, fieldType, true)
+			require.NoError(t, err)
+			got := &TopNValue[float64]{}
+			require.NoError(t, got.Unmarshal(merged, decoder))
+			require.Equal(t, []float64{sign * 50.5, sign * 110.5}, got.values)
+			require.Equal(t, []int64{20, 30}, versions)
+			require.Equal(t, "b", got.entities[0][0].GetStr().GetValue())
+			require.Equal(t, "c", got.entities[1][0].GetStr().GetValue())
+		})
+	}
 }
 
 // Test_mergeParts_topN_newestValueWins merges two results of each of two liaisons, in every order. The newer result of

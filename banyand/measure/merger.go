@@ -563,15 +563,19 @@ func isTopNBlock(b *blockPointer) bool {
 	return false
 }
 
+func (b *blockPointer) hasTopNParameters(row int) bool {
+	return isTopNBlock(b) && len(b.tagFamilies[0].columns) >= 4 && len(b.tagFamilies[0].columns[3].values[row]) > 0
+}
+
 func parseTopNMeta(b *blockPointer) (modelv1.Sort, int32, databasev1.FieldType, error) {
 	tf := b.tagFamilies[0]
 
 	// A row merged from a part of an older version has no tags. The others all have the same ones.
 	row := b.idx
-	for row < len(tf.columns[3].values) && len(tf.columns[3].values[row]) == 0 {
+	for row < len(b.timestamps) && !b.hasTopNParameters(row) {
 		row++
 	}
-	if row == len(tf.columns[3].values) {
+	if row >= len(b.timestamps) {
 		return modelv1.Sort_SORT_UNSPECIFIED, 0, databasev1.FieldType_FIELD_TYPE_UNSPECIFIED, errors.New("no row has the topN parameters")
 	}
 

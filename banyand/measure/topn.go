@@ -1275,7 +1275,7 @@ func MergeTopNBinaryValues(
 	timestamp uint64, leftVersion, rightVersion int64, fieldType databasev1.FieldType,
 ) ([]byte, error) {
 	merged, _, err := mergeVersionedTopNBinaryValues(left, right, topN, sort, decoder, timestamp,
-		topNVersions{row: leftVersion}, topNVersions{row: rightVersion}, fieldType)
+		topNVersions{row: leftVersion}, topNVersions{row: rightVersion}, fieldType, false)
 	return merged, err
 }
 
@@ -1294,27 +1294,39 @@ func (v topNVersions) at(i int) int64 {
 	return v.row
 }
 
-// mergeVersionedTopNBinaryValues also returns the version of each entry of the merged value.
+// mergeVersionedTopNBinaryValues also returns per-entry versions during compaction.
 func mergeVersionedTopNBinaryValues(
 	left, right []byte, topN int32, sort modelv1.Sort, decoder *encoding.BytesBlockDecoder,
-	timestamp uint64, leftVersions, rightVersions topNVersions, fieldType databasev1.FieldType,
+	timestamp uint64, leftVersions, rightVersions topNVersions, fieldType databasev1.FieldType, forCompaction bool,
 ) ([]byte, []int64, error) {
 	if fieldType == databasev1.FieldType_FIELD_TYPE_FLOAT {
-		topNPostAggregator := CreateTopNPostProcessorFloat(topN, sort)
-		return mergeTopNBinaryValues[float64](left, right, topNPostAggregator, decoder, timestamp, leftVersions, rightVersions)
+		return mergeTopNBinaryValues[float64](left, right, topN, sort, decoder, timestamp, leftVersions, rightVersions, forCompaction)
 	}
-	topNPostAggregator := CreateTopNPostProcessorInt(topN, sort)
-	return mergeTopNBinaryValues[int64](left, right, topNPostAggregator, decoder, timestamp, leftVersions, rightVersions)
+	return mergeTopNBinaryValues[int64](left, right, topN, sort, decoder, timestamp, leftVersions, rightVersions, forCompaction)
 }
 
 func mergeTopNBinaryValues[K streaming.TopSortKey](
-	left, right []byte, topNPostAggregator PostProcessor[K], decoder *encoding.BytesBlockDecoder,
-	timestamp uint64, leftVersions, rightVersions topNVersions,
+	left, right []byte, topN int32, sort modelv1.Sort, decoder *encoding.BytesBlockDecoder,
+	timestamp uint64, leftVersions, rightVersions topNVersions, forCompaction bool,
 ) ([]byte, []int64, error) {
+	limit := topN
+	if forCompaction {
+		// A merged row can contain entries older than the other row. Keep both inputs until
+		// duplicates are resolved, or an evicted correction can let an old value back in.
+		limit = 2 * maxTopNValuesCount
+	}
+	topNPostAggregator := createTopNPostProcessor[K](limit, sort)
 	topNValue := GenerateTopNValue[K]()
 	defer ReleaseTopNValue(topNValue)
 
 	topNPostAggregator.Reset()
+
+	// The older value goes first, so that the newer one corrects its items before it adds others. Otherwise an item
+	// whose newer value is trimmed would come back with the older one.
+	if leftVersions.row > rightVersions.row {
+		left, right = right, left
+		leftVersions, rightVersions = rightVersions, leftVersions
+	}
 
 	var valueName string
 	var entityTagNames []string
@@ -1353,10 +1365,18 @@ func mergeTopNBinaryValues[K streaming.TopSortKey](
 		return nil, nil, fmt.Errorf("failed to flush aggregator: %w", err)
 	}
 
-	versions := make([]int64, 0, len(items))
-	for _, item := range items {
+	var versions []int64
+	if forCompaction {
+		// Flush pops the worst item first. Never write more entries than Unmarshal accepts.
+		keep := min(len(items), max(int(topN), 1), maxTopNValuesCount)
+		items = items[len(items)-keep:]
+		versions = make([]int64, len(items))
+	}
+	for i, item := range items {
 		topNValue.addValue(item.val, item.values)
-		versions = append(versions, item.version)
+		if forCompaction {
+			versions[i] = item.version
+		}
 	}
 
 	merged, err := topNValue.marshal(make([]byte, 0, 128))
@@ -1364,7 +1384,10 @@ func mergeTopNBinaryValues[K streaming.TopSortKey](
 }
 
 func putEntitiesToAggregator[K streaming.TopSortKey](topNValue *TopNValue[K], aggregator PostProcessor[K], timestamp uint64, versions topNVersions) {
-	for i, entityList := range topNValue.entities {
+	// A liaison's ranking begins with its best item. The last one goes first, so that an item whose value got worse is
+	// corrected before a better one needs its place.
+	for i := len(topNValue.entities) - 1; i >= 0; i-- {
+		entityList := topNValue.entities[i]
 		entityValues := make(pbv1.EntityValues, len(entityList))
 		copy(entityValues, entityList)
 		aggregator.Put(entityValues, topNValue.values[i], timestamp, versions.at(i))

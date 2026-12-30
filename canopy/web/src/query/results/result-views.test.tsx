@@ -98,6 +98,25 @@ describe('MeasureResultView', () => {
     expect(screen.getByLabelText(/MEAN\(cpu\) over time/i)).toBeInTheDocument();
   });
 
+  it('keeps distinct GROUP BY tuples separate when tag values contain the series separator', () => {
+    const state = { ...MEASURE_STATE, groupBy: ['host_id', 'region'] };
+    const point = (index: number, host: string, region: string) => ({
+      ...measureWire.data_points[index],
+      tag_families: [{ name: 'host', tags: [{ key: 'host_id', value: host }, { key: 'region', value: region }] }],
+    });
+    const data_points = [point(4, 'edge / west', 'us'), point(1, 'edge', 'west / us'), point(0, 'edge / west', 'us')];
+    const wire = { ...measure, measure_result: { data_points } };
+    const response = { ...wire, elements: flattenQueryResponse(wire) };
+    renderWithRouter(
+      <MeasureResultView response={response} state={state} showTrace={false} setShowTrace={() => {}}
+        hasMore={false} onLoadMore={() => {}} isLoadingMore={false} />,
+    );
+    expect(screen.getByText('2 series · 3 data points')).toBeInTheDocument();
+    const west = screen.getByText('host_id=edge / west · region=us');
+    expect(west.parentElement).toHaveTextContent(/avg\s*0\.44\s*last\s*0\.46/);
+    expect(screen.getByText('host_id=edge · region=west / us').parentElement).toHaveTextContent(/last\s*0\.51/);
+  });
+
   it('renders the N-row cap notice when response.truncated === true', () => {
     const truncated = { ...measure, truncated: true, totalRowCount: 5000 };
     render(

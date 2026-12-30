@@ -94,14 +94,11 @@ func TopNAnalyze(criteria *measurev1.TopNRequest, partialLimit int32, sourceMeas
 
 	aggFunc := criteria.GetAgg()
 	aggregate := aggFunc != modelv1.AggregationFunction_AGGREGATION_FUNCTION_UNSPECIFIED
-	// An aggregation must see every stored value of an item. When the storage merges several rows of one
-	// window (a window is flushed more than once, and every liaison writes its own), it keeps only the best
-	// Number entries of the merged list, so the trim is lifted to the largest list the TopN value decoder
-	// accepts; with N it would drop items of every window before they are aggregated.
-	scanNumber := criteria.GetTopN()
-	if aggregate {
-		scanNumber = measure.MaxTopNValuesCount
-	}
+	// When the storage merges several rows of one window (a window is flushed more than once, and every liaison
+	// writes its own), it keeps only the best Number entries of the merged list, so the trim is lifted to the
+	// largest list the TopN value decoder accepts. With N, an aggregation would miss items of every window. And an
+	// item whose newer value is not among the best N would be dropped, and come back with the value of an older row.
+	const scanNumber = measure.MaxTopNValuesCount
 	if fieldType == databasev1.FieldType_FIELD_TYPE_FLOAT {
 		plan = buildTopNPlan[float64](criteria, timeRange, topNAggSchemaList, ecc, scanNumber)
 	} else {

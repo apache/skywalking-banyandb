@@ -1434,6 +1434,7 @@ func (bi *blockPointer) mergeAndAppendTopN(
 			leftVersions,
 			rightVersions,
 			fieldType,
+			true,
 		)
 		if mergeErr != nil {
 			log.Error().Err(mergeErr).Msg("both sides of topN value are malformed, append empty value")
@@ -1443,16 +1444,18 @@ func (bi *blockPointer) mergeAndAppendTopN(
 
 		bi.field.columns[idx].values = append(bi.field.columns[idx].values, merged)
 		// A TopN result has one field.
-		bi.setTopNVersions(right.timestamps[rightIdx], versions)
+		if len(versions) > 0 {
+			bi.setTopNVersions(right.timestamps[rightIdx], versions)
+		}
 	}
 
-	if rightVer >= leftVer {
+	// A newer legacy row has no tags. Keep the series parameters for the next merge.
+	if right.hasTopNParameters(rightIdx) && (rightVer >= leftVer || !left.hasTopNParameters(leftIdx)) {
 		bi.appendTagFamilies(right, rightIdx+1)
-		bi.versions = append(bi.versions, rightVer)
 	} else {
 		bi.appendTagFamilies(left, leftIdx+1)
-		bi.versions = append(bi.versions, leftVer)
 	}
+	bi.versions = append(bi.versions, max(leftVer, rightVer))
 	bi.timestamps = append(bi.timestamps, right.timestamps[rightIdx])
 }
 
