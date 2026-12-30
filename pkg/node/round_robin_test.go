@@ -18,7 +18,9 @@
 package node
 
 import (
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
@@ -126,11 +128,67 @@ func TestStringer(t *testing.T) {
 	selector := NewRoundRobinSelector("test", nil)
 	assert.Empty(t, selector.String())
 	setupGroup(selector)
-	assert.NotEmpty(t, selector.String())
+	assert.JSONEq(t, `{"group1-0-0":"no nodes available","group1-1-0":"no nodes available"}`, selector.String())
 	selector.AddNode(&databasev1.Node{Metadata: &commonv1.Metadata{Name: "node3"}})
 	selector.AddNode(&databasev1.Node{Metadata: &commonv1.Metadata{Name: "node1"}})
 	selector.AddNode(&databasev1.Node{Metadata: &commonv1.Metadata{Name: "node2"}})
-	assert.NotEmpty(t, selector.String())
+	assert.JSONEq(t, `{"group1-0-0":"node1","group1-1-0":"node2"}`, selector.String())
+}
+
+func TestStringerConcurrentMutationNoDeadlock(t *testing.T) {
+	s := NewRoundRobinSelector("test", nil)
+	selector := s.(*roundRobinSelector)
+	selector.OnAddOrUpdate(schema.Metadata{
+		TypeMeta: schema.TypeMeta{
+			Kind: schema.KindGroup,
+		},
+		Spec: &commonv1.Group{
+			Metadata: &commonv1.Metadata{
+				Name: "group1",
+			},
+			Catalog: commonv1.Catalog_CATALOG_MEASURE,
+			ResourceOpts: &commonv1.ResourceOpts{
+				ShardNum: 64,
+				Replicas: 1,
+			},
+		},
+	})
+	selector.AddNode(&databasev1.Node{Metadata: &commonv1.Metadata{Name: "node1"}})
+	selector.AddNode(&databasev1.Node{Metadata: &commonv1.Metadata{Name: "node2"}})
+
+	churnNode := &databasev1.Node{Metadata: &commonv1.Metadata{Name: "node3"}}
+	start := make(chan struct{})
+	done := make(chan struct{})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 200 {
+			_ = selector.String()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 200 {
+			selector.AddNode(churnNode)
+			selector.RemoveNode(churnNode)
+		}
+	}()
+
+	close(start)
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock: roundRobinSelector.String() blocked concurrently with AddNode/RemoveNode")
+	}
 }
 
 func TestChangeShard(t *testing.T) {
