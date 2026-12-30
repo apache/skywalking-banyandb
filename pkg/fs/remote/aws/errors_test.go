@@ -42,8 +42,8 @@ func TestIsQuotaExceeded(t *testing.T) {
 	}
 
 	tests := []struct {
-		name string
 		err  error
+		name string
 		want bool
 	}{
 		{name: "nil", err: nil, want: false},
@@ -136,12 +136,12 @@ func (s *s3LogSink) Admit(level zerolog.Level, module string, line []byte) {
 	s.mu.Unlock()
 }
 
-func (s *s3LogSink) matching(module string) []s3LogRecord {
+func (s *s3LogSink) matching() []s3LogRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []s3LogRecord
 	for _, r := range s.records {
-		if r.module == module {
+		if r.module == "REMOTE.S3" {
 			out = append(out, r)
 		}
 	}
@@ -173,7 +173,7 @@ func TestS3FSCruiseLogging(t *testing.T) {
 	if err := fs.handleError("Upload", nil); err != nil {
 		t.Fatalf("handleError(nil) = %v", err)
 	}
-	if got := sink.matching("REMOTE.S3"); len(got) != 0 {
+	if got := sink.matching(); len(got) != 0 {
 		t.Fatalf("expected 0 logs on normal request, got %d", len(got))
 	}
 
@@ -192,11 +192,13 @@ func TestS3FSCruiseLogging(t *testing.T) {
 	if err := fs.handleError("Upload", quotaCodeErr); !errors.Is(err, remote.ErrQuotaExceeded) {
 		t.Fatalf("expected ErrQuotaExceeded on repeated QuotaExceeded, got %v", err)
 	}
-	records := sink.matching("REMOTE.S3")
+	records := sink.matching()
 	if len(records) != 1 || records[0].level != zerolog.ErrorLevel {
 		t.Fatalf("expected single transition Error record for repeated quota rejections, got %+v", records)
 	}
-	if records[0].fields["target"] != "banyandb-cold" || records[0].fields["operation"] != "Upload" || records[0].fields["status_code"] != float64(http.StatusInsufficientStorage) {
+	if records[0].fields["target"] != "banyandb-cold" ||
+		records[0].fields["operation"] != "Upload" ||
+		records[0].fields["status_code"] != float64(http.StatusInsufficientStorage) {
 		t.Fatalf("unexpected quota log fields: %+v", records[0].fields)
 	}
 
@@ -207,7 +209,7 @@ func TestS3FSCruiseLogging(t *testing.T) {
 	if err := fs.handleError("Upload", quotaErr); !errors.Is(err, remote.ErrQuotaExceeded) {
 		t.Fatalf("expected ErrQuotaExceeded after recovery, got %v", err)
 	}
-	records = sink.matching("REMOTE.S3")
+	records = sink.matching()
 	if len(records) != 2 || records[1].level != zerolog.ErrorLevel {
 		t.Fatalf("expected re-armed Error record after recovery, got %+v", records)
 	}
@@ -222,7 +224,7 @@ func TestS3FSCruiseLogging(t *testing.T) {
 	}
 	_ = fs.handleError("Stat", rateErr)
 	_ = fs.handleError("Stat", rateErr)
-	records = sink.matching("REMOTE.S3")
+	records = sink.matching()
 	if len(records) != 3 || records[2].level != zerolog.WarnLevel {
 		t.Fatalf("expected single transition Warn for repeated 429, got %d records", len(records))
 	}
@@ -233,7 +235,7 @@ func TestS3FSCruiseLogging(t *testing.T) {
 	// Recovery resets rate-limit alert so next episode warns again.
 	_ = fs.handleError("Stat", nil)
 	_ = fs.handleError("Download", rateErr)
-	records = sink.matching("REMOTE.S3")
+	records = sink.matching()
 	if len(records) != 4 || records[3].level != zerolog.WarnLevel || records[3].fields["operation"] != "Download" {
 		t.Fatalf("expected re-armed Warn after recovery, got %d records", len(records))
 	}
