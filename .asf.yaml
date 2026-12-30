@@ -38,8 +38,11 @@ github:
   dependabot_updates: false
   protected_branches:
     main:
-      # required_status_checks is removed temporarily, so an approved pull request can be
-      # merged before CI finishes. Restore it with the "Continuous Integration" context.
+      required_status_checks:
+        # The merge queue below tests each change on the latest main.
+        strict: false
+        contexts:
+          - Continuous Integration
       required_pull_request_reviews:
         dismiss_stale_reviews: true
         required_approving_review_count: 1
@@ -56,7 +59,7 @@ github:
       enforcement: active
       bypass_actors:
         # apache/skywalking-committers and apache/root (ASF Infra) can merge past a blocked queue.
-        # The approval still applies.
+        # The approval and the required check still apply.
         - actor_id: 2584607
           actor_type: Team
           bypass_mode: always
