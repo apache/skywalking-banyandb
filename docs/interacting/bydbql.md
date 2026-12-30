@@ -427,6 +427,8 @@ integer_literal ::= [0-9]+
 
 **Note**: The `TIME` clause and `IN groups` clause are **required** for all stream queries. At least one group must be specified. Parentheses around the group list are optional.
 
+A stream statement can also be streamed: `BydbQLService.StreamQuery` takes the same statement and parameters and returns the elements as they are merged. See [Streamed BydbQL](./client.md#streamed-bydbql).
+
 ### 4.2. Mapping to `stream.v1.QueryRequest`
 
 - **`FROM STREAM name IN groups`** or **`FROM STREAM name IN (groups)`**: Maps to the `name` and `groups` fields. Both are required.

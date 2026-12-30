@@ -18,10 +18,8 @@ name: Flaky Test
 
 on:
   schedule:
-    # Every four hours. main gets a commit or two a day, so hourly re-swept the
-    # same commit a dozen or more times, at ~3.5 runner-hours a sweep on the
-    # runner pool all ASF projects share (apache/skywalking#14312).
-    - cron: '50 */4 * * *'
+    # Leave shared runners available for PRs during the day.
+    - cron: '50 1 * * *'
   # Manual trigger. The sweep is otherwise schedule-only, so a change to this
   # workflow cannot be exercised before it is merged -- which is how a 50-minute
   # timeout that no longer fit its suite stayed in place for days.
@@ -46,6 +44,7 @@ env:
 
 jobs:
   prepare:
+    if: github.repository == 'apache/skywalking-banyandb'
     uses: ./.github/workflows/prepare.yml
   # Keep independent suites in separate lanes. The qlgen contract tests alone
   # took about 44 minutes under race/coverage on 2026-12-21, pushing the combined

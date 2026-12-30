@@ -21,6 +21,7 @@ Release Notes.
 - Fix `convert.ParseSize` returning a negative size with no error for sizes beyond int64 (such as `10000PB`), and parse a whole number of bytes exactly so `9223372036854775807` is no longer rounded to a negative value. Fixes [apache/skywalking#14289](https://github.com/apache/skywalking/issues/14289).
 - Prevent gRPC startup from panicking when a TLS or auth reloader fails, and release resources on early shutdown. Fixes [apache/skywalking#14306](https://github.com/apache/skywalking/issues/14306).
 - Fix float64 decimal encoding changing the last digit of some values (such as `641.0/7`): the encoder now decodes each value before returning and reports a lossless-encoding failure when the round trip would differ, so measure float fields, float tags and TopN values fall back to the plain encoding instead of being stored with a changed value. The fallback is logged at debug level. Fixes [apache/skywalking#14291](https://github.com/apache/skywalking/issues/14291).
+- Skip a span whose trace ID is empty or not a string when its batch is written, and count it in `trace_write_dropped_total` as `invalid_element`. It was stored without its ID before, and every ordered trace query that reached it failed with `invalid trace ID 01`.
 - Upgrade the Go toolchain to 1.26.12 and `golang.org/x/net` to v0.64.0 to clear GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039 and GO-2026-7037.
 - Fix `propertyServer.Query` mutating the shared `Property.Tags` slice in place when `TagProjection` is set, preventing a data race with asynchronous read-repair and avoiding silent loss of unprojected tags on lagging replicas. Fixes [apache/skywalking#14321](https://github.com/apache/skywalking/issues/14321).
 - Upgrade `vite` to 8.3.7 in Canopy and 6.4.6 in MCP, and `semver` to 7.8.6 and 6.3.2 in Canopy, to address GHSA-p4f5-76q4-ffq7 and GHSA-rfgr-cjwv-66j6.
@@ -49,6 +50,7 @@ Release Notes.
 
 ### Features
 
+- Add BydbQL stream-model support to `bydbql.v1.BydbQLService/StreamQuery` (`POST /api/v1/bydbql/query/stream`), streaming `stream_chunk` (`ElementChunk`) events on the `StreamService.StreamQuery` executor with `stream_deduplication_window` support and `LIMIT 0` short-circuiting. Part of [apache/skywalking#14297](https://github.com/apache/skywalking/issues/14297).
 - Add `stream.v1.StreamService/StreamQuery` (`POST /api/v1/stream/data/stream` as NDJSON on the gateway) for lazy k-way streaming merge of stream elements with bounded in-flight memory, backpressure, early limit/cancel stop, and optional `stream_deduplication_window` bounded timestamp-distance deduplication (with data-node dedup/limit bypass so distributed merges remain exact). See [Streamed stream queries](docs/interacting/client.md#streamed-stream-queries). Part of [apache/skywalking#14297](https://github.com/apache/skywalking/issues/14297).
 - Stream multi-group stream queries on data nodes incrementally by k-way merging progressive ordered group scans (timestamp and inverted-index ASC/DESC without a full-scan sort breaker), emitting native columnar frames on the distributed raw-wire non-traced path, and accounting for retained dedup and in-flight chunk memory under the query budget. Part of [apache/skywalking#14297](https://github.com/apache/skywalking/issues/14297).
 - Reduce a multi-group time-bucketed measure aggregation bucket by bucket while the data nodes stream, as a single group already did, so the liaison only holds the buckets still open instead of every group's partials. Index-mode groups still reduce after the scan. Part of [apache/skywalking#14298](https://github.com/apache/skywalking/issues/14298).
@@ -69,6 +71,7 @@ Release Notes.
 
 ### Chores
 
+- Reduce PR CI work by running secondary timezone and flake checks nightly, selecting checks by changed files, and allowing merges without updating to the latest main after CI passes.
 - Run the Flaky Test sweep every four hours instead of hourly. `main` gets a commit or two a day, so the hourly sweep re-tested the same commit a dozen or more times at about 3.5 runner-hours each. Fixes [apache/skywalking#14312](https://github.com/apache/skywalking/issues/14312).
 - Upgrade the Go toolchain to 1.27.5, refresh Go module dependencies, and sync the pinned build tools (ginkgo, grpc-gateway, protoc-gen-go, bpf2go, govulncheck) with their libraries.
 - Upgrade `codecov/codecov-action` from v4, which runs on the deprecated Node.js 20, to v7.1.1, pinned by commit SHA.
