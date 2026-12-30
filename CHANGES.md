@@ -6,7 +6,6 @@ Release Notes.
 
 ### Bug Fixes
 
-- Fix distributed aggregates undercounting index-mode measures when replicas are enabled. Fixes [apache/skywalking#14497](https://github.com/apache/skywalking/issues/14497).
 - Fix `timestamp.ParseDuration` silently overflowing for large day counts such as `106752d` and `213504d`, which wrapped to negative or small positive durations with no error. Values beyond the exact `time.Duration` range are now rejected, while the exact maximum and minimum durations still parse. Fixes [apache/skywalking#14420](https://github.com/apache/skywalking/issues/14420).
 - Restore the measure grammar coverage audit with rejection cases for trace-only, duplicate, and malformed WITH options.
 - Isolate Go test caches from Docker-only jobs and split expensive CI suites to avoid job timeouts.
