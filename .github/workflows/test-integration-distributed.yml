@@ -18,13 +18,19 @@ name: Test Integration Distributed
 
 on:
   workflow_call:
+    inputs:
+      timezones:
+        description: 'JSON timezone list; PRs use UTC and nightly runs cover the additional timezone'
+        required: false
+        type: string
+        default: '["UTC", "America/Los_Angeles"]'
 
 jobs:
   test-integration-distributed:
     strategy:
       fail-fast: false
       matrix:
-        tz: ["UTC", "America/Los_Angeles"]
+        tz: ${{ fromJSON(inputs.timezones) }}
         lane:
           - name: Query
             pkg: ./test/integration/distributed/query/... ./test/integration/distributed/querybench/...

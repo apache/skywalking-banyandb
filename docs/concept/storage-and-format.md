@@ -203,6 +203,7 @@ flowchart LR
 - Pre-aggregated **at ingest**: each source write is fed through a streaming flow (tumbling time window + TopN operator). On window flush, the rankings are published as a normal data point into a single shared result measure named **`_top_n_result`** (auto-created once per group). Multiple `TopNAggregation` definitions in a group share this measure, distinguished by a `name` entity tag.
 - Re-ranked **at query** (TopN post-processor merges per-timestamp heaps across blocks/segments) **and at merge** (to keep stored top-N blocks bounded). So the stored data is a *candidate set*; the final top-N is computed at read time.
 - If `field_value_sort` is unspecified, two processors run (ASC and DESC), distinguished by a `direction` entity tag.
+- **Bounded and approximate**: a stored ranking never holds more than `counters_number` entities. Entities that have left the ranking are not stored, so an earlier ranking of the same window can still show their old value. Raise `counters_number` for more accuracy, see [TopNAggregation](data-model.md#topnaggregation).
 - The persisted value is a single opaque binary blob (`TopNValue`) holding the top entities and their int64 values — one blob per (group, window), not one row per ranked entity.
 
 ---

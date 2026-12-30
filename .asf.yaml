@@ -37,7 +37,8 @@ github:
   protected_branches:
     main:
       required_status_checks:
-        strict: true
+        # Keep successful CI required without rerunning solely because main advanced.
+        strict: false
         contexts:
           - Continuous Integration
       required_pull_request_reviews:
