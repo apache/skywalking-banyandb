@@ -101,6 +101,10 @@ class IntegrationLaneTests(unittest.TestCase):
                 workflow = (root / f".github/workflows/test-integration-{mode}.yml").read_text()
                 lanes = json.loads(re.search(r"default: '(\[\"Query.*\])'", workflow)[1])
                 pkgs = dict(re.findall(r"matrix\.lane == '([^']+)' && '(\./[^']+)'", workflow))
+                # A lane may add suites only when no skip-packages are given, which is the full run checked here.
+                for lane, base, extra in re.findall(
+                        r"matrix\.lane == '([^']+)' && format\('(\./[^']+)\{0\}', inputs\.skip-packages == '' && '([^']+)'", workflow):
+                    pkgs[lane] = base + extra
                 skip_lane, skips = re.search(
                     r"matrix\.lane == '([^']+)' && format\('--skip-package=([^']+)\{0\}'", workflow).groups()
                 # The catch-all lane takes the whole tree, so that a new suite runs.
