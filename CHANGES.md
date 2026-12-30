@@ -4,10 +4,6 @@ Release Notes.
 
 ## 0.13.0
 
-### API Changes
-
-- Deprecate `FieldSpec.encoding_method` and `EncodingMethod`: the storage engine selects encoding automatically. New schemas omit the setting; existing schema names, enum values, and field flags remain readable.
-
 ### Bug Fixes
 
 - Fix `timestamp.ParseDuration` silently overflowing for large day counts such as `106752d` and `213504d`, which wrapped to negative or small positive durations with no error. Values beyond the exact `time.Duration` range are now rejected, while the exact maximum and minimum durations still parse. Fixes [apache/skywalking#14420](https://github.com/apache/skywalking/issues/14420).
