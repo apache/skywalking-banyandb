@@ -56,10 +56,12 @@ type presenceCache struct {
 }
 
 // presenceCacheEntry records that identifier is live with a field set
-// covering at least fields.
+// covering at least fields, in a document that generation publishedIn or an
+// earlier one published.
 type presenceCacheEntry struct {
-	fields map[string]struct{}
-	size   int
+	fields      map[string]struct{}
+	size        int
+	publishedIn uint64
 }
 
 func newPresenceCache(maxBytes int) *presenceCache {
@@ -67,26 +69,28 @@ func newPresenceCache(maxBytes int) *presenceCache {
 }
 
 // lookup reports whether identifier is cached present with a field set that
-// covers want. False means: compute presence from the admission root.
-func (c *presenceCache) lookup(identifier []byte, want map[string]struct{}) bool {
+// covers want, and the generation it was stored with. False means: compute
+// presence from the admission root.
+func (c *presenceCache) lookup(identifier []byte, want map[string]struct{}) (publishedIn uint64, present bool) {
 	if c == nil {
-		return false
+		return 0, false
 	}
 	c.mu.Lock()
 	entry, found := c.entries[string(identifier)]
 	c.mu.Unlock()
 	if !found || !fieldSetContainsAll(entry.fields, want) {
 		c.misses.Add(1)
-		return false
+		return 0, false
 	}
 	c.hits.Add(1)
-	return true
+	return entry.publishedIn, true
 }
 
 // store memoizes identifier as present with fields, the field-name set of
-// the segment that established presence. Only ever called with a positive
-// decision; see the type doc for why negatives are never cached.
-func (c *presenceCache) store(identifier []byte, fields map[string]struct{}) {
+// the segment that established presence, published in generation publishedIn.
+// Only ever called with a positive decision; see the type doc for why
+// negatives are never cached.
+func (c *presenceCache) store(identifier []byte, fields map[string]struct{}, publishedIn uint64) {
 	if c == nil || c.maxBytes <= 0 {
 		return
 	}
@@ -112,7 +116,7 @@ func (c *presenceCache) store(identifier []byte, fields map[string]struct{}) {
 			break
 		}
 	}
-	c.entries[key] = presenceCacheEntry{fields: fields, size: size}
+	c.entries[key] = presenceCacheEntry{fields: fields, size: size, publishedIn: publishedIn}
 	c.usedBytes += size
 }
 

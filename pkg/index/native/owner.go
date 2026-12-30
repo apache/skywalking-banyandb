@@ -21,7 +21,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -111,8 +113,8 @@ const (
 	// BatchInsertIfAbsent skips a document when some segment already has a
 	// live posting for its identifier and that segment's field-name set
 	// contains every field name the document carries; otherwise it upserts
-	// exactly like BatchUpsert. The check runs under the owner lock against
-	// the admission root, so it is serialized with every other admission.
+	// exactly like BatchUpsert. The check considers every admission that is
+	// published before the batch, so it is serialized with all of them.
 	BatchInsertIfAbsent
 )
 
@@ -269,10 +271,18 @@ type Owner struct {
 	// removes their segment from the root. Guarded by mu.
 	admittedIdentifiers map[string][]uint64
 	admittedSegments    map[uint64][][]byte
-	persistQ            *persistenceQueue
-	persistenceCancel   context.CancelFunc
-	persistenceTask     *run.Task
-	durable             atomic.Uint64
+	// admissionPins counts, per root, the references that belong to
+	// InsertIfAbsent admissions searching it without mu. Garbage collection
+	// keeps the segments of these roots instead of waiting for them, as
+	// constant writes would otherwise put it off. Guarded by mu.
+	admissionPins map[*publishedRoot]int64
+	// keptForAdmissions records that the last garbage collection kept a file
+	// only because an admission was searching it. Guarded by mu.
+	keptForAdmissions bool
+	persistQ          *persistenceQueue
+	persistenceCancel context.CancelFunc
+	persistenceTask   *run.Task
+	durable           atomic.Uint64
 	// admittedDocuments and acquiredViews are monotonic activity counters
 	// reported through Activity: documents accepted by Batch, and read views
 	// pinned by Acquire (one per searcher).
@@ -280,12 +290,12 @@ type Owner struct {
 	acquiredViews     atomic.Uint64
 	persistMu         sync.Mutex
 	persistErr        error
-	// pendingCallbacks accumulates every PersistentCallback admitted since the
-	// persistence worker's last successful (or failed) flush. Multiple
-	// admissions that land before the worker gets a turn share the single
-	// persist call that eventually flushes o.root, so their callbacks all
-	// fire together off that one call rather than one each.
-	pendingCallbacks []func(error)
+	// pendingCallbacks accumulates every PersistentCallback whose generation
+	// is not durable yet. Multiple admissions that land before
+	// the worker gets a turn share the single persist call that eventually
+	// flushes o.root, so their callbacks all fire together off that one call
+	// rather than one each.
+	pendingCallbacks []pendingCallback
 	// pendingCompacted records whether a compaction published a root since
 	// the last flush, so the post-flush garbage-collection wake (see
 	// runPersistence) still fires even though it is no longer tied to one
@@ -305,6 +315,13 @@ type Owner struct {
 	// presenceCache memoizes InsertIfAbsent presence decisions per root
 	// generation. Nil when OwnerOptions.PresenceCacheBytes is not positive.
 	presenceCache *presenceCache
+}
+
+// pendingCallback is a PersistentCallback and the generation that holds what
+// its batch wrote or found.
+type pendingCallback struct {
+	run        func(error)
+	generation uint64
 }
 
 // persistenceQueue wakes the background persistence worker. It is not a work
@@ -375,10 +392,14 @@ type segmentHandle struct {
 	// this owner wrote in its own directory. Publication renames it into its
 	// "<id>.seg" name, so no staged name outlives the publication, and the
 	// handle keeps serving from the same open file across the rename.
-	staged        bool
-	refs          atomic.Int64
-	count         uint64
-	id            uint64
+	staged bool
+	refs   atomic.Int64
+	count  uint64
+	id     uint64
+	// publishedIn is the generation that published the newest document of the
+	// segment. A merge keeps the one of its inputs. It is 0 for a segment
+	// loaded at the start.
+	publishedIn   uint64
 	size          uint64
 	timeMin       uint64
 	timeMax       uint64
@@ -713,9 +734,12 @@ func (o *Owner) drainPersistence(ctx context.Context, interval time.Duration) {
 			// callback pending at the time). o.root cannot have advanced
 			// since -- every admission path rejects new writes once this is
 			// set -- so retrying here would only re-attempt the same doomed
-			// generation and, having no pending callbacks left to report it
-			// through, overwrite the already-correct view of why.
+			// generation and overwrite the already-correct view of why. Only
+			// the callbacks added while that generation failed are left.
+			fault := o.durabilityFault
+			callbacks := o.takePendingCallbacks(math.MaxUint64)
 			o.mu.Unlock()
+			runCallbacks(ctx, callbacks, fault)
 			return
 		}
 		root := o.root
@@ -728,8 +752,6 @@ func (o *Owner) drainPersistence(ctx context.Context, interval time.Duration) {
 
 		persistStarted := time.Now()
 		o.persistMu.Lock()
-		callbacks := o.pendingCallbacks
-		o.pendingCallbacks = nil
 		compacted := o.pendingCompacted
 		o.pendingCompacted = false
 		o.persistMu.Unlock()
@@ -748,6 +770,7 @@ func (o *Owner) drainPersistence(ctx context.Context, interval time.Duration) {
 			}
 		}
 		_ = view.Close()
+		o.mu.Lock()
 		if persistErr == nil {
 			for {
 				current := o.durable.Load()
@@ -755,22 +778,21 @@ func (o *Owner) drainPersistence(ctx context.Context, interval time.Duration) {
 					break
 				}
 			}
-		} else if len(callbacks) == 0 {
+		}
+		// Taken together with the change of o.durable, so that a batch either
+		// finds its documents durable or has its callback called here.
+		callbacks := o.takePendingCallbacks(root.generation)
+		// A collection requested while this held the root could not run.
+		o.collectKeptForAdmissionsLocked()
+		o.mu.Unlock()
+		if persistErr != nil && len(callbacks) == 0 {
 			o.persistMu.Lock()
 			if o.persistErr == nil {
 				o.persistErr = persistErr
 			}
 			o.persistMu.Unlock()
 		}
-		for _, callback := range callbacks {
-			callback := callback
-			// Keep user callbacks outside the serial persistence worker. A
-			// callback is allowed to close the owner; doing so here would make
-			// Close wait on the worker that is currently invoking it.
-			run.Go(ctx, "native.owner.persistence-callback", nil, func(context.Context) {
-				safeCallback(callback, persistErr)
-			})
-		}
+		runCallbacks(ctx, callbacks, persistErr)
 		if compacted {
 			o.requestGarbageCollection()
 		}
@@ -783,19 +805,53 @@ func (o *Owner) drainPersistence(ctx context.Context, interval time.Duration) {
 	}
 }
 
+// takePendingCallbacks removes and returns the callbacks that are answered once
+// generation is durable, or has failed to become so.
+func (o *Owner) takePendingCallbacks(generation uint64) []func(error) {
+	o.persistMu.Lock()
+	defer o.persistMu.Unlock()
+	var callbacks []func(error)
+	o.pendingCallbacks = slices.DeleteFunc(o.pendingCallbacks, func(pending pendingCallback) bool {
+		if pending.generation > generation {
+			return false
+		}
+		callbacks = append(callbacks, pending.run)
+		return true
+	})
+	return callbacks
+}
+
+// addPendingCallback has callback called once generation is durable, or has
+// failed to become so. Called with o.mu held, so that generation cannot become
+// durable meanwhile.
+func (o *Owner) addPendingCallback(callback func(error), generation uint64) {
+	o.persistMu.Lock()
+	defer o.persistMu.Unlock()
+	o.pendingCallbacks = append(o.pendingCallbacks, pendingCallback{run: callback, generation: generation})
+}
+
+// runCallbacks keeps user callbacks outside the serial persistence worker. A
+// callback is allowed to close the owner; doing so in the worker would make
+// Close wait on the worker that is currently invoking it.
+func runCallbacks(ctx context.Context, callbacks []func(error), persistErr error) {
+	for _, callback := range callbacks {
+		run.Go(ctx, "native.owner.persistence-callback", nil, func(context.Context) {
+			safeCallback(callback, persistErr)
+		})
+	}
+}
+
 // schedulePersistLocked records a pending PersistentCallback and/or a pending
 // compaction, then wakes the persistence worker so it coalesces this
 // admission into its next (or current) flush of o.root. Called with o.mu
 // held, after the new root has already been published.
 func (o *Owner) schedulePersistLocked(queue *persistenceQueue, callback func(error), compacted bool) {
-	if callback != nil || compacted {
+	if callback != nil {
+		o.addPendingCallback(callback, o.root.generation)
+	}
+	if compacted {
 		o.persistMu.Lock()
-		if callback != nil {
-			o.pendingCallbacks = append(o.pendingCallbacks, callback)
-		}
-		if compacted {
-			o.pendingCompacted = true
-		}
+		o.pendingCompacted = true
 		o.persistMu.Unlock()
 	}
 	queue.requestPersist()
@@ -881,15 +937,16 @@ func (o *Owner) pruneRootsLocked() {
 }
 
 // hasBusyRootsLocked reports whether any root reference could still require
-// an obsolete segment. The current owner reference is the only permitted
-// reference while garbage collection is preparing its deletion set.
+// an obsolete segment. The current owner reference and those of admissions,
+// whose segments are kept, are the only permitted references while garbage
+// collection is preparing its deletion set.
 func (o *Owner) hasBusyRootsLocked() bool {
 	o.pruneRootsLocked()
-	if o.root == nil || o.root.refs.Load() != 1 {
+	if o.root == nil || o.root.refs.Load() != 1+o.admissionPins[o.root] {
 		return true
 	}
 	for root := range o.roots {
-		if root != o.root && root.refs.Load() != 0 {
+		if root != o.root && root.refs.Load() != o.admissionPins[root] {
 			return true
 		}
 	}
@@ -900,6 +957,8 @@ func (o *Owner) endOperation() {
 	o.mu.Lock()
 	o.activeOps--
 	o.stateCond.Broadcast()
+	// A collection requested while the operation held a root could not run.
+	o.collectKeptForAdmissionsLocked()
 	o.mu.Unlock()
 }
 
@@ -1030,7 +1089,7 @@ func (o *Owner) persistRoot(root *publishedRoot) error {
 		replacement := &segmentHandle{
 			reader: reader, count: handle.count, id: handle.id, size: handle.size,
 			timeMin: handle.timeMin, timeMax: handle.timeMax, hasTime: handle.hasTime,
-			indexedFields: append([]string(nil), handle.indexedFields...),
+			indexedFields: append([]string(nil), handle.indexedFields...), publishedIn: handle.publishedIn,
 		}
 		replacement.persisted.Store(true)
 		promotions = append(promotions, persistedPromotion{original: handle, replacement: replacement})
@@ -1285,133 +1344,19 @@ func prepareInsertIfAbsentCandidates(batch Batch) ([]insertIfAbsentCandidate, er
 	return candidates, nil
 }
 
-// batchInsertIfAbsent implements Batch for BatchInsertIfAbsent. Presence is
-// resolved before any document is encoded, so a batch whose documents are
-// all already present publishes nothing: no new generation, no segment, and
-// no persist wake. Only the documents admission actually admits are encoded,
-// so a published segment never carries a masked, never-live document.
-//
-// Encoding runs outside o.mu (nativeice encoding does not touch owner
-// state), so the admission root can advance between the presence resolve and
-// the publish attempt. When it does, this discards the encode and re-resolves
-// against the now-current root before retrying, so a document another
-// admission concurrently admitted is never admitted twice.
-func (o *Owner) batchInsertIfAbsent(ctx context.Context, batch Batch) error {
-	candidates, prepareErr := prepareInsertIfAbsentCandidates(batch)
-	if prepareErr != nil {
-		return finishCallback(batch.PersistentCallback, prepareErr)
-	}
-	queue := o.persistQ
-	for {
-		if err := ctx.Err(); err != nil {
-			return finishCallback(batch.PersistentCallback, err)
-		}
-		o.mu.Lock()
-		if checkErr := o.admitChecksLocked(queue, batch.PersistentCallback != nil); checkErr != nil {
-			o.mu.Unlock()
-			return finishCallback(batch.PersistentCallback, checkErr)
-		}
-		generation := o.root.generation
-		admitted, resolveErr := o.filterAbsentLocked(candidates)
-		o.mu.Unlock()
-		if resolveErr != nil {
-			return finishCallback(batch.PersistentCallback, resolveErr)
-		}
-		if len(admitted) == 0 && len(batch.Deletes) == 0 {
-			// Nothing admitted and nothing explicitly deleted: publish
-			// nothing rather than a root whose only change is a bumped
-			// generation and, for a wholly in-memory owner, an empty segment.
-			return finishCallback(batch.PersistentCallback, nil)
-		}
-		prepared, encodeErr := prepareAbsentBatch(admitted, batch.Deletes, o.options.IdentifierDocValues)
-		if encodeErr != nil {
-			return finishCallback(batch.PersistentCallback, encodeErr)
-		}
-		o.mu.Lock()
-		if checkErr := o.admitChecksLocked(queue, batch.PersistentCallback != nil); checkErr != nil {
-			o.mu.Unlock()
-			prepared.release()
-			return finishCallback(batch.PersistentCallback, checkErr)
-		}
-		if o.root.generation != generation {
-			// A concurrent admission published while this batch encoded
-			// outside the lock. Re-resolve every candidate against the
-			// current root; the encode is still valid when the admitted
-			// set is unchanged, which is the common case under steady
-			// concurrent writes of distinct series.
-			current, recheckErr := o.filterAbsentLocked(candidates)
-			if recheckErr != nil {
-				o.mu.Unlock()
-				prepared.release()
-				return finishCallback(batch.PersistentCallback, recheckErr)
-			}
-			if !sameCandidates(current, admitted) {
-				o.mu.Unlock()
-				prepared.release()
-				continue
-			}
-		}
-		return o.finishPreparedBatchLocked(queue, prepared, batch.PersistentCallback, func() {
-			// The admitted documents are now live with exactly their own
-			// field sets: cache that so a repeat InsertIfAbsent of the same
-			// identifier and field set -- the common series-index write
-			// pattern -- hits the cache instead of rescanning segments.
-			for _, candidate := range admitted {
-				o.presenceCache.store(candidate.document.Identifier, candidate.fields)
-			}
-		})
-	}
-}
-
-// sameCandidates reports whether two filterAbsentLocked results, both ordered
-// subsets of the same candidate slice, select the same documents.
-func sameCandidates(left, right []insertIfAbsentCandidate) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for index := range left {
-		if !bytes.Equal(left[index].document.Identifier, right[index].document.Identifier) {
-			return false
-		}
-	}
-	return true
-}
-
-// filterAbsentLocked returns the subset of candidates not already live, in
-// some segment of the current root, with a field set that covers what the
-// candidate carries. It must run under o.mu.
-func (o *Owner) filterAbsentLocked(candidates []insertIfAbsentCandidate) ([]insertIfAbsentCandidate, error) {
-	absent := make([]insertIfAbsentCandidate, 0, len(candidates))
-	for _, candidate := range candidates {
-		present, err := o.identifierPresentLocked(candidate.document.Identifier, candidate.fields)
-		if err != nil {
-			return nil, err
-		}
-		if !present {
-			absent = append(absent, candidate)
-		}
-	}
-	return absent, nil
-}
-
 // prepareAbsentBatch encodes exactly the candidates admission decided to
 // admit (identical for every repeat of an all-present batch: nothing to
-// encode). explicitDeletes are the batch's own Batch.Deletes, applied
-// unconditionally like any other mode.
-func prepareAbsentBatch(admitted []insertIfAbsentCandidate, explicitDeletes [][]byte, identifierDocValues bool) (preparedBatch, error) {
-	prepared := preparedBatch{deletes: make([][]byte, 0, len(explicitDeletes)+len(admitted))}
-	prepared.deletes = append(prepared.deletes, explicitDeletes...)
+// encode). The deletes are added when the batch is published.
+func prepareAbsentBatch(admitted []insertIfAbsentCandidate, identifierDocValues bool) (preparedBatch, error) {
+	prepared := preparedBatch{}
 	if len(admitted) == 0 {
 		return prepared, nil
 	}
 	documents := make([]Document, len(admitted))
+	prepared.identifiers = make([][]byte, len(admitted))
 	for index, candidate := range admitted {
 		documents[index] = candidate.document
-		// The admitted document's identifier may still have an earlier live
-		// copy with an insufficient field set somewhere (that is exactly why
-		// it was admitted rather than skipped): replace it, the same as
-		// BatchUpsert already does for every document it admits.
-		prepared.deletes = append(prepared.deletes, candidate.document.Identifier)
+		prepared.identifiers[index] = candidate.document.Identifier
 	}
 	segment, segmentErr := newMemorySegment(documents, 0, identifierDocValues)
 	if segmentErr != nil {
@@ -1419,44 +1364,7 @@ func prepareAbsentBatch(admitted []insertIfAbsentCandidate, explicitDeletes [][]
 	}
 	prepared.segment = segment
 	prepared.documents = uint64(len(documents))
-	prepared.identifiers = make([][]byte, len(documents))
-	for index := range documents {
-		prepared.identifiers[index] = documents[index].Identifier
-	}
 	return prepared, nil
-}
-
-// identifierPresentLocked reports whether identifier already has a live
-// posting in some segment of the current root whose field-name set covers
-// every name in fields. It consults the presence cache first when one is
-// configured; the cache only ever holds positive decisions (see
-// presenceCache), so a hit here is always "present".
-func (o *Owner) identifierPresentLocked(identifier []byte, fields map[string]struct{}) (bool, error) {
-	if o.presenceCache.lookup(identifier, fields) {
-		return true, nil
-	}
-	for _, index := range o.candidateSegmentIndicesLocked(o.root.segments, identifier) {
-		memSeg, ok := o.root.segments[index].(*memorySegment)
-		if !ok {
-			return false, fmt.Errorf("resolve insert-if-absent: unsupported segment type %T", o.root.segments[index])
-		}
-		live, liveErr := memSeg.hasLivePosting(identifier)
-		if liveErr != nil {
-			return false, liveErr
-		}
-		if !live {
-			continue
-		}
-		segmentFields, fieldErr := memSeg.handle.fieldNames()
-		if fieldErr != nil {
-			return false, fieldErr
-		}
-		if fieldSetContainsAll(segmentFields, fields) {
-			o.presenceCache.store(identifier, segmentFields)
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 // candidateSegmentIndicesLocked returns the indices into segments that might
@@ -1710,7 +1618,11 @@ func (o *Owner) compact(ctx context.Context, plan func([]mergeCandidate) []merge
 		return fmt.Errorf("native segment identifiers exhausted: %w", ErrInvalidDocument)
 	}
 	if compacted != nil {
-		compacted.(*memorySegment).handle.id = segmentID
+		handle := compacted.(*memorySegment).handle
+		handle.id = segmentID
+		for _, merged := range taskSegments {
+			handle.publishedIn = max(handle.publishedIn, merged.handle.publishedIn)
+		}
 	}
 	// Under continuous sequential admission (for example bulk schema
 	// preload), some newer root almost always exists by the time this merge
@@ -1817,12 +1729,17 @@ func (o *Owner) CollectGarbage(ctx context.Context) error {
 	o.activeOps++
 	root := o.root
 	root.refs.Add(1)
+	searched := o.admissionSegmentsLocked()
+	o.keptForAdmissions = false
+	keptForAdmissions := false
 	o.mu.Unlock()
 	defer func() {
 		o.mu.Lock()
 		o.collecting = false
 		o.activeOps--
 		o.pruneRootsLocked()
+		o.keptForAdmissions = keptForAdmissions
+		o.collectKeptForAdmissionsLocked()
 		o.stateCond.Broadcast()
 		o.mu.Unlock()
 	}()
@@ -1892,9 +1809,14 @@ func (o *Owner) CollectGarbage(ctx context.Context) error {
 			continue
 		}
 		if identifier < maxKeep {
-			if _, keep := keepSegments[identifier]; !keep {
-				removeSegments = append(removeSegments, filepath.Join(o.options.Path, name))
+			if _, keep := keepSegments[identifier]; keep {
+				continue
 			}
+			if _, keep := searched[identifier]; keep {
+				keptForAdmissions = true
+				continue
+			}
+			removeSegments = append(removeSegments, filepath.Join(o.options.Path, name))
 		}
 	}
 	for _, path := range removeSnapshots {
@@ -2068,7 +1990,8 @@ func (o *Owner) publishBatchLocked(prepared preparedBatch) (*publishedRoot, erro
 		prepared.release()
 		return nil, fmt.Errorf("native document numbering exhausted: %w", ErrInvalidDocument)
 	}
-	prepared.segment.(*memorySegment).handle.id = o.nextSegmentID
+	handle := prepared.segment.(*memorySegment).handle
+	handle.id, handle.publishedIn = o.nextSegmentID, next.generation
 	o.nextSegmentID++
 	next.segments = append(next.segments, prepared.segment)
 	next.nextNumber += prepared.documents
@@ -2338,19 +2261,25 @@ func (s *memorySegment) Delete(identifier []byte, own bool) (rootSegment, bool, 
 
 // hasLivePosting reports whether identifier has at least one undeleted
 // posting in this segment, without decoding any stored field.
+func (s *memorySegment) hasLivePosting(identifier []byte) (bool, error) {
+	_, live, err := s.livePosting(identifier)
+	return live, err
+}
+
+// livePosting is hasLivePosting that also returns the document's number.
 //
 //nolint:contextcheck // nativeice exact posting lookup is bounded and synchronous.
-func (s *memorySegment) hasLivePosting(identifier []byte) (bool, error) {
+func (s *memorySegment) livePosting(identifier []byte) (uint64, bool, error) {
 	posting, found, err := s.handle.reader.TermPosting(identifierField, identifier)
 	if err != nil || !found {
-		return false, err
+		return 0, false, err
 	}
 	for _, documentIndex := range postingDocuments(posting) {
 		if _, deleted := s.deleted[documentIndex]; !deleted {
-			return true, nil
+			return documentIndex, true, nil
 		}
 	}
-	return false, nil
+	return 0, false, nil
 }
 
 //nolint:contextcheck // nativeice exact posting lookup is bounded and synchronous.
