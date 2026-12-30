@@ -142,3 +142,97 @@ func TestTopNProcessorFailsATracedInternalRequest(t *testing.T) {
 	require.True(t, isErr, "a failed internal query must answer an error, got %T", resp.Data())
 	assert.Contains(t, failure.Error(), "scan failed")
 }
+
+// topNFailureProcessor serves the TopN rule "n" of group "g", which only ranks in descending order.
+func topNFailureProcessor(t *testing.T, measures measure.Service) *topNQueryProcessor {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	registry := schema.NewMockTopNAggregation(ctrl)
+	registry.EXPECT().GetTopNAggregation(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, md *commonv1.Metadata) (*databasev1.TopNAggregation, error) {
+			if md.GetName() != "n" {
+				return nil, schema.ErrGRPCResourceNotFound
+			}
+			return &databasev1.TopNAggregation{
+				Metadata: md, SourceMeasure: &commonv1.Metadata{Name: "service_cpm", Group: "g"}, FieldName: "value",
+				FieldValueSort: modelv1.Sort_SORT_DESC,
+			}, nil
+		}).AnyTimes()
+	repo := metadata.NewMockRepo(ctrl)
+	repo.EXPECT().TopNAggregationRegistry().Return(registry).AnyTimes()
+	return &topNQueryProcessor{
+		measureService: measures,
+		queryService:   &queryService{log: logger.GetLogger("topn-test"), metaService: repo},
+	}
+}
+
+type missingTopNMeasures struct{ measure.Service }
+
+func (missingTopNMeasures) Measure(*commonv1.Metadata) (measure.Measure, error) {
+	return nil, measure.ErrMeasureNotExist
+}
+
+func failingSourceMeasures() *failingTopNMeasures {
+	return &failingTopNMeasures{source: &databasev1.Measure{
+		Metadata: &commonv1.Metadata{Name: "service_cpm", Group: "g"},
+		Entity:   &databasev1.Entity{TagNames: []string{"service_id"}},
+		TagFamilies: []*databasev1.TagFamilySpec{{
+			Name: "default",
+			Tags: []*databasev1.TagSpec{{Name: "service_id", Type: databasev1.TagType_TAG_TYPE_STRING}},
+		}},
+		Fields: []*databasev1.FieldSpec{{Name: "value", FieldType: databasev1.FieldType_FIELD_TYPE_INT}},
+	}}
+}
+
+// TestTopNProcessorAnswersFailuresWithAnError checks that a client of a standalone server gets the reason of a
+// failed TopN query, traced or not, instead of an empty result.
+func TestTopNProcessorAnswersFailuresWithAnError(t *testing.T) {
+	for _, tc := range []struct {
+		measures measure.Service
+		name     string
+		rule     string
+		wantErr  string
+		sort     modelv1.Sort
+	}{
+		{name: "unspecified sort", rule: "n", measures: failingSourceMeasures(), wantErr: "unspecified requested sort direction"},
+		{name: "unknown rule", rule: "unknown", sort: modelv1.Sort_SORT_DESC, measures: failingSourceMeasures(), wantErr: "resource not found"},
+		{name: "sort the rule does not keep", rule: "n", sort: modelv1.Sort_SORT_ASC, measures: failingSourceMeasures(), wantErr: "only ranks in SORT_DESC"},
+		{name: "missing source measure", rule: "n", sort: modelv1.Sort_SORT_DESC, measures: missingTopNMeasures{}, wantErr: "measure doesn't exist"},
+		{name: "failed scan", rule: "n", sort: modelv1.Sort_SORT_DESC, measures: failingSourceMeasures(), wantErr: "scan failed"},
+	} {
+		for _, traced := range []bool{false, true} {
+			name := tc.name
+			if traced {
+				name += " traced"
+			}
+			t.Run(name, func(t *testing.T) {
+				resp := topNFailureProcessor(t, tc.measures).Rev(context.Background(), bus.NewMessage(1, &measurev1.TopNRequest{
+					Groups: []string{"g"}, Name: tc.rule, TopN: 3, FieldValueSort: tc.sort,
+					Agg:       modelv1.AggregationFunction_AGGREGATION_FUNCTION_SUM,
+					TimeRange: &modelv1.TimeRange{Begin: timestamppb.New(time.Unix(0, 0)), End: timestamppb.New(time.Unix(3600, 0))},
+					Trace:     traced,
+				}))
+				failure, isErr := resp.Data().(*common.Error)
+				require.True(t, isErr, "a failed query must answer an error, got %T", resp.Data())
+				assert.Contains(t, failure.Error(), tc.wantErr)
+			})
+		}
+	}
+}
+
+// TestTopNProcessorPartialAnswerWithoutTheMeasure checks that a data node which has not received the measure yet
+// still answers an internal request without an error, so the liaison can merge the other nodes.
+func TestTopNProcessorPartialAnswerWithoutTheMeasure(t *testing.T) {
+	request := &measurev1.TopNRequest{
+		Groups: []string{"g"}, Name: "n", TopN: 3, FieldValueSort: modelv1.Sort_SORT_DESC,
+		Agg:       modelv1.AggregationFunction_AGGREGATION_FUNCTION_SUM,
+		TimeRange: &modelv1.TimeRange{Begin: timestamppb.New(time.Unix(0, 0)), End: timestamppb.New(time.Unix(3600, 0))},
+	}
+	internal := &measurev1.InternalTopNRequest{Request: request, PartialLimit: 3}
+	resp := topNFailureProcessor(t, missingTopNMeasures{}).Rev(context.Background(), bus.NewMessage(1, internal))
+	assert.Nil(t, resp.Data())
+
+	request.Name = "unknown"
+	resp = topNFailureProcessor(t, missingTopNMeasures{}).Rev(context.Background(), bus.NewMessage(1, internal))
+	assert.IsType(t, &common.Error{}, resp.Data(), "any other failure would leave the top N incomplete")
+}
