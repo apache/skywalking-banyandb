@@ -211,7 +211,12 @@ func traceSpanIDs(stm *trace, req *tracev1.WriteRequest, specMap map[string]int)
 	if traceIDIdx >= len(req.Tags) || spanIDIdx >= len(req.Tags) {
 		return "", "", fmt.Errorf("%s has %d tags, but the trace ID and span ID are at %d and %d", req.Metadata, len(req.Tags), traceIDIdx, spanIDIdx)
 	}
-	return req.Tags[traceIDIdx].GetStr().GetValue(), req.Tags[spanIDIdx].GetStr().GetValue(), nil
+	traceID := req.Tags[traceIDIdx].GetStr().GetValue()
+	if traceID == "" {
+		// Empty, or not a string. Stored without its ID, the span would fail every ordered query that reads its index entry.
+		return "", "", fmt.Errorf("the trace ID of %s must be a non-empty string", req.Metadata)
+	}
+	return traceID, req.Tags[spanIDIdx].GetStr().GetValue(), nil
 }
 
 func validateTags(stm *trace, req *tracev1.WriteRequest, spec *tracev1.TagSpec) error {
@@ -501,14 +506,14 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 				}
 			}
 			if len(es.seriesDocs.docs) > 0 {
-				// Series documents are upserted, so the write may be retried.
 				// A shutdown may have closed the segment while this write held it; the closed
 				// index reports storage.ErrSegmentClosed, which is not retried.
 				indexDB := es.segment.IndexDB()
-				// Series documents are upserted, so the write may be retried.
-				err := indexDB.Update(es.seriesDocs.docs)
+				// A series document holds the entity only, so there is nothing to update in one that exists.
+				// Inserting it again is a no-op, so the write may be retried.
+				err := indexDB.Insert(es.seriesDocs.docs)
 				if err != nil && !errors.Is(err, storage.ErrSegmentClosed) {
-					err = common.RetryWrite(ctx, func() error { return indexDB.Update(es.seriesDocs.docs) })
+					err = common.RetryWrite(ctx, func() error { return indexDB.Insert(es.seriesDocs.docs) })
 				}
 				if err != nil {
 					w.l.Error().Err(err).Msg("cannot write series index")

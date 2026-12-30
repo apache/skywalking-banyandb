@@ -41,11 +41,11 @@ type filterOperator struct {
 // WrapFilter owns source on every return path and lends its columns with a
 // narrowed physical selection. Only TRUE passes; FALSE and NULL do not pass.
 func WrapFilter(ctx context.Context, source vectorized.PullOperator, predicate *Expression) (_ vectorized.PullOperator, err error) {
-	return wrapPredicateFilter(ctx, source, predicate, &whereMetrics)
+	return wrapPredicateFilter(ctx, source, predicate, &whereMetrics, nil)
 }
 
 func wrapPredicateFilter(
-	ctx context.Context, source vectorized.PullOperator, predicate *Expression, metrics *operatorMetrics,
+	ctx context.Context, source vectorized.PullOperator, predicate *Expression, metrics *operatorMetrics, functions *FunctionRegistry,
 ) (_ vectorized.PullOperator, err error) {
 	defer func() {
 		if err != nil && source != nil {
@@ -58,35 +58,39 @@ func wrapPredicateFilter(
 	if source == nil || source.OutputSchema() == nil {
 		return nil, expressionError("filter requires a source schema")
 	}
-	kernel := &expressionOperator{source: source, tracker: vectorized.QueryMemoryTracker(ctx, 256<<20), metrics: metrics}
+	kernel := &expressionOperator{functions: functions, source: source, tracker: vectorized.QueryMemoryTracker(ctx, 256<<20), metrics: metrics}
 	defer func() {
 		if err != nil {
 			kernel.release()
 		}
 	}()
-	if err = kernel.reserve(2048); err != nil {
+	node, err := kernel.compilePredicate(predicate)
+	if err != nil {
 		return nil, err
-	}
-	bound, boundErr := expressionCloneBound(predicate, 0)
-	if boundErr != nil {
-		return nil, boundErr
-	}
-	if err = kernel.reserve(bound); err != nil {
-		return nil, err
-	}
-	resolved, resolveErr := ResolvePredicate(predicate)
-	if resolveErr != nil {
-		return nil, resolveErr
-	}
-	node, compileErr := kernel.compile(resolved)
-	if compileErr != nil {
-		return nil, compileErr
 	}
 	// Compilation borrows the source schema to resolve column offsets. Pulls
 	// thereafter use the filter's owned source and lend its columns until the
 	// next pull or Close; the kernel has no source lifecycle responsibility.
 	kernel.source = nil
 	return &filterOperator{source: source, kernel: kernel, predicate: node, schema: source.OutputSchema()}, nil
+}
+
+func (kernel *expressionOperator) compilePredicate(predicate *Expression) (*expressionNode, error) {
+	if err := kernel.reserve(2048); err != nil {
+		return nil, err
+	}
+	bound, boundErr := expressionCloneBound(predicate, 0)
+	if boundErr != nil {
+		return nil, boundErr
+	}
+	if err := kernel.reserve(bound); err != nil {
+		return nil, err
+	}
+	resolved, resolveErr := ResolvePredicateWithRegistry(predicate, kernel.functions)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+	return kernel.compile(resolved)
 }
 
 func (o *filterOperator) Init(ctx context.Context) error {
