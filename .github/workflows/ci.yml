@@ -18,9 +18,20 @@ name: Continuous Integration
 
 on:
   pull_request:
+  # The merge queue tests a pull request on the main it will land on. It must run
+  # the same checks as the pull request, tests included: "Continuous Integration"
+  # is all the queue waits for.
+  merge_group:
+    types: [checks_requested]
   push:
     branches:
       - main
+
+# A pull request from a fork gets a read-only token, but the merge queue runs the
+# same code from a branch of this repository. Keep the token read-only there too.
+permissions:
+  contents: read
+  packages: read
 
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: 5
@@ -44,14 +55,14 @@ jobs:
           fetch-depth: 0
       - name: Test change selection
         run: python3 -B -m unittest discover -s scripts/ci -p 'test_ci_changes.py'
-      - name: Select checks from the PR diff
+      - name: Select checks from the diff
         id: filter
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: |
-          if [ "$EVENT_NAME" = pull_request ]; then
+          if [ "$EVENT_NAME" != push ]; then
             python3 scripts/ci/ci_changes.py "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
           else
             python3 scripts/ci/ci_changes.py --all >> "$GITHUB_OUTPUT"
@@ -188,17 +199,17 @@ jobs:
   test-banyand:
     name: Test Banyand
     needs: [prepare, changes]
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     uses: ./.github/workflows/test-banyand.yml
   test-bydbctl:
     name: Test Bydbctl
     needs: [prepare, changes]
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     uses: ./.github/workflows/test-bydbctl.yml
   test-fodc:
     name: Test FODC
     needs: [prepare, changes]
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     uses: ./.github/workflows/test-fodc.yml
   build-system:
     name: Build System (Linux / macOS / Windows)
@@ -208,40 +219,40 @@ jobs:
   test-fodc-e2e:
     name: Test FODC E2E
     needs: [prepare, changes]
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     uses: ./.github/workflows/test-fodc-e2e.yml
     with:
       should_run: ${{ needs.changes.outputs.fodc_e2e == 'true' }}
   test-trace-pipeline-e2e:
     name: Test Trace Pipeline E2E
     needs: [prepare, changes]
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     uses: ./.github/workflows/test-trace-pipeline-e2e.yml
     with:
       should_run: ${{ needs.changes.outputs.trace_e2e == 'true' }}
   test-pkg:
     name: Test Pkg
     needs: [prepare, changes]
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     uses: ./.github/workflows/test-pkg.yml
   test-integration-standalone:
     name: Test Integration Standalone
     needs: [prepare, changes]
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     uses: ./.github/workflows/test-integration-standalone.yml
     with:
       timezones: '["UTC"]'
   test-integration-distributed:
     name: Test Integration Distributed
     needs: [prepare, changes]
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     uses: ./.github/workflows/test-integration-distributed.yml
     with:
       timezones: '["UTC"]'
   e2e:
     name: E2E Tests
     needs: [prepare, changes]
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     uses: ./.github/workflows/e2e.yml
 
   result:
@@ -285,7 +296,7 @@ jobs:
           required = {'changes'}
           if selected.get('backend') == 'true':
               required.update({'prepare', 'check', 'build', 'lint', 'licenses', 'vuln-check'})
-              if os.environ['EVENT_NAME'] == 'pull_request':
+              if os.environ['EVENT_NAME'] != 'push':
                   required.update({
                       'test-banyand', 'test-bydbctl', 'test-fodc', 'test-fodc-e2e',
                       'test-trace-pipeline-e2e', 'test-pkg',
