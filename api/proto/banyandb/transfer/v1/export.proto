@@ -20,6 +20,7 @@ syntax = "proto3";
 package banyandb.transfer.v1;
 
 import "banyandb/common/v1/common.proto";
+import "banyandb/model/v1/common.proto";
 import "banyandb/transfer/v1/common.proto";
 import "validate/validate.proto";
 
@@ -40,7 +41,7 @@ service ExportService {
   // streams one frame per node, stamped with node_id by the liaison.
   rpc Sessions(SessionsRequest) returns (stream SessionsResponse);
   // Export streams the files of one data node's units out of an export session snapshot.
-  // The first request frame is init (session, target node, format, limits); every later
+  // The first request frame is init (session, target node, format, selection, limits); every later
   // frame carries exactly one unit. The node produces units one at a time in request order, and
   // the client may send the next unit before unit_finished for the previous one. The liaison forwards the stream to
   // init.target_node; it may split a chunk into smaller ones with the same rows to apply its
@@ -360,6 +361,41 @@ enum Compress {
   COMPRESS_GZIP = 2;
 }
 
+// Limit names the limit of ExportRequest.Init that stopped a unit.
+enum Limit {
+  // The unit was read to its end.
+  LIMIT_UNSPECIFIED = 0;
+  // LIMIT_ROWS is Init.max_rows. It is reported too when one row breaks both limits.
+  LIMIT_ROWS = 1;
+  // LIMIT_BYTES is Init.max_total_bytes.
+  LIMIT_BYTES = 2;
+}
+
+// Selection limits a CSV export of stream units to the rows of one stream that lie in a time
+// range and have one of the given entities. The node refuses it with INVALID_ARGUMENT when the
+// range is empty, a tuple repeats or does not fit the entity of the stream, the format is not
+// CSV, or a unit is not a stream unit of the group.
+message Selection {
+  // Unix nanoseconds, inclusive.
+  int64 begin = 1;
+  // Unix nanoseconds, exclusive.
+  int64 end = 2;
+  // Units of another group are refused.
+  string group = 3 [(validate.rules).string.min_len = 1];
+  // Rows of the other streams of the group do not match.
+  string stream = 4 [(validate.rules).string.min_len = 1];
+  // A row matches when its entity equals one of the tuples.
+  repeated EntityTuple tuples = 5 [(validate.rules).repeated = {
+    min_items: 1
+    max_items: 64
+  }];
+}
+
+// EntityTuple is one full entity: a value for every entity tag of the stream, in entity order.
+message EntityTuple {
+  repeated model.v1.TagValue values = 1 [(validate.rules).repeated.min_items = 1];
+}
+
 // PropertyUnit keys the property shards one node holds for one group. Property groups have
 // no segments, so the unit is the group itself.
 message PropertyUnit {
@@ -394,6 +430,15 @@ message ExportRequest {
     // the liaison applies the value of the stream opened last, 0 meaning unlimited, and waits
     // on it before it forwards each chunk. Data nodes ignore it.
     uint64 liaison_bytes_per_second = 8;
+    // Export only the matching rows. Unset exports every row.
+    Selection selection = 9;
+    // Hard limits of this stream over all its units; absent is unlimited. CSV stream units only.
+    // Only whole rows are written: the node ends the unit before the first matching row that
+    // does not fit, and writes no row of the later units either.
+    optional uint64 max_rows = 10 [(validate.rules).uint64.gt = 0];
+    // CSV bytes, the header of every file included. Refused with COMPRESS_GZIP, where the size
+    // of a file is not known before it is finished.
+    optional uint64 max_total_bytes = 11 [(validate.rules).uint64.gt = 0];
   }
   oneof frame {
     option (validate.required) = true;
@@ -420,8 +465,15 @@ message ExportResponse {
 }
 
 // Ready answers init once per stream: the node located the session and renewed its lease,
-// so the client may send units.
-message Ready {}
+// so the client may send units. It also confirms the selection and the limits of init: a node
+// that predates them ignores them and answers an empty Ready, so a client that asked for them
+// sends no unit unless it got back exactly what it asked for.
+message Ready {
+  // Copied from init, as this node applies them; unset when init had none.
+  Selection selection = 1;
+  optional uint64 max_rows = 2;
+  optional uint64 max_total_bytes = 3;
+}
 
 // UnitStarted opens one unit and carries its progress denominators.
 message UnitStarted {
@@ -480,4 +532,24 @@ message FileFinished {
 message UnitFinished {
   // Non-fatal findings, such as dropped rows or columns that are empty for a resource.
   repeated string warnings = 1;
+  // Set when init carried a selection or a limit.
+  SelectionResult selection = 2;
+}
+
+// SelectionResult is what the selection and the limits of init did to one unit. Every matching
+// row of the unit was written when stopped_by is unspecified and undecidable_rows is 0.
+message SelectionResult {
+  // Rows written per tuple, in the order of Selection.tuples, zeros included. Empty without a
+  // selection.
+  repeated uint64 tuple_rows = 1;
+  // Rows written.
+  uint64 rows = 2;
+  // CSV bytes written, headers included.
+  uint64 bytes = 3;
+  // The limit that left a matching row out. A unit that uses up a limit without leaving a row
+  // out was not stopped.
+  Limit stopped_by = 4;
+  // Rows in the time range that were left out because their stream or entity could not be read
+  // or does not fit the schema, so that they might have matched.
+  uint64 undecidable_rows = 5;
 }
