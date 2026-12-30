@@ -389,6 +389,7 @@ func newDifferentialView(t *testing.T, seed int64, docs int) (*native.ReadView, 
 }
 
 func TestPostingFilterOfAgreesWithFilterOnRandomCriteria(t *testing.T) {
+	t.Parallel()
 	for _, seed := range []int64{1, 2, 3} {
 		view, docTerms := newDifferentialView(t, seed, 240)
 		for name, resolver := range map[string]FieldResolver{
