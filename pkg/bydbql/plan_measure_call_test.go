@@ -128,8 +128,19 @@ func TestMeasureCallRegistryIsolation(t *testing.T) {
 		_, err = transformer.CompileMeasure(t.Context(), ps)
 		require.ErrorIs(t, err, ql.ErrInvalidExpression)
 	}
+	for _, expr := range []string{"abs(v)", "CeIl(v)", "CEILING(v)", "FLOOR(f)", "ROUND(f, v)", "POWER(v, 2)", "PoW(v, f)", "SQRT(v)"} {
+		query := "SELECT " + expr + " FROM g.m"
+		registered, parseErr := bydbql.Prepare(query)
+		require.NoError(t, parseErr)
+		mathTemplate, compileErr := injected.WithFunctionRegistry(nil).CompileMeasure(t.Context(), registered)
+		require.NoError(t, compileErr)
+		_, err = mathTemplate.BindParams(nil, time.Time{})
+		require.NoError(t, err)
+		_, err = injected.CompileMeasure(t.Context(), registered)
+		require.ErrorIs(t, err, ql.ErrInvalidExpression, expr)
+		require.ErrorContains(t, err, "unknown function", expr)
+	}
 	for _, name := range []string{
-		"ABS", "CEIL", "CEILING", "FLOOR", "ROUND", "POWER", "POW", "SQRT",
 		"LOWER", "UPPER", "LENGTH", "TRIM", "SUBSTR", "CONCAT", "DATE_TRUNC", "DATE_PART", "TZ", "FN",
 	} {
 		unregistered, parseErr := bydbql.Prepare("SELECT " + name + "(v) FROM g.m")

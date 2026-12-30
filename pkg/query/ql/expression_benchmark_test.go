@@ -43,6 +43,7 @@ type expressionBenchFixture struct {
 	expression *Expression
 	batch      *vectorized.RecordBatch
 	kind       string
+	mathWant   []float64
 	scalars    uint64
 	resultType ExpressionType
 }
@@ -61,6 +62,9 @@ func BenchmarkExpressions(b *testing.B) {
 			"coalesce_nulls", "case_hits0", "case_hits50", "case_hits100", "nested_selected_nulls",
 		} {
 			benchmarkExpressionFixture(b, makeExpressionBenchFixture(size, kind))
+		}
+		for _, fixture := range expressionMathBenchFixtures(size) {
+			benchmarkExpressionFixture(b, fixture)
 		}
 		for _, fixture := range expressionCallBenchFixtures(b, size) {
 			benchmarkExpressionFixture(b, fixture)
@@ -129,7 +133,7 @@ func startExpressionBench(tb testing.TB, fixture expressionBenchFixture) (contex
 func validateBenchWork(tb testing.TB, fixture expressionBenchFixture, stats ExpressionStats) {
 	tb.Helper()
 	switch fixture.kind {
-	case "constant", "call_constant_param", "call_constant_negative":
+	case "constant", "call_constant_param", "call_constant_negative", "math_constant_round":
 		if stats.FullColumnAllocations != 0 {
 			tb.Fatal("constant allocated a full vector")
 		}
@@ -170,6 +174,10 @@ func benchmarkExpressionVector(b *testing.B, fixture expressionBenchFixture) {
 
 func validateBenchColumn(tb testing.TB, fixture expressionBenchFixture, column vectorized.Column) {
 	tb.Helper()
+	if fixture.mathWant != nil {
+		validateMathBench(tb, fixture, column)
+		return
+	}
 	if fixture.functions != nil {
 		validateCallBench(tb, fixture, column)
 		return
@@ -373,7 +381,7 @@ func evalExpressionBenchScalar(expr *Expression, batch *vectorized.RecordBatch, 
 	case "cast":
 		return expressionBenchCast(expr, batch, row)
 	case "call":
-		return evalBenchCall(expr, batch, row)
+		return evalBenchFunction(expr, batch, row)
 	case "negate":
 		value := evalExpressionBenchScalar(expr.Args[0], batch, row)
 		value.integer = -value.integer
