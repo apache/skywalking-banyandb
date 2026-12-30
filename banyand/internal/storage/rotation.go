@@ -117,7 +117,12 @@ func (d *database[T, O]) startRotationTask(ctx context.Context) error {
 						}
 						d.incTotalRotationStarted(1)
 						defer d.incTotalRotationFinished(1)
-						start := options.SegmentInterval.NextTime(t)
+						// Adding hours to the event can skip the short bucket after a clock change.
+						// A persisted end may carry only a numeric offset, so restore the local zone.
+						start := latest.End.In(t.Location())
+						if options.SegmentInterval.Unit != HOUR {
+							start = options.SegmentInterval.NextTime(t)
+						}
 						d.logger.Info().Time("segment_start", start).Time("event_time", t).Msg("create new segment")
 						_, err := d.segmentController.create(taskCtx, start)
 						if err != nil {

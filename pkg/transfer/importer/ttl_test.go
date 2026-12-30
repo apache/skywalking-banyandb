@@ -101,6 +101,12 @@ func TestSegmentBounds(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, time.Date(2026, 10, 16, 8, 0, 0, 0, time.UTC), end.UTC())
 
+	// The clocks go back from 03:00 to 02:00, so this segment has three hours.
+	start, end, err := segmentBounds("2026102502", "Europe/Berlin", "2h")
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC), start.UTC())
+	assert.Equal(t, time.Date(2026, 10, 25, 3, 0, 0, 0, time.UTC), end.UTC())
+
 	_, _, err = segmentBounds("20261016", "Mars/Base", "1d")
 	assert.Error(t, err)
 	_, _, err = segmentBounds("20261016", "", "1w")
@@ -132,6 +138,10 @@ func TestTargetSegmentEndFollowsTheStorageGrid(t *testing.T) {
 	// 15-day buckets anchored at 1970-01-01: 2026-10-19 is day 20745, bucket [20745, 20760).
 	assert.Equal(t, time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC), targetSegmentEnd(at, day(15)))
 	assert.Equal(t, at, targetSegmentEnd(at, nil), "no interval leaves the instant")
+	// Singapore was at UTC+07:30 in 1970, the origin of the grid.
+	singapore, err := time.LoadLocation("Asia/Singapore")
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2026, 1, 1, 12, 0, 0, 0, singapore), targetSegmentEnd(time.Date(2026, 1, 1, 10, 30, 0, 0, singapore), hour(2)))
 }
 
 func TestTTLGateKeepsARowOfALiveSegment(t *testing.T) {

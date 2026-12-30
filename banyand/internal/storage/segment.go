@@ -950,7 +950,7 @@ func (sc *segmentController[T, O]) format(tm time.Time) string {
 func parseSegmentTime(value string, unit IntervalUnit) (time.Time, error) {
 	switch unit {
 	case HOUR:
-		return time.ParseInLocation(hourFormat, value, time.Local)
+		return timestamp.ParseFirstInLocation(hourFormat, value, time.Local)
 	case DAY:
 		return time.ParseInLocation(dayFormat, value, time.Local)
 	}
@@ -1033,12 +1033,18 @@ func (sc *segmentController[T, O]) open(ctx context.Context) error {
 	return err
 }
 
+// isEmptyHourSegment returns whether the range of s is [start, start), which the former hour alignment could persist.
+// Queries still read such a segment, but it must not take writes, although Contains is true for its start.
+func (sc *segmentController[T, O]) isEmptyHourSegment(s *segment[T, O]) bool {
+	return !s.End.After(s.Start) && sc.getSegmentInterval().Unit == HOUR
+}
+
 // findContaining returns the segment that contains start, or nil, under the shared lock.
 func (sc *segmentController[T, O]) findContaining(start time.Time) *segment[T, O] {
 	sc.RLock()
 	defer sc.RUnlock()
 	for i := len(sc.lst) - 1; i >= 0; i-- {
-		if sc.lst[i].Contains(start.UnixNano()) {
+		if sc.lst[i].Contains(start.UnixNano()) && !sc.isEmptyHourSegment(sc.lst[i]) {
 			return sc.lst[i]
 		}
 	}
@@ -1064,7 +1070,7 @@ func (sc *segmentController[T, O]) create(ctx context.Context, start time.Time) 
 	last := len(sc.lst) - 1
 	for i := range sc.lst {
 		s := sc.lst[last-i]
-		if s.Contains(start.UnixNano()) {
+		if s.Contains(start.UnixNano()) && !sc.isEmptyHourSegment(s) {
 			return s, nil
 		}
 	}
@@ -1080,6 +1086,10 @@ func (sc *segmentController[T, O]) create(ctx context.Context, start time.Time) 
 	// (each next segment.Start >= previous.End).
 	var next *segment[T, O]
 	for _, s := range sc.lst {
+		// Keep the empty segment. Creating its directory again would panic.
+		if s.Start.Equal(start) && sc.isEmptyHourSegment(s) {
+			return nil, fmt.Errorf("cannot create segment over invalid range [%s, %s) at %s", s.Start, s.End, s.location)
+		}
 		if s.Contains(start.UnixNano()) {
 			start = s.End
 			continue
