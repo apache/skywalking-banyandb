@@ -105,10 +105,13 @@ func prepareGeneratedGroupingFixtures(base time.Time, fixtures []qlgen.Aggregate
 			inner.Expect(writeGeneratedQLFixture(writeCtx, SharedContext.Connection, writes)).To(gm.Succeed())
 			for _, c := range fixture.Cases {
 				query, expected := renderGeneratedQLCase(base, c)
-				_, queryErr := measuredata.VerifyQL(writeCtx, SharedContext.Connection, query, expected, true)
+				// Comparing a full result is slow under the race detector, so each query has its own deadline.
+				queryCtx, queryCancel := context.WithTimeout(context.Background(), 20*time.Second)
+				_, queryErr := measuredata.VerifyQL(queryCtx, SharedContext.Connection, query, expected, true)
+				queryCancel()
 				inner.Expect(queryErr).NotTo(gm.HaveOccurred())
 			}
-		}, flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
+		}, 3*flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
 	}
 }
 
