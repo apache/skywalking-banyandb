@@ -26,6 +26,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -56,7 +57,10 @@ const (
 		e.g. "start = 2022-11-09T12:04:00Z", so "end = start + 30 minutes = 2022-11-09T12:34:00Z".`
 )
 
-var errMalformedInput = errors.New("malformed input")
+var (
+	errMalformedInput  = errors.New("malformed input")
+	yamlDocumentMarker = regexp.MustCompile(`(?m)^---(?:\s|$)`)
+)
 
 type reqBody struct {
 	name       string
@@ -77,6 +81,30 @@ type reqFn func(request request) (*resty.Response, error)
 
 type paramsFn func() ([]reqBody, error)
 
+// readYAMLDocuments returns each document of the input files as JSON. An empty file is one null document.
+func readYAMLDocuments(reader io.Reader) (documents [][]byte, err error) {
+	contents, err := file.Read(filePath, reader)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range contents {
+		before := len(documents)
+		for _, document := range yamlDocumentMarker.Split(string(c), -1) {
+			j, convertErr := yaml.YAMLToJSON([]byte(document))
+			if convertErr != nil {
+				return nil, convertErr
+			}
+			if string(j) != "null" {
+				documents = append(documents, j)
+			}
+		}
+		if len(documents) == before {
+			documents = append(documents, []byte("null"))
+		}
+	}
+	return documents, nil
+}
+
 func parseNameAndGroupFromYAML(reader io.Reader) (requests []reqBody, err error) {
 	return parseFromYAML(true, reader)
 }
@@ -86,15 +114,11 @@ func parseNameFromYAML(reader io.Reader) (requests []reqBody, err error) {
 }
 
 func parseFromYAML(tryParseGroup bool, reader io.Reader) (requests []reqBody, err error) {
-	contents, err := file.Read(filePath, reader)
+	documents, err := readYAMLDocuments(reader)
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range contents {
-		j, err := yaml.YAMLToJSON(c)
-		if err != nil {
-			return nil, err
-		}
+	for _, j := range documents {
 		data, err := decodeJSONObject(j)
 		if err != nil {
 			return nil, err
@@ -150,15 +174,11 @@ func parseFromYAML(tryParseGroup bool, reader io.Reader) (requests []reqBody, er
 }
 
 func simpleParseFromYAML(reader io.Reader) (requests []reqBody, err error) {
-	contents, err := file.Read(filePath, reader)
+	documents, err := readYAMLDocuments(reader)
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range contents {
-		j, err := yaml.YAMLToJSON(c)
-		if err != nil {
-			return nil, err
-		}
+	for _, j := range documents {
 		requests = append(requests, reqBody{
 			data: j,
 		})
@@ -250,15 +270,11 @@ func parseTime(timestamp string) (time.Time, error) {
 }
 
 func parseFromYAMLForProperty(reader io.Reader) (requests []reqBody, err error) {
-	contents, err := file.Read(filePath, reader)
+	documents, err := readYAMLDocuments(reader)
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range contents {
-		j, err := yaml.YAMLToJSON(c)
-		if err != nil {
-			return nil, err
-		}
+	for _, j := range documents {
 		data, err := decodeJSONObject(j)
 		if err != nil {
 			return nil, err

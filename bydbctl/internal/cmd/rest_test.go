@@ -21,8 +21,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,6 +134,47 @@ id: test-id-123
 	assert.Equal(t, "test-property", requests[0].name)
 	assert.Equal(t, "test-group", requests[0].group)
 	assert.Equal(t, "test-id-123", requests[0].id)
+}
+
+func TestParseEveryYAMLDocument(t *testing.T) {
+	oldPath, oldName, oldID := filePath, name, id
+	t.Cleanup(func() { filePath, name, id = oldPath, oldName, oldID })
+	filePath = "-"
+
+	const first, second = "id: a\nmetadata: {group: g, name: n1}\n", "id: b\nmetadata: {group: g, name: n2}\n"
+	for _, tc := range []struct {
+		label, input string
+		want         []string
+	}{
+		{"one", first, []string{"n1"}},
+		{"two", first + "---\n" + second, []string{"n1", "n2"}},
+		{"CRLF", strings.ReplaceAll(first+"---\n"+second, "\n", "\r\n"), []string{"n1", "n2"}},
+		{"empty documents", "# comment\n---\n" + first + "---\n---\n" + second + "---", []string{"n1", "n2"}},
+		{"marker inside a value", first + "note: |\n  ---\n", []string{"n1"}},
+	} {
+		for parser, parse := range map[string]func(io.Reader) ([]reqBody, error){
+			"schema": parseNameAndGroupFromYAML, "property": parseFromYAMLForProperty, "query": simpleParseFromYAML,
+		} {
+			t.Run(tc.label+"/"+parser, func(t *testing.T) {
+				requests, err := parse(strings.NewReader(tc.input))
+				require.NoError(t, err)
+				var got []string
+				for _, r := range requests {
+					var body struct {
+						Metadata struct{ Name string }
+					}
+					require.NoError(t, json.Unmarshal(r.data, &body))
+					got = append(got, body.Metadata.Name)
+				}
+				assert.Equal(t, tc.want, got)
+			})
+		}
+	}
+
+	_, err := parseNameAndGroupFromYAML(strings.NewReader(""))
+	assert.ErrorIs(t, err, errMalformedInput)
+	_, err = parseNameAndGroupFromYAML(strings.NewReader(first + "---\na: [\n"))
+	assert.Error(t, err)
 }
 
 func TestParseFromYAMLForPropertyPreservesLargeIntegers(t *testing.T) {
