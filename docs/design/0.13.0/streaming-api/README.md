@@ -34,17 +34,17 @@ precedence over their trace-specific whole-entry and equal-key-run rules.
 Status: **implemented on main for 0.13.0** (baseline public streaming; shared
 fragmentation and span-level trace streaming remain proposed follow-up work).
 Native and BydbQL `StreamQuery` for trace, measure, and stream (including
-`stream_deduplication_window`) and `bydbctl query --stream` for trace are
-implemented. Decisions recorded in §13 on 2026-10-14 and 2026-10-15;
-implementation status checked on 2026-12-28.
+`stream_deduplication_window`) and `bydbctl query --stream` for trace and stream
+are implemented. Decisions recorded in §13 on 2026-10-14 and 2026-10-15;
+implementation status checked on 2026-12-30.
 
 | Public streaming capability | Status on main |
 |---|---|
 | Shared streaming messages, handler infrastructure and native trace RPC/gateway | Implemented in [#1547](https://github.com/apache/skywalking-banyandb/pull/1547). |
 | BydbQL dispatcher and trace streaming | Implemented in [#1548](https://github.com/apache/skywalking-banyandb/pull/1548). |
-| `bydbctl query --stream`, YAML and NDJSON output | Implemented for trace in [#1549](https://github.com/apache/skywalking-banyandb/pull/1549). |
+| `bydbctl query --stream`, YAML and NDJSON output | Implemented for trace in [#1549](https://github.com/apache/skywalking-banyandb/pull/1549), and for stream. |
 | Native and BydbQL streaming for measure | Implemented in [#1555](https://github.com/apache/skywalking-banyandb/pull/1555) and [#1556](https://github.com/apache/skywalking-banyandb/pull/1556). |
-| Native and BydbQL streaming for the stream data model | Native streaming implemented in [#1578](https://github.com/apache/skywalking-banyandb/pull/1578) (internal incremental multi-group merging in [#1567](https://github.com/apache/skywalking-banyandb/pull/1567)); BydbQL streaming implemented. |
+| Native and BydbQL streaming for the stream data model | Native streaming implemented in [#1578](https://github.com/apache/skywalking-banyandb/pull/1578) (internal incremental multi-group merging in [#1567](https://github.com/apache/skywalking-banyandb/pull/1567)); BydbQL streaming implemented in [#1617](https://github.com/apache/skywalking-banyandb/pull/1617). |
 | Stream-model timestamp-window deduplication | Implemented in [#1578](https://github.com/apache/skywalking-banyandb/pull/1578) and exposed via BydbQL `StreamQuery`. |
 
 For current usage, see the [client guide](../../../interacting/client.md#streamed-trace-queries)
@@ -1044,7 +1044,7 @@ Observability:
 
 ## 10. Clients
 
-0.13.0 client scope (§1.1). BydbQL trace streaming and its bydbctl command are
+0.13.0 client scope (§1.1). BydbQL trace and stream streaming and their bydbctl command are
 implemented; the additional client features below remain proposals where marked.
 The historical 0.12.0 client scope was the `Write` rework of §5.3.
 
@@ -1142,7 +1142,7 @@ results and goroutines back to their idle baseline.
 ### 11.4 Client, end to end
 
 `bydbctl/internal/cmd` tests run commands against a live standalone over the HTTP gateway.
-`query --stream` is compared with `query` on every trace `.ql` fixture; it prints chunks as they
+`query --stream` is compared with `query` on every trace and stream `.ql` fixture; it prints chunks as they
 arrive and ends with the trailer summary; `--output ndjson` emits one row per line; an error after a
 chunk, a missing trailer and a canceled request fail the command. Later, with their options:
 `--stop-after 10` ends the stream after ten rows and the server-side counter shows the scan stopped;

@@ -28,7 +28,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -39,9 +38,13 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
+	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	bydbctl "github.com/apache/skywalking-banyandb/bydbctl/internal/cmd"
 	"github.com/apache/skywalking-banyandb/pkg/test/flags"
@@ -56,8 +59,6 @@ const (
 	streamedStatement = "query: SELECT () FROM TRACE sw IN test-trace-group TIME > '-15m' ORDER BY timestamp DESC"
 	streamPath        = "/api/v1/bydbql/query/stream"
 )
-
-var timeClause = regexp.MustCompile(`TIME > ('[^']*'|\?)`)
 
 // sharedOutput is an output that a test reads while the command writes it.
 type sharedOutput struct {
@@ -115,11 +116,22 @@ func passLine(w http.ResponseWriter, lines *bufio.Reader, want string) {
 	Expect(http.NewResponseController(w).Flush()).To(Succeed())
 }
 
-func tracesOf(output string) []*tracev1.Trace {
+func resultOf(output string) *bydbqlv1.QueryResponse {
 	resp := &bydbqlv1.QueryResponse{}
 	helpers.UnmarshalYAML([]byte(output), resp)
-	Expect(resp.GetTraceResult()).NotTo(BeNil(), output)
-	return resp.GetTraceResult().GetTraces()
+	return resp
+}
+
+func tracesOf(output string) []*tracev1.Trace {
+	result := resultOf(output).GetTraceResult()
+	Expect(result).NotTo(BeNil(), output)
+	return result.GetTraces()
+}
+
+func streamResultOf(output string) *streamv1.QueryResponse {
+	result := resultOf(output).GetStreamResult()
+	Expect(result).NotTo(BeNil(), output)
+	return result
 }
 
 // sameTraces compares two results. The order of the spans of a trace is unspecified.
@@ -130,8 +142,24 @@ func sameTraces(want, got []*tracev1.Trace) string {
 		}))
 }
 
+func expectSameTraces(g Gomega, plain, streamed, messages string) int {
+	want, got := tracesOf(plain), tracesOf(streamed)
+	entries := len(got)
+	if strings.Contains(messages, "join the rows by trace ID") {
+		got = cases_trace_data.RegroupTraces(got)
+	}
+	g.Expect(sameTraces(want, got)).To(BeEmpty())
+	return entries
+}
+
+func expectSameStreamResult(g Gomega, plain, streamed, _ string) int {
+	want, got := streamResultOf(plain), streamResultOf(streamed)
+	g.Expect(cmp.Diff(want, got, protocmp.Transform(), cmpopts.EquateEmpty())).To(BeEmpty())
+	return len(got.GetElements())
+}
+
 // expectSameResult compares the streamed result of a request with that of the plain query. It returns the number of rows.
-func expectSameResult(g Gomega, addr, input string) int {
+func expectSameResult(g Gomega, addr, input string, compare func(g Gomega, plain, streamed, messages string) int, row proto.Message) int {
 	var plain, streamed, rows bytes.Buffer
 	_, plainErr := runQuery(context.Background(), &plain, addr, input)
 	messages, streamErr := runQuery(context.Background(), &streamed, addr, input, "--stream")
@@ -142,44 +170,50 @@ func expectSameResult(g Gomega, addr, input string) int {
 	}
 	g.Expect(streamErr).NotTo(HaveOccurred())
 	g.Expect(messages).To(HavePrefix("stream complete: "))
-	want, got := tracesOf(plain.String()), tracesOf(streamed.String())
-	entries := len(got)
-	if strings.Contains(messages, "join the rows by trace ID") {
-		got = cases_trace_data.RegroupTraces(got)
-	}
-	g.Expect(sameTraces(want, got)).To(BeEmpty())
+	entries := compare(g, plain.String(), streamed.String(), messages)
 
 	_, rowsErr := runQuery(context.Background(), &rows, addr, input, "--stream", "--output", "ndjson")
 	g.Expect(rowsErr).NotTo(HaveOccurred())
 	g.Expect(strings.Count(rows.String(), "\n")).To(Equal(entries), "ndjson has one line per row")
 	for line := range strings.Lines(rows.String()) {
-		g.Expect(protojson.Unmarshal([]byte(line), &tracev1.Trace{})).To(Succeed())
+		g.Expect(protojson.Unmarshal([]byte(line), row)).To(Succeed())
 	}
 	return entries
 }
 
 var _ = Describe("BydbQL query", Ordered, func() {
-	var addr, window, statement, limited string
+	var addr, window, statement, limited, streamStatement, streamLimited string
+	var timeRange *modelv1.TimeRange
 	BeforeAll(func() {
 		grpcAddr, httpAddr, closeServer := setup.Standalone(nil)
 		DeferCleanup(closeServer)
 		addr = httpSchema + httpAddr
 		base := timestamp.NowMilli().Truncate(time.Minute)
-		window = fmt.Sprintf("TIME BETWEEN '%s' AND '%s'", base.Add(-15*time.Minute).Format(time.RFC3339), base.Add(time.Hour).Format(time.RFC3339))
+		begin, end := base.Add(-15*time.Minute), base.Add(time.Hour)
+		timeRange = &modelv1.TimeRange{Begin: timestamppb.New(begin), End: timestamppb.New(end)}
+		window = fmt.Sprintf("TIME BETWEEN '%s' AND '%s'", begin.Format(time.RFC3339), end.Format(time.RFC3339))
 		// The window is fixed, because the fixtures also have rows in the near future.
 		statement = "query: SELECT () FROM TRACE sw IN test-trace-group " + window + " ORDER BY timestamp DESC"
 		limited = statement + " LIMIT 5"
+		streamStatement = "query: SELECT trace_id FROM STREAM sw IN default " + window + " ORDER BY TIME DESC"
+		streamLimited = streamStatement + " LIMIT 5"
 		test_cases.Initialize(grpcAddr, base)
 		Eventually(func(g Gomega) {
 			var out bytes.Buffer
 			_, err := runQuery(context.Background(), &out, addr, limited)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(tracesOf(out.String())).To(HaveLen(5))
+			out.Reset()
+			_, err = runQuery(context.Background(), &out, addr, streamLimited)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(streamResultOf(out.String()).GetElements()).To(HaveLen(5))
 		}, flags.EventuallyTimeout).Should(Succeed())
 	})
 
-	It("streams the result of the plain query for every fixture", func() {
-		files, err := filepath.Glob("../../../test/cases/trace/data/input/*.ql")
+	DescribeTable("streams the result of the plain query for every fixture", func(
+		model string, minWithRows int, compare func(g Gomega, plain, streamed, messages string) int, row proto.Message,
+	) {
+		files, err := filepath.Glob("../../../test/cases/" + model + "/data/input/*.ql")
 		Expect(err).NotTo(HaveOccurred())
 		withRows := 0
 		for _, file := range files {
@@ -189,59 +223,110 @@ var _ = Describe("BydbQL query", Ordered, func() {
 			query, params, extractErr := helpers.ExtractQL(string(content))
 			Expect(extractErr).NotTo(HaveOccurred())
 			// Both commands must see one window: the one of the file ends at the time of the query.
-			clause := timeClause.FindString(query)
-			Expect(clause).NotTo(BeEmpty())
-			if strings.HasSuffix(clause, "?") {
-				params = params[1:]
-			}
-			query = strings.Replace(query, clause, window, 1)
+			query, params, windowErr := helpers.QLOverTimeRange(query, params, timeRange)
+			Expect(windowErr).NotTo(HaveOccurred())
 			input, marshalErr := protojson.Marshal(&bydbqlv1.QueryRequest{Query: query, Params: params})
 			Expect(marshalErr).NotTo(HaveOccurred())
 
 			// The writes become visible one after another, also between two commands.
 			entries := 0
 			Eventually(func(g Gomega) {
-				entries = expectSameResult(g, addr, string(input))
-			}, flags.EventuallyTimeout).Should(Succeed())
+				entries = expectSameResult(g, addr, string(input), compare, row)
+			}, flags.EventuallyTimeout).Should(Succeed(), filepath.Base(file))
 			if entries > 0 {
 				withRows++
 			}
 		}
-		Expect(withRows).To(BeNumerically(">", 20), "most fixtures must select rows")
-	})
+		Expect(withRows).To(BeNumerically(">", minWithRows), "most fixtures must select rows")
+	},
+		Entry("trace", "trace", 20, expectSameTraces, &tracev1.Trace{}),
+		Entry("stream", "stream", 50, expectSameStreamResult, &streamv1.Element{}),
+	)
 
-	It("prints the rows before the stream ends", func() {
+	DescribeTable("prints the rows before the stream ends", func(query func() string, chunkKey, rowMarker string, count func(string) int) {
 		var out sharedOutput
 		gateway := relayGateway(addr, func(w http.ResponseWriter, _ *http.Request, lines *bufio.Reader) {
 			passLine(w, lines, `"header"`)
 			Expect(out.String()).To(BeEmpty())
-			passLine(w, lines, `"traceChunk"`)
-			Eventually(out.String, flags.EventuallyTimeout).Should(ContainSubstring("traceId: "))
+			passLine(w, lines, chunkKey)
+			Eventually(out.String, flags.EventuallyTimeout).Should(ContainSubstring(rowMarker))
 			passLine(w, lines, `"trailer"`)
 		})
 		defer gateway.Close()
-		messages, err := runQuery(context.Background(), &out, gateway.URL, limited, "--stream")
+		messages, err := runQuery(context.Background(), &out, gateway.URL, query(), "--stream")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(messages).To(Equal("stream complete: 5 rows, limit_reached\n"))
-		Expect(tracesOf(out.String())).To(HaveLen(5))
-	})
+		Expect(count(out.String())).To(Equal(5))
+	},
+		Entry("trace", func() string { return limited }, `"traceChunk"`, "traceId: ", func(out string) int { return len(tracesOf(out)) }),
+		Entry("stream", func() string { return streamLimited }, `"streamChunk"`, "elementId: ", func(out string) int { return len(streamResultOf(out).GetElements()) }),
+	)
 
 	It("prints an empty result and the execution trace like the plain query", func() {
-		var plain, streamed bytes.Buffer
-		_, err := runQuery(context.Background(), &plain, addr, statement+" LIMIT 0")
-		Expect(err).NotTo(HaveOccurred())
-		messages, err := runQuery(context.Background(), &streamed, addr, statement+" LIMIT 0", "--stream")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(messages).To(Equal("stream complete: 0 rows, short_circuited\n"))
-		Expect(streamed.String()).To(MatchYAML(plain.String()))
+		for _, tc := range []struct {
+			check func(output string)
+			base  string
+		}{
+			{
+				base: statement,
+				check: func(output string) {
+					resp := resultOf(output).GetTraceResult()
+					Expect(resp.GetTraceQueryResult().GetSpans()).NotTo(BeEmpty())
+					Expect(resp.GetTraces()).To(HaveLen(5))
+				},
+			},
+			{
+				base: streamStatement,
+				check: func(output string) {
+					resp := streamResultOf(output)
+					Expect(resp.GetTrace().GetSpans()).NotTo(BeEmpty())
+					Expect(resp.GetElements()).To(HaveLen(5))
+				},
+			},
+		} {
+			var plain, streamed bytes.Buffer
+			_, err := runQuery(context.Background(), &plain, addr, tc.base+" LIMIT 0")
+			Expect(err).NotTo(HaveOccurred())
+			messages, err := runQuery(context.Background(), &streamed, addr, tc.base+" LIMIT 0", "--stream")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(messages).To(Equal("stream complete: 0 rows, short_circuited\n"))
+			Expect(streamed.String()).To(MatchYAML(plain.String()))
 
-		streamed.Reset()
-		_, err = runQuery(context.Background(), &streamed, addr, statement+" WITH QUERY_TRACE LIMIT 5", "--stream")
+			streamed.Reset()
+			_, err = runQuery(context.Background(), &streamed, addr, tc.base+" WITH QUERY_TRACE LIMIT 5", "--stream")
+			Expect(err).NotTo(HaveOccurred())
+			tc.check(streamed.String())
+		}
+	})
+
+	It("keeps streamed YAML valid when values contain Unicode line separators", func() {
+		values := []string{"x\n\u2028k: \"", "victim", "end\"", "x\n\u2029y"}
+		traceMsg := "t\n\u2028injected: 1"
+		gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			defer GinkgoRecover()
+			header := `{"result":{"header":{"header":{"resultSemantics":"STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT"},"resultType":"STREAM_QUERY_RESULT_TYPE_STREAM"}}}`
+			chunk := `{"result":{"streamChunk":{"elements":[` +
+				`{"elementId":"e1","tagFamilies":[{"name":"default","tags":[{"key":"k","value":{"str":{"value":"x\n\u2028k: \""}}}]}]},` +
+				`{"elementId":"e2","tagFamilies":[{"name":"default","tags":[{"key":"k","value":{"str":{"value":"victim"}}}]}]},` +
+				`{"elementId":"e3","tagFamilies":[{"name":"default","tags":[{"key":"k","value":{"str":{"value":"end\""}}}]}]},` +
+				`{"elementId":"e4","tagFamilies":[{"name":"default","tags":[{"key":"k","value":{"str":{"value":"x\n\u2029y"}}}]}]}]}}}`
+			trailer := `{"result":{"trailer":{"completion":"STREAM_COMPLETION_EXHAUSTED","traceQueryResult":{"spans":[{"message":"t\n\u2028injected: 1"}]}}}}`
+			_, err := io.WriteString(w, header+"\n"+chunk+"\n"+trailer+"\n")
+			Expect(err).NotTo(HaveOccurred())
+		}))
+		defer gateway.Close()
+
+		var out bytes.Buffer
+		messages, err := runQuery(context.Background(), &out, gateway.URL, streamLimited, "--stream")
 		Expect(err).NotTo(HaveOccurred())
-		resp := &bydbqlv1.QueryResponse{}
-		helpers.UnmarshalYAML(streamed.Bytes(), resp)
-		Expect(resp.GetTraceResult().GetTraceQueryResult().GetSpans()).NotTo(BeEmpty())
-		Expect(resp.GetTraceResult().GetTraces()).To(HaveLen(5))
+		Expect(messages).To(Equal("stream complete: 4 rows, exhausted\n"))
+		result := streamResultOf(out.String())
+		Expect(result.GetElements()).To(HaveLen(len(values)))
+		for i, want := range values {
+			Expect(result.GetElements()[i].GetTagFamilies()[0].GetTags()[0].GetValue().GetStr().GetValue()).To(Equal(want))
+		}
+		Expect(result.GetTrace().GetSpans()).To(HaveLen(1))
+		Expect(result.GetTrace().GetSpans()[0].GetMessage()).To(Equal(traceMsg))
 	})
 
 	DescribeTable("fails when the stream breaks after a chunk", func(last, message string) {
@@ -263,8 +348,36 @@ var _ = Describe("BydbQL query", Ordered, func() {
 		Entry("no trailer", "", "the stream ended without a trailer"),
 		Entry("cut line", `{"result":{"trai`, "the stream broke"),
 		Entry("unknown event", `{"result":{"future":{}}}`+"\n", "unexpected event"),
+		Entry("rows of another model", `{"result":{"streamChunk":{"elements":[{}]}}}`+"\n", "unexpected event"),
 		Entry("unknown completion", `{"result":{"trailer":{"completion":"STREAM_COMPLETION_FUTURE"}}}`+"\n", "does not know the completion"),
 	)
+
+	It("fails when a stream query receives rows of another model or trace-only semantics", func() {
+		gateway := relayGateway(addr, func(w http.ResponseWriter, _ *http.Request, lines *bufio.Reader) {
+			passLine(w, lines, `"STREAM_QUERY_RESULT_TYPE_STREAM"`)
+			passLine(w, lines, `"streamChunk"`)
+			_, err := io.WriteString(w, `{"result":{"traceChunk":{"traces":[{}]}}}`+"\n")
+			Expect(err).NotTo(HaveOccurred())
+		})
+		defer gateway.Close()
+		var out bytes.Buffer
+		_, err := runQuery(context.Background(), &out, gateway.URL, streamLimited, "--stream")
+		Expect(err).To(MatchError(ContainSubstring("unexpected event")))
+		Expect(err).To(MatchError(ContainSubstring("the 5 rows already printed are an incomplete result")))
+
+		badSemantics := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			defer GinkgoRecover()
+			line := `{"result":{"header":{"header":{"resultSemantics":"STREAM_RESULT_SEMANTICS_TRACE_EQUAL_KEY_RUNS"},` +
+				`"resultType":"STREAM_QUERY_RESULT_TYPE_STREAM"}}}` + "\n"
+			_, writeErr := io.WriteString(w, line)
+			Expect(writeErr).NotTo(HaveOccurred())
+		}))
+		defer badSemantics.Close()
+		out.Reset()
+		_, err = runQuery(context.Background(), &out, badSemantics.URL, streamLimited, "--stream")
+		Expect(err).To(MatchError(ContainSubstring("does not know the result semantics")))
+		Expect(out.String()).To(BeEmpty())
+	})
 
 	It("cancels the request", func() {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -290,9 +403,6 @@ var _ = Describe("BydbQL query", Ordered, func() {
 	It("does not fall back to the plain query", func() {
 		var out bytes.Buffer
 		_, err := runQuery(context.Background(), &out, addr, "query: SELECT * FROM MEASURE service_cpm_minute IN sw_metric TIME > '-15m'", "--stream")
-		Expect(err).To(MatchError(ContainSubstring("cannot print the result type")))
-		Expect(err).To(MatchError(ContainSubstring("without --stream")))
-		_, err = runQuery(context.Background(), &out, addr, "query: SELECT * FROM STREAM sw IN default TIME > '-15m'", "--stream")
 		Expect(err).To(MatchError(ContainSubstring("cannot print the result type")))
 		Expect(err).To(MatchError(ContainSubstring("without --stream")))
 		_, err = runQuery(context.Background(), &out, addr, "query: SELECT * FROM PROPERTY ui_menu IN sw", "--stream")

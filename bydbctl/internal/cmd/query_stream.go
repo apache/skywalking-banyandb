@@ -56,6 +56,9 @@ type streamEvent struct {
 			GroupStatuses   json.RawMessage `json:"groupStatuses"`
 		} `json:"header"`
 	} `json:"header"`
+	StreamChunk *struct {
+		Elements []json.RawMessage `json:"elements"`
+	} `json:"streamChunk"`
 	TraceChunk *struct {
 		Traces []json.RawMessage `json:"traces"`
 	} `json:"traceChunk"`
@@ -65,6 +68,29 @@ type streamEvent struct {
 		TraceQueryResult json.RawMessage `json:"traceQueryResult"`
 	} `json:"trailer"`
 }
+
+func (e *streamEvent) rows(result streamedResult) ([]json.RawMessage, bool) {
+	switch {
+	case e.TraceChunk != nil && result == traceResult:
+		return e.TraceChunk.Traces, true
+	case e.StreamChunk != nil && result == streamResult:
+		return e.StreamChunk.Elements, true
+	default:
+		return nil, false
+	}
+}
+
+// streamedResult holds the field names that a query without --stream gives to a model's response.
+type streamedResult struct {
+	name           string
+	rows           string
+	executionTrace string
+}
+
+var (
+	traceResult  = streamedResult{name: "traceResult", rows: "traces", executionTrace: "traceQueryResult"}
+	streamResult = streamedResult{name: "streamResult", rows: "elements", executionTrace: "trace"}
+)
 
 // streamQuery runs one request and prints its rows while they arrive. It returns nil only for a complete result.
 func streamQuery(ctx context.Context, w, errW io.Writer, index int, query []byte, output string) error {
@@ -126,6 +152,7 @@ func (e *streamError) asError() error {
 // prints, written piece by piece.
 type streamPrinter struct {
 	w             io.Writer
+	result        streamedResult
 	output        string
 	groupStatuses json.RawMessage
 	index         int
@@ -159,19 +186,20 @@ func (p *streamPrinter) relay(body io.Reader, errW io.Writer) error {
 		case event.Header != nil:
 			started = true
 			p.groupStatuses = event.Header.Header.GroupStatuses
-			if event.Header.ResultType != bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_TRACE.String() {
+			switch event.Header.ResultType {
+			case bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_TRACE.String():
+				p.result = traceResult
+			case bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_STREAM.String():
+				p.result = streamResult
+			default:
 				return fmt.Errorf("this bydbctl cannot print the result type %q: %s", event.Header.ResultType, withoutStreamHint)
 			}
-			switch semantics := event.Header.Header.ResultSemantics; semantics {
-			case modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT.String():
-			case modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_TRACE_EQUAL_KEY_RUNS.String():
+			switch semantics := event.Header.Header.ResultSemantics; {
+			case semantics == modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT.String():
+			case semantics == modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_TRACE_EQUAL_KEY_RUNS.String() && p.result == traceResult:
 				repeated = true
 			default:
 				return fmt.Errorf("this bydbctl does not know the result semantics %q", semantics)
-			}
-		case event.TraceChunk != nil:
-			if err := p.printRows(event.TraceChunk.Traces); err != nil {
-				return err
 			}
 		case event.Trailer != nil:
 			completion, known := strings.CutPrefix(event.Trailer.Completion, "STREAM_COMPLETION_")
@@ -186,8 +214,15 @@ func (p *streamPrinter) relay(body io.Reader, errW io.Writer) error {
 			if repeated {
 				fmt.Fprintln(errW, "a trace may be in more than one row of this result: join the rows by trace ID")
 			}
-		case event.Progress == nil:
-			return errors.New("the server sent an unexpected event")
+		case event.Progress != nil:
+		default:
+			rows, ok := event.rows(p.result)
+			if !ok {
+				return errors.New("the server sent an unexpected event")
+			}
+			if err := p.printRows(rows); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -206,16 +241,17 @@ func (p *streamPrinter) open(rows string) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(p.w, "%straceResult:\n%s  traces:%s\n", separator, statuses, rows)
+	_, err = fmt.Fprintf(p.w, "%s%s:\n%s  %s:%s\n", separator, p.result.name, statuses, p.result.rows, rows)
 	return err
 }
 
-// yamlField renders a field of the result. An absent value is null.
+// yamlField renders a field at depth 1 so the YAML library indents continuation lines,
+// including after Unicode line separators (U+2028, U+2029). An absent value is null.
 func yamlField(name string, value json.RawMessage) ([]byte, error) {
 	if len(value) == 0 {
 		value = json.RawMessage("null")
 	}
-	object, err := json.Marshal(map[string]json.RawMessage{name: value})
+	object, err := json.Marshal(map[string]map[string]json.RawMessage{"r": {name: value}})
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +259,7 @@ func yamlField(name string, value json.RawMessage) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return indentYAML(text), nil
+	return bytes.TrimPrefix(text, []byte("r:\n")), nil
 }
 
 func (p *streamPrinter) printRows(rows []json.RawMessage) error {
@@ -238,11 +274,12 @@ func (p *streamPrinter) printRows(rows []json.RawMessage) error {
 			}
 			text.WriteByte('\n')
 		} else {
-			item, err := yaml.JSONToYAML(bytes.Join([][]byte{[]byte("["), row, []byte("]")}, nil))
+			// Marshal at real depth so the YAML library handles indentation after U+2028/U+2029.
+			item, err := yaml.JSONToYAML(bytes.Join([][]byte{[]byte(`{"r":{"e":[`), row, []byte(`]}}`)}, nil))
 			if err != nil {
 				return err
 			}
-			text.Write(indentYAML(item))
+			text.Write(bytes.TrimPrefix(item, []byte("r:\n  e:\n")))
 		}
 		if _, err := p.w.Write(text.Bytes()); err != nil {
 			return err
@@ -260,22 +297,10 @@ func (p *streamPrinter) finish(executionTrace json.RawMessage) error {
 	if err := p.open(" []"); err != nil {
 		return err
 	}
-	text, err := yamlField("traceQueryResult", executionTrace)
+	text, err := yamlField(p.result.executionTrace, executionTrace)
 	if err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(p.w, "%s\n", text)
 	return err
-}
-
-// indentYAML moves a block two columns to the right.
-func indentYAML(block []byte) []byte {
-	var out bytes.Buffer
-	for line := range bytes.Lines(block) {
-		if len(bytes.TrimSpace(line)) > 0 {
-			out.WriteString("  ")
-		}
-		out.Write(line)
-	}
-	return out.Bytes()
 }
