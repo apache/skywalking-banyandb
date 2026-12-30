@@ -206,7 +206,8 @@ func TestFunctionRegistryCopiesDeclarations(t *testing.T) {
 	require.Equal(t, FunctionID("NUM"), id)
 	_, ok = r.Lookup("other")
 	require.False(t, ok)
-	require.Empty(t, DefaultFunctionRegistry().entries)
+	_, ok = DefaultFunctionRegistry().Lookup("NUM_ALIAS")
+	require.False(t, ok)
 	_, err = ResolveExpressionWithRegistry(callExpr("num_alias", expressionInt(2)), r)
 	require.NoError(t, err)
 	_, err = ResolveExpression(callExpr("NUM", expressionInt(2)))
@@ -227,4 +228,9 @@ func TestFunctionRegistryDefaultIsolation(t *testing.T) {
 	*handle = *testCallRegistry(t)
 	_, found := DefaultFunctionRegistry().Lookup("NUM")
 	require.False(t, found)
+	for _, name := range []string{"lower", "Upper", "LENGTH", "trim", "sUbStR", "concat"} {
+		id, ok := DefaultFunctionRegistry().Lookup(name)
+		require.True(t, ok, name)
+		require.Equal(t, FunctionID(strings.ToUpper(name)), id)
+	}
 }

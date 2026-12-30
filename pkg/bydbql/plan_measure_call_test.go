@@ -130,7 +130,7 @@ func TestMeasureCallRegistryIsolation(t *testing.T) {
 	}
 	for _, name := range []string{
 		"ABS", "CEIL", "CEILING", "FLOOR", "ROUND", "POWER", "POW", "SQRT",
-		"LOWER", "UPPER", "LENGTH", "TRIM", "SUBSTR", "CONCAT", "DATE_TRUNC", "DATE_PART", "TZ", "FN",
+		"DATE_TRUNC", "DATE_PART", "TZ", "FN",
 	} {
 		unregistered, parseErr := bydbql.Prepare("SELECT " + name + "(v) FROM g.m")
 		require.NoError(t, parseErr)
@@ -138,6 +138,12 @@ func TestMeasureCallRegistryIsolation(t *testing.T) {
 		require.ErrorIs(t, err, ql.ErrInvalidExpression)
 		require.ErrorContains(t, err, "unknown function")
 	}
+	builtin, err := bydbql.Prepare("SELECT LOWER(host) FROM g.m")
+	require.NoError(t, err)
+	_, err = injected.CompileMeasure(t.Context(), builtin)
+	require.ErrorIs(t, err, ql.ErrInvalidExpression)
+	_, err = injected.WithFunctionRegistry(nil).CompileMeasure(t.Context(), builtin)
+	require.NoError(t, err)
 }
 
 func TestMeasureCallBindingBeforeEmptyScan(t *testing.T) {
