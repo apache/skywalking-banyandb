@@ -5,8 +5,40 @@ This documentation guides the release manager to release the SkyWalking BanyanDB
 ## Prerequisites
 
 1. Close(if finished, or move to next milestone otherwise) all issues in the current milestone from [skywalking-banyandb](https://github.com/apache/skywalking-banyandb/milestones) and [skywalking](https://github.com/apache/skywalking/milestones), create a new milestone if needed.
-2. Update [CHANGES.md](../CHANGES.md).
+2. Generate, review and commit the notes of the version in [CHANGES.md](../CHANGES.md), as described in [Write the release notes](#write-the-release-notes). They must be merged before you create the tag.
 
+## Write the release notes
+
+Contributors do not edit `CHANGES.md`. They write a "Release note" section in the pull request description, and `scripts/release_notes.py` collects these sections. It needs Python 3 and the [GitHub CLI](https://cli.github.com/), logged in with `gh auth login`.
+
+1. Create a branch from the one you release from. For a patch release, that is the release branch, such as `0.12.x`.
+
+    ```shell
+    export VERSION=<the version to release>
+    export PREVIOUS=<the last released version, patch releases included>
+    export BASE=<main, or the release branch>
+    git fetch origin --tags
+    git checkout -b "release-notes-$VERSION" "origin/$BASE"
+    ```
+
+1. Print the notes without changing the file.
+
+    ```shell
+    scripts/release_notes.py --version "$VERSION" --since "v$PREVIOUS" --dry-run
+    ```
+
+    The script takes the pull requests from the commits since the previous tag, and lists what needs your attention:
+
+    * Pull requests without a "Release note" section, for which it uses the title. Edit their descriptions on GitHub, with a note or `NONE`, and run the script again.
+    * Pull requests that edited `CHANGES.md` or are already listed there. It skips them, so check that their entries are present.
+    * Pull requests that the previous release already contains as cherry-picks. It skips them.
+    * Commits that were cherry-picked, and commits without a pull request. Add an entry by hand for the latter if users notice the change.
+
+1. Run the same command without `--dry-run` to add the notes to `CHANGES.md`. It keeps the existing entries, and running it again adds only pull requests that are not listed yet.
+
+1. Review the wording and the headings, commit the file, and get it merged with a pull request.
+
+1. After a patch release, copy its section to `CHANGES.md` on `main`.
 
 ## Add your GPG public key to Apache svn
 
