@@ -20,6 +20,7 @@ package data_collect_test
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -52,9 +53,10 @@ const (
 
 // testCluster is some data nodes behind one liaison.
 type testCluster struct {
-	conn  *grpc.ClientConn
-	addr  string // of the liaison
-	stops []func()
+	conn   *grpc.ClientConn
+	config *setup.ClusterConfig
+	addr   string // of the liaison
+	stops  []func()
 }
 
 func (c *testCluster) stop() {
@@ -76,6 +78,7 @@ func startCluster(nodes int, loaders ...func(ctx context.Context, registry schem
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	c := &testCluster{stops: []func(){cleanup}}
 	config := setup.PropertyClusterConfig(setup.NewDiscoveryFileWriter(tmpDir))
+	c.config = config
 	for range nodes {
 		_, _, _, closeFn := setup.DataNodeWithAddrAndDir(config, "--stream-flush-timeout=500ms") //nolint:dogsled // only the close func is needed
 		c.stops = append(c.stops, closeFn)
@@ -84,6 +87,10 @@ func startCluster(nodes int, loaders ...func(ctx context.Context, registry schem
 	var closeLiaison func()
 	c.addr, closeLiaison = setup.LiaisonNode(config)
 	c.stops = append(c.stops, closeLiaison)
+	// By IP address: for a name, gRPC also asks the DNS server of the machine for a TXT record.
+	_, port, err := net.SplitHostPort(c.addr)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	c.addr = net.JoinHostPort("127.0.0.1", port)
 	c.conn, err = grpchelper.Conn(c.addr, 10*time.Second, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	c.stops = append(c.stops, func() { _ = c.conn.Close() })

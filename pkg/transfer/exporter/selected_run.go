@@ -77,7 +77,7 @@ func CollectNativeLogs(ctx context.Context, env Env, c NativeLogCollection) (*ma
 }
 
 func collectNativeLogs(ctx context.Context, env Env, c NativeLogCollection, bounds collectionBounds) (entry *manifest.NativeLog, err error) {
-	if err = c.Scope.check(); err != nil {
+	if err = c.Scope.Check(); err != nil {
 		return nil, exitcode.Exit(exitcode.ExitUsage, "%w", err)
 	}
 	if c.Output != "" {

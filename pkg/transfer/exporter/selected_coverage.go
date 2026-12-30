@@ -45,8 +45,8 @@ type NativeLogScope struct {
 // maxTuples is the most tuples a node accepts, the rule of Selection.tuples in the protocol.
 const maxTuples = 64
 
-// check refuses a scope no node would accept, before anything is asked of the cluster.
-func (s *NativeLogScope) check() error {
+// Check refuses a scope no node would accept, before anything is asked of the cluster.
+func (s *NativeLogScope) Check() error {
 	switch {
 	case s.Group == "" || s.Stream == "":
 		return errors.New("no stream to collect from")
