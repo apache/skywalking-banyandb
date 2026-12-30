@@ -1246,27 +1246,28 @@ func getGroupNames(groups []*commonv1.Group) []string {
 	return names
 }
 
+// cycleGroups keeps index fallback and physical routing on the same metadata snapshot.
+type cycleGroups []*commonv1.Group
+
+func (groups cycleGroups) ListGroup(_ context.Context) ([]*commonv1.Group, error) {
+	return groups, nil
+}
+
 func (l *lifecycleService) loadCloudGroupsIndex(ctx context.Context, allGroups []*commonv1.Group) *cloud.GroupsIndex {
 	if l.cloudGroupsIndexPath == "" {
 		return nil
 	}
 	var lister cloud.GroupLister
-	if l.metadata != nil {
-		lister = l.metadata.GroupRegistry()
+	if allGroups != nil {
+		lister = cycleGroups(allGroups)
 	}
 	opID := uuid.NewString()
 	start := time.Now()
 	idxLogger := logger.GetLogger("cloud", "index")
 	idx, rebuilt, err := cloud.LoadOrRebuildIndex(ctx, l.cloudGroupsIndexPath, lister)
 	if err != nil {
-		if allGroups == nil {
-			idxLogger.Error().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Dur("duration", time.Since(start)).Err(err).Msg("failed to load cloud groups index")
-			return nil
-		}
-		idx = cloud.BuildIndex(allGroups, time.Now())
-		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).
-			Dur("duration", time.Since(start)).Err(err).Msg("rebuilt cloud groups index in memory from metadata")
-		return idx
+		idxLogger.Error().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Dur("duration", time.Since(start)).Err(err).Msg("failed to load cloud groups index")
+		return nil
 	}
 	if rebuilt {
 		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).

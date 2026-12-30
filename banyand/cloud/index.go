@@ -50,15 +50,17 @@ type GroupsIndex struct {
 	UpdatedAtNanos int64        `json:"updated_at_nanos"`
 }
 
-// LookupStage returns the indexed GroupEntry matching (groupName, stageName), if present.
+// LookupStage searches the sorted index for the GroupEntry matching (groupName, stageName), if present.
 func (idx *GroupsIndex) LookupStage(groupName, stageName string) (GroupEntry, bool) {
 	if idx == nil || groupName == "" || stageName == "" {
 		return GroupEntry{}, false
 	}
-	for _, entry := range idx.Groups {
-		if entry.Name == groupName && entry.CloudStage == stageName {
-			return entry, true
-		}
+	i := sort.Search(len(idx.Groups), func(i int) bool {
+		entry := idx.Groups[i]
+		return entry.Name > groupName || (entry.Name == groupName && entry.CloudStage >= stageName)
+	})
+	if i < len(idx.Groups) && idx.Groups[i].Name == groupName && idx.Groups[i].CloudStage == stageName {
+		return idx.Groups[i], true
 	}
 	return GroupEntry{}, false
 }
@@ -172,6 +174,7 @@ func ReadIndex(path string) (*GroupsIndex, error) {
 	if idx.Groups == nil {
 		return nil, fmt.Errorf("invalid cloud groups index %q: missing groups field", path)
 	}
+	sortEntries(idx.Groups)
 	return &idx, nil
 }
 

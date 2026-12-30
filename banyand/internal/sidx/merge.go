@@ -120,6 +120,10 @@ func (s *sidx) mergeParts(fileSystem fs.FileSystem, closeCh <-chan struct{}, par
 	}()
 
 	pm, err := mergeBlocks(closeCh, bw, br, conflictTags, keep)
+	if err != nil {
+		// Only a successful merge reaches Flush, which closes the output writers.
+		bw.writers.MustClose()
+	}
 	releaseBlockWriter(bw)
 	releaseBlockReader(br)
 	for i := range pii {

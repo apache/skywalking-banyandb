@@ -104,6 +104,23 @@ func TestWriteAndReadIndex(t *testing.T) {
 		require.Equal(t, DefaultCloudGroupsIndexFile, entries[0].Name())
 	})
 
+	t.Run("lookup_after_reading_unsorted_entries", func(t *testing.T) {
+		unsortedPath := filepath.Join(dir, "unsorted.json")
+		entries := []GroupEntry{
+			{Name: "sw_trace", CloudStage: "cold", Target: "trace"},
+			{Name: "sw_metric", CloudStage: "cold", Target: "metric"},
+			{Name: "sw_metric", CloudStage: "archive", Target: "archive"},
+		}
+		require.NoError(t, WriteIndex(unsortedPath, &GroupsIndex{Groups: entries}))
+		idx, err := ReadIndex(unsortedPath)
+		require.NoError(t, err)
+		for _, want := range entries {
+			got, found := idx.LookupStage(want.Name, want.CloudStage)
+			require.True(t, found)
+			require.Equal(t, want, got)
+		}
+	})
+
 	t.Run("empty_groups_serializes_non_null", func(t *testing.T) {
 		emptyPath := filepath.Join(dir, "empty.json")
 		original := &GroupsIndex{UpdatedAtNanos: 1}

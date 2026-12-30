@@ -471,16 +471,20 @@ func TestResolveGroupStage_PureStageSelectionAndDataNodeAgreement(t *testing.T) 
 			},
 		}
 
-		for _, labels := range []map[string]string{{"type": "hot"}, {"type": "warm"}} {
-			dataNodeOpts, _, _, err := pub.ResolveStageResourceOpts(g.ResourceOpts, labels)
-			require.NoError(t, err)
-			lifecycleRes, err := resolveGroupStage(g, labels, l, nil)
-			require.NoError(t, err)
-			require.NotNil(t, lifecycleRes)
-			assert.Equal(t, dataNodeOpts.SegmentInterval.Num, lifecycleRes.segmentInterval.Num,
-				"source segment interval must match data node for %v", labels)
-			assert.Equal(t, dataNodeOpts.Ttl.Num, lifecycleRes.accumulatedTTL.Num,
-				"accumulated TTL must match data node for %v", labels)
+		for _, raw := range []string{"", "  ", ",", " , , "} {
+			coldStage.NodeSelector = raw
+			for _, labels := range []map[string]string{{"type": "hot"}, {"type": "warm"}} {
+				dataNodeOpts, _, _, err := pub.ResolveStageResourceOpts(g.ResourceOpts, labels)
+				require.NoError(t, err)
+				lifecycleRes, err := resolveGroupStage(g, labels, l, nil)
+				require.NoError(t, err)
+				require.NotNil(t, lifecycleRes, "labels %v selector %q", labels, raw)
+				assert.Equal(t, labels["type"], lifecycleRes.sourceStage)
+				assert.Equal(t, dataNodeOpts.SegmentInterval.Num, lifecycleRes.segmentInterval.Num,
+					"source segment interval must match data node for %v", labels)
+				assert.Equal(t, dataNodeOpts.Ttl.Num, lifecycleRes.accumulatedTTL.Num,
+					"accumulated TTL must match data node for %v", labels)
+			}
 		}
 	})
 }

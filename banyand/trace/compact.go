@@ -110,7 +110,6 @@ func compactCompanionSidxParts(
 		outSidxPath, mergeErr := sidx.CompactParts(ctx, fileSystem, srcSidxPaths, dstSidxRoot, dstPartID)
 		if mergeErr != nil {
 			removeSidxPartOutputs(fileSystem, created)
-			fileSystem.MustRMAll(sidxPartPath(dstRoot, name, dstPartID))
 			return fmt.Errorf("compact trace sidx %q: %w", name, mergeErr)
 		}
 		created = append(created, outSidxPath)

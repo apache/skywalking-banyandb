@@ -102,6 +102,20 @@ func TestCompactParts(t *testing.T) {
 		require.NoError(t, err, "compacted trace part 10 must have a matching compacted sidx part")
 		require.Equal(t, uint64(2), sidxMeta.TotalCount)
 
+		t.Run("preserves_existing_sidx_on_destination_collision", func(t *testing.T) {
+			existing := sidxPartPath(sidxDstRoot, "latency", 12)
+			require.NoError(t, os.MkdirAll(existing, 0o755))
+			sentinel := filepath.Join(existing, "sentinel")
+			require.NoError(t, os.WriteFile(sentinel, []byte("keep"), 0o600))
+
+			_, compactErr := CompactParts(t.Context(), fileSystem, []string{cp1, cp2}, sidxDstRoot, 12)
+			require.Error(t, compactErr)
+			require.NoDirExists(t, partPath(sidxDstRoot, 12))
+			data, readErr := os.ReadFile(sentinel)
+			require.NoError(t, readErr)
+			require.Equal(t, "keep", string(data))
+		})
+
 		// Regression guard for F20: failing a second compaction into the same sidxDstRoot
 		// must clean only the failed dstPartID outputs and keep part 10's sidx intact.
 		badSrcRoot := t.TempDir()

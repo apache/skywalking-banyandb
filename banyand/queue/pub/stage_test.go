@@ -203,3 +203,15 @@ func TestResolveStageResourceOpts_SkipsSelectorlessCloudStage(t *testing.T) {
 		require.Equal(t, uint32(38), resolved.GetTtl().GetNum())
 	})
 }
+
+func TestStageMatchesNode_EmptyCriteria(t *testing.T) {
+	labels := map[string]string{"type": "hot"}
+	for _, raw := range []string{"", "  ", ",", " , , "} {
+		matched, err := StageMatchesNode(raw, true, labels)
+		require.NoError(t, err)
+		require.False(t, matched, "cloud selector %q", raw)
+		matched, err = StageMatchesNode(raw, false, labels)
+		require.NoError(t, err)
+		require.True(t, matched, "physical selector %q", raw)
+	}
+}

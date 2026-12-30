@@ -151,6 +151,23 @@ func TestLoadCloudGroupsIndex(t *testing.T) {
 	require.Len(t, idx.Groups, 1)
 	require.Equal(t, "sw_metric", idx.Groups[0].Name)
 
+	t.Run("fallback_uses_cycle_snapshot_after_registry_changes", func(t *testing.T) {
+		registry := &stubGroupRegistry{groups: []*commonv1.Group{g}}
+		service := &lifecycleService{
+			cloudGroupsIndexPath: filepath.Join(t.TempDir(), cloud.DefaultCloudGroupsIndexFile),
+			metadata:             &stubLifecycleMetaRepo{groupReg: registry},
+			l:                    logger.GetLogger("test"),
+		}
+		ctx := context.Background()
+		_, snapshot, err := service.getGroupsToProcess(ctx, NewProgress("", service.l))
+		require.NoError(t, err)
+		registry.groups = nil
+		got := service.loadCloudGroupsIndex(ctx, snapshot)
+		entry, found := got.LookupStage("sw_metric", "cold")
+		require.True(t, found)
+		require.Equal(t, "bucket-1", entry.Target)
+	})
+
 	t.Run("loads_from_property_root_default", func(t *testing.T) {
 		propRoot := t.TempDir()
 		defaultIdxPath := filepath.Join(propRoot, "property", "cloud", cloud.DefaultCloudGroupsIndexFile)

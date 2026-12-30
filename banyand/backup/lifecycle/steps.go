@@ -344,17 +344,6 @@ func validateGroupIntervals(g *commonv1.Group) (*commonv1.ResourceOpts, error) {
 	return ro, nil
 }
 
-func stageMatchesNode(st *commonv1.LifecycleStage, cloudStage bool, nodeLabels map[string]string) (bool, error) {
-	if cloudStage && st.NodeSelector == "" {
-		return false, nil
-	}
-	selector, parseErr := pub.ParseLabelSelector(st.NodeSelector)
-	if parseErr != nil {
-		return false, errors.WithMessagef(parseErr, "failed to parse node selector %s", st.NodeSelector)
-	}
-	return selector.Matches(nodeLabels), nil
-}
-
 func logNoNextStage(l *logger.Logger, groupName, stageName string, cloudStage bool) {
 	if l == nil {
 		return
@@ -422,7 +411,7 @@ func resolveGroupStage(
 	for i, st := range ro.Stages {
 		ttlTime.Num += st.Ttl.Num
 		cloudStage := isCloudStage(g.Metadata.Name, st, cloudIdx)
-		matched, matchErr := stageMatchesNode(st, cloudStage, nodeLabels)
+		matched, matchErr := pub.StageMatchesNode(st.GetNodeSelector(), cloudStage, nodeLabels)
 		if matchErr != nil {
 			return nil, matchErr
 		}
