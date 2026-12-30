@@ -74,7 +74,10 @@ func (s *windowedFlow) buildTopNConfig(topNum int, opts []any) *topNConfig {
 type topNAggregatorGroup[K TopSortKey] struct {
 	aggregatorGroup  map[string]*topNAggregator[K]
 	sortKeyExtractor func(flow.StreamRecord) K
-	config           topNConfig
+	// dirtyGroups lists the aggregators changed since the last snapshot, so that Dirty and Snapshot
+	// cost what has changed and not the number of groups.
+	dirtyGroups []*topNAggregator[K]
+	config      topNConfig
 }
 
 // topNAggregator implements TopN aggregation using a generic heap.
@@ -82,6 +85,7 @@ type topNAggregator[K TopSortKey] struct {
 	group *topNAggregatorGroup[K]
 	heap  *topNHeap[K]
 	dict  map[uint64]K
+	name  string
 	dirty bool
 }
 
@@ -147,11 +151,8 @@ func (t *topNAggregatorGroup[K]) Add(input []flow.StreamRecord) {
 }
 
 func (t *topNAggregatorGroup[K]) Snapshot() interface{} {
-	groupRanks := make(map[string][]*Tuple2[K])
-	for group, aggregator := range t.aggregatorGroup {
-		if !aggregator.dirty {
-			continue
-		}
+	groupRanks := make(map[string][]*Tuple2[K], len(t.dirtyGroups))
+	for _, aggregator := range t.dirtyGroups {
 		aggregator.dirty = false
 		entries := aggregator.heap.iterAll()
 		items := make([]*Tuple2[K], 0, aggregator.heap.totalRecords())
@@ -170,8 +171,9 @@ func (t *topNAggregatorGroup[K]) Snapshot() interface{} {
 				return items[i].V1 > items[j].V1
 			})
 		}
-		groupRanks[group] = items
+		groupRanks[aggregator.name] = items
 	}
+	t.dirtyGroups = t.dirtyGroups[:0]
 	if len(groupRanks) > 0 {
 		if t.config.l != nil {
 			if e := t.config.l.Debug(); e.Enabled() {
@@ -191,12 +193,7 @@ func (t *topNAggregatorGroup[K]) Snapshot() interface{} {
 }
 
 func (t *topNAggregatorGroup[K]) Dirty() bool {
-	for _, aggregator := range t.aggregatorGroup {
-		if aggregator.dirty {
-			return true
-		}
-	}
-	return false
+	return len(t.dirtyGroups) > 0
 }
 
 func (t *topNAggregatorGroup[K]) getOrCreateGroup(group string) *topNAggregator[K] {
@@ -214,6 +211,7 @@ func (t *topNAggregatorGroup[K]) getOrCreateGroup(group string) *topNAggregator[
 		group: t,
 		heap:  newTopNHeap(lessFn),
 		dict:  make(map[uint64]K),
+		name:  group,
 	}
 	return t.aggregatorGroup[group]
 }
@@ -236,9 +234,16 @@ func (t *topNAggregator[K]) doCleanUp() {
 }
 
 func (t *topNAggregator[K]) put(key uint64, sortKey K, data flow.StreamRecord) {
-	t.dirty = true
+	t.markDirty()
 	t.heap.put(sortKey, data)
 	t.dict[key] = sortKey
+}
+
+func (t *topNAggregator[K]) markDirty() {
+	if !t.dirty {
+		t.dirty = true
+		t.group.dirtyGroups = append(t.group.dirtyGroups, t)
+	}
 }
 
 func (t *topNAggregator[K]) checkSortKeyInBufferRange(sortKey K) bool {
