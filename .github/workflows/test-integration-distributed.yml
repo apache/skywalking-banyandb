@@ -50,7 +50,7 @@ jobs:
         ${{ matrix.lane == 'Remainder' && format('--skip-package=/query,/multi_segments{0}', inputs.skip-packages) || '' }}
       timeout-minutes: 60
       pkg: >-
-        ${{ matrix.lane == 'Query' && './test/integration/distributed/query/... ./test/integration/distributed/querybench/...'
+        ${{ matrix.lane == 'Query' && './test/integration/distributed/query/... ./test/integration/distributed/query_budget/... ./test/integration/distributed/querybench/...'
         || matrix.lane == 'Multi Segments' && './test/integration/distributed/multi_segments/...'
         || './test/integration/distributed/...' }}
       coverage-flag: integration-distributed
