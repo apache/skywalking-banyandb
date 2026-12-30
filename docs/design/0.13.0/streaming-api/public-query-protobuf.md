@@ -28,7 +28,9 @@ are hard ceilings, with separate bounded control-event caps. Final statistics
 remain optional. Execution tracing (`trace=true`) is initially rejected before
 output; ordinary trace lookup/search and unary execution tracing are distinct.
 
-Status: **partially implemented on main for 0.13.0**, checked on 2026-12-25.
+Status: **implemented on main for 0.13.0** (baseline public streaming; shared
+fragmentation and span-level trace streaming remain proposed follow-up work),
+checked on 2026-12-28.
 The shared protocol and native trace streaming are merged in
 [#1547](https://github.com/apache/skywalking-banyandb/pull/1547), BydbQL trace
 streaming in [#1548](https://github.com/apache/skywalking-banyandb/pull/1548), and
@@ -38,13 +40,13 @@ streaming in [#1548](https://github.com/apache/skywalking-banyandb/pull/1548), a
 Native measure streaming is in
 [#1555](https://github.com/apache/skywalking-banyandb/pull/1555). BydbQL measure
 streaming is in [#1556](https://github.com/apache/skywalking-banyandb/pull/1556).
-The stream data model remains pending. The stream timestamp-window option below is still a proposal, not a
-feature of the implemented trace API. BydbQL streaming currently rejects
-stream, property and dedicated TopN statements with UNIMPLEMENTED before output.
+Native stream-model streaming (including `stream_deduplication_window`) is in
+[#1578](https://github.com/apache/skywalking-banyandb/pull/1578), and BydbQL
+stream-model streaming is implemented. BydbQL streaming rejects property and
+dedicated TopN statements with UNIMPLEMENTED before output.
 Existing unary APIs remain available.
 
-Shared fragmentation is proposed follow-up scope for these merged implementations
-and the open stream API [#1578](https://github.com/apache/skywalking-banyandb/pull/1578).
+Shared fragmentation is proposed follow-up scope for these merged implementations.
 Agree the revised contract before model adoption; use separate dependent PRs,
 without retroactively changing the original submissions' acceptance criteria.
 See [delivery and contributor coordination](shared-fragmentation.md#delivery-and-contributor-coordination).
@@ -134,11 +136,12 @@ clients do not receive shard IDs, reducer partials, or internal ordering columns
 
 ## BydbQL streaming
 
-Implementation status: the protobufs, the dispatcher, the gateway route and the
-trace and measure paths are implemented. Stream statements return UNIMPLEMENTED
-until their model tracker adds a path. A client chooses streaming by calling this
-RPC (`bydbctl query --stream` does, for trace); unary `BydbQLService.Query` is
-unchanged and is removed later, as [README section 5.4](README.md#54-bydbql) plans.
+Implementation status: the protobufs, the dispatcher, the gateway route, and the
+trace, measure, and stream paths are implemented. Property and dedicated TopN
+statements return UNIMPLEMENTED; use `BydbQLService.Query` for them. A client
+chooses streaming by calling this RPC (`bydbctl query --stream` does, for trace);
+unary `BydbQLService.Query` is unchanged and is removed later, as
+[README section 5.4](README.md#54-bydbql) plans.
 
 Add `BydbQLService.StreamQuery` in the same milestone as the model APIs. A user
 can submit the same query text and bound parameters as unary BydbQL Query and
