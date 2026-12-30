@@ -38,7 +38,6 @@ import (
 const (
 	maxSelectionTermCount      = 1 << 16
 	maxSelectionTermLength     = 64 << 10
-	maxSelectionDictionarySize = 64 << 20
 	selectionPostingBatchSize  = 1024
 	selectionDecodeReadSize    = 32 << 10
 	maxFrequencyChunkCount     = 1 << 20
@@ -48,6 +47,10 @@ const (
 	fstValueEncodingOneHit     = uint64(0x8000000000000000)
 	fstValueDocumentMask       = uint64(0x000000007fffffff)
 )
+
+// maxSelectionDictionarySize bounds the heap copy of a dictionary read from a file. Only tests change it, to cross the
+// bound without encoding a dictionary of that size.
+var maxSelectionDictionarySize uint64 = 64 << 20
 
 // ErrInvalidSelection is the sentinel reported when a caller asks for a term
 // selection the reader will not serve: one that names no field, that carries
