@@ -1177,7 +1177,7 @@ There can be at most 64 combinations of `--node` and `--level`.
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | saved: every row that the nodes held is there, and every `--node` has rows in every `--level` |
+| `0` | saved: every row that was on disk when the data nodes took their snapshots is there, and every `--node` has rows in every `--level` |
 | `1` | bad flags, or the servers do not store their logs |
 | `2` | nothing was collected: the folder exists, no liaison can be used, permission denied, or another export session is held |
 | `3` | failed, `--timeout` or Ctrl-C |
@@ -1185,7 +1185,10 @@ There can be at most 64 combinations of `--node` and `--level`.
 
 Good to know:
 
-- The `rca` block of `manifest.json` tells what the files prove. When a limit was reached, every row before `coveredUntil` is there.
+- The run reads a snapshot, which holds only the rows that were already flushed to disk. Rows still in memory are missing, and the run ends
+  with `0` all the same. So wait at least one flush interval (`--stream-flush-timeout` of the servers) after `--end` before you collect.
+- The `rca` block of `manifest.json` tells what the files prove. When a limit was reached, every row of the snapshot before `coveredUntil`
+  is there.
 - No rows does not mean that a node was down. It can also have logged nothing in that level.
 - A folder without `manifest.json` is not evidence.
 - A run takes the only export session of the cluster and releases it at the end. A run that fails after it created the session keeps it and
