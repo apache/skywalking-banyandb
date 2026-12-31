@@ -225,6 +225,9 @@ jobs:
       - name: Lint (server)
         run: npm run -w server lint
 
+      - name: Test (web — unit)
+        run: npm run -w web test
+
       - name: Test (server — unit + contract)
         run: npm run -w server test
 

@@ -591,7 +591,7 @@ To recover, find the cause in the log (`native: persistence failed`), fix the di
 
 Every index of the native engine (the series index of measures, streams and traces, the stream element index, and the property and schema-property stores) updates its own metrics at the event or state change they describe, in the process that owns the index. There is no collector and no polling, so a scrape reads the current values at no extra cost. A healthy index exports **every series below at 0**; a series that is **absent** is unavailable, never healthy. The retired and replaced names in the last table are not exported at all, so do not alert on their absence.
 
-Owners that share a label set (the shards of a segment) share its series: counters add up, and each gauge is the sum of the shards' shares. A shard that closes takes its share out. When the last owner of a label set closes, the series are removed. **Reset scope:** a series is created when its index opens and removed when the last index that reports under the same labels closes, whether by shutdown, rotation or idle reclaim of a segment. A counter therefore restarts at 0 then and after a node restart, which `rate()` and `increase()` handle; do not alert on an absolute `total_errors` value that must survive a segment reclaim. Which indexes report: the series index of measures, streams and traces (labels `group`, `seg`), the stream element index (`group`, `seg`, shared by the shards of a segment), and the property and schema-property stores (`group`, `shard`). The trace secondary index (sidx) is a separate engine with its own metrics and is not covered here, and the short-lived staging indexes of data migrations report nothing.
+Owners that share a label set (the shards of a segment) share its series: counters add up, and each gauge is the sum of the shards' shares. A shard that closes takes its share out. When the last owner of a label set closes, the series are removed. **Reset scope:** a series is created when its index opens and removed when the last index that reports under the same labels closes, whether by shutdown, rotation or idle reclaim of a segment. A counter therefore restarts at 0 then and after a node restart, which `rate()` and `increase()` handle; do not alert on an absolute `total_errors` value that must survive a segment reclaim. Which indexes report: the series index of measures, streams and traces (labels `group`, `seg`), the stream element index (`group`, `seg`, shared by the shards of a segment), and the property and schema-property stores (`group`, `shard`). The trace secondary index (sidx) is a separate engine with its own metrics, described in [Trace Secondary Index Metrics](#trace-secondary-index-sidx-metrics-reference), and the short-lived staging indexes of data migrations report nothing.
 
 | Metric | Kind | Meaning |
 | --- | --- | --- |
@@ -622,6 +622,31 @@ Owners that share a label set (the shards of a segment) share its series: counte
 | `inverted_index_total_index_time` | Use `native_persist_duration_seconds_total` for durable flushes. |
 | `inverted_index_total_merge_started`, `_finished`, `_latency`, `_errors` | Replaced by `native_merge_*`; the native engine has one kind of merge, so the old `type` label (`mem`, `file`) does not exist. |
 | `inverted_index_cache_get_calls`, `_set_calls`, `_misses`, `_entries_count`, `_bytes_size`, `_max_bytes_size` | The old cache does not exist. `native_presence_cache_*` describes the one native cache. |
+
+### Trace Secondary Index (sidx) Metrics (reference)
+
+The trace secondary index (`banyand/internal/sidx`) is a separate engine from the native index above: it stores ordered keys per trace index rule inside every trace shard, and it is not a `native.Owner`. Each sidx instance reports through its own recorder at the event or snapshot change it measures, with no collector and no polling. The names live in their own scope, `banyandb_trace_sidx_*`, so they cannot collide with the trace series index (`banyandb_trace_storage_inverted_index_*`, covered above) or the trace table (`banyandb_trace_tst_*`). Labels are `group`, `seg`, `shard` and `index` (the index rule name). As above, a healthy idle instance exports **every series at 0** and a missing series is unavailable, never healthy.
+
+Instances that share a label set add up, an instance that closes takes its share out, and the series are removed when the last of them closes. A counter therefore restarts at 0 when a segment is closed or reclaimed and after a node restart. sidx has no heap cache, so no cache metric exists, and it has no persistence fault state that refuses writes, so there is no aggregate error counter: each failure kind has its own counter.
+
+| Metric | Kind | Meaning |
+| --- | --- | --- |
+| `elements_written_total` | counter | Elements converted into an in-memory part. Converted is not yet durable: see the flush counters. A node converts only the writes it takes itself, so in a cluster it counts on the liaison, not on data nodes. |
+| `synced_parts_total`, `synced_elements_total` | counter | Parts received from another node and published, and the elements in them. A data node in a cluster gets its parts this way, already in files: its write activity is here, and it neither writes nor flushes them, so `elements_written_total` and the flush counters stay at 0. Every replica counts what it receives. |
+| `write_failed_total` | counter | Write conversions rejected (an invalid element or timestamp range). Attempts, not elements. |
+| `mem_parts`, `file_parts` | gauge | Parts of the published snapshot held in memory and in files. |
+| `mem_elements`, `file_elements` | gauge | Elements in those parts. A merge that prunes rows lowers `file_elements` once its output is published. |
+| `mem_part_bytes`, `file_part_bytes` | gauge | Compressed bytes recorded in the part metadata. These come from the parts, not from a directory scan, so they exclude directory overhead and parts that are being written. |
+| `flush_finished_total`, `flushed_parts_total`, `flush_duration_seconds_total` | counter | Flushes that wrote at least one part, the parts they wrote, and their summed duration. |
+| `flush_aborted_total` | counter | Flushes interrupted by shutdown. Not a failure. |
+| `merge_started_total` | counter | Merges that started. |
+| `merge_finished_total`, `merge_failed_total`, `merge_aborted_total` | counter | How started merges ended. Aborted is a shutdown. `started = finished + failed + aborted + merge_running`. Finished means the merged part was written; it is published (and the gauges move) when the table introduces it. |
+| `merge_duration_seconds_total`, `merge_pruned_rows_total` | counter | Summed duration of finished merges and the rows their retention predicate removed. |
+| `merge_running` | gauge | Merges running now. |
+| `queries_started_total`, `queries_finished_total`, `queries_failed_total`, `queries_canceled_total`, `query_duration_seconds_total` | counter | Queries (sync, streaming, scan and cursor) by outcome. A trace query ordered by an index rule reads that index through one cursor over several instances, and counts once on each instance it reads, so it can count more than once on one label set. It lasts from the start of the cursor until the index is exhausted or the query releases it, including the time the query spends on other data between two reads, and stopping at a limit finishes it. A caller that cancels or lets its deadline pass is `canceled`, not `failed`; a request rejected by validation never started. |
+| `active_queries` | gauge | Queries running now. A value that only grows is a query that never ended. |
+
+The offline tools that open a sidx directly (`banyand/cmd/dump`, the benchmark fixtures) report nothing, because they pass no metrics.
 
 ## Data: Internal Queue
 

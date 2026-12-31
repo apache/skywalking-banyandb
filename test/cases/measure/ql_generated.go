@@ -216,6 +216,14 @@ func renderGeneratedQLCase(base time.Time, testCase qlgen.Case) (string, []byte)
 	return query, []byte(expected)
 }
 
+// verifyGeneratedReadiness runs one readiness query with its own deadline. Comparing a full result takes seconds under
+// the race detector, so queries that share a deadline with each other or with the writes run out of time.
+func verifyGeneratedReadiness(query string, expected []byte, ordered bool) (*measurev1.QueryResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return measuredata.VerifyQL(ctx, SharedContext.Connection, query, expected, ordered)
+}
+
 func writeGeneratedQLFixture(ctx context.Context, conn grpc.ClientConnInterface, writes []*measurev1.WriteRequest) error {
 	stream, streamErr := measurev1.NewMeasureServiceClient(conn).Write(ctx)
 	if streamErr != nil {

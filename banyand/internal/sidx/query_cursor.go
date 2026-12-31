@@ -20,6 +20,7 @@ package sidx
 import (
 	"container/heap"
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -30,6 +31,8 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 )
+
+var errReadPanicked = errors.New("reading a block of the query panicked")
 
 // QueryRow is one row of a QueryCursor.
 type QueryRow struct {
@@ -47,6 +50,7 @@ type QueryRow struct {
 // It is not safe for concurrent use.
 type QueryCursor struct {
 	err        error
+	ctxErr     func() error
 	pm         protector.Memory
 	l          *logger.Logger
 	tagsToLoad map[string]struct{}
@@ -56,6 +60,7 @@ type QueryCursor struct {
 	scan       *blockScanner
 	metrics    *batchMetrics
 	snapshots  []*Snapshot
+	finishers  []func(error)
 	req        QueryRequest
 	blockBytes uint64
 	exhausted  bool
@@ -63,7 +68,21 @@ type QueryCursor struct {
 
 // NewQueryCursor starts a query over snapshots. It takes over the references to them, which Close releases. The request
 // must be valid; MaxBatchSize does not limit the rows.
+//
+// The query is counted in the metrics of every instance whose snapshot it reads, from this call until Close.
 func NewQueryCursor(ctx context.Context, req QueryRequest, snapshots []*Snapshot, pm protector.Memory, l *logger.Logger) *QueryCursor {
+	finishers := make([]func(error), 0, len(snapshots))
+	for _, snap := range snapshots {
+		finishers = append(finishers, snap.rec.beginQuery())
+	}
+	ctxErr := ctx.Err
+	c := newQueryCursor(ctx, req, snapshots, pm, l)
+	c.finishers, c.ctxErr = finishers, ctxErr
+	return c
+}
+
+// newQueryCursor starts a query that records no metrics, for a caller that counts it itself.
+func newQueryCursor(ctx context.Context, req QueryRequest, snapshots []*Snapshot, pm protector.Memory, l *logger.Logger) *QueryCursor {
 	req.omitTags = true
 	minKey, maxKey := extractKeyRange(req)
 	asc := extractOrdering(req)
@@ -115,6 +134,8 @@ func (c *QueryCursor) Next(ctx context.Context) (QueryRow, bool, error) {
 		if c.exhausted {
 			return QueryRow{}, false, nil
 		}
+		// A read that panics leaves this error, so that Close counts the query as failed.
+		c.err = errReadPanicked
 		c.err = c.readBlock(ctx)
 	}
 	return QueryRow{}, false, c.err
@@ -203,6 +224,7 @@ func (c *QueryCursor) Close() {
 	if c.it == nil {
 		return
 	}
+	c.finish()
 	releaseIter(c.it)
 	releaseBlockCursorHeap(c.heap)
 	c.it, c.heap, c.exhausted = nil, &blockCursorHeap{}, true
@@ -223,4 +245,20 @@ func (c *QueryCursor) Close() {
 	c.span.Tagf("elements_deduplicated", "%d", c.metrics.elementsDeduplicated.Load())
 	c.span.Tagf("blocks_skipped", "%d", c.metrics.blocksSkipped.Load())
 	finalizeStreamingSpan(c.span, &c.err)
+}
+
+// finish ends the query in the metrics. A caller may stop before the last row, which finishes the query unless the
+// caller's context has ended.
+func (c *QueryCursor) finish() {
+	if len(c.finishers) == 0 {
+		return
+	}
+	err := c.err
+	if err == nil && !c.exhausted {
+		err = c.ctxErr()
+	}
+	for _, end := range c.finishers {
+		end(err)
+	}
+	c.finishers = nil
 }

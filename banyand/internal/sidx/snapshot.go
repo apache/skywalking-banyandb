@@ -29,8 +29,14 @@ import (
 // It provides safe concurrent access to parts through reference counting and
 // enables queries to work with a consistent view of data.
 type Snapshot struct {
+	// rec is the recorder of the instance that published the snapshot. A query over the snapshot is counted on it.
+	rec *Recorder
+
 	// parts contains all active parts sorted by epoch (oldest first)
 	parts []*partWrapper
+
+	// received describes the parts this snapshot adds that came from another node, until it is published.
+	received snapshotState
 
 	// ref is the atomic reference counter for safe concurrent access
 	ref int32
@@ -201,6 +207,7 @@ func (s *Snapshot) reset() {
 	}
 
 	s.parts = s.parts[:0]
+	s.rec, s.received = nil, snapshotState{}
 	s.ref = 0
 }
 

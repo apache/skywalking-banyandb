@@ -172,6 +172,9 @@ type localNodeStream struct {
 
 func (n *localNodeStream) Node() string { return "local" }
 
+// Stage implements NodeStream.
+func (*localNodeStream) Stage() int { return 0 }
+
 // Next implements NodeStream.
 func (n *localNodeStream) Next(ctx context.Context) (bus.Message, error) {
 	select {

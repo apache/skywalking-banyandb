@@ -82,12 +82,11 @@ func registerGeneratedQLNativeAggregateScenarios(suite qlgen.Suite, base *time.T
 }
 
 func prepareGeneratedNativeAggregateFixtures(base time.Time, fixtures []qlgen.AggregateFixture) {
-	ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
-	defer cancel()
 	registry := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection)
 	indexRegistry := databasev1.NewIndexRuleRegistryServiceClient(SharedContext.Connection)
 	bindingRegistry := databasev1.NewIndexRuleBindingRegistryServiceClient(SharedContext.Connection)
 	for _, fixture := range fixtures {
+		ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
 		_, indexErr := indexRegistry.Create(ctx, &databasev1.IndexRuleRegistryServiceCreateRequest{IndexRule: qlgen.T08FixtureIndexRule(fixture.Name)})
 		gm.Expect(indexErr).NotTo(gm.HaveOccurred())
 		_, bindingErr := bindingRegistry.Create(ctx, &databasev1.IndexRuleBindingRegistryServiceCreateRequest{
@@ -99,6 +98,7 @@ func prepareGeneratedNativeAggregateFixtures(base time.Time, fixtures []qlgen.Ag
 		gm.Expect(createErr).NotTo(gm.HaveOccurred())
 		registered, getErr := registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 		gm.Expect(getErr).NotTo(gm.HaveOccurred())
+		cancel()
 		writes := qlgen.T08FixtureWrites(fixture.Name, base)
 		for ordinal, request := range writes {
 			request.Metadata = nil
@@ -114,7 +114,7 @@ func prepareGeneratedNativeAggregateFixtures(base time.Time, fixtures []qlgen.Ag
 		}, flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
 		for _, c := range fixture.Cases {
 			gm.Eventually(func() error {
-				return executeGeneratedReuseCall(ctx, base, c)
+				return executeGeneratedReuseCall(context.Background(), base, c)
 			}, flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
 		}
 	}

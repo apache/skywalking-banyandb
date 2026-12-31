@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
@@ -53,7 +54,9 @@ type sidx struct {
 	snapshot     *Snapshot
 	l            *logger.Logger
 	pm           protector.Memory
+	rec          *Recorder
 	root         string
+	state        snapshotState
 	totalQueries atomic.Int64
 	totalWrites  atomic.Int64
 	mu           sync.RWMutex
@@ -74,6 +77,7 @@ func NewSIDX(fileSystem fs.FileSystem, opts *Options) (SIDX, error) {
 		l:          logger.GetLogger().Named("sidx"),
 		pm:         opts.Memory,
 		root:       opts.Path,
+		rec:        opts.Metrics.Bind(opts.MetricLabels...),
 	}
 
 	// Initialize sidx
@@ -86,6 +90,7 @@ func (s *sidx) ConvertToMemPart(reqs []WriteRequest, segmentID int64, minTimesta
 	// Validate requests
 	for _, req := range reqs {
 		if err := req.Validate(); err != nil {
+			s.rec.writeFailed()
 			return nil, err
 		}
 	}
@@ -109,8 +114,10 @@ func (s *sidx) ConvertToMemPart(reqs []WriteRequest, segmentID int64, minTimesta
 	mp.partMetadata.MaxTimestamp = maxTimestamp
 	// Validate timestamp range if both bounds are provided
 	if minTimestamp != nil && maxTimestamp != nil && *minTimestamp > *maxTimestamp {
+		s.rec.writeFailed()
 		return nil, fmt.Errorf("invalid timestamp range: minTimestamp (%d) > maxTimestamp (%d)", *minTimestamp, *maxTimestamp)
 	}
+	s.rec.written(len(reqs))
 	return mp, nil
 }
 
@@ -148,6 +155,7 @@ func (s *sidx) Flush(closeCh <-chan struct{}, partIDsToFlush map[uint64]struct{}
 	if len(snap.parts) == 0 {
 		return nil, nil
 	}
+	flushStart := time.Now()
 
 	// Create flush introduction
 	flushIntro := generateFlusherIntroduction()
@@ -164,6 +172,7 @@ func (s *sidx) Flush(closeCh <-chan struct{}, partIDsToFlush map[uint64]struct{}
 		case <-closeCh:
 			flushIntro.ReleaseFlushedParts()
 			flushIntro.Release()
+			s.rec.flushAbandoned()
 			return nil, ErrFlushInterrupted
 		default:
 		}
@@ -185,6 +194,9 @@ func (s *sidx) Flush(closeCh <-chan struct{}, partIDsToFlush map[uint64]struct{}
 				Int("part_ids_to_flush_count", len(partIDsToFlush)).
 				Msg("part ids to flush count does not match flushed count")
 		}
+	}
+	if len(flushIntro.flushed) > 0 {
+		s.rec.flushed(len(flushIntro.flushed), time.Since(flushStart))
 	}
 	return flushIntro, nil
 }
@@ -248,7 +260,9 @@ func (s *sidx) Close() error {
 		s.snapshot.decRef()
 		s.snapshot = nil
 	}
+	s.syncState(nil)
 	s.mu.Unlock()
+	s.rec.close()
 
 	return nil
 }
@@ -293,6 +307,23 @@ func (s *sidx) ReplaceSnapshot(next *Snapshot) {
 		s.snapshot.DecRef()
 	}
 	s.snapshot = next
+	s.syncState(next)
+}
+
+// syncState moves the exported state gauges to describe snp. The caller holds
+// s.mu, or owns s exclusively while it is being constructed.
+func (s *sidx) syncState(snp *Snapshot) {
+	if s.rec == nil {
+		return
+	}
+	if snp != nil {
+		snp.rec = s.rec
+		s.rec.synced(snp.received)
+		snp.received = snapshotState{}
+	}
+	next := stateOf(snp)
+	s.rec.stateChanged(next.minus(s.state))
+	s.state = next
 }
 
 // PrepareMemPart prepares a transition for introducing a memory part.
@@ -320,6 +351,8 @@ func (s *sidx) PrepareFilePart(partID uint64, partPath string) func(cur *Snapsho
 		part := mustOpenPart(partID, partPath, s.fileSystem)
 		pw := newPartWrapper(nil, part)
 		next.parts = append(next.parts, pw)
+		// Only a part received from another node is introduced from its files.
+		next.received = stateOf(&Snapshot{parts: []*partWrapper{pw}})
 		return next
 	}
 }
@@ -1032,4 +1065,5 @@ func (s *sidx) loadSnapshot(loadedParts, availablePartIDs []uint64) {
 	}
 	snp.acquire()
 	s.snapshot = snp
+	s.syncState(snp)
 }

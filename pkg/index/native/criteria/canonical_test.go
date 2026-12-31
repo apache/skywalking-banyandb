@@ -374,6 +374,7 @@ func canonicalResolvers() map[string]FieldResolver {
 }
 
 func TestCanonicalCriteriaSuite(t *testing.T) {
+	t.Parallel()
 	view, docTerms, total := newCanonicalView(t)
 	all, err := view.MatchTermsSet(context.Background(), differentialUniverse)
 	require.NoError(t, err)

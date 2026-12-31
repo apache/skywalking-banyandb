@@ -257,6 +257,7 @@ func recoverSamplingManifest(path string, progress *Progress, groups map[string]
 	}
 	progress.SnapshotTraceDir = manifest.Snapshot
 	delete(progress.CompletedGroups, manifest.Group)
+	delete(progress.SkippedGroups, manifest.Group)
 	delete(progress.DeletedTraceGroups, manifest.Group)
 	return nil
 }
