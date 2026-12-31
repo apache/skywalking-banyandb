@@ -109,6 +109,7 @@ func (sr *schemaRepo) getSteamingManager(ctx context.Context, source *commonv1.M
 			pipeline: pipeline,
 			nodeID:   sr.nodeID,
 			shardNum: sr.groupShardNum,
+			liaison:  sr.role == databasev1.Role_ROLE_LIAISON,
 		})
 		manager = m.(*topNProcessorManager)
 		return manager
@@ -130,6 +131,7 @@ func (sr *schemaRepo) getSteamingManager(ctx context.Context, source *commonv1.M
 				pipeline: pipeline,
 				nodeID:   sr.nodeID,
 				shardNum: sr.groupShardNum,
+				liaison:  sr.role == databasev1.Role_ROLE_LIAISON,
 			}
 			manager.registeredTasks = append(manager.registeredTasks, pre.registeredTasks...)
 		} else {
@@ -142,6 +144,7 @@ func (sr *schemaRepo) getSteamingManager(ctx context.Context, source *commonv1.M
 			pipeline: pipeline,
 			nodeID:   sr.nodeID,
 			shardNum: sr.groupShardNum,
+			liaison:  sr.role == databasev1.Role_ROLE_LIAISON,
 		}
 	}
 	manager.init(ctx, sourceMeasure.GetSchema())
@@ -388,6 +391,8 @@ type topNStreamingProcessor[K streaming.TopSortKey] struct {
 	writeMu       sync.Mutex
 	sortDirection modelv1.Sort
 	closed        bool
+	// splitGroups tells that a group can span shards which other liaisons rank.
+	splitGroups bool
 }
 
 func newTopNStreamingProcessor[K streaming.TopSortKey](
@@ -580,6 +585,12 @@ func (t *topNStreamingProcessor[K]) writeStreamRecord(record flow.StreamRecord, 
 		if shardErr != nil {
 			return fmt.Errorf("locate the shard of top-n result %s/%s: %w", t.topNSchema.GetMetadata().GetName(), group, shardErr)
 		}
+		// The tags in the block make a merge join the rows of this window instead of keeping the newest one. Only a group
+		// which several liaisons can rank needs that. The others leave them out and don't pay for it.
+		resultTags := &modelv1.TagFamilyForWrite{}
+		if t.splitGroups && shardNum > 1 {
+			resultTags.Tags = entityValues
+		}
 		buf = buf[:0]
 		if buf, err = topNValue.marshal(buf); err != nil {
 			return err
@@ -589,10 +600,8 @@ func (t *topNStreamingProcessor[K]) writeStreamRecord(record flow.StreamRecord, 
 				MessageId: uint64(time.Now().UnixNano()),
 				Metadata:  &commonv1.Metadata{Name: TopNSchemaName, Group: t.topNSchema.GetMetadata().Group},
 				DataPoint: &measurev1.DataPointValue{
-					Timestamp: timestamppb.New(eventTime),
-					TagFamilies: []*modelv1.TagFamilyForWrite{
-						{Tags: entityValues},
-					},
+					Timestamp:   timestamppb.New(eventTime),
+					TagFamilies: []*modelv1.TagFamilyForWrite{resultTags},
 					Fields: []*modelv1.FieldValue{
 						{
 							Value: &modelv1.FieldValue_BinaryData{
@@ -683,6 +692,8 @@ type topNProcessorManager struct {
 	sync.RWMutex
 	enqueueMu sync.Mutex
 	closed    bool
+	// liaison tells that other liaisons may rank the other shards of the source measure.
+	liaison bool
 }
 
 func (manager *topNProcessorManager) init(ctx context.Context, m *databasev1.Measure) {
@@ -848,6 +859,21 @@ func (manager *topNProcessorManager) register(ctx context.Context, topNSchema *d
 	manager.Unlock()
 }
 
+// groupByCoversShardingKey tells whether all the data points of a TopN group are on one shard, so that one liaison
+// ranks the whole group. The shard comes from the sharding key, or from the entity if there is none.
+func groupByCoversShardingKey(m *databasev1.Measure, topNSchema *databasev1.TopNAggregation) bool {
+	shardingTags := m.GetShardingKey().GetTagNames()
+	if len(shardingTags) == 0 {
+		shardingTags = m.GetEntity().GetTagNames()
+	}
+	for _, tagName := range shardingTags {
+		if !slices.Contains(topNSchema.GetGroupByTagNames(), tagName) {
+			return false
+		}
+	}
+	return true
+}
+
 func (manager *topNProcessorManager) start(ctx context.Context, topNSchema *databasev1.TopNAggregation) error {
 	if manager.m == nil {
 		return nil
@@ -863,6 +889,7 @@ func (manager *topNProcessorManager) start(ctx context.Context, topNSchema *data
 		sortDirections = append(sortDirections, topNSchema.GetFieldValueSort())
 	}
 
+	splitGroups := manager.liaison && !groupByCoversShardingKey(manager.m, topNSchema)
 	processorList := make([]topNProcessor, len(sortDirections))
 	for i, sortDirection := range sortDirections {
 		srcCh := make(chan interface{})
@@ -883,13 +910,17 @@ func (manager *topNProcessorManager) start(ctx context.Context, topNSchema *data
 		streamingFlow = streamingFlow.Map(mapper)
 
 		if fieldType == databasev1.FieldType_FIELD_TYPE_FLOAT {
-			processorList[i] = newTopNStreamingProcessor[float64](
+			processor := newTopNStreamingProcessor[float64](
 				manager.m, manager.l, interval, topNSchema, sortDirection, srcCh, streamingFlow, manager.pipeline, manager.nodeID, manager.shardNum,
-			).start(ctx)
+			)
+			processor.splitGroups = splitGroups
+			processorList[i] = processor.start(ctx)
 		} else {
-			processorList[i] = newTopNStreamingProcessor[int64](
+			processor := newTopNStreamingProcessor[int64](
 				manager.m, manager.l, interval, topNSchema, sortDirection, srcCh, streamingFlow, manager.pipeline, manager.nodeID, manager.shardNum,
-			).start(ctx)
+			)
+			processor.splitGroups = splitGroups
+			processorList[i] = processor.start(ctx)
 		}
 	}
 	manager.processorList = append(manager.processorList, processorList...)
