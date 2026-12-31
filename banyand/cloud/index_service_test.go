@@ -19,21 +19,77 @@ package cloud
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/onsi/gomega"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/service"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/test"
 )
+
+type cloudLogRecord struct {
+	fields map[string]any
+	module string
+	level  zerolog.Level
+}
+
+type cloudLogSink struct {
+	records []cloudLogRecord
+	mu      sync.Mutex
+}
+
+func (s *cloudLogSink) Admit(level zerolog.Level, module string, line []byte) {
+	var fields map[string]any
+	_ = json.Unmarshal(line, &fields)
+	s.mu.Lock()
+	s.records = append(s.records, cloudLogRecord{module: module, level: level, fields: fields})
+	s.mu.Unlock()
+}
+
+func (s *cloudLogSink) matching(module string) []cloudLogRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []cloudLogRecord
+	for _, r := range s.records {
+		if r.module == module {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func attachCloudLogSink(t *testing.T) *cloudLogSink {
+	t.Helper()
+	sink := &cloudLogSink{}
+	detach := logger.AttachNativeSink(sink)
+	require.NoError(t, logger.Init(logger.Logging{
+		Env:   "prod",
+		Level: "info",
+		Native: logger.NativeLogging{
+			Enabled: true,
+			Level:   "info",
+			TTLDays: 7,
+		},
+	}))
+	t.Cleanup(func() {
+		detach()
+		_ = logger.Init(logger.Logging{Env: "prod", Level: "info"})
+	})
+	return sink
+}
 
 type stubIndexGroupRegistry struct {
 	schema.Group
@@ -302,4 +358,38 @@ func TestIndexServiceStartupSerializesWatchEvents(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIndexServiceCruiseLogging(t *testing.T) {
+	sink := attachCloudLogSink(t)
+
+	group := makeTestGroup("sw_metric", commonv1.Catalog_CATALOG_MEASURE,
+		&commonv1.LifecycleStage{Name: "cold", Close: true, CloudStorage: &commonv1.CloudStorage{Provider: "s3", Target: "b-cold"}})
+	repo := &stubIndexRepo{groups: &stubIndexGroupRegistry{groups: []*commonv1.Group{group}}}
+
+	svc := NewIndexService(repo, nil)
+	svc.indexPath = filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
+	require.NoError(t, svc.PreRun(context.Background()))
+
+	records := sink.matching("CLOUD.INDEX")
+	require.Len(t, records, 1)
+	require.Equal(t, zerolog.InfoLevel, records[0].level)
+	require.NotEmpty(t, records[0].fields["op_id"])
+	require.Equal(t, float64(1), records[0].fields["entries"])
+	require.Contains(t, records[0].fields, "duration")
+
+	// Rebuild failure emits Error under CLOUD.INDEX.
+	failRepo := &stubIndexRepo{groups: &stubIndexGroupRegistry{list: func() ([]*commonv1.Group, error) {
+		return nil, errors.New("registry unavailable")
+	}}}
+	failSvc := NewIndexService(failRepo, nil)
+	failSvc.indexPath = filepath.Join(t.TempDir(), DefaultCloudGroupsIndexFile)
+	require.Error(t, failSvc.PreRun(context.Background()))
+
+	records = sink.matching("CLOUD.INDEX")
+	require.Len(t, records, 2)
+	require.Equal(t, zerolog.ErrorLevel, records[1].level)
+	require.NotEmpty(t, records[1].fields["op_id"])
+	require.Contains(t, records[1].fields, "duration")
+	require.Contains(t, records[1].fields, "error")
 }

@@ -34,10 +34,13 @@ type chunkStream struct {
 	chunks []any
 	mu     sync.Mutex
 	served int
+	stage  int
 	closed bool
 }
 
 func (s *chunkStream) Node() string { return s.node }
+
+func (s *chunkStream) Stage() int { return s.stage }
 
 func (s *chunkStream) Next(ctx context.Context) (bus.Message, error) {
 	s.mu.Lock()

@@ -43,6 +43,8 @@ type pausedNode struct {
 
 func (n *pausedNode) Node() string { return "paused" }
 
+func (*pausedNode) Stage() int { return 0 }
+
 func (n *pausedNode) Next(ctx context.Context) (bus.Message, error) {
 	if len(n.tids) == 0 {
 		close(n.idle)

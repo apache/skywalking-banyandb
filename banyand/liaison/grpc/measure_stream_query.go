@@ -334,6 +334,8 @@ func measureRowIterator(ctx context.Context, result vmeasure.BatchQueryResult, s
 
 func (r *dataPointRows) Node() string { return "" }
 
+func (*dataPointRows) Stage() int { return 0 }
+
 // Next returns the next data points, or io.EOF once the result has ended.
 func (r *dataPointRows) Next(ctx context.Context) (bus.Message, error) {
 	if r.ended {

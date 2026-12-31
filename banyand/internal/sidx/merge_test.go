@@ -318,6 +318,48 @@ var (
 	}()
 )
 
+type mergeTrackingFS struct {
+	fs.FileSystem
+	created int
+	closed  int
+}
+
+type trackedMergeFile struct {
+	fs.File
+	owner *mergeTrackingFS
+}
+
+func (f *trackedMergeFile) Close() error {
+	f.owner.closed++
+	return f.File.Close()
+}
+
+func (m *mergeTrackingFS) CreateFile(name string, permission fs.Mode) (fs.File, error) {
+	f, err := m.FileSystem.CreateFile(name, permission)
+	if err != nil {
+		return nil, err
+	}
+	m.created++
+	return &trackedMergeFile{File: f, owner: m}, nil
+}
+
+func TestMergePartsCancellationClosesOutputWriters(t *testing.T) {
+	mp := GenerateMemPart()
+	mp.mustInitFromElements(es1)
+	pw := newPartWrapper(mp, openMemPart(mp))
+	defer pw.release()
+	root := t.TempDir()
+	fileSystem := &mergeTrackingFS{FileSystem: fs.NewLocalFileSystem()}
+	closeCh := make(chan struct{})
+	close(closeCh)
+	s := &sidx{pm: protector.Nop{}}
+	_, err := s.mergeParts(fileSystem, closeCh, []*partWrapper{pw}, 1, root, nil)
+	require.ErrorIs(t, err, errClosed)
+	require.Positive(t, fileSystem.created)
+	require.Equal(t, fileSystem.created, fileSystem.closed)
+	require.NoDirExists(t, partPath(root, 1))
+}
+
 func Test_mergeParts(t *testing.T) {
 	tests := []struct {
 		wantErr error
