@@ -56,6 +56,8 @@ type fakeNodeStream struct {
 
 func (f *fakeNodeStream) Node() string { return f.name }
 
+func (*fakeNodeStream) Stage() int { return 0 }
+
 func (f *fakeNodeStream) Next(ctx context.Context) (bus.Message, error) {
 	if f.next < len(f.chunks) {
 		select {

@@ -113,7 +113,9 @@ type lazyStream struct {
 }
 
 func (s *lazyStream) Node() string { return s.name }
-func (s *lazyStream) Close()       { s.closed = true }
+
+func (*lazyStream) Stage() int { return 0 }
+func (s *lazyStream) Close()   { s.closed = true }
 
 func (s *lazyStream) Next(ctx context.Context) (bus.Message, error) {
 	if err := ctx.Err(); err != nil {

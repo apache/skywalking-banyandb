@@ -241,6 +241,23 @@ func TestUnreplicatedGroupCountsAShardHeldByTwoNodes(t *testing.T) {
 	}
 }
 
+// TestReplicatedGroupCountsEveryStage covers two stages that both keep two copies of a shard. The streamed reduce and
+// the one after the scan must count each stage once.
+func TestReplicatedGroupCountsEveryStage(t *testing.T) {
+	for _, indexMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streamed=%v", !indexMode), func(t *testing.T) {
+			var streams []*chunkStream
+			for i, sum := range []int64{4, 10, 4, 10} {
+				stream := nodeStreamOf(fmt.Sprintf("node-%d", i), bucketPartialChunk(t, bucketPartial{svc: "x", shard: 2, bucket: 1000, sum: sum}))
+				stream.stage = i % 2
+				streams = append(streams, stream)
+			}
+			rows, _ := runBucketed(t, bucketedPlan(t, indexMode), &scriptedCluster{streams: streams})
+			require.Equal(t, []bucketPartial{{bucket: 1000, svc: "x", sum: 14}}, rows)
+		})
+	}
+}
+
 func TestCountDistinctCountsAShardHeldByTwoNodesOnce(t *testing.T) {
 	cluster := &scriptedCluster{streams: []*chunkStream{
 		nodeStreamOf("a", bucketPartialChunk(t, bucketPartial{svc: "x", shard: 2, bucket: 1000, sum: 1})),
