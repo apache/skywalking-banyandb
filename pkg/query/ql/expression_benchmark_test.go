@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
@@ -40,6 +41,7 @@ func (s *expressionBenchSource) Close() error { return nil }
 
 type expressionBenchFixture struct {
 	functions  *FunctionRegistry
+	zone       *time.Location
 	expression *Expression
 	batch      *vectorized.RecordBatch
 	kind       string
@@ -71,6 +73,9 @@ func BenchmarkExpressions(b *testing.B) {
 			benchmarkExpressionFixture(b, fixture)
 		}
 		for _, fixture := range stringBenchFixtures(size) {
+			benchmarkExpressionFixture(b, fixture)
+		}
+		for _, fixture := range timeBenchFixtures(b, size) {
 			benchmarkExpressionFixture(b, fixture)
 		}
 	}
@@ -137,7 +142,7 @@ func startExpressionBench(tb testing.TB, fixture expressionBenchFixture) (contex
 func validateBenchWork(tb testing.TB, fixture expressionBenchFixture, stats ExpressionStats) {
 	tb.Helper()
 	switch fixture.kind {
-	case "constant", "call_constant_param", "call_constant_negative", "string_constant", "math_constant_round":
+	case "constant", "call_constant_param", "call_constant_negative", "string_constant", "math_constant_round", "tz_constant":
 		if stats.FullColumnAllocations != 0 {
 			tb.Fatal("constant allocated a full vector")
 		}
@@ -184,6 +189,10 @@ func validateBenchColumn(tb testing.TB, fixture expressionBenchFixture, column v
 	}
 	if fixture.mathWant != nil {
 		validateMathBench(tb, fixture, column)
+		return
+	}
+	if fixture.zone != nil {
+		validateTimeBench(tb, fixture, column)
 		return
 	}
 	if fixture.functions != nil {
@@ -348,7 +357,12 @@ func runExpressionBenchScalar(fixture expressionBenchFixture, result *expression
 		if fixture.batch.Selection != nil {
 			row = int(fixture.batch.Selection[pos])
 		}
-		cell := evalExpressionBenchScalar(fixture.expression, fixture.batch, row)
+		var cell expressionBenchCell
+		if fixture.zone != nil {
+			cell = evalTimeBenchCall(fixture.expression, fixture.batch, row, fixture.zone)
+		} else {
+			cell = evalExpressionBenchScalar(fixture.expression, fixture.batch, row)
+		}
 		result.nulls[row] = cell.null
 		switch result.typ {
 		case ExpressionString:

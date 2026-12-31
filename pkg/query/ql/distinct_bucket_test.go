@@ -19,6 +19,7 @@ package ql
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -218,4 +219,81 @@ func TestDistinctNativeBucketUsesDeclaredKeyThroughHavingAliases(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestBucketTimestampVisibility(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		for _, distinct := range []bool{false, true} {
+			for _, lowered := range []bool{false, true} {
+				name := fmt.Sprintf("native=%t/distinct=%t/lowered=%t", native, distinct, lowered)
+				t.Run(name, func(t *testing.T) {
+					ctx := vectorized.WithQueryMemoryTracker(t.Context(), 1<<20)
+					source, plan := bucketVisibilityPlan(ctx, t, native, lowered)
+					plan.Distinct = distinct
+					points := collectDistinctBucketPoints(ctx, t, source, plan)
+					checkBucketVisibility(t, points, lowered)
+				})
+			}
+		}
+	}
+}
+
+func bucketVisibilityPlan(ctx context.Context, t *testing.T, native, lowered bool) (vectorized.PullOperator, *RawPlan) {
+	t.Helper()
+	source, grouped := distinctBucketFixture(false)
+	timestamp, value := source.schema.Columns[0], source.schema.Columns[1]
+	grouped.TimeBucketWidth = "1s"
+	grouped.SuppressBucketTimestamp = lowered
+	grouped.Calls[0].Function = AggregateCount
+	grouped.Outputs[2].Column.Name = "count"
+	if !native {
+		grouped.GroupExpressions.Outputs[0].Expr.Literal.Int64 = int64(time.Second)
+		source.batches[0].Columns[0] = vectorized.NewColumnFromSlice(vectorized.ColumnTypeInt64, []int64{0, 1, 1e9, 1e9 + 1})
+		return source, &RawPlan{Aggregate: grouped, Slots: []Slot{{Source: value, Output: value}}}
+	}
+	grouped.GroupExpressions = nil
+	grouped.GroupBy[0] = timestamp
+	plan := &NativeAggregatePlan{
+		Aggregate: grouped, MaxCount: 4, Leaves: []NativeAggregateLeaf{{Source: value, Function: AggregateCount}},
+	}
+	merged, err := MergeNativeAggregate(ctx, plan, func(context.Context, NativeAggregateLeaf) (vectorized.PullOperator, error) {
+		batch := vectorized.NewRecordBatch(source.schema, 2)
+		batch.Columns[0].(*vectorized.TypedColumn[int64]).AppendSlice([]int64{0, 1e9})
+		batch.Columns[1].(*vectorized.TypedColumn[int64]).AppendSlice([]int64{2, 2})
+		batch.Len = 2
+		return &rawSource{schema: source.schema, batches: []*vectorized.RecordBatch{batch}}, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, lowered, merged.OutputSchema().TimestampIndex() < 0)
+	// The native collector passes only the projected slots to downstream operators.
+	raw := &RawPlan{}
+	for _, output := range grouped.Outputs {
+		raw.Slots = append(raw.Slots, Slot{Source: output.Column, Output: output.Column, Timestamp: output.Timestamp})
+	}
+	return merged, raw
+}
+
+func checkBucketVisibility(t *testing.T, points []*measurev1.DataPoint, lowered bool) {
+	t.Helper()
+	require.Len(t, points, 2)
+	var buckets []int64
+	for _, point := range points {
+		require.Len(t, point.TagFamilies, 1)
+		family := point.TagFamilies[0]
+		require.Equal(t, "__ql", family.Name)
+		require.Len(t, family.Tags, 2)
+		require.Equal(t, "bucket", family.Tags[0].Key)
+		bucket := family.Tags[0].Value.GetTimestamp()
+		require.NotNil(t, bucket)
+		require.Equal(t, bucket, family.Tags[1].Value.GetTimestamp())
+		buckets = append(buckets, bucket.AsTime().UnixNano())
+		require.Len(t, point.Fields, 1)
+		require.EqualValues(t, 2, point.Fields[0].Value.GetInt().Value)
+		if lowered {
+			require.Nil(t, point.Timestamp)
+		} else {
+			require.Equal(t, bucket, point.Timestamp)
+		}
+	}
+	require.ElementsMatch(t, []int64{0, 1e9}, buckets)
 }
