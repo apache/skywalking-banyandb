@@ -156,16 +156,16 @@ func write(group, name string) {
 		return &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: value}}}
 	}
 	for i := 1; i <= entities; i++ {
-		tags := []*modelv1.TagValue{strTag(fmt.Sprintf("entity-%d", i)), strTag("svc")}
+		family := &modelv1.TagFamilyForWrite{Tags: []*modelv1.TagValue{strTag(fmt.Sprintf("entity-%d", i)), strTag("svc")}}
 		point := &measurev1.DataPointValue{
 			Timestamp:   timestamppb.New(base.Add(time.Duration(i%2) * time.Minute)),
-			TagFamilies: []*modelv1.TagFamilyForWrite{{Tags: tags}},
+			TagFamilies: []*modelv1.TagFamilyForWrite{family},
 		}
 		value := &modelv1.Int{Value: int64(i)}
 		if name == measureName {
 			point.Fields = []*modelv1.FieldValue{{Value: &modelv1.FieldValue_Int{Int: value}}}
 		} else {
-			point.TagFamilies[0].Tags = append(tags, &modelv1.TagValue{Value: &modelv1.TagValue_Int{Int: value}})
+			family.Tags = append(family.Tags, &modelv1.TagValue{Value: &modelv1.TagValue_Int{Int: value}})
 		}
 		gm.Expect(stream.Send(&measurev1.WriteRequest{
 			Metadata: &commonv1.Metadata{Name: name, Group: group}, MessageId: uint64(i), DataPoint: point,
