@@ -20,36 +20,68 @@ package ql
 import (
 	"context"
 	"slices"
-	"strings"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
+const trimBitmapWords = unicode.MaxRune/64 + 1
+
 type trimSet struct {
-	overflow string
-	ascii    [2]uint64
-	other    [64]rune
-	count    int
-	space    bool
+	bitmap []uint64
+	ascii  [2]uint64
+	other  [64]rune
+	count  int
+	space  bool
 }
 
-func (set *trimSet) load(ctx context.Context, chars string) error {
-	for len(chars) > 0 {
-		if err := ctx.Err(); err != nil {
+// Each compiled call owns its scratch bitmap. Only expression constants can
+// reuse the membership itself, since a ConstColumn can change between batches.
+func newTrimKernel(expr *Expression) (FunctionKernel, error) {
+	if len(expr.Args) == 1 {
+		return func(ctx context.Context, row FunctionRow) error {
+			set := trimSet{space: true}
+			return set.trim(ctx, row)
+		}, nil
+	}
+	if expressionConstant(expr.Args[1]) {
+		var cached *trimSet
+		return func(ctx context.Context, row FunctionRow) error {
+			if cached == nil {
+				if err := row.node.op.reserve(int64(unsafe.Sizeof(trimSet{}))); err != nil {
+					return &callReservationError{err}
+				}
+				set := new(trimSet)
+				if err := set.load(ctx, row.node.op, row.StringAt(1), nil); err != nil {
+					return err
+				}
+				cached = set
+			}
+			return cached.trim(ctx, row)
+		}, nil
+	}
+	var scratch []uint64
+	return func(ctx context.Context, row FunctionRow) error {
+		var set trimSet
+		if err := set.load(ctx, row.node.op, row.StringAt(1), scratch); err != nil {
 			return err
 		}
-		part := stringChunk(chars)
-		for i, r := range part {
-			switch {
-			case r < utf8.RuneSelf:
-				set.ascii[r/64] |= 1 << (r % 64)
-			case set.count < len(set.other):
-				set.other[set.count] = r
-				set.count++
-			default:
-				// Borrow the rest of a large cutset instead of allocating a map.
-				set.overflow = chars[i:]
-				return nil
+		if set.bitmap != nil {
+			scratch = set.bitmap
+		}
+		return set.trim(ctx, row)
+	}, nil
+}
+
+func (set *trimSet) load(ctx context.Context, op *expressionOperator, chars string, scratch []uint64) error {
+	for len(chars) > 0 {
+		part, err := validStringChunk(ctx, chars)
+		if err != nil {
+			return err
+		}
+		for _, r := range part {
+			if err = set.add(op, r, scratch); err != nil {
+				return err
 			}
 		}
 		chars = chars[len(part):]
@@ -57,28 +89,54 @@ func (set *trimSet) load(ctx context.Context, chars string) error {
 	return nil
 }
 
-func (set *trimSet) contains(ctx context.Context, r rune) (bool, error) {
+func (set *trimSet) add(op *expressionOperator, r rune, scratch []uint64) error {
+	switch {
+	case r < utf8.RuneSelf:
+		set.ascii[r/64] |= 1 << (r % 64)
+	case set.bitmap != nil:
+		set.bitmap[r/64] |= 1 << (r % 64)
+	case slices.Contains(set.other[:set.count], r):
+		return nil
+	case set.count < len(set.other):
+		set.other[set.count] = r
+		set.count++
+	default:
+		if err := set.promote(op, scratch); err != nil {
+			return err
+		}
+		set.bitmap[r/64] |= 1 << (r % 64)
+	}
+	return nil
+}
+
+func (set *trimSet) promote(op *expressionOperator, scratch []uint64) error {
+	if scratch == nil {
+		// Operator scratch stays charged until Close, outside batch payloads.
+		if err := op.reserve(trimBitmapWords * 8); err != nil {
+			return &callReservationError{err}
+		}
+		scratch = make([]uint64, trimBitmapWords)
+	} else {
+		clear(scratch)
+	}
+	set.bitmap = scratch
+	for _, r := range set.other {
+		set.bitmap[r/64] |= 1 << (r % 64)
+	}
+	return nil
+}
+
+func (set *trimSet) contains(r rune) bool {
 	switch {
 	case set.space:
-		return unicode.IsSpace(r), nil
+		return unicode.IsSpace(r)
 	case r < utf8.RuneSelf:
-		if set.ascii[r/64]&(1<<(r%64)) != 0 {
-			return true, nil
-		}
-	case slices.Contains(set.other[:set.count], r):
-		return true, nil
+		return set.ascii[r/64]&(1<<(r%64)) != 0
+	case set.bitmap != nil:
+		return set.bitmap[r/64]&(1<<(r%64)) != 0
+	default:
+		return slices.Contains(set.other[:set.count], r)
 	}
-	for rest := set.overflow; len(rest) > 0; {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		part := stringChunk(rest)
-		if strings.ContainsRune(part, r) {
-			return true, nil
-		}
-		rest = rest[len(part):]
-	}
-	return false, nil
 }
 
 func (set *trimSet) trimSide(ctx context.Context, s string, right bool) (string, error) {
@@ -97,9 +155,8 @@ func (set *trimSet) trimSide(ctx context.Context, s string, right bool) (string,
 		} else {
 			r, width = utf8.DecodeRuneInString(s)
 		}
-		remove, err := set.contains(ctx, r)
-		if err != nil || !remove {
-			return s, err
+		if !set.contains(r) {
+			return s, nil
 		}
 		if right {
 			s = s[:len(s)-width]
@@ -111,20 +168,10 @@ func (set *trimSet) trimSide(ctx context.Context, s string, right bool) (string,
 	return s, nil
 }
 
-func stringTrim(ctx context.Context, row FunctionRow) error {
+func (set *trimSet) trim(ctx context.Context, row FunctionRow) error {
 	s := row.StringAt(0)
 	if err := validateText(ctx, s); err != nil {
 		return err
-	}
-	set := trimSet{space: row.Len() == 1}
-	if !set.space {
-		chars := row.StringAt(1)
-		if err := validateText(ctx, chars); err != nil {
-			return err
-		}
-		if err := set.load(ctx, chars); err != nil {
-			return err
-		}
 	}
 	s, err := set.trimSide(ctx, s, false)
 	if err != nil {

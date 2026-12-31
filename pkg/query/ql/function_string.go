@@ -35,7 +35,7 @@ func stringFunctions() []FunctionDescriptor {
 			ID: "LENGTH", MinArgs: 1, MaxArgs: 1, Parameters: []FunctionParameter{text}, NewKernel: stringKernel(stringLength),
 			Resolve: func([]*Expression) (ExpressionType, error) { return ExpressionInt, nil },
 		},
-		{ID: "TRIM", MinArgs: 1, MaxArgs: 2, Parameters: []FunctionParameter{text, text}, Resolve: stringResult, NewKernel: stringKernel(stringTrim)},
+		{ID: "TRIM", MinArgs: 1, MaxArgs: 2, Parameters: []FunctionParameter{text, text}, Resolve: stringResult, NewKernel: newTrimKernel},
 		{
 			ID: "SUBSTR", MinArgs: 2, MaxArgs: 3, Parameters: []FunctionParameter{text, integer, integer}, Resolve: stringResult,
 			ValidateBind: validateSubstrLength, NewKernel: stringKernel(stringSubstr),
