@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/go-resty/resty/v2"
 	"google.golang.org/grpc/codes"
 	"sigs.k8s.io/yaml"
 
@@ -67,12 +68,8 @@ type streamEvent struct {
 }
 
 // streamQuery runs one request and prints its rows while they arrive. It returns nil only for a complete result.
-func streamQuery(ctx context.Context, w, errW io.Writer, index int, query []byte, output string) error {
+func streamQuery(ctx context.Context, client *resty.Client, w, errW io.Writer, index int, query []byte, output string) error {
 	body, err := json.Marshal(map[string]json.RawMessage{"query": query})
-	if err != nil {
-		return err
-	}
-	client, err := newClient(enableTLS, insecure, cert)
 	if err != nil {
 		return err
 	}

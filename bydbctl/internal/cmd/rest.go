@@ -26,7 +26,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -34,6 +33,7 @@ import (
 	"github.com/spf13/viper"
 	str2duration "github.com/xhit/go-str2duration/v2"
 	"go.uber.org/multierr"
+	yamlv2 "go.yaml.in/yaml/v2"
 	stpb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -57,11 +57,7 @@ const (
 		e.g. "start = 2022-11-09T12:04:00Z", so "end = start + 30 minutes = 2022-11-09T12:34:00Z".`
 )
 
-var (
-	errMalformedInput = errors.New("malformed input")
-	// yamlDocumentMarker matches "...", or "---" and the directives before it.
-	yamlDocumentMarker = regexp.MustCompile(`(?m)^(?:\.\.\.|(?:%.*\n(?:(?:[%#\r].*)?\n)*)?---)(?:\s|$)`)
-)
+var errMalformedInput = errors.New("malformed input")
 
 type reqBody struct {
 	name       string
@@ -90,25 +86,27 @@ func readYAMLDocuments(reader io.Reader) (documents [][]byte, err error) {
 	}
 	for _, c := range contents {
 		before := len(documents)
-		start := 0
-		for _, marker := range append(yamlDocumentMarker.FindAllIndex(c, -1), []int{len(c), len(c)}) {
-			document := c[start:marker[0]]
-			j, convertErr := yaml.YAMLToJSON(document)
+		for decoder := yamlv2.NewDecoder(bytes.NewReader(c)); ; {
+			var document interface{}
+			decodeErr := decoder.Decode(&document)
+			if errors.Is(decodeErr, io.EOF) {
+				break
+			}
+			if decodeErr != nil {
+				return nil, decodeErr
+			}
+			if document == nil {
+				continue
+			}
+			y, marshalErr := yamlv2.Marshal(document)
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			j, convertErr := yaml.YAMLToJSON(y)
 			if convertErr != nil {
-				// Leading newlines give the error its line in the file.
-				lines := bytes.Repeat([]byte("\n"), bytes.Count(c[:start], []byte("\n")))
-				if _, lineErr := yaml.YAMLToJSON(append(lines, document...)); lineErr != nil {
-					return nil, lineErr
-				}
 				return nil, convertErr
 			}
-			if string(j) != "null" {
-				documents = append(documents, j)
-			}
-			start = marker[0]
-			if bytes.HasPrefix(c[start:], []byte("...")) {
-				start = marker[1]
-			}
+			documents = append(documents, j)
 		}
 		if len(documents) == before {
 			documents = append(documents, []byte("null"))
