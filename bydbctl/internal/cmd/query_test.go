@@ -43,6 +43,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
+	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
@@ -299,19 +300,45 @@ var _ = Describe("BydbQL query", Ordered, func() {
 		}
 	})
 
-	It("keeps streamed YAML valid when values contain Unicode line separators", func() {
-		values := []string{"x\n\u2028k: \"", "victim", "end\"", "x\n\u2029y"}
-		traceMsg := "t\n\u2028injected: 1"
+	It("keeps streamed YAML valid when values contain Unicode line separators and control characters", func() {
+		values := []string{"x\n\u2028k: \"", "a\x7fb", "c\u0080\u0085\u009f\ufffe\ufffff", "a \u2028 b", "a\u2028--- ", "victim", "end\"", "x\n\u2029y"}
+		traceMsg := "t\n\u2028\x7f\u009finjected: 1"
+		elements := make([]*streamv1.Element, len(values))
+		for i, v := range values {
+			elements[i] = &streamv1.Element{
+				ElementId: fmt.Sprintf("e%d", i+1),
+				TagFamilies: []*modelv1.TagFamily{{
+					Name: "default",
+					Tags: []*modelv1.Tag{{Key: "k", Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: v}}}}},
+				}},
+			}
+		}
+		events := []*bydbqlv1.StreamQueryResponse{
+			{Event: &bydbqlv1.StreamQueryResponse_Header{Header: &bydbqlv1.StreamQueryHeader{
+				Header:     &modelv1.StreamHeader{ResultSemantics: modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT},
+				ResultType: bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_STREAM,
+			}}},
+			{Event: &bydbqlv1.StreamQueryResponse_StreamChunk{StreamChunk: &streamv1.ElementChunk{Elements: elements}}},
+			{Event: &bydbqlv1.StreamQueryResponse_Trailer{Trailer: &modelv1.StreamTrailer{
+				Completion:       modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED,
+				TraceQueryResult: &commonv1.Trace{Spans: []*commonv1.Span{{Message: traceMsg}}},
+			}}},
+		}
+		var payload bytes.Buffer
+		for _, event := range events {
+			raw, marshalErr := protojson.Marshal(event)
+			Expect(marshalErr).NotTo(HaveOccurred())
+			payload.WriteString(`{"result":`)
+			payload.Write(raw)
+			payload.WriteString("}\n")
+		}
+		// Ensure protojson left DEL and C1 controls unescaped on the wire, as the gateway does.
+		Expect(payload.String()).To(ContainSubstring("\x7f"))
+		Expect(payload.String()).To(ContainSubstring("\u009f"))
+
 		gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			defer GinkgoRecover()
-			header := `{"result":{"header":{"header":{"resultSemantics":"STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT"},"resultType":"STREAM_QUERY_RESULT_TYPE_STREAM"}}}`
-			chunk := `{"result":{"streamChunk":{"elements":[` +
-				`{"elementId":"e1","tagFamilies":[{"name":"default","tags":[{"key":"k","value":{"str":{"value":"x\n\u2028k: \""}}}]}]},` +
-				`{"elementId":"e2","tagFamilies":[{"name":"default","tags":[{"key":"k","value":{"str":{"value":"victim"}}}]}]},` +
-				`{"elementId":"e3","tagFamilies":[{"name":"default","tags":[{"key":"k","value":{"str":{"value":"end\""}}}]}]},` +
-				`{"elementId":"e4","tagFamilies":[{"name":"default","tags":[{"key":"k","value":{"str":{"value":"x\n\u2029y"}}}]}]}]}}}`
-			trailer := `{"result":{"trailer":{"completion":"STREAM_COMPLETION_EXHAUSTED","traceQueryResult":{"spans":[{"message":"t\n\u2028injected: 1"}]}}}}`
-			_, err := io.WriteString(w, header+"\n"+chunk+"\n"+trailer+"\n")
+			_, err := w.Write(payload.Bytes())
 			Expect(err).NotTo(HaveOccurred())
 		}))
 		defer gateway.Close()
@@ -319,7 +346,7 @@ var _ = Describe("BydbQL query", Ordered, func() {
 		var out bytes.Buffer
 		messages, err := runQuery(context.Background(), &out, gateway.URL, streamLimited, "--stream")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(messages).To(Equal("stream complete: 4 rows, exhausted\n"))
+		Expect(messages).To(Equal(fmt.Sprintf("stream complete: %d rows, exhausted\n", len(values))))
 		result := streamResultOf(out.String())
 		Expect(result.GetElements()).To(HaveLen(len(values)))
 		for i, want := range values {
