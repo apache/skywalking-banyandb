@@ -58,12 +58,11 @@ export class BanyanDBClient {
     }
 
     const protocol = parsedAddress.protocol === 'https:' ? 'https:' : 'http:';
-    const hostname = parsedAddress.hostname.includes(':') ? `[${parsedAddress.hostname}]` : parsedAddress.hostname;
     const port = !parsedAddress.port || parsedAddress.port === '17900' ? '17913' : parsedAddress.port;
     const pathname = parsedAddress.pathname === '/' ? '' : parsedAddress.pathname.replace(/\/$/, '');
     const apiPath = pathname.endsWith('/api') ? pathname : `${pathname}/api`;
 
-    return `${protocol}//${hostname}:${port}${apiPath}`;
+    return `${protocol}//${parsedAddress.hostname}:${port}${apiPath}`;
   }
 
   /**
