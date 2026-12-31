@@ -41,11 +41,6 @@ const FIELD_TYPE_OPTIONS = [
   { value: 'FIELD_TYPE_DATA_BINARY', label: 'Data Binary' },
 ];
 
-const ENCODING_OPTIONS = [
-  { value: 'ENCODING_METHOD_UNSPECIFIED', label: 'Unspecified' },
-  { value: 'ENCODING_METHOD_GORILLA',     label: 'Gorilla' },
-];
-
 const COMPRESSION_OPTIONS = [
   { value: 'COMPRESSION_METHOD_ZSTD', label: 'Zstd' },
 ];
@@ -76,7 +71,7 @@ function Field({
 
 interface TagRow { name: string; type: string; }
 interface FamilyRow { name: string; tags: TagRow[]; }
-interface FieldRow { name: string; fieldType: string; encodingMethod: string; compressionMethod: string; }
+interface FieldRow { name: string; fieldType: string; encodingMethod?: string; compressionMethod: string; }
 
 function SelectField({ value, onChange, options, id }: {
   value: string;
@@ -137,7 +132,7 @@ export function MeasureForm({ mode, groupName, initialName, onClose, onDeleted }
       setFields((editSchema.fields ?? []).map((f) => ({
         name: f.name,
         fieldType: f.fieldType as string,
-        encodingMethod: (f.encodingMethod ?? 'ENCODING_METHOD_UNSPECIFIED') as string,
+        encodingMethod: f.encodingMethod,
         compressionMethod: (f.compressionMethod ?? 'COMPRESSION_METHOD_UNSPECIFIED') as string,
       })));
       setEntityTags(editSchema.entity?.tagNames ?? []);
@@ -224,7 +219,7 @@ export function MeasureForm({ mode, groupName, initialName, onClose, onDeleted }
   function addField() {
     setFields((prev) => [...prev, {
       name: '', fieldType: 'FIELD_TYPE_INT',
-      encodingMethod: 'ENCODING_METHOD_UNSPECIFIED', compressionMethod: 'COMPRESSION_METHOD_ZSTD',
+      compressionMethod: 'COMPRESSION_METHOD_ZSTD',
     }]);
   }
 
@@ -267,7 +262,9 @@ export function MeasureForm({ mode, groupName, initialName, onClose, onDeleted }
       tagFamilies: families.map((f) => ({ name: f.name, tags: f.tags.map((t) => ({ name: t.name, type: t.type as never })) })),
       fields: indexMode ? [] : fields.map((f) => ({
         name: f.name, fieldType: f.fieldType as never,
-        encodingMethod: f.encodingMethod as never, compressionMethod: f.compressionMethod as never,
+        // Preserve deprecated values from existing schemas without adding them to new fields.
+        ...(f.encodingMethod !== undefined ? { encodingMethod: f.encodingMethod as never } : {}),
+        compressionMethod: f.compressionMethod as never,
       })),
       entity: { tagNames: entityTags },
       interval: indexMode ? '' : interval,
@@ -433,9 +430,6 @@ export function MeasureForm({ mode, groupName, initialName, onClose, onDeleted }
                   </div>
                   <div className="spec-cell type">
                     <SelectField value={field.fieldType} onChange={(v) => setFieldProp(fi, 'fieldType', v)} options={FIELD_TYPE_OPTIONS} />
-                  </div>
-                  <div className="spec-cell type">
-                    <SelectField value={field.encodingMethod} onChange={(v) => setFieldProp(fi, 'encodingMethod', v)} options={ENCODING_OPTIONS} />
                   </div>
                   <div className="spec-cell type">
                     <SelectField value={field.compressionMethod} onChange={(v) => setFieldProp(fi, 'compressionMethod', v)} options={COMPRESSION_OPTIONS} />

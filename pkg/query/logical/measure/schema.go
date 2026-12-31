@@ -172,7 +172,7 @@ func mergeSchema(schemas []logical.Schema) (logical.Schema, error) {
 						Spec: &databasev1.FieldSpec{
 							Name:              existing.Spec.Name,
 							FieldType:         databasev1.FieldType_FIELD_TYPE_UNSPECIFIED,
-							EncodingMethod:    existing.Spec.EncodingMethod,
+							EncodingMethod:    existing.Spec.EncodingMethod, //nolint:staticcheck // Preserve legacy schema metadata in query output.
 							CompressionMethod: existing.Spec.CompressionMethod,
 						},
 					}

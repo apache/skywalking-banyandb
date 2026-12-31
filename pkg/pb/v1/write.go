@@ -202,7 +202,7 @@ func DecodeFieldValue(fieldValue []byte, fieldSpec *databasev1.FieldSpec) (*mode
 
 // EncoderFieldFlag encodes the encoding method, compression method, and interval into bytes.
 func EncoderFieldFlag(fieldSpec *databasev1.FieldSpec, interval time.Duration) []byte {
-	encodingMethod := byte(fieldSpec.GetEncodingMethod().Number())
+	encodingMethod := byte(fieldSpec.GetEncodingMethod().Number()) //nolint:staticcheck // Preserve flags from existing schemas.
 	compressionMethod := byte(fieldSpec.GetCompressionMethod().Number())
 	bb := make([]byte, fieldFlagLength)
 	bb[0] = encodingMethod<<4 | compressionMethod
@@ -217,7 +217,7 @@ func DecodeFieldFlag(key []byte) (*databasev1.FieldSpec, time.Duration, error) {
 	}
 	b := key[len(key)-9:]
 	return &databasev1.FieldSpec{
-		EncodingMethod:    databasev1.EncodingMethod(int32(b[0]) >> 4),
+		EncodingMethod:    databasev1.EncodingMethod(int32(b[0]) >> 4), //nolint:staticcheck // Decode existing field flags without changing their format.
 		CompressionMethod: databasev1.CompressionMethod(int32(b[0] & 0x0F)),
 	}, time.Duration(convert.BytesToInt64(b[1:])), nil
 }

@@ -191,7 +191,6 @@ func (p *provider) createMeasure(ctx context.Context, metric string, labels ...s
 			{
 				Name:              defaultFieldName,
 				FieldType:         databasev1.FieldType_FIELD_TYPE_FLOAT,
-				EncodingMethod:    databasev1.EncodingMethod_ENCODING_METHOD_GORILLA,
 				CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
 			},
 		},
