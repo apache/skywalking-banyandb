@@ -1408,7 +1408,6 @@ func (bi *blockPointer) mergeAndAppendTopN(
 	decoder := GenerateTopNValuesDecoder()
 	defer ReleaseTopNValuesDecoder(decoder)
 
-	uTimestamp := uint64(right.timestamps[rightIdx])
 	leftVer, rightVer := left.versions[leftIdx], right.versions[rightIdx]
 	leftVersions := topNVersions{row: leftVer, entries: left.topNVersions[left.timestamps[leftIdx]]}
 	rightVersions := topNVersions{row: rightVer, entries: right.topNVersions[right.timestamps[rightIdx]]}
@@ -1424,17 +1423,15 @@ func (bi *blockPointer) mergeAndAppendTopN(
 	}
 
 	for idx := range right.field.columns {
-		merged, versions, mergeErr := mergeVersionedTopNBinaryValues(
+		merged, versions, mergeErr := joinTopNValues(
 			left.field.columns[idx].values[leftIdx],
 			right.field.columns[idx].values[rightIdx],
 			topN,
 			sort,
 			decoder,
-			uTimestamp,
 			leftVersions,
 			rightVersions,
 			fieldType,
-			true,
 		)
 		if mergeErr != nil {
 			log.Error().Err(mergeErr).Msg("both sides of topN value are malformed, append empty value")
