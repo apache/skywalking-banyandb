@@ -43,8 +43,36 @@ env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: 5
 
 jobs:
-  push-banyandb-image:
+  # A pull request builds only the images that its changes can break. Every other
+  # event builds and publishes all of them.
+  select:
+    name: Select images
     if: github.repository == 'apache/skywalking-banyandb'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      images: ${{ steps.images.outputs.images }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Select images from the diff
+        id: images
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            python3 scripts/ci/ci_changes.py --images "$BASE_SHA" "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci/ci_changes.py --images --all | tee -a "$GITHUB_OUTPUT"
+          fi
+
+  push-banyandb-image:
+    needs: select
+    if: needs.select.outputs.images != '' && needs.select.outputs.images != 'plugins'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -100,8 +128,17 @@ jobs:
       - name: Generate codes
         run: make generate
       - name: Build Linux binaries
+        env:
+          IMAGES: ${{ needs.select.outputs.images }}
         run: |
-          TARGET_OS=linux PLATFORMS=linux/amd64,linux/arm64 make release
+          export TARGET_OS=linux PLATFORMS=linux/amd64,linux/arm64
+          if [[ " $IMAGES " == *" banyand "* ]]; then
+            make release
+          else
+            for image in $IMAGES; do
+              case "$image" in bydbctl | fodc/*) make -C "$image" release ;; esac
+            done
+          fi
       # Regression gate (Critic Major #2 / plugin-packaging DD6): the default
       # banyand-server binary must stay CGO_ENABLED=0 and statically linked —
       # a Go plugin host requires CGO+dynamic linking, so any accidental drift
@@ -112,6 +149,7 @@ jobs:
       # `file`, since the runtime busybox:stable-glibc image intentionally
       # carries no `file`/`ldd` to inspect itself with.
       - name: Assert default banyand-server binaries are static (no CGO)
+        if: contains(needs.select.outputs.images, 'banyand')
         run: |
           set -e
           for arch in amd64 arm64; do
@@ -136,12 +174,22 @@ jobs:
           done
       - name: Build docker image
         if: github.event_name == 'pull_request'
+        env:
+          IMAGES: ${{ needs.select.outputs.images }}
         run: |
-          make docker.build || make docker.build
-          BINARYTYPE=slim make -C banyand docker || BINARYTYPE=slim make -C banyand docker
-          PLATFORMS=linux/amd64 make -C canopy docker || PLATFORMS=linux/amd64 make -C canopy docker
-          make -C test/docker build || make -C test/docker build
-          make -C mcp docker || make -C mcp docker
+          retry() { "$@" || "$@"; }
+          for image in $IMAGES; do
+            case "$image" in
+              plugins) ;; # push-banyandb-plugins-image builds these.
+              canopy) retry env PLATFORMS=linux/amd64 make -C canopy docker ;;
+              banyand)
+                retry make -C banyand docker
+                retry env BINARYTYPE=slim make -C banyand docker
+                retry make -C test/docker build
+                ;;
+              *) retry make -C "$image" docker ;;
+            esac
+          done
           docker image ls
       - name: Log in to the Container registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -190,7 +238,8 @@ jobs:
   # a same-artifact swap, not a scope change. Revisit this number after the
   # first real arm64 run.
   push-banyandb-plugins-image:
-    if: github.repository == 'apache/skywalking-banyandb' && (github.event_name == 'pull_request' || github.event_name == 'push')
+    needs: select
+    if: contains(needs.select.outputs.images, 'plugins') && (github.event_name == 'pull_request' || github.event_name == 'push')
     runs-on: ubuntu-24.04
     permissions:
       contents: read

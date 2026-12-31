@@ -51,6 +51,16 @@ E2E_BINARIES = {
     "test/e2e-v2/cases/transfer/common/checker": TRANSFER_CASES,
 }
 FODC_BINARIES = ("fodc/agent/cmd/agent", "fodc/proxy/cmd/proxy")
+# The images that publish-docker.yml builds, and the binaries that they hold.
+IMAGES = {
+    "banyand": ("banyand/cmd/",),
+    "bydbctl": ("bydbctl/cmd/",),
+    "fodc/agent": ("fodc/agent/cmd/",),
+    "fodc/proxy": ("fodc/proxy/cmd/",),
+    "plugins": ("banyand/cmd/server", "banyand/cmd/lifecycle", "plugins/"),
+    "mcp": (),
+    "canopy": (),
+}
 # A longer package list would not fit the timeout of the single job that runs it.
 MAX_PACKAGES = 8
 
@@ -174,6 +184,39 @@ def classify(paths, root=ROOT):
     return selected
 
 
+def images(paths, root=ROOT):
+    """Return the images that a pull request can break; unknown paths select every image."""
+    selected, changed_code = set(), set()
+    for path in paths:
+        if path.startswith(".github/"):
+            if path.startswith(".github/actions/") or path == ".github/workflows/publish-docker.yml":
+                return list(IMAGES)
+            continue
+        # canopy.yml builds the Canopy image for a change under canopy/.
+        if path.startswith(("docs/", "canopy/", "scripts/ci/")) or path.endswith((".md", "_test.go")):
+            continue
+        component = next((name for name in ("bydbctl", "fodc/agent", "fodc/proxy", "mcp") if path.startswith(name + "/")), None)
+        directory = PurePosixPath(path).parent
+        if path.endswith(".go") and path.startswith(GO_DIRS):
+            if str(directory) in import_graph(root)[0]:
+                changed_code.add(str(directory))
+            elif not path.startswith("test/"):
+                return list(IMAGES)
+        elif component:
+            selected.add(component)
+        elif path.startswith("test/docker/"):
+            selected.add("banyand")
+        elif path == "banyand/Dockerfile":
+            selected |= {"banyand", "plugins"}
+        elif not path.startswith("test/") or shared_input(path):
+            return list(IMAGES)
+    built = affected(root, changed_code, set())[0] if changed_code else set()
+    for image, binaries in IMAGES.items():
+        if any((package + "/").startswith(binary.rstrip("/") + "/") for package in built for binary in binaries):
+            selected.add(image)
+    return [image for image in IMAGES if image in selected]
+
+
 def changed_paths(base, head, cwd=None):
     """Include deletions and both sides of renames, with no filename quoting."""
     merge_base = subprocess.check_output(
@@ -193,17 +236,19 @@ def main():
     parser.add_argument("base", nargs="?")
     parser.add_argument("head", nargs="?")
     parser.add_argument("--all", action="store_true", help="Run every check for non-PR events")
+    parser.add_argument("--images", action="store_true", help="Print the images to build instead of the checks")
     args = parser.parse_args()
     if args.all:
         if args.base or args.head:
             parser.error("--all cannot be combined with base/head")
-        selected = everything()
+        selected = {"images": " ".join(IMAGES)} if args.images else everything()
     else:
         if not args.base or not args.head:
             parser.error("provide base and head, or --all")
         # Git failures deliberately fail the detector job instead of silently
         # reporting an empty diff and allowing an untested PR to merge.
-        selected = classify(changed_paths(args.base, args.head))
+        paths = changed_paths(args.base, args.head)
+        selected = {"images": " ".join(images(paths))} if args.images else classify(paths)
     for check, enabled in selected.items():
         print(f"{check}={str(enabled).lower() if isinstance(enabled, bool) else enabled}")
 

@@ -29,7 +29,8 @@ import textwrap
 import unittest
 
 from ci_changes import (
-    CHECKS, E2E_BINARIES, FLAGS, SELECTIONS, SERVER, TRANSFER_CASES, changed_paths, classify, everything, import_graph)
+    CHECKS, E2E_BINARIES, FLAGS, IMAGES, SELECTIONS, SERVER, TRANSFER_CASES, changed_paths, classify, everything, images,
+    import_graph)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -354,6 +355,46 @@ class GitDiffTests(unittest.TestCase):
 
     def test_identical_revisions(self):
         self.assertEqual(changed_paths(self.base, self.base, cwd=self.root), [])
+
+
+class ImageTests(unittest.TestCase):
+    def test_changes_that_no_image_holds(self):
+        self.assertEqual(images([
+            "README.md", "docs/guide/config.yaml", "canopy/package.json", "scripts/ci/ci_changes.py",
+            ".github/workflows/ci.yml", "banyand/measure/query_test.go", "test/integration/standalone/query/query_suite_test.go",
+            "test/e2e-v2/cases/rbac/e2e.yaml", go_file("test/cases/measure"),
+        ]), [])
+
+    def test_changes_that_every_image_may_hold(self):
+        for path in (
+            "go.mod", "Makefile", "scripts/build/docker.mk", ".github/workflows/publish-docker.yml",
+            ".github/actions/setup-build-env/action.yml", "banyand/Makefile", "api/proto/banyandb/v1/new.proto",
+            "pkg/new/new.go", "unknown/file",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(images([path]), list(IMAGES))
+
+    def test_changes_that_some_images_hold(self):
+        for path, expected in (
+            (go_file("banyand/measure"), ["banyand", "plugins"]),
+            (go_file("banyand/backup"), ["banyand"]),
+            (go_file("bydbctl/internal/cmd"), ["bydbctl"]),
+            ("bydbctl/Dockerfile", ["bydbctl"]),
+            (go_file("fodc/proxy/cmd/proxy"), ["fodc/proxy"]),
+            (go_file("plugins/skywalking/sw-trace-sampler"), ["plugins"]),
+            ("mcp/package.json", ["mcp"]),
+            ("banyand/Dockerfile", ["banyand", "plugins"]),
+            ("test/docker/Dockerfile", ["banyand"]),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(images([path]), expected)
+
+    def test_every_dockerfile_of_the_images_is_known(self):
+        self.assertEqual(
+            {name for name in IMAGES if name != "plugins"},
+            {str(PurePosixPath(f).parent) for f in subprocess.check_output(
+                ["git", "ls-files", "*/Dockerfile"], cwd=ROOT, text=True).split()
+             if not f.startswith("test/")})
 
 
 if __name__ == "__main__":
