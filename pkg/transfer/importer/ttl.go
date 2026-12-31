@@ -116,10 +116,14 @@ func segmentBounds(suffix, timezone, segmentInterval string) (start, end time.Ti
 	return start, start.AddDate(0, 0, num), nil
 }
 
-// parseIntervalLabel parses the manifest's interval labels "<n>d" and "<n>h".
+// maxIntervalNum is the schema's limit of IntervalRule.num (api/proto/banyandb/common/v1/common.proto).
+const maxIntervalNum = 3650
+
+// parseIntervalLabel parses the manifest's interval labels "<n>d" and "<n>h". The manifest is not validated against the
+// schema, so a number above the schema's limit is an error here: the segment arithmetic would overflow with it.
 func parseIntervalLabel(label string) (int, commonv1.IntervalRule_Unit, error) {
 	if len(label) >= 2 {
-		if num, err := strconv.Atoi(label[:len(label)-1]); err == nil && num > 0 {
+		if num, err := strconv.Atoi(label[:len(label)-1]); err == nil && num > 0 && num <= maxIntervalNum {
 			switch label[len(label)-1] {
 			case 'd':
 				return num, commonv1.IntervalRule_UNIT_DAY, nil
@@ -128,7 +132,7 @@ func parseIntervalLabel(label string) (int, commonv1.IntervalRule_Unit, error) {
 			}
 		}
 	}
-	return 0, 0, fmt.Errorf("segment interval %q is not <n>d or <n>h", label)
+	return 0, 0, fmt.Errorf("segment interval %q is not <n>d or <n>h with n from 1 to %d", label, maxIntervalNum)
 }
 
 // sourceStage returns the manifest stage of a unit's group, matched case-insensitively. The

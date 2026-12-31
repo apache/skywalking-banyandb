@@ -115,6 +115,25 @@ func TestSegmentBounds(t *testing.T) {
 	assert.Error(t, err, "a day segment has an eight-digit suffix")
 }
 
+func TestSegmentBoundsLimitsTheInterval(t *testing.T) {
+	for _, label := range []string{"3650h", "3650d"} {
+		num, _, err := parseIntervalLabel(label)
+		require.NoError(t, err, label)
+		assert.Equal(t, 3650, num, label)
+	}
+	for _, tc := range []struct{ suffix, interval string }{
+		{suffix: "2026101605", interval: "0h"},
+		{suffix: "2026101605", interval: "3651h"},
+		{suffix: "20261016", interval: "3651d"},
+		// In seconds, these wrap to 0 and to -3600.
+		{suffix: "2026101605", interval: "1152921504606846976h"},
+		{suffix: "2026101605", interval: "1152921504606846975h"},
+	} {
+		_, _, err := segmentBounds(tc.suffix, "", tc.interval)
+		assert.ErrorContains(t, err, tc.interval)
+	}
+}
+
 func TestTTLDetailHasNoNowDerivedValue(t *testing.T) {
 	item := &WorkItem{Catalog: catMeasure, Group: "sw_metricsHour", Stage: "hot", Segment: "2026101600", Kind: ShardItem}
 	newest := time.Date(2026, 10, 16, 5, 0, 0, 0, time.UTC).UnixNano()

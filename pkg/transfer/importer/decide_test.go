@@ -236,6 +236,19 @@ func TestBuildWorkItems(t *testing.T) {
 	assert.Equal(t, "UTC", prop0.Sources[0].Timezone)
 }
 
+func TestBuildWorkItemsOversizedInterval(t *testing.T) {
+	m := decideManifest()
+	m.Groups[0].Stages[0].SegmentInterval = "1152921504606846976h"
+	m.Units[0].Segment = "2026101805"
+	items, err := BuildWorkItems(m)
+	require.NoError(t, err)
+	i := slices.IndexFunc(items, func(it WorkItem) bool { return it.Kind == SegmentItem })
+	require.GreaterOrEqual(t, i, 0)
+	assert.ErrorContains(t, items[i].timeErr, "1152921504606846976h", "a bad manifest value is the time error of the item")
+	assert.Zero(t, items[i].Sources[0].MinTimestamp)
+	assert.Zero(t, items[i].Sources[0].MaxTimestamp)
+}
+
 func TestDecide(t *testing.T) {
 	p := Decide(decideInputs(t, Flags{}))
 	assert.Equal(t, []string{
