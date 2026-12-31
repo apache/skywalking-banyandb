@@ -615,9 +615,12 @@ func TestPersister_MinIntervalCoalescesUpdates(t *testing.T) {
 
 // timedWriter records every write of a persister's state with its time.
 type timedWriter struct {
-	at     []time.Time
-	writes []map[string]int
-	mu     sync.Mutex
+	// startedAt is the time the persister counts MinInterval from. A clock read in write runs
+	// later by a varying delay, so two of them can be closer than the writes were.
+	startedAt func() time.Time
+	at        []time.Time
+	writes    []map[string]int
+	mu        sync.Mutex
 }
 
 func (w *timedWriter) write(s *map[string]int) error {
@@ -628,7 +631,7 @@ func (w *timedWriter) write(s *map[string]int) error {
 		cp[k] = v
 	}
 	w.writes = append(w.writes, cp)
-	w.at = append(w.at, time.Now())
+	w.at = append(w.at, w.startedAt())
 	return nil
 }
 
@@ -660,6 +663,7 @@ func TestPersister_MinIntervalWritesOnceItPassed(t *testing.T) {
 	w := &timedWriter{}
 	state := map[string]int{}
 	p := NewPersisterWith(context.Background(), &state, w.write, nil, PersisterOptions{MinInterval: interval})
+	w.startedAt = func() time.Time { return p.lastWrite }
 	defer func() { require.NoError(t, p.Close()) }()
 	require.NoError(t, p.Sync(nil))
 	for i := 1; i <= 5; i++ {
@@ -684,6 +688,7 @@ func TestPersister_MinIntervalCountsFromASync(t *testing.T) {
 	w := &timedWriter{}
 	state := map[string]int{}
 	p := NewPersisterWith(context.Background(), &state, w.write, nil, PersisterOptions{MinInterval: interval})
+	w.startedAt = func() time.Time { return p.lastWrite }
 	defer func() { require.NoError(t, p.Close()) }()
 	p.Update(func(s *map[string]int) { (*s)["u"] = 1 })
 	require.Eventually(t, func() bool { n, _ := w.last(); return n == 1 }, 10*time.Second, time.Millisecond)
