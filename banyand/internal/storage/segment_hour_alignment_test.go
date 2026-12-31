@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
@@ -378,5 +379,121 @@ func TestOpen_HourInterval_LegacyEmptySegment(t *testing.T) {
 		after, statErr := os.Stat(segPath)
 		require.NoError(t, statErr)
 		assert.True(t, os.SameFile(dir, after), pass)
+	}
+}
+
+// TestCreateSegment_AfterIntervalChange creates a segment next to the ones of the former interval, whose ends can be off the
+// new grid. The segment must contain its timestamp and stay in the gap, also after a restart.
+func TestCreateSegment_AfterIntervalChange(t *testing.T) {
+	former := time.Local
+	time.Local = time.UTC
+	defer func() { time.Local = former }()
+	at := func(day, hour int) time.Time { return time.Date(2026, 1, day, hour, 0, 0, 0, time.UTC) }
+	for _, c := range []struct {
+		ts, start, end time.Time
+		name           string
+		stored         []time.Time
+		unit           IntervalUnit
+		from, to       int
+	}{
+		{name: "increase/before", unit: HOUR, from: 1, to: 3, stored: []time.Time{at(1, 10)}, ts: at(1, 10).Add(-time.Nanosecond), start: at(1, 9), end: at(1, 10)},
+		{name: "increase/at the end", unit: HOUR, from: 1, to: 3, stored: []time.Time{at(1, 10)}, ts: at(1, 11), start: at(1, 11), end: at(1, 12)},
+		{name: "increase/after", unit: HOUR, from: 1, to: 3, stored: []time.Time{at(1, 10)}, ts: at(1, 12).Add(-time.Nanosecond), start: at(1, 11), end: at(1, 12)},
+		{name: "increase/next bucket", unit: HOUR, from: 1, to: 3, stored: []time.Time{at(1, 10)}, ts: at(1, 12), start: at(1, 12), end: at(1, 15)},
+		{name: "increase/between", unit: HOUR, from: 1, to: 6, stored: []time.Time{at(1, 7), at(1, 10)}, ts: at(1, 8), start: at(1, 8), end: at(1, 10)},
+		{name: "increase/after both", unit: HOUR, from: 1, to: 6, stored: []time.Time{at(1, 7), at(1, 10)}, ts: at(1, 11), start: at(1, 11), end: at(1, 12)},
+		{name: "decrease/before", unit: HOUR, from: 3, to: 2, stored: []time.Time{at(1, 3)}, ts: at(1, 2), start: at(1, 2), end: at(1, 3)},
+		{name: "decrease/at the end", unit: HOUR, from: 3, to: 2, stored: []time.Time{at(1, 0)}, ts: at(1, 3), start: at(1, 3), end: at(1, 4)},
+		{name: "decrease/next bucket", unit: HOUR, from: 3, to: 2, stored: []time.Time{at(1, 0)}, ts: at(1, 4), start: at(1, 4), end: at(1, 6)},
+		{name: "days/increase", unit: DAY, from: 1, to: 3, stored: []time.Time{at(2, 0)}, ts: at(3, 5), start: at(3, 0), end: at(4, 0)},
+		{name: "days/decrease", unit: DAY, from: 3, to: 2, stored: []time.Time{at(1, 0)}, ts: at(4, 0), start: at(4, 0), end: at(5, 0)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			sc, _, cleanup := newAlignmentTestController(t, IntervalRule{Unit: c.unit, Num: c.from})
+			defer cleanup()
+			defer sc.close()
+			for _, ts := range c.stored {
+				_, err := sc.create(context.Background(), ts)
+				require.NoError(t, err)
+			}
+			unit := commonv1.IntervalRule_UNIT_HOUR
+			if c.unit == DAY {
+				unit = commonv1.IntervalRule_UNIT_DAY
+			}
+			sc.updateOptions(&commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: &commonv1.IntervalRule{Unit: unit, Num: uint32(c.to)},
+				Ttl:             &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 60},
+			})
+
+			seg, err := sc.create(context.Background(), c.ts)
+			require.NoError(t, err)
+			assert.Truef(t, inHalfOpenRange(seg.Start, seg.End, c.ts), "%s is not in %s", c.ts, seg.GetTimeRange())
+			sc.close()
+			sc.closed = false
+			require.NoError(t, sc.open(context.Background()))
+			require.Len(t, sc.lst, len(c.stored)+1)
+			for i := 1; i < len(sc.lst); i++ {
+				assert.Falsef(t, sc.lst[i-1].End.After(sc.lst[i].Start), "%s overlaps %s", sc.lst[i-1].GetTimeRange(), sc.lst[i].GetTimeRange())
+			}
+			seg = sc.findContaining(c.ts)
+			require.NotNil(t, seg)
+			assert.Truef(t, seg.Start.Equal(c.start) && seg.End.Equal(c.end), "%s is not [%s, %s)", seg.GetTimeRange(), c.start, c.end)
+		})
+	}
+}
+
+// TestTSDB_HourInterval_RotationAfterIntervalChange changes the interval of a running node. The rotation task must create the
+// segment that follows the latest one, which ends off the new grid, and later writes must use it.
+func TestTSDB_HourInterval_RotationAfterIntervalChange(t *testing.T) {
+	former := time.Local
+	time.Local = time.UTC
+	defer func() { time.Local = former }()
+	require.NoError(t, logger.Init(logger.Logging{Env: "test", Level: "info"}))
+	at := func(hour, minute int) time.Time { return time.Date(2026, 1, 1, hour, minute, 0, 0, time.UTC) }
+	for _, c := range []struct {
+		event, write, start, end time.Time
+		from                     int
+		to                       uint32
+	}{
+		{from: 1, to: 3, event: at(10, 30), write: at(11, 30), start: at(11, 0), end: at(12, 0)},
+		{from: 3, to: 2, event: at(2, 30), write: at(3, 30), start: at(3, 0), end: at(4, 0)},
+	} {
+		t.Run(fmt.Sprintf("%dh to %dh", c.from, c.to), func(t *testing.T) {
+			clock := timestamp.NewMockClock()
+			clock.Set(c.event)
+			tsdb, err := OpenTSDB(timestamp.SetClock(context.Background(), clock), TSDBOpts[*MockTSTable, any]{
+				RootLease:       staticTestLease{},
+				Location:        t.TempDir(),
+				SegmentInterval: IntervalRule{Unit: HOUR, Num: c.from},
+				TTL:             IntervalRule{Unit: DAY, Num: 3},
+				ShardNum:        1,
+				TSTableCreator:  MockTSTableCreator,
+			}, NewServiceCache(), group)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, tsdb.Close()) }()
+			seg, err := tsdb.CreateSegmentIfNotExist(c.event)
+			require.NoError(t, err)
+			seg.DecRef()
+			tsdb.UpdateOptions(&commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_HOUR, Num: c.to},
+				Ttl:             &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 3},
+			})
+
+			db := tsdb.(*database[*MockTSTable, any])
+			// The task has handled the first event when it takes the second one.
+			db.tsEventCh <- c.event.UnixNano()
+			db.tsEventCh <- c.event.UnixNano()
+			segments := db.segmentController.copySegments()
+			require.Len(t, segments, 2)
+			got := segments[1].GetTimeRange()
+			assert.Truef(t, got.Start.Equal(c.start) && got.End.Equal(c.end), "%s is not [%s, %s)", got, c.start, c.end)
+
+			seg, err = tsdb.CreateSegmentIfNotExist(c.write)
+			require.NoError(t, err)
+			defer seg.DecRef()
+			assert.Equal(t, got, seg.GetTimeRange())
+		})
 	}
 }

@@ -1047,15 +1047,15 @@ func (sc *segmentController[T, O]) findContaining(start time.Time) *segment[T, O
 	return nil
 }
 
-func (sc *segmentController[T, O]) create(ctx context.Context, start time.Time) (*segment[T, O], error) {
+func (sc *segmentController[T, O]) create(ctx context.Context, ts time.Time) (*segment[T, O], error) {
 	// Reject epoch/near-epoch timestamps caused by zero MinTimestamp flowing through sync paths.
 	// BanyanDB is an APM database -- no legitimate data predates the year 2000.
-	if start.UnixNano() <= 0 {
+	if ts.UnixNano() <= 0 {
 		return nil, ErrInvalidSegmentTimestamp
 	}
 	// Fast path: an existing segment is the common case on every write, so look under the
 	// shared lock and never queue behind a writer lock (or a reader doing slow I/O).
-	if s := sc.findContaining(start); s != nil {
+	if s := sc.findContaining(ts); s != nil {
 		return s, nil
 	}
 	sc.Lock()
@@ -1066,7 +1066,7 @@ func (sc *segmentController[T, O]) create(ctx context.Context, start time.Time) 
 	last := len(sc.lst) - 1
 	for i := range sc.lst {
 		s := sc.lst[last-i]
-		if s.Contains(start.UnixNano()) && !sc.isEmptyHourSegment(s) {
+		if s.Contains(ts.UnixNano()) && !sc.isEmptyHourSegment(s) {
 			return s, nil
 		}
 	}
@@ -1074,24 +1074,25 @@ func (sc *segmentController[T, O]) create(ctx context.Context, start time.Time) 
 	// Anchor stdEnd to the aligned start before any bump so end stays on the
 	// global grid even when start is bumped past a legacy off-grid neighbor;
 	// subsequent segments then self-heal back to the grid.
-	alignedStart := options.SegmentInterval.Standard(start)
+	alignedStart := options.SegmentInterval.Standard(ts)
 	stdEnd := options.SegmentInterval.NextTime(alignedStart)
-	start = alignedStart
-	// sc.lst is sorted ascending by start time with non-overlapping ranges;
-	// a single pass bumps start past every legacy segment that swallows it
-	// (each next segment.Start >= previous.End).
+	start := alignedStart
+	// sc.lst is sorted ascending by start time, and none of its segments takes ts. A segment that does not start after ts
+	// therefore ends at or before it, so the new segment fills the gap around ts between the last such end and next.
 	var next *segment[T, O]
+	for _, s := range sc.lst {
+		if s.Start.After(ts) {
+			next = s
+			break
+		}
+		if s.End.After(start) {
+			start = s.End
+		}
+	}
 	for _, s := range sc.lst {
 		// Keep the empty segment. Creating its directory again would panic.
 		if s.Start.Equal(start) && sc.isEmptyHourSegment(s) {
 			return nil, fmt.Errorf("cannot create segment over invalid range [%s, %s) at %s", s.Start, s.End, s.location)
-		}
-		if s.Contains(start.UnixNano()) {
-			start = s.End
-			continue
-		}
-		if next == nil && s.Start.After(start) {
-			next = s
 		}
 	}
 	var end time.Time
