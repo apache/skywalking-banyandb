@@ -58,8 +58,9 @@ const (
 )
 
 var (
-	errMalformedInput  = errors.New("malformed input")
-	yamlDocumentMarker = regexp.MustCompile(`(?m)^---(?:\s|$)`)
+	errMalformedInput = errors.New("malformed input")
+	// yamlDocumentStart matches "---" and the directives before it.
+	yamlDocumentStart = regexp.MustCompile(`(?m)^(?:%.*\n(?:(?:[%#\r].*)?\n)*)?---(?:\s|$)`)
 )
 
 type reqBody struct {
@@ -89,14 +90,18 @@ func readYAMLDocuments(reader io.Reader) (documents [][]byte, err error) {
 	}
 	for _, c := range contents {
 		before := len(documents)
-		for _, document := range yamlDocumentMarker.Split(string(c), -1) {
-			j, convertErr := yaml.YAMLToJSON([]byte(document))
+		start := 0
+		for _, next := range append(yamlDocumentStart.FindAllIndex(c, -1), []int{len(c)}) {
+			// Leading newlines keep the line numbers of the file in errors.
+			document := bytes.Repeat([]byte("\n"), bytes.Count(c[:start], []byte("\n")))
+			j, convertErr := yaml.YAMLToJSON(append(document, c[start:next[0]]...))
 			if convertErr != nil {
 				return nil, convertErr
 			}
 			if string(j) != "null" {
 				documents = append(documents, j)
 			}
+			start = next[0]
 		}
 		if len(documents) == before {
 			documents = append(documents, []byte("null"))

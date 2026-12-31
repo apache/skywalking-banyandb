@@ -151,6 +151,8 @@ func TestParseEveryYAMLDocument(t *testing.T) {
 		{"CRLF", strings.ReplaceAll(first+"---\n"+second, "\n", "\r\n"), []string{"n1", "n2"}},
 		{"empty documents", "# comment\n---\n" + first + "---\n---\n" + second + "---", []string{"n1", "n2"}},
 		{"marker inside a value", first + "note: |\n  ---\n", []string{"n1"}},
+		{"directives", "%YAML 1.1\n---\n" + first + "...\n%YAML 1.1\n# comment\n\n---\n" + second, []string{"n1", "n2"}},
+		{"closed empty document", first + "---\n...\n---\n" + second, []string{"n1", "n2"}},
 	} {
 		for parser, parse := range map[string]func(io.Reader) ([]reqBody, error){
 			"schema": parseNameAndGroupFromYAML, "property": parseFromYAMLForProperty, "query": simpleParseFromYAML,
@@ -173,8 +175,8 @@ func TestParseEveryYAMLDocument(t *testing.T) {
 
 	_, err := parseNameAndGroupFromYAML(strings.NewReader(""))
 	assert.ErrorIs(t, err, errMalformedInput)
-	_, err = parseNameAndGroupFromYAML(strings.NewReader(first + "---\na: [\n"))
-	assert.Error(t, err)
+	_, err = parseNameAndGroupFromYAML(strings.NewReader(first + "---\n" + second + "---\na: b: c\n"))
+	assert.ErrorContains(t, err, "line 7:")
 }
 
 func TestParseFromYAMLForPropertyPreservesLargeIntegers(t *testing.T) {
