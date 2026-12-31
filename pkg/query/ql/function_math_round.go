@@ -27,6 +27,8 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/convert"
 )
 
+// Check signed literals and bound parameters even when the scan will be empty.
+// Leave computed digits to the kernel so skipped branches never evaluate them.
 func validateRoundBind(args []*Expression) error {
 	if len(args) == 1 {
 		return nil
@@ -43,6 +45,10 @@ func validateRoundBind(args []*Expression) error {
 	return checkRoundDigits(option.Literal.Int64)
 }
 
+// Measure QL caps the rounding position at 15 places in either direction for
+// both overloads. This matches the 15 significant decimal digits that can
+// round-trip through a normal DOUBLE and keeps the largest INT unit (10^15)
+// within int64. The number of accurate fractional digits depends on the value.
 func checkRoundDigits(digits int64) error {
 	if digits < -15 || digits > 15 {
 		return errors.New("digits must be between -15 and 15")
