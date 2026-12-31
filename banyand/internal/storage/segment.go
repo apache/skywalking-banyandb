@@ -1089,12 +1089,6 @@ func (sc *segmentController[T, O]) create(ctx context.Context, ts time.Time) (*s
 			start = s.End
 		}
 	}
-	for _, s := range sc.lst {
-		// Keep the empty segment. Creating its directory again would panic.
-		if s.Start.Equal(start) && sc.isEmptyHourSegment(s) {
-			return nil, fmt.Errorf("cannot create segment over invalid range [%s, %s) at %s", s.Start, s.End, s.location)
-		}
-	}
 	var end time.Time
 	if next != nil && next.Start.Before(stdEnd) {
 		// `next` starts inside the current grid bucket - a legacy off-grid
@@ -1112,6 +1106,13 @@ func (sc *segmentController[T, O]) create(ctx context.Context, ts time.Time) (*s
 		end = stdEnd
 	}
 	segPath := path.Join(sc.location, fmt.Sprintf(segTemplate, sc.format(start)))
+	// The former hour alignment could persist a segment that is empty or ends inside a repeated hour, so that its end has
+	// the directory name of its start. Keep that segment. Creating its directory again would panic.
+	for _, s := range sc.lst {
+		if s.location == segPath {
+			return nil, fmt.Errorf("cannot create segment over invalid range [%s, %s) at %s", s.Start, s.End, s.location)
+		}
+	}
 	// A removed segment keeps its directory until its last reference is released.
 	// Creating over it would hit an existing directory, so ask the caller to retry.
 	if old, ok := sc.deleting[segPath]; ok {

@@ -497,3 +497,88 @@ func TestTSDB_HourInterval_RotationAfterIntervalChange(t *testing.T) {
 		})
 	}
 }
+
+// TestOpen_HourInterval_LegacyRepeatedHour opens a segment [01:00 EDT, 01:00 EST) that the former alignment left on disk. Both
+// ends have the same directory name. The segment stays usable, and writes to the second 01:00 hour fail without a panic.
+func TestOpen_HourInterval_LegacyRepeatedHour(t *testing.T) {
+	former := time.Local
+	time.Local = mustLoadLocation(t, "America/New_York")
+	defer func() { time.Local = former }()
+	require.NoError(t, logger.Init(logger.Logging{Env: "test", Level: "info"}))
+	location := t.TempDir()
+	open := func() TSDB[*MockTSTable, any] {
+		tsdb, err := OpenTSDB(context.Background(), TSDBOpts[*MockTSTable, any]{
+			RootLease:        staticTestLease{},
+			Location:         location,
+			SegmentInterval:  IntervalRule{Unit: HOUR, Num: 1},
+			TTL:              IntervalRule{Unit: DAY, Num: 3},
+			ShardNum:         1,
+			TSTableCreator:   MockTSTableCreator,
+			DisableRetention: true,
+		}, NewServiceCache(), group)
+		require.NoError(t, err)
+		return tsdb
+	}
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, time.Local).Add(time.Hour)
+	end := start.Add(time.Hour)
+	require.Equal(t, start.Format(hourFormat), end.Format(hourFormat))
+
+	tsdb := open()
+	seg, err := tsdb.CreateSegmentIfNotExist(start)
+	require.NoError(t, err)
+	seg.DecRef()
+	require.NoError(t, tsdb.Close())
+	metaPath := filepath.Join(location, "seg-2026110101", metadataFilename)
+	data, err := json.Marshal(SegmentMetadata{Version: currentVersion, EndTime: end.Format(time.RFC3339Nano)})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(metaPath, data, FilePerm))
+
+	for _, pass := range []string{"first open", "reopen"} {
+		tsdb = open()
+		// The rotation task asks for the segment at the end of the latest one.
+		if pass == "first open" {
+			db := tsdb.(*database[*MockTSTable, any])
+			db.tsEventCh <- end.Add(-time.Minute).UnixNano()
+			db.tsEventCh <- end.Add(-time.Minute).UnixNano()
+			require.Len(t, db.segmentController.copySegments(), 1)
+		}
+		for _, c := range []struct {
+			ts    time.Time
+			start time.Time // Zero if the write must fail.
+		}{
+			{ts: start.Add(-time.Nanosecond), start: start.Add(-time.Hour)},
+			{ts: start, start: start},
+			{ts: end.Add(-time.Nanosecond), start: start},
+			{ts: end},
+			{ts: end.Add(30 * time.Minute)},
+			{ts: end.Add(time.Hour - time.Nanosecond)},
+			{ts: end.Add(time.Hour), start: end.Add(time.Hour)},
+		} {
+			name := pass + " " + c.ts.Format(time.RFC3339Nano)
+			var createErr error
+			require.NotPanics(t, func() { seg, createErr = tsdb.CreateSegmentIfNotExist(c.ts) }, name)
+			if c.start.IsZero() {
+				assert.ErrorContains(t, createErr, "invalid range", name)
+				continue
+			}
+			require.NoError(t, createErr, name)
+			tr := seg.GetTimeRange()
+			seg.DecRef()
+			assert.Truef(t, inHalfOpenRange(tr.Start, tr.End, c.ts) && tr.Start.Equal(c.start), "%s: written to %s", name, tr)
+		}
+		segments, selectErr := tsdb.SelectSegments(timestamp.NewInclusiveTimeRange(start, end.Add(30*time.Minute)), true)
+		require.NoError(t, selectErr)
+		if assert.Len(t, segments, 1, pass) {
+			tr := segments[0].GetTimeRange()
+			assert.Truef(t, tr.Start.Equal(start) && tr.End.Equal(end), "%s: the range is %s", pass, tr)
+		}
+		for _, s := range segments {
+			s.DecRef()
+		}
+		require.NoError(t, tsdb.Close())
+
+		got, readErr := os.ReadFile(metaPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, string(data), string(got), pass)
+	}
+}
