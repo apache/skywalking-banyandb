@@ -100,12 +100,17 @@ func (c *pointCollector) errAt(call string) error {
 // sendPoint fragments one row under the ceiling and passes each fragment to receive.
 func sendPoint(t *testing.T, w *data.FragmentWriter, b *vectorized.RecordBatch, row int, sortKey []byte, receive func(data.RecordFragment) error) error {
 	t.Helper()
-	a, err := w.BeginRecord(t.Context(), data.RecordKindNativeMeasureDataPoint, func(_ context.Context, f data.RecordFragment) error {
-		return receive(f)
-	})
+	return sendRecord(t, w, data.RecordKindNativeMeasureDataPoint, func(a *data.RecordAppender) error {
+		return AppendPoint(t.Context(), a, b, row, sortKey)
+	}, receive)
+}
+
+func sendRecord(t *testing.T, w *data.FragmentWriter, kind data.RecordKind, write func(*data.RecordAppender) error, receive func(data.RecordFragment) error) error {
+	t.Helper()
+	a, err := w.BeginRecord(t.Context(), kind, func(_ context.Context, f data.RecordFragment) error { return receive(f) })
 	require.NoError(t, err)
 	defer a.Abort()
-	if err = AppendPoint(t.Context(), a, b, row, sortKey); err != nil {
+	if err = write(a); err != nil {
 		return err
 	}
 	return a.Finish(t.Context())
@@ -130,13 +135,17 @@ func encodePoint(t *testing.T, b *vectorized.RecordBatch, row int, sortKey []byt
 }
 
 func readPoint(ctx context.Context, r *PointReader, record []byte, segment int) error {
+	return readRecord(ctx, r, data.RecordKindNativeMeasureDataPoint, record, segment)
+}
+
+func readRecord(ctx context.Context, r *PointReader, kind data.RecordKind, record []byte, segment int) error {
 	for offset := 0; offset < len(record); offset += segment {
 		p := record[offset:min(offset+segment, len(record))]
-		if err := r.WriteSegment(ctx, 1, data.RecordKindNativeMeasureDataPoint, uint64(offset), p); err != nil {
+		if err := r.WriteSegment(ctx, 1, kind, uint64(offset), p); err != nil {
 			return err
 		}
 	}
-	return r.EndRecord(ctx, 1, data.RecordKindNativeMeasureDataPoint, uint64(len(record)))
+	return r.EndRecord(ctx, 1, kind, uint64(len(record)))
 }
 
 func strTag(s string) *modelv1.TagValue {

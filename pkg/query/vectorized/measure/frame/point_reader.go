@@ -80,6 +80,7 @@ type PointReader struct {
 	// length and shift hold the length that is being read.
 	length uint64
 	shift  uint
+	kind   data.RecordKind
 	stage  pointStage
 	// active is set while a record is unfinished.
 	active bool
@@ -89,13 +90,18 @@ var _ data.SegmentSink = (*PointReader)(nil)
 
 // NewPointReader returns a reader that passes points to handler. The caller closes it.
 func NewPointReader(handler PointHandler, tracker *vectorized.MemoryTracker) *PointReader {
-	return &PointReader{handler: handler, tracker: tracker}
+	return &PointReader{handler: handler, tracker: tracker, kind: data.RecordKindNativeMeasureDataPoint}
+}
+
+// NewPartialReader is NewPointReader for partial records. The group key ends at the first field.
+func NewPartialReader(handler PointHandler, tracker *vectorized.MemoryTracker) *PointReader {
+	return &PointReader{handler: handler, tracker: tracker, kind: data.RecordKindNativeMeasurePartialAggregate}
 }
 
 // WriteSegment implements data.SegmentSink.
 func (r *PointReader) WriteSegment(ctx context.Context, recordID uint64, kind data.RecordKind, _ uint64, p []byte) error {
-	if kind != data.RecordKindNativeMeasureDataPoint {
-		return fmt.Errorf("point record: unexpected record kind %d", kind)
+	if kind != r.kind {
+		return fmt.Errorf("unexpected record kind %d, want %d", kind, r.kind)
 	}
 	if r.active && recordID != r.recordID {
 		return fmt.Errorf("point record: record %d starts before record %d ends", recordID, r.recordID)
@@ -131,8 +137,10 @@ func (r *PointReader) EndRecord(ctx context.Context, _ uint64, _ data.RecordKind
 // Close drops the current point and releases what it reserved.
 func (r *PointReader) Close() {
 	r.tracker.Release(r.reserved)
-	*r = PointReader{handler: r.handler, tracker: r.tracker}
+	*r = PointReader{handler: r.handler, tracker: r.tracker, kind: r.kind}
 }
+
+func (r *PointReader) partial() bool { return r.kind == data.RecordKindNativeMeasurePartialAggregate }
 
 // readLength reads the next byte of the length that starts every block and cell.
 func (r *PointReader) readLength(ctx context.Context, b byte) error {
@@ -186,6 +194,11 @@ func (r *PointReader) endBlock(ctx context.Context) error {
 	block := r.block
 	r.block = nil
 	if r.stage == stageLayout {
+		if r.partial() {
+			if err := checkPartialLayout(block); err != nil {
+				return err
+			}
+		}
 		r.layout, r.stage = block, stageCells
 		return nil
 	}
@@ -193,6 +206,9 @@ func (r *PointReader) endBlock(ctx context.Context) error {
 	id, err := parseIdentity(block)
 	if err != nil {
 		return err
+	}
+	if r.partial() && !isPartialIdentity(block[0]) {
+		return errPartialIdentity
 	}
 	return r.handler.Identity(ctx, id)
 }
@@ -217,6 +233,25 @@ func parseIdentity(block []byte) (PointIdentity, error) {
 		}
 	}
 	return id, nil
+}
+
+// checkPartialLayout checks that a partial has aggregate state and that no tag splits it.
+func checkPartialLayout(layout []byte) error {
+	runs, previous := 0, vectorized.RoleTag
+	for len(layout) > 0 {
+		def, rest, err := parseColumn(layout)
+		if err != nil {
+			return err
+		}
+		if def.Role == vectorized.RoleField && previous != vectorized.RoleField {
+			runs++
+		}
+		previous, layout = def.Role, rest
+	}
+	if runs != 1 {
+		return errPartialState
+	}
+	return nil
 }
 
 // startCell starts the cell of the next column of the layout.
