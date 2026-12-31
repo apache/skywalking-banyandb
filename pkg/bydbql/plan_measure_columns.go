@@ -30,6 +30,7 @@ import (
 )
 
 type measureColumns struct {
+	functions       *ql.FunctionRegistry
 	unambiguousTags map[measureColumnKey]bool
 	tags            map[string][]vectorized.ColumnDef
 	fields          map[string]vectorized.ColumnDef

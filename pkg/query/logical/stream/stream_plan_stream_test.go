@@ -64,6 +64,8 @@ type barrierNodeStream struct {
 
 func (b *barrierNodeStream) Node() string { return b.name }
 
+func (*barrierNodeStream) Stage() int { return 0 }
+
 func (b *barrierNodeStream) Next(ctx context.Context) (bus.Message, error) {
 	idx := b.calls
 	b.calls++

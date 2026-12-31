@@ -86,6 +86,8 @@ type streamQueryHarness struct {
 	server *grpclib.Server
 	// measures is the scripted measure service of a BydbQL harness.
 	measures *measureStreamHarness
+	// streamScan is the scripted stream query of a BydbQL harness.
+	streamScan *scriptedStreamScan
 }
 
 func newStreamQueryHarness(t *testing.T, script func(ctx context.Context, send func(any) error) error, opts ...grpclib.ServerOption) *streamQueryHarness {
@@ -129,6 +131,9 @@ func (h *streamQueryHarness) requireReleased(t *testing.T) {
 }
 
 func (h *streamQueryHarness) released() bool {
+	if h.streamScan != nil && h.streamScan.calls.Load() != h.streamScan.ended.Load() {
+		return false
+	}
 	return h.scan.calls.Load() == h.scan.ended.Load() && h.budget.Reserved() == 0 && !senderRunning()
 }
 

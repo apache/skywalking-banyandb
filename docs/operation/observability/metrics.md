@@ -295,7 +295,7 @@ A write listener that cannot store a row of a batch logs it and goes on with the
 
 So `sum` over every node is the number of rows lost silently; `sum by (container_name)` shows where.
 
-A failure after the rows were stored, such as an index write, is logged but not counted here: the rows themselves are kept. In the native self-observability mode these counters are stored in the `_monitoring` group under the same names without the `banyandb_` prefix; a row of BanyanDB's own logs that a stream write listener skips is counted in `stream_write_dropped_total`, not in `native_log_dropped_total`, which counts what the log sink lost before the write.
+A failure after the rows were stored, such as an index write, is logged but not counted here: the rows themselves are kept. See [Index Errors](#index-errors-reference) for the index. In the native self-observability mode these counters are stored in the `_monitoring` group under the same names without the `banyandb_` prefix; a row of BanyanDB's own logs that a stream write listener skips is counted in `stream_write_dropped_total`, not in `native_log_dropped_total`, which counts what the log sink lost before the write.
 
 **Expression (dropped rows per second by model, group and reason)**: `(sum(rate(banyandb_stream_write_dropped_total{job=~"$job", container_name=~"$role", pod_name=~"$pod"}[$__rate_interval])) by (group, reason)) or (sum(rate(banyandb_measure_write_dropped_total{job=~"$job", container_name=~"$role", pod_name=~"$pod"}[$__rate_interval])) by (group, reason)) or (sum(rate(banyandb_trace_write_dropped_total{job=~"$job", container_name=~"$role", pod_name=~"$pod"}[$__rate_interval])) by (group, reason))`
 
@@ -512,7 +512,7 @@ decision counter, this is the plugin's proposed row-drop ratio, not the committe
 
 ### Series Write Rate
 
-Series index update operations per second, per `group`, for measures, streams and traces.
+Documents written to the series index per second, per `group`, for measures, streams and traces. Measures and streams write a document only for a series the index does not have yet, so their rate shows new series. Index-mode measures, and traces on a standalone node, rewrite the document on every write, so their rate follows the write rate.
 
 **Expression1 (measure)**: `sum(rate(banyandb_measure_inverted_index_total_updates{job=~"$job", container_name=~"$role", pod_name=~"$pod"}[$__rate_interval])) by (group)`
 **Expression2 (stream)**: `sum(rate(banyandb_stream_storage_inverted_index_total_updates{job=~"$job", container_name=~"$role", pod_name=~"$pod"}[$__rate_interval])) by (group)`
@@ -555,9 +555,73 @@ Term-search rate on the stream tst inverted index, per `group`.
 
 ### Stream tst: Total Documents
 
-Total documents in the stream tst inverted index, per `group`. Every shard of a segment writes the same `{group, seg}` series, so the value reflects the documents of a single shard rather than the sum of all shards.
+Total documents in the stream tst inverted index, per `group`. Every shard of a segment reports under the same `{group, seg}` series, and each adds its own share, so the value is the sum of all shards.
 
 **Expression**: `sum(banyandb_stream_tst_inverted_index_total_doc_count{job=~"$job", container_name=~"$role", pod_name=~"$pod"}) by (group)`
+
+### Index Write Errors
+
+Writes that the index refused or could not make durable, per `group` (`increase` of `inverted_index_total_errors` over the interval) for measures, streams (series index and element index) and traces. Any non-zero value means rows were acknowledged without index entries. See [Index Errors](#index-errors-reference).
+
+**Expression (measure)**: `sum(increase(banyandb_measure_inverted_index_total_errors{job=~"$job", container_name=~"$role", pod_name=~"$pod", group=~"$group"}[$__rate_interval])) by (group)`
+
+### Index Merge Failures
+
+Index merges that failed, per `group` (`increase` of `native_merge_failed_total`). A stale, canceled or closing merge is `native_merge_aborted_total`, not a failure. See [Native Index Metrics](#native-index-metrics-reference).
+
+**Expression (measure)**: `sum(increase(banyandb_measure_native_merge_failed_total{job=~"$job", container_name=~"$role", pod_name=~"$pod", group=~"$group"}[$__rate_interval])) by (group)`
+
+### Index Errors (reference)
+
+When an index cannot write its data to disk, for example because the disk is full, it refuses every later write until its segment is reopened. The rows of those writes are still stored and acknowledged, but a query that needs the missing index entries does not find them: every row of a series that is new to the segment, for the series index. `inverted_index_total_errors` makes this visible. It is 0 on a healthy index:
+
+| Metric | Index | Labels |
+| --- | --- | --- |
+| `banyandb_{measure,stream_storage,trace_storage}_inverted_index_total_errors` | Series index | `group`, `seg` |
+| `banyandb_stream_tst_inverted_index_total_errors` | Stream element index, all shards of the segment | `group`, `seg` |
+| `banyandb_{property,schema_property}_inverted_index_total_errors` | Properties and the schema registry | `group`, `shard` |
+
+It counts the failure to write to disk, once, and then every attempt to write to the index that is refused, including the index segments a data node receives from a liaison. A write may be attempted more than once, so the value tells that index entries are being lost, not how many. A write that is canceled, or that arrives while the segment closes, is not counted. The series is created when the index opens and removed when its last owner closes, so the value restarts at 0 when a segment is reclaimed while idle, rotated out, or the node restarts; see [Native Index Metrics](#native-index-metrics-reference) for the exact scope. Merge failures are `native_merge_failed_total`, not this metric. The secondary index (sidx) of traces is a separate engine and is not covered.
+
+**Expression (indexes that lost writes)**: `max by (pod_name, group) ({__name__=~"banyandb_.+_inverted_index_total_errors"}) > 0`
+
+To recover, find the cause in the log (`native: persistence failed`), fix the disk, and restart the node so that the index opens again. Rows written in between keep their data but stay without index entries.
+
+### Native Index Metrics (reference)
+
+Every index of the native engine (the series index of measures, streams and traces, the stream element index, and the property and schema-property stores) updates its own metrics at the event or state change they describe, in the process that owns the index. There is no collector and no polling, so a scrape reads the current values at no extra cost. A healthy index exports **every series below at 0**; a series that is **absent** is unavailable, never healthy. The retired and replaced names in the last table are not exported at all, so do not alert on their absence.
+
+Owners that share a label set (the shards of a segment) share its series: counters add up, and each gauge is the sum of the shards' shares. A shard that closes takes its share out. When the last owner of a label set closes, the series are removed. **Reset scope:** a series is created when its index opens and removed when the last index that reports under the same labels closes, whether by shutdown, rotation or idle reclaim of a segment. A counter therefore restarts at 0 then and after a node restart, which `rate()` and `increase()` handle; do not alert on an absolute `total_errors` value that must survive a segment reclaim. Which indexes report: the series index of measures, streams and traces (labels `group`, `seg`), the stream element index (`group`, `seg`, shared by the shards of a segment), and the property and schema-property stores (`group`, `shard`). The trace secondary index (sidx) is a separate engine with its own metrics and is not covered here, and the short-lived staging indexes of data migrations report nothing.
+
+| Metric | Kind | Meaning |
+| --- | --- | --- |
+| `inverted_index_total_updates` | counter | Documents admitted by a write. A document that the write skips because the index already has it is not counted. **Admitted is not durable**: see `native_persist_pending_generations`. |
+| `inverted_index_total_deletes` | counter | Explicit delete identifiers admitted, whether or not they matched a document. |
+| `inverted_index_total_batches` | counter | Write batches admitted. A batch that changes nothing, because the index already has all its documents, is not counted. A batch that is refused is in `total_errors`, not here. |
+| `inverted_index_total_errors` | counter | Writes the index did not admit or could not make durable: the failure to write to disk (once, after which the index refuses every write until it is opened again) and every refused write or external segment. It counts attempts, not lost rows. A write that is canceled or arrives while the index closes is not counted. Merge failures are `native_merge_failed_total`. |
+| `inverted_index_total_term_searchers_started`, `_finished` | counter | Read views acquired and released. |
+| `native_open_views` | gauge | Read views acquired and not yet released. It returns to 0 when queries finish; a value that only grows is a leaked view that keeps obsolete files from being collected. |
+| `inverted_index_total_doc_count` | gauge | Live documents. |
+| `inverted_index_native_snapshot_bytes` | gauge | Payload bytes of the segments in the published root. It is neither the disk footprint nor the heap size. |
+| `inverted_index_total_mem_segments` | gauge | Published segments whose payload is still in the heap: admitted, not yet written to a file. |
+| `inverted_index_total_file_segments` | gauge | Published segments served from a file, including a merge output staged before its manifest is written. |
+| `inverted_index_cur_on_disk_bytes`, `_files` | gauge | Every regular file in the index directory: segments, manifests and obsolete files not yet collected. It is measured when the directory changes (open, a completed persist, garbage collection), never on a scrape, so a file being staged is counted from the next of those. |
+| `native_persist_pending_generations` | gauge | Published generations that are not durable yet. A value that stays above 0 while writes continue means persistence is behind or failed. |
+| `native_persist_total`, `native_persist_duration_seconds_total` | counter | Completed durable flushes and their summed duration. A failed flush is the persistence fault in `total_errors`. |
+| `native_merge_started_total` | counter | Merges that started. |
+| `native_merge_finished_total`, `native_merge_failed_total`, `native_merge_aborted_total` | counter | How started merges ended. Aborted is a stale root, a cancellation or a closing index, and is not a failure. `started = finished + failed + aborted + native_merge_running`. |
+| `native_merge_duration_seconds_total` | counter | Summed duration of finished merges. |
+| `native_merge_running` | gauge | Merges running now. |
+| `native_presence_cache_hits_total`, `_misses_total`, `_stores_total`, `_evictions_total` | counter | The cache of the series index that remembers which series exist, so a repeated write skips the lookup. |
+| `native_presence_cache_entries`, `_bytes`, `_max_bytes` | gauge | Its entries, the bytes they account for (not an OS page-cache figure) and its bound. `_max_bytes` is 0 when the cache is disabled. |
+| `native_time_segments_total{class}`, `native_time_candidates_pruned_total` | counter | Time-range pruning, per query. |
+
+| Retired name | Why it has no native value |
+| --- | --- |
+| `inverted_index_total_analysis_time` | The native encoder has no separate analysis phase. |
+| `inverted_index_total_index_time` | Use `native_persist_duration_seconds_total` for durable flushes. |
+| `inverted_index_total_merge_started`, `_finished`, `_latency`, `_errors` | Replaced by `native_merge_*`; the native engine has one kind of merge, so the old `type` label (`mem`, `file`) does not exist. |
+| `inverted_index_cache_get_calls`, `_set_calls`, `_misses`, `_entries_count`, `_bytes_size`, `_max_bytes_size` | The old cache does not exist. `native_presence_cache_*` describes the one native cache. |
 
 ## Data: Internal Queue
 

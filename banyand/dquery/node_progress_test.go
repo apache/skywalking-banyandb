@@ -35,6 +35,8 @@ type endedNodeStream struct{ node string }
 
 func (s endedNodeStream) Node() string { return s.node }
 
+func (endedNodeStream) Stage() int { return 0 }
+
 func (endedNodeStream) Next(context.Context) (bus.Message, error) { return bus.Message{}, io.EOF }
 
 func (endedNodeStream) Close() {}

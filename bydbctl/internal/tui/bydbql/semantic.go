@@ -20,7 +20,6 @@ package bydbql
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/apache/skywalking-banyandb/bydbctl/internal/tui/session"
@@ -30,11 +29,6 @@ import (
 const (
 	missingTimeMessage  = "TIME clause is required for MEASURE, STREAM, TRACE, and SHOW TOP queries"
 	missingLimitMessage = "LIMIT clause is required for SELECT queries"
-)
-
-var (
-	timeClausePattern  = regexp.MustCompile(`(?i)\bTIME\b`)
-	limitClausePattern = regexp.MustCompile(`(?i)\bLIMIT\s+\d+\b`)
 )
 
 // SemanticValidator validates BYDBQL syntax and lightweight semantic rules.
@@ -55,34 +49,26 @@ func (validator *SemanticValidator) Validate(_ context.Context, query string, sc
 	if !report.Valid || schema == nil {
 		return report, nil
 	}
-	if message := semanticMessage(grammar, query, schema); message != "" {
+	if message := semanticMessage(grammar, schema); message != "" {
 		report.Valid = false
 		report.Message = message
 	}
 	return report, nil
 }
 
-func semanticMessage(grammar *corebydbql.Grammar, query string, schema *session.SchemaSnapshot) string {
+func semanticMessage(grammar *corebydbql.Grammar, schema *session.SchemaSnapshot) string {
 	if resourceMessage := validateResourceIdentity(grammar, schema); resourceMessage != "" {
 		return resourceMessage
 	}
-	if schema.Type == session.ResourceTypeMeasure && grammar.Select != nil && grammar.Select.Projection.TopN == nil {
-		return validateMeasureSelect(grammar.Select, schema, query)
+	if stmt := grammar.Select; stmt != nil && stmt.Projection.TopN == nil &&
+		strings.EqualFold(stmt.From.ResourceType, session.ResourceTypeMeasure.String()) {
+		return validateMeasureSelect(stmt, schema)
 	}
-	if requiresTimeClause(grammar) && !timeClausePattern.MatchString(query) {
-		return missingTimeMessage
+	if message := validateQueryBounds(grammar); message != "" {
+		return message
 	}
-	if grammar.Select != nil && !limitClausePattern.MatchString(query) {
-		return missingLimitMessage
-	}
-	sortableRules := sortableIndexRuleNames(schema)
-	if orderField := extractOrderByField(grammar); orderField != "" && len(sortableRules) > 0 {
-		if !containsIndexedField(sortableRules, orderField) {
-			if suggestion := suggestIndexedField(sortableRules, orderField); suggestion != "" {
-				return fmt.Sprintf("ORDER BY index rule %q is not sortable; use %q or omit ORDER BY", orderField, suggestion)
-			}
-			return fmt.Sprintf("ORDER BY index rule %q is not sortable; omit ORDER BY or choose one of: %s", orderField, strings.Join(sortableRules, ", "))
-		}
+	if message := validateOrderByIndex(grammar, schema); message != "" {
+		return message
 	}
 	if identifierMessage := validateSchemaIdentifiers(grammar, schema); identifierMessage != "" {
 		return identifierMessage
@@ -118,15 +104,39 @@ func validateResourceIdentity(grammar *corebydbql.Grammar, schema *session.Schem
 	return ""
 }
 
-func requiresTimeClause(grammar *corebydbql.Grammar) bool {
+func validateQueryBounds(grammar *corebydbql.Grammar) string {
 	if grammar.TopN != nil {
-		return true
+		if grammar.TopN.Time == nil {
+			return missingTimeMessage
+		}
+		return ""
 	}
-	if grammar.Select == nil {
-		return false
+	stmt := grammar.Select
+	if stmt == nil {
+		return ""
 	}
-	resourceType := strings.ToUpper(strings.TrimSpace(grammar.Select.From.ResourceType))
-	return resourceType != session.ResourceTypeProperty.String()
+	if stmt.Time == nil && !strings.EqualFold(strings.TrimSpace(stmt.From.ResourceType), session.ResourceTypeProperty.String()) {
+		return missingTimeMessage
+	}
+	if stmt.Limit == nil {
+		return missingLimitMessage
+	}
+	return ""
+}
+
+func validateOrderByIndex(grammar *corebydbql.Grammar, schema *session.SchemaSnapshot) string {
+	orderField := extractOrderByField(grammar)
+	if orderField == "" {
+		return ""
+	}
+	sortableRules := sortableIndexRuleNames(schema)
+	if len(sortableRules) == 0 || containsIndexedField(sortableRules, orderField) {
+		return ""
+	}
+	if suggestion := suggestIndexedField(sortableRules, orderField); suggestion != "" {
+		return fmt.Sprintf("ORDER BY index rule %q is not sortable; use %q or omit ORDER BY", orderField, suggestion)
+	}
+	return fmt.Sprintf("ORDER BY index rule %q is not sortable; omit ORDER BY or choose one of: %s", orderField, strings.Join(sortableRules, ", "))
 }
 
 func extractOrderByField(grammar *corebydbql.Grammar) string {

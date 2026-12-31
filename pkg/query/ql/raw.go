@@ -44,6 +44,8 @@ type MillisRange struct{ Begin, End int64 }
 
 // RawPlan is the immutable bound recipe for a complete native measure scan and QL operators.
 type RawPlan struct {
+	// Functions applies to every expression in the query. Nil uses the default registry.
+	Functions       *FunctionRegistry
 	NativeAggregate *NativeAggregatePlan
 	Aggregate       *AggregatePlan
 	Expressions     *ExpressionPlan

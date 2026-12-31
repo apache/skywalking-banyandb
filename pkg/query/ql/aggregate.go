@@ -114,9 +114,16 @@ type aggregateOperator struct {
 
 // WrapAggregate takes source ownership, including on construction failure.
 // It consumes every active input row before emitting synthesized groups, without native identity metadata.
-func WrapAggregate(ctx context.Context, source vectorized.PullOperator, plan *AggregatePlan) (_ vectorized.PullOperator, err error) {
+func WrapAggregate(ctx context.Context, source vectorized.PullOperator, plan *AggregatePlan) (vectorized.PullOperator, error) {
+	return WrapAggregateWithRegistry(ctx, source, plan, nil)
+}
+
+// WrapAggregateWithRegistry is like WrapAggregate but resolves group keys and aggregate inputs with functions.
+func WrapAggregateWithRegistry(
+	ctx context.Context, source vectorized.PullOperator, plan *AggregatePlan, functions *FunctionRegistry,
+) (_ vectorized.PullOperator, err error) {
 	if plan != nil && plan.GroupExpressions != nil {
-		source, err = wrapGroupExpressions(ctx, source, plan)
+		source, err = wrapGroupExpressions(ctx, source, plan, functions)
 		if err != nil {
 			return nil, err
 		}

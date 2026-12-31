@@ -1426,3 +1426,77 @@ func TestOwnerFileSnapshotStreamsReopenedDiskBackedSegments(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count, "the snapshot keeps the reopened segment's deletion mask")
 }
+
+// TestOwnerReportsRefusedWrites keeps the failure semantics of the index errors
+// metric: the persistence fault once and every write refused after it, but not
+// a write whose caller gave up or that lost the race with Close. Each is
+// reported to OwnerMetrics at the moment it happens.
+func TestOwnerReportsRefusedWrites(t *testing.T) {
+	document := Batch{Documents: []Document{{Identifier: []byte("doc-1")}}}
+	refused := func(rec *recordingMetrics) int {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return rec.refused
+	}
+
+	t.Run("the persistence fault once and every write refused after it", func(t *testing.T) {
+		// A file where the index directory was makes every persist fail.
+		path := filepath.Join(t.TempDir(), "idx")
+		rec := &recordingMetrics{}
+		owner, err := NewOwner(OwnerOptions{Lease: testLease{}, Path: path, Metrics: rec})
+		require.NoError(t, err)
+		defer func() { _ = owner.Close() }()
+		payload := externalDuplicatePayload(t)
+		streamer, err := owner.EnableExternalSegments()
+		require.NoError(t, err)
+		require.NoError(t, streamer.StartSegment())
+		require.NoError(t, streamer.WriteChunk(payload))
+		staged := streamer.(*externalSegmentStreamer).path
+		moved := filepath.Join(t.TempDir(), "staged")
+		require.NoError(t, os.Rename(staged, moved))
+		streamer.(*externalSegmentStreamer).path = moved
+		require.NoError(t, os.RemoveAll(path))
+		require.NoError(t, os.WriteFile(path, nil, 0o600))
+		require.Zero(t, refused(rec))
+
+		callback := make(chan error, 1)
+		require.NoError(t, owner.Batch(context.Background(), Batch{Documents: document.Documents, PersistentCallback: func(err error) { callback <- err }}))
+		require.ErrorIs(t, <-callback, ErrPersistenceFailed)
+		require.Equal(t, 1, refused(rec), "the persistence fault counts once")
+		require.ErrorIs(t, owner.Batch(context.Background(), document), ErrPersistenceFailed)
+		require.ErrorIs(t, owner.Batch(context.Background(), Batch{Mode: BatchInsertIfAbsent, Documents: document.Documents}), ErrPersistenceFailed)
+		require.Equal(t, 3, refused(rec), "then each refused write")
+		require.ErrorIs(t, streamer.CompleteSegment(), ErrPersistenceFailed)
+		require.Equal(t, 4, refused(rec), "a refused synced segment counts too")
+		require.Equal(t, 4, refused(rec), "reading the count again changes nothing")
+	})
+
+	t.Run("an invalid document", func(t *testing.T) {
+		rec := &recordingMetrics{}
+		owner, err := NewOwner(OwnerOptions{Lease: testLease{}, Metrics: rec})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, owner.Close()) })
+		require.ErrorIs(t, owner.Batch(context.Background(), Batch{Documents: []Document{{}}}), ErrInvalidDocument)
+		require.Equal(t, 1, refused(rec))
+	})
+
+	t.Run("not a write whose caller gave up", func(t *testing.T) {
+		rec := &recordingMetrics{}
+		owner, err := NewOwner(OwnerOptions{Lease: testLease{}, Metrics: rec})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, owner.Close()) })
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, owner.Batch(canceled, document), context.Canceled)
+		require.Zero(t, refused(rec))
+	})
+
+	t.Run("not a write that lost the race with Close", func(t *testing.T) {
+		rec := &recordingMetrics{}
+		owner, err := NewOwner(OwnerOptions{Lease: testLease{}, Metrics: rec})
+		require.NoError(t, err)
+		require.NoError(t, owner.Close())
+		require.ErrorIs(t, owner.Batch(context.Background(), document), ErrOwnerClosed)
+		require.Zero(t, refused(rec))
+	})
+}

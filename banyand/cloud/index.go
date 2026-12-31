@@ -50,6 +50,40 @@ type GroupsIndex struct {
 	UpdatedAtNanos int64        `json:"updated_at_nanos"`
 }
 
+// LookupStage searches the sorted index for the GroupEntry matching (groupName, stageName), if present.
+func (idx *GroupsIndex) LookupStage(groupName, stageName string) (GroupEntry, bool) {
+	if idx == nil || groupName == "" || stageName == "" {
+		return GroupEntry{}, false
+	}
+	i := sort.Search(len(idx.Groups), func(i int) bool {
+		entry := idx.Groups[i]
+		return entry.Name > groupName || (entry.Name == groupName && entry.CloudStage >= stageName)
+	})
+	if i < len(idx.Groups) && idx.Groups[i].Name == groupName && idx.Groups[i].CloudStage == stageName {
+		return idx.Groups[i], true
+	}
+	return GroupEntry{}, false
+}
+
+// MatchesGroups reports whether idx contains the exact cloud-stage entries present in groups.
+func (idx *GroupsIndex) MatchesGroups(groups []*commonv1.Group) bool {
+	if idx == nil {
+		return false
+	}
+	want := BuildIndex(groups, time.Time{})
+	if len(idx.Groups) != len(want.Groups) {
+		return false
+	}
+	got := append([]GroupEntry(nil), idx.Groups...)
+	sortEntries(got)
+	for i := range want.Groups {
+		if got[i] != want.Groups[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // GroupLister lists groups from BanyanDB's metadata registry for fallback index rebuilds.
 type GroupLister interface {
 	ListGroup(ctx context.Context) ([]*commonv1.Group, error)
@@ -140,6 +174,7 @@ func ReadIndex(path string) (*GroupsIndex, error) {
 	if idx.Groups == nil {
 		return nil, fmt.Errorf("invalid cloud groups index %q: missing groups field", path)
 	}
+	sortEntries(idx.Groups)
 	return &idx, nil
 }
 
@@ -157,6 +192,26 @@ func RebuildIndex(ctx context.Context, path string, lister GroupLister) (*Groups
 		return nil, writeErr
 	}
 	return idx, nil
+}
+
+// LoadOrRebuildIndex loads cloud_groups_index.json or builds an in-memory fallback
+// from lister without writing to disk. Writing remains exclusively owned by IndexService.
+func LoadOrRebuildIndex(ctx context.Context, path string, lister GroupLister) (*GroupsIndex, bool, error) {
+	if path == "" {
+		return nil, false, fmt.Errorf("cloud groups index path is empty")
+	}
+	idx, err := ReadIndex(path)
+	if err == nil {
+		return idx, false, nil
+	}
+	if lister == nil {
+		return nil, false, fmt.Errorf("load cloud groups index (%w); fallback failed: group lister is nil", err)
+	}
+	groups, listErr := lister.ListGroup(ctx)
+	if listErr != nil {
+		return nil, false, fmt.Errorf("load cloud groups index (%w); fallback list groups failed: %w", err, listErr)
+	}
+	return BuildIndex(groups, time.Now()), true, nil
 }
 
 func sortEntries(entries []GroupEntry) {

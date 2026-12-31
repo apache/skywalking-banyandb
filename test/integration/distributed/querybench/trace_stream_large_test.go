@@ -502,7 +502,7 @@ type streamLargeGate struct {
 
 // apis are the APIs that stream the engine.
 func (r *streamLargeReport) apis() []string {
-	if r.Engine == engineMeasure || r.Engine == engineStream {
+	if r.Engine == engineMeasure {
 		return []string{apiNative}
 	}
 	return []string{apiNative, apiBydbQL}
@@ -623,7 +623,7 @@ func (r *streamLargeReport) markdown() string {
 	b.WriteString(".\n\n")
 	if r.Engine == engineStream {
 		b.WriteString("Timestamp-ordered elements use a fixed 20 ms deduplication window and unique IDs spaced 1 ms apart. " +
-			"Query-wide exact deduplication and index-key ordering are outside this memory gate. Native service only; no BydbQL claim. " +
+			"Query-wide exact deduplication and index-key ordering are outside this memory gate. " +
 			"Each repetition starts fresh servers; the first data query is streaming, followed by unary on the same fixture. " +
 			"Only a clean resource refusal establishes the unary capacity limit; timeouts, crashes and OOM kills fail that gate.\n\n")
 	}

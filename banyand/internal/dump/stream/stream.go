@@ -86,6 +86,7 @@ type PartReader struct {
 	seriesMap            map[common.SeriesID][]byte // part-level smeta.bin, nil if absent
 	indexResolver        *dump.IndexResolver        // optional segment-level series-index fallback
 	reuseScratch         *dump.ReadScratch          // optional; reuses file-read buffers across blocks
+	timeRange            *timeRange                 // optional; blocks outside it are not read
 	path                 string
 	primaryBlockMetadata []dump.PrimaryBlockMetadata
 	partMetadata         PartMetadata
@@ -237,6 +238,16 @@ func (p *PartReader) SetReuseBuffers(on bool) {
 		return
 	}
 	p.reuseScratch = nil
+}
+
+// timeRange is a half-open range of Unix nanoseconds.
+type timeRange struct{ begin, end int64 }
+
+// SetTimeRange makes the iterators created from now on leave out every block without a row in
+// [begin, end), so that its data is not read. A block that is kept is returned whole: the caller
+// still checks the time of each row. By default every block is read.
+func (p *PartReader) SetTimeRange(begin, end int64) {
+	p.timeRange = &timeRange{begin: begin, end: end}
 }
 
 // Close releases all file handles. Safe to call multiple times.
