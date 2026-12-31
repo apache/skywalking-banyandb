@@ -1163,7 +1163,8 @@ bydbctl rca collect --source native-log --nodes liaison-1:17912 \
 
 | Flag | Meaning |
 | --- | --- |
-| `--nodes` | the **liaisons** to connect to. This and the other connection flags, `--plan` and the `BYDBCTL_*` variables work as for [`data export`](#data-export) |
+| `--nodes` | the **liaisons** to connect to. This, `--liaison-rate-limit` and the flags for TLS, credentials and logging work as for [`data export`](#data-export), with their `BYDBCTL_*` variables |
+| `--plan` | a `plan.yaml`. Only its `connection` part is used; `export` and `import` are not |
 | `--node` | a node that **wrote** the logs, as in the tag `node_id`; repeatable |
 | `--level` | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic` or `none`; repeatable |
 | `--start`, `--end` | the window, RFC 3339 with at most milliseconds; `--end` is excluded |

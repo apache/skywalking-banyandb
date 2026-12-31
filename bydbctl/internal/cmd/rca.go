@@ -69,6 +69,7 @@ type rcaCollectFlags struct {
 	source, fodc, start, end, output, maxBytes string
 	pods, nodes, levels                        []string
 	conn                                       config.Connection
+	rate                                       config.LiaisonRate
 	timeout                                    time.Duration
 	maxRows                                    uint64
 }
@@ -103,7 +104,7 @@ func newRCACollectCmd() *cobra.Command {
 	c.Flags().StringArrayVar(&f.nodes, "node", nil, sourceNativeLog+": node_id of a node that wrote the logs, repeatable; not a liaison address, which is --nodes")
 	c.Flags().StringArrayVar(&f.levels, "level", nil, sourceNativeLog+": level of the logs, repeatable: "+strings.Join(nativeLogLevels, ", "))
 	c.Flags().Uint64Var(&f.maxRows, "max-rows", 10000, sourceNativeLog+": most rows to save")
-	config.Bind(c.Flags(), &f.conn)
+	config.Bind(c.Flags(), &f.conn, &f.rate)
 	return c
 }
 

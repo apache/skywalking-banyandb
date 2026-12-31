@@ -102,9 +102,10 @@ func (f *rcaCollectFlags) collectNativeLogs(cmd *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	if _, err = resolveSettings(cmd, &f.conn); err != nil {
+	if _, err = resolveSettings(cmd, &f.conn, &f.rate); err != nil {
 		return err
 	}
+	c.LiaisonRateLimit = f.rate.LiaisonRateLimit
 	out := cmd.OutOrStdout()
 	lc, err := connectLiaisons(cmd, &f.conn, f.timeout, dataStreams{info: out, hints: out, out: out})
 	if err != nil {

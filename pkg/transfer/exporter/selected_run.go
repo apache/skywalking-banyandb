@@ -35,6 +35,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/format/manifest"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/output"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/ratelimit"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/resume"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/schemasync"
 )
@@ -66,6 +67,8 @@ type NativeLogCollection struct {
 	// SendRetryTimeout is how long opening a stream is tried again. A unit that was asked for is
 	// never asked for twice.
 	SendRetryTimeout time.Duration
+	// LiaisonRateLimit is how many bytes per second each liaison relays, 0 for no limit.
+	LiaisonRateLimit float64
 }
 
 // CollectNativeLogs exports the rows of the scope of c, within its limits, and returns what the
@@ -305,9 +308,15 @@ func (r *collection) collect(ctx context.Context, sess *trackedSession, schema *
 func (r *collection) read(ctx context.Context, sess *trackedSession, schema *schemasync.Result, units []selectedUnit) error {
 	ctx, stop := keepSession(ctx, r.env, sess.sess.ID, func() RequiredNodes { return OnlyNodes(planNodes(sess.plan)) })
 	defer stop()
+	init := &transferv1.ExportRequest_Init{
+		SessionId: sess.sess.ID, Format: r.opts.Format, Compress: r.opts.Compress, Selection: r.sel,
+		LiaisonBytesPerSecond: ratelimit.PerSecond(r.c.LiaisonRateLimit),
+	}
+	if limit := init.GetLiaisonBytesPerSecond(); limit > 0 {
+		r.prog.Printf("rate limit: liaison %d bytes/s per liaison", limit)
+	}
 	reader := &selectedReader{
-		init:   &transferv1.ExportRequest_Init{SessionId: sess.sess.ID, Format: r.opts.Format, Compress: r.opts.Compress, Selection: r.sel},
-		schema: schema, prog: r.prog, log: r.env.Log, metadata: r.metadata, output: r.c.Output, liaisons: r.env.Liaisons.All,
+		init: init, schema: schema, prog: r.prog, log: r.env.Log, metadata: r.metadata, output: r.c.Output, liaisons: r.env.Liaisons.All,
 		retryFor: r.c.SendRetryTimeout, rowsLeft: r.c.Scope.MaxRows, bytesLeft: r.c.Scope.MaxBytes,
 	}
 	r.prog.Start(ctx)

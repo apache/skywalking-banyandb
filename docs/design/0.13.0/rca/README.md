@@ -121,8 +121,9 @@ bydbctl rca collect --source native-log \
 | `--timeout` | `2m` | from the start of the command until the manifest is written |
 
 Repeated values of `--node` and `--level` are removed first. Then `--node` × `--level` gives the
-tuples, at most 64. The connection and authentication flags are those of `data export`; `--nodes`
-there names the **liaisons** to connect to.
+tuples, at most 64. The connection and authentication flags and `--liaison-rate-limit` are those of
+`data export`; `--nodes` there names the **liaisons** to connect to. Of a `--plan` file only the
+`connection` part is used.
 
 The command fixes the export options: group `_monitoring_log`, CSV, no compression, schema included.
 It has no `--preempt`: taking over somebody else's session is a decision for `data export` or

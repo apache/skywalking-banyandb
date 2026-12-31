@@ -19,6 +19,8 @@ package cmd
 
 import (
 	"io"
+	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -144,6 +146,34 @@ func TestRCACollectNativeLog_NoLiaison(t *testing.T) {
 	require.Equal(t, exitcode.ExitPreflight, exitcode.For(err), "%v", err)
 	require.NotContains(t, stdout+stderr+err.Error(), "hunter2")
 	require.NoDirExists(t, output)
+}
+
+// One liaison refuses the connection, the other one takes it and never answers.
+func TestRCACollectNativeLog_TimeoutBoundsTheConnection(t *testing.T) {
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer silent.Close()
+	output := filepath.Join(t.TempDir(), "incident")
+	begin := time.Now()
+	_, _, err = runData(t, nativeLogArgs(output, "--nodes", silent.Addr().String(), "--timeout", "1s")...)
+	require.Equal(t, exitcode.ExitRuntime, exitcode.For(err), "%v", err)
+	require.Less(t, time.Since(begin), 5*time.Second, "a liaison is given 10s, the whole run only 1s")
+	require.NoDirExists(t, output)
+}
+
+func TestRCACollectNativeLog_BadLiaisonRate(t *testing.T) {
+	plan := filepath.Join(t.TempDir(), "plan.yaml")
+	require.NoError(t, os.WriteFile(plan, []byte("connection:\n  rateLimit: fast\n"), 0o600))
+	output := filepath.Join(t.TempDir(), "incident")
+	for want, args := range map[string][]string{
+		"--liaison-rate-limit": {"--liaison-rate-limit", "0.5"},
+		"connection.rateLimit": {"--plan", plan},
+	} {
+		_, _, err := runData(t, nativeLogArgs(output, args...)...)
+		requireUsage(t, err, want)
+	}
+	_, _, err := runData(t, "rca", "collect", "--source", "fodc-metrics", "--liaison-rate-limit", "1MiB/s")
+	requireUsage(t, err, "--liaison-rate-limit does not apply")
 }
 
 // The value of BYDBCTL_GROUP is set on the flag of the root command, which must not look as if it had

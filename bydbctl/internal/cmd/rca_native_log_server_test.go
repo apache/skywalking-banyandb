@@ -211,6 +211,15 @@ var _ = Describe("RCA collect of native logs", Ordered, func() {
 		Entry("bytes", "bytes", "--max-bytes", "1KiB"),
 	)
 
+	It("tells the liaison the rate limit of the plan file", func() {
+		plan := filepath.Join(GinkgoT().TempDir(), "plan.yaml")
+		Expect(os.WriteFile(plan, []byte("connection:\n  rateLimit: 1MiB/s\n"), 0o600)).To(Succeed())
+		code, text, _ := collect("--plan", plan)
+		Expect(code).To(Equal(0), text)
+		Expect(text).To(ContainSubstring("rate limit: liaison 1048576 bytes/s per liaison"))
+		expectNoSession()
+	})
+
 	It("takes the metrics of the FODC agents into the same folder", func() {
 		code, text, output := collect()
 		Expect(code).To(Equal(0), text)
