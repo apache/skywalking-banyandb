@@ -59,8 +59,8 @@ const (
 
 var (
 	errMalformedInput = errors.New("malformed input")
-	// yamlDocumentStart matches "---" and the directives before it.
-	yamlDocumentStart = regexp.MustCompile(`(?m)^(?:%.*\n(?:(?:[%#\r].*)?\n)*)?---(?:\s|$)`)
+	// yamlDocumentMarker matches "...", or "---" and the directives before it.
+	yamlDocumentMarker = regexp.MustCompile(`(?m)^(?:\.\.\.|(?:%.*\n(?:(?:[%#\r].*)?\n)*)?---)(?:\s|$)`)
 )
 
 type reqBody struct {
@@ -91,17 +91,24 @@ func readYAMLDocuments(reader io.Reader) (documents [][]byte, err error) {
 	for _, c := range contents {
 		before := len(documents)
 		start := 0
-		for _, next := range append(yamlDocumentStart.FindAllIndex(c, -1), []int{len(c)}) {
-			// Leading newlines keep the line numbers of the file in errors.
-			document := bytes.Repeat([]byte("\n"), bytes.Count(c[:start], []byte("\n")))
-			j, convertErr := yaml.YAMLToJSON(append(document, c[start:next[0]]...))
+		for _, marker := range append(yamlDocumentMarker.FindAllIndex(c, -1), []int{len(c), len(c)}) {
+			document := c[start:marker[0]]
+			j, convertErr := yaml.YAMLToJSON(document)
 			if convertErr != nil {
+				// Leading newlines give the error its line in the file.
+				lines := bytes.Repeat([]byte("\n"), bytes.Count(c[:start], []byte("\n")))
+				if _, lineErr := yaml.YAMLToJSON(append(lines, document...)); lineErr != nil {
+					return nil, lineErr
+				}
 				return nil, convertErr
 			}
 			if string(j) != "null" {
 				documents = append(documents, j)
 			}
-			start = next[0]
+			start = marker[0]
+			if bytes.HasPrefix(c[start:], []byte("...")) {
+				start = marker[1]
+			}
 		}
 		if len(documents) == before {
 			documents = append(documents, []byte("null"))
@@ -345,8 +352,8 @@ func yamlPrinter(w io.Writer, index int, _ reqBody, body []byte) error {
 	return nil
 }
 
-// newRequest returns a request with the credentials and the TLS settings. Its client has no timeout.
-func newRequest(enableTLS bool, insecure bool, cert string) (*resty.Request, error) {
+// newClient returns a client with the credentials and the TLS settings, and no timeout.
+func newClient(enableTLS bool, insecure bool, cert string) (*resty.Client, error) {
 	client := resty.New()
 	if enableTLS {
 		config := tls.Config{
@@ -366,13 +373,11 @@ func newRequest(enableTLS bool, insecure bool, cert string) (*resty.Request, err
 		}
 		client.SetTLSClientConfig(&config)
 	}
-	req := client.R()
-	// Add req headers.
 	authHeader := getAuthHeader()
 	if authHeader != "" {
-		req.Header.Set("Authorization", authHeader)
+		client.SetHeader("Authorization", authHeader)
 	}
-	return req, nil
+	return client, nil
 }
 
 func rest(w io.Writer, pfn paramsFn, fn reqFn, printer printer, enableTLS bool, insecure bool, cert string) (err error) {
@@ -386,14 +391,14 @@ func rest(w io.Writer, pfn paramsFn, fn reqFn, printer printer, enableTLS bool, 
 		}
 	}
 
+	client, err := newClient(enableTLS, insecure, cert)
+	if err != nil {
+		return err
+	}
 	for i, r := range requests {
-		req, err := newRequest(enableTLS, insecure, cert)
-		if err != nil {
-			return err
-		}
 		resp, err := fn(request{
 			reqBody: r,
-			req:     req,
+			req:     client.R(),
 		})
 		if err != nil {
 			return err

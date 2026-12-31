@@ -72,11 +72,11 @@ func streamQuery(ctx context.Context, w, errW io.Writer, index int, query []byte
 	if err != nil {
 		return err
 	}
-	req, err := newRequest(enableTLS, insecure, cert)
+	client, err := newClient(enableTLS, insecure, cert)
 	if err != nil {
 		return err
 	}
-	resp, err := req.SetContext(ctx).SetDoNotParseResponse(true).
+	resp, err := client.R().SetContext(ctx).SetDoNotParseResponse(true).
 		SetHeader("Content-Type", "application/json").SetBody(body).Post(getPath(bydbqlStreamQueryPath))
 	if err != nil {
 		if ctx.Err() != nil {

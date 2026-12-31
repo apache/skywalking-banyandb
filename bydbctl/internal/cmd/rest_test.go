@@ -23,11 +23,17 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-resty/resty/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -153,6 +159,7 @@ func TestParseEveryYAMLDocument(t *testing.T) {
 		{"marker inside a value", first + "note: |\n  ---\n", []string{"n1"}},
 		{"directives", "%YAML 1.1\n---\n" + first + "...\n%YAML 1.1\n# comment\n\n---\n" + second, []string{"n1", "n2"}},
 		{"closed empty document", first + "---\n...\n---\n" + second, []string{"n1", "n2"}},
+		{"end markers", first + "... # end\n" + second + "...\n# comment\n...", []string{"n1", "n2"}},
 	} {
 		for parser, parse := range map[string]func(io.Reader) ([]reqBody, error){
 			"schema": parseNameAndGroupFromYAML, "property": parseFromYAMLForProperty, "query": simpleParseFromYAML,
@@ -177,6 +184,40 @@ func TestParseEveryYAMLDocument(t *testing.T) {
 	assert.ErrorIs(t, err, errMalformedInput)
 	_, err = parseNameAndGroupFromYAML(strings.NewReader(first + "---\n" + second + "---\na: b: c\n"))
 	assert.ErrorContains(t, err, "line 7:")
+}
+
+func TestReadYAMLDocumentsMemory(t *testing.T) {
+	oldPath := filePath
+	t.Cleanup(func() { filePath = oldPath })
+	filePath = "-"
+	input := strings.Repeat("\n", 256<<10) + strings.Repeat("---\nid: a\n", 1000)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	documents, err := readYAMLDocuments(strings.NewReader(input))
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	assert.Len(t, documents, 1000)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(100<<20))
+}
+
+func TestRestReusesConnection(t *testing.T) {
+	var connections atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "{}")
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.Start()
+	t.Cleanup(server.Close)
+
+	err := rest(io.Discard, func() ([]reqBody, error) { return make([]reqBody, 5), nil },
+		func(r request) (*resty.Response, error) { return r.req.Get(server.URL) }, yamlPrinter, false, false, "")
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), connections.Load())
 }
 
 func TestParseFromYAMLForPropertyPreservesLargeIntegers(t *testing.T) {
