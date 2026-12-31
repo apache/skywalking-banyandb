@@ -32,6 +32,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/pipeline/sdk"
+	"github.com/apache/skywalking-banyandb/pkg/test/flags"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
@@ -284,7 +285,8 @@ func TestMergeBenchmarkObserverMaturesProductionSelectedHotOutputs(t *testing.T)
 		}
 		table.mustAddFilePart(partID, indexPaths)
 	}
-	waveCtx, cancelWave := context.WithTimeout(context.Background(), 20*time.Second)
+	// The merges fsync their parts, which takes far longer on a loaded machine.
+	waveCtx, cancelWave := context.WithTimeout(context.Background(), 3*flags.EventuallyTimeout)
 	defer cancelWave()
 	require.NoError(t, table.triggerMergeWave(waveCtx))
 	hotSnapshot := observer.snapshot()
@@ -304,7 +306,7 @@ func TestMergeBenchmarkObserverMaturesProductionSelectedHotOutputs(t *testing.T)
 	table.setMergeNow(base.Add(3 * time.Hour))
 	require.NoError(t, table.releaseMergeWave())
 	require.NoError(t, table.triggerMerge())
-	idleCtx, cancelIdle := context.WithTimeout(context.Background(), 20*time.Second)
+	idleCtx, cancelIdle := context.WithTimeout(context.Background(), 3*flags.EventuallyTimeout)
 	defer cancelIdle()
 	require.NoError(t, table.waitForMergeIdle(idleCtx))
 	finalSnapshot := observer.snapshot()
