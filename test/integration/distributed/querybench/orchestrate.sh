@@ -104,6 +104,18 @@ fi
 # matrix benchmark. The soak test hard-fails unless DQB_IN_CONTAINER=1 (already
 # set by run-docker.sh). It emits its own JSON artifact; CI gates on the exit
 # status of this run independently from the benchmark summary.json.
+# DQB_CONV=1: the whole-trace baseline of a conversation workload.
+if [[ "${DQB_CONV:-0}" == "1" ]]; then
+  if [[ "${ENGINE}" != "trace" ]]; then
+    echo "DQB_CONV=1 requires DQB_ENGINE=trace" >&2
+    exit 2
+  fi
+  echo "[orchestrate] === conversation baseline ==="
+  DQB_REPORT_DIR="${REPORT_DIR}" "${BINARY}" -test.run '^TestTraceConversationBaseline$' -test.v -test.timeout "${DQB_STREAM_TEST_TIMEOUT:-6h}"
+  echo "[orchestrate] conversation baseline done"
+  exit 0
+fi
+
 # DQB_STREAM_COMPARE=1: unary against streamed queries of DQB_ENGINE (measure by default, trace, or stream).
 if [[ "${DQB_STREAM_COMPARE:-0}" == "1" ]]; then
   case "${ENGINE}" in
