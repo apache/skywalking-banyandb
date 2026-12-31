@@ -319,7 +319,7 @@ func (m *measure) QueryWithCache(ctx context.Context, mqo model.MeasureQueryOpti
 	}
 
 	if m.schema.IndexMode {
-		return m.buildIndexQueryResult(ctx, mqo, segments)
+		return m.buildIndexQueryResult(ctx, mqo, segments, tsdb.ShardNum())
 	}
 
 	if len(mqo.Entities) < 1 {
