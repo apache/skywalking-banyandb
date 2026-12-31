@@ -122,6 +122,7 @@ func randomTopTimeBatches(rng *rand.Rand, batches, perBatch int, span int64, tie
 }
 
 func TestTopTimeHitsMatchesExhaustiveSort(t *testing.T) {
+	t.Parallel()
 	const span = int64(5 * 24 * 60 * 60 * 1e9)
 	for _, persisted := range []bool{false, true} {
 		for _, ties := range []bool{false, true} {
@@ -155,6 +156,7 @@ func TestTopTimeHitsMatchesExhaustiveSort(t *testing.T) {
 // Rewriting an identifier marks its older document deleted. The trie postings still hold it, so the descent must count
 // only live documents or it stops early and returns too few rows.
 func TestTopTimeHitsIgnoresDeletedDocuments(t *testing.T) {
+	t.Parallel()
 	const span = int64(24 * 60 * 60 * 1e9)
 	rng := rand.New(rand.NewSource(5)) //nolint:gosec // deterministic test data
 	batches := randomTopTimeBatches(rng, 3, 3000, span, false)

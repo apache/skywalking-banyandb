@@ -40,6 +40,7 @@ func writeTestSegmentFile(t testing.TB, generation Generation) string {
 // past the 2 Mi documents the stored offset index was once capped at. Merges
 // plan by bytes, so a busy shard produces such segments.
 func TestPersistedSegmentServesMoreDocumentsThanOldOffsetIndexCap(t *testing.T) {
+	t.Parallel()
 	const documentCount = (16<<20)/storedDocumentOffsetByteWidth + 1000
 	// One shared identifier keeps the _id dictionary at a single term; the test
 	// only exercises the stored offset index at the document-count boundary.

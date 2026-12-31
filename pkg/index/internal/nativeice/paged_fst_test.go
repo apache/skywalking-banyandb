@@ -129,6 +129,7 @@ func iterationDone(t *testing.T, err error) bool {
 // transitions), long shared suffixes, the empty key, and a window much
 // smaller than the dictionary.
 func TestPagedFSTMatchesVellum(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(17)) //nolint:gosec // deterministic fixture.
 	shapes := map[string][][]byte{"empty-key": {{}, {0}, {0xff}, []byte("a")}}
 	var every [][]byte
@@ -152,6 +153,8 @@ func TestPagedFSTMatchesVellum(t *testing.T) {
 	shapes["series"] = series
 	for name, keys := range shapes {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewSource(17)) //nolint:gosec // deterministic fixture, one source per parallel shape.
 			data, values := buildFSTFixture(t, keys)
 			reference, loadErr := vellum.Load(data)
 			if loadErr != nil {

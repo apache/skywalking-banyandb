@@ -148,6 +148,16 @@ make lint
 
 If you found some errors in the output of the above command, try to `make format` to fix some obvious style issues. As for the complicated errors, please correct them manually.
 
+## Tests in CI
+
+A push to a pull request runs the light checks only: build, lint, licenses, consistency and vulnerability checks. The merge queue runs the tests
+on the change before it lands, leaving out the tests that the change cannot affect. A change confined to a tool or component, such as bydbctl, FODC,
+backup or lifecycle, runs the test packages and end-to-end cases that import or run it, as selected by `scripts/ci/ci_changes.py`. The nightly and
+scheduled runs cover all of the integration suites.
+
+To run the tests on a pull request before it is queued, for example for a large storage change, add the `ci:full` label and then re-run the
+"Continuous Integration" workflow.
+
 ## AI-Assisted Development
 
 If you're using AI assistants (like Claude, Cursor, GitHub Copilot, etc.) to help with code generation, please refer to our [AI Coding Guidelines](AGENTS.md) to ensure the generated code follows our project's coding standards and linting rules.
