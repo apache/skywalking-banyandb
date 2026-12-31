@@ -24,6 +24,7 @@ import (
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	transferv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/transfer/v1"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/cluster"
 )
 
@@ -70,20 +71,47 @@ func StageWarnings(groups []*commonv1.Group, result *cluster.PlanResult) []strin
 
 // stageWarnings is StageWarnings over the stage names each group declares.
 func stageWarnings(declared map[string][]string, result *cluster.PlanResult) []string {
+	warnings, _ := stageWarningsWithin(declared, result, nil) // a nil allowance allows everything
+	return warnings
+}
+
+// stageWarningsWithin is stageWarnings with a limit: the nodes decide how many warnings there are
+// and how long they are, so size is asked for each by the size it has in the manifest before it
+// is kept. A node that names one stage of one group in many units gets one warning, and that is
+// decided before the warning is written out.
+func stageWarningsWithin(declared map[string][]string, result *cluster.PlanResult, size *allowance.Allowance) ([]string, error) {
+	// The key shares the strings of the frame. inSchema tells the two warnings of a group apart.
+	type source struct {
+		node, group, stage string
+		inSchema           bool
+	}
+	seen := map[source]struct{}{}
 	var warnings []string
 	for _, f := range result.Frames {
 		stage := f.GetStage() // cluster.RunPlan already normalized it
 		for _, u := range f.GetUnits() {
 			group := cluster.UnitGroup(u)
-			stages, ok := declared[group]
-			if !ok {
-				warnings = append(warnings, fmt.Sprintf("node %s reports group %q which is not in the schema", f.GetNodeId(), group))
+			stages, inSchema := declared[group]
+			if inSchema && slices.Contains(stages, stage) {
 				continue
 			}
-			if !slices.Contains(stages, stage) {
-				warnings = append(warnings, fmt.Sprintf("node %s reports stage %q for group %q; the schema declares %v", f.GetNodeId(), stage, group, stages))
+			key := source{node: f.GetNodeId(), group: group, inSchema: inSchema}
+			if inSchema {
+				key.stage = stage
 			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			warning := fmt.Sprintf("node %s reports group %q which is not in the schema", f.GetNodeId(), group)
+			if inSchema {
+				warning = fmt.Sprintf("node %s reports stage %q for group %q; the schema declares %v", f.GetNodeId(), stage, group, stages)
+			}
+			if err := size.Take(uint64(len(warning)) + jsonLineOverhead); err != nil {
+				return nil, err
+			}
+			warnings = append(warnings, warning)
 		}
 	}
-	return transfer.UniqueSorted(warnings)
+	return transfer.UniqueSorted(warnings), nil
 }

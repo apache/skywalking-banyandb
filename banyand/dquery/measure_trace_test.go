@@ -271,6 +271,8 @@ type fakeNodeStream struct {
 
 func (s *fakeNodeStream) Node() string { return s.node }
 
+func (*fakeNodeStream) Stage() int { return 0 }
+
 func (s *fakeNodeStream) Next(ctx context.Context) (bus.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return bus.Message{}, err

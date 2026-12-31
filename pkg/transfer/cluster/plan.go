@@ -28,10 +28,12 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	transferv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/transfer/v1"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
 )
 
@@ -71,6 +73,12 @@ func Unsupported(err error) error {
 // frame after it breaks the protocol; a stream that ends without the
 // summary is an error too: without it the coverage is unknown.
 func CollectPlanFrames(stream transferv1.ExportService_PlanClient) (*PlanResult, error) {
+	return CollectPlanFramesWithin(stream, nil)
+}
+
+// CollectPlanFramesWithin is CollectPlanFrames that takes the encoded size of every frame from
+// size before it keeps the frame, so that a plan split over many frames is bounded like one frame.
+func CollectPlanFramesWithin(stream transferv1.ExportService_PlanClient, size *allowance.Allowance) (*PlanResult, error) {
 	result := &PlanResult{}
 	sawSummary := false
 	for {
@@ -80,6 +88,9 @@ func CollectPlanFrames(stream transferv1.ExportService_PlanClient) (*PlanResult,
 		}
 		if recvErr != nil {
 			return nil, fmt.Errorf("plan stream: %w", Unsupported(recvErr))
+		}
+		if err := size.Take(uint64(proto.Size(frame))); err != nil {
+			return nil, fmt.Errorf("plan stream: %w", err)
 		}
 		if sawSummary {
 			return nil, exitcode.Exit(exitcode.ExitRuntime, "plan stream: unexpected %T frame after the summary frame", frame.GetFrame())
@@ -141,7 +152,13 @@ func CollectPlanFrames(stream transferv1.ExportService_PlanClient) (*PlanResult,
 // parts in each and its aggregates on only one (see mergeShardPieces). A frame left without
 // units is dropped.
 func mergeSegmentPieces(frames []*transferv1.UnitFrame) []*transferv1.UnitFrame {
-	first := map[string]*transferv1.SegmentInventory{}
+	// The key shares the strings of the frame and of the unit. One joined string for each unit
+	// would copy the node id for each of them, which the limit on the plan counts once.
+	type segmentKey struct {
+		node, group, suffix string
+		catalog             commonv1.Catalog
+	}
+	first := map[segmentKey]*transferv1.SegmentInventory{}
 	kept := frames[:0]
 	for _, f := range frames {
 		units := f.Units[:0]
@@ -151,7 +168,7 @@ func mergeSegmentPieces(frames []*transferv1.UnitFrame) []*transferv1.UnitFrame 
 				units = append(units, u)
 				continue
 			}
-			key := f.GetNodeId() + "\x00" + UnitCatalog(u).String() + "\x00" + seg.GetUnit().GetGroup() + "\x00" + seg.GetUnit().GetSegmentSuffix()
+			key := segmentKey{node: f.GetNodeId(), catalog: UnitCatalog(u), group: seg.GetUnit().GetGroup(), suffix: seg.GetUnit().GetSegmentSuffix()}
 			head, ok := first[key]
 			if !ok {
 				first[key] = seg

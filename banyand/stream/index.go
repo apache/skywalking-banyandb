@@ -71,6 +71,7 @@ func newElementIndex(ctx context.Context, root string, flushTimeoutSeconds int64
 		AsyncPersistence: flushTimeoutSeconds > 0,
 		PersistInterval:  time.Duration(flushTimeoutSeconds) * time.Second,
 		TimeMetrics:      idxMetrics.NativeTimeMetrics(labelValues...),
+		Metrics:          idxMetrics.Owner(labelValues...),
 	}); err != nil {
 		return nil, err
 	}
@@ -144,14 +145,4 @@ func (e *elementIndex) EnableExternalSegments() (index.ExternalSegmentStreamer, 
 
 func (e *elementIndex) Close() error {
 	return e.store.Close()
-}
-
-func (e *elementIndex) collectMetrics(labelValues ...string) {
-	if e == nil || e.metrics == nil || e.store == nil {
-		return
-	}
-	dataCount, dataBytes := e.store.Stats()
-	e.metrics.ObserveNative(dataCount, dataBytes, labelValues...)
-	admitted, acquired := e.store.Activity()
-	e.metrics.ObserveNativeActivity(admitted, acquired, labelValues...)
 }

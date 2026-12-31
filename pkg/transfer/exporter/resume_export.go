@@ -392,7 +392,7 @@ func resumeExport(ctx context.Context, env Env, prog *output.Progress, opts conf
 	planRecorded := state.PlanDigest != ""
 	// What the earlier runs had in flight is theirs: this run records its own.
 	state.Inflight = map[string]inflightUnit{}
-	track := startTracker(ctx, path, state, start, cancelRun)
+	track := startTracker(ctx, path, state, start, cancelRun, nil)
 	defer func() { _ = track.close() }()
 	return runSession(ctx, runCtx, env, prog, opts, track, sessionRun{
 		schema: schema, sessID: sessID, plan: plan, planRecorded: planRecorded, jobs: jobs, m: m, start: start, prev: prev,

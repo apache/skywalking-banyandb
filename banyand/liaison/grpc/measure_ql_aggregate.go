@@ -91,8 +91,15 @@ func (ms *measureService) executeNativeAggregate(ctx context.Context, request *m
 			}
 		}()
 	}
+	open := ms.nativeAggregateSource(request, plan, hooks, span)
+	return collectNativeAggregate(ctx, statuses, plan, &native, open)
+}
+
+func (ms *measureService) nativeAggregateSource(request *measurev1.QueryRequest, plan *ql.RawPlan,
+	hooks NativeAggregateTestHooks, span *query.Span,
+) ql.NativeAggregateSource {
 	branch := 0
-	open := func(branchCtx context.Context, leaf ql.NativeAggregateLeaf) (vectorized.PullOperator, error) {
+	return func(branchCtx context.Context, leaf ql.NativeAggregateLeaf) (vectorized.PullOperator, error) {
 		if cancelErr := branchCtx.Err(); cancelErr != nil {
 			return nil, cancelErr
 		}
@@ -115,18 +122,17 @@ func (ms *measureService) executeNativeAggregate(ctx context.Context, request *m
 			return nil, gateErr
 		}
 		branch++
-		result, openErr := ms.openNativeAggregateBranch(branchCtx, leaf, native.Aggregate.GroupBy)
+		result, openErr := ms.openNativeAggregateBranch(branchCtx, leaf, plan.NativeAggregate.Aggregate.GroupBy)
 		if openErr != nil {
 			return nil, openErr
 		}
-		return &nativeAggregateBranchResult{PullOperator: result, finish: func() {
-			if span != nil {
-				if traced, ok := result.(vmeasure.BatchQueryResult); ok {
-					span.AddSubTrace(traced.QueryTrace())
-				}
-			}
-		}}, nil
+		return &nativeAggregateBranchResult{PullOperator: result, span: span}, nil
 	}
+}
+
+func collectNativeAggregate(ctx context.Context, statuses map[string]modelv1.Status, plan *ql.RawPlan,
+	native *ql.NativeAggregatePlan, open ql.NativeAggregateSource,
+) (*measurev1.QueryResponse, error) {
 	if len(native.Leaves) == 0 {
 		return nil, fmt.Errorf("native aggregate plan has no leaves")
 	}
@@ -142,7 +148,7 @@ func (ms *measureService) executeNativeAggregate(ctx context.Context, request *m
 			_ = first.Close()
 		}
 	}()
-	operator, err := ql.MergeNativeAggregate(ctx, &native, func(branchCtx context.Context, leaf ql.NativeAggregateLeaf) (vectorized.PullOperator, error) {
+	operator, err := ql.MergeNativeAggregate(ctx, native, func(branchCtx context.Context, leaf ql.NativeAggregateLeaf) (vectorized.PullOperator, error) {
 		if first != nil {
 			result := first
 			first = nil
@@ -164,7 +170,8 @@ func (ms *measureService) executeNativeAggregate(ctx context.Context, request *m
 		outputs[index] = ql.Slot{ID: ql.SlotID(index), Source: output.Column, Output: output.Column, Nullable: true, Timestamp: output.Timestamp}
 	}
 	response, collectErr := collectPlannedMeasure(ctx, operator, statuses, &ql.RawPlan{
-		Slots: outputs, Having: plan.Having, Expressions: plan.Expressions, Distinct: plan.Distinct, Sort: plan.Sort, Limit: plan.Limit, Offset: plan.Offset,
+		Slots: outputs, Functions: plan.Functions, Having: plan.Having, Expressions: plan.Expressions,
+		Distinct: plan.Distinct, Sort: plan.Sort, Limit: plan.Limit, Offset: plan.Offset,
 	})
 	tracker.Release(bytes)
 	if collectErr != nil {
@@ -226,7 +233,7 @@ func (ms *measureService) openNativeAggregateBranch(ctx context.Context, leaf ql
 
 type nativeAggregateBranchResult struct {
 	vectorized.PullOperator
-	finish func()
+	span   *query.Span
 	closed bool
 }
 
@@ -236,6 +243,10 @@ func (r *nativeAggregateBranchResult) Close() error {
 	}
 	r.closed = true
 	err := r.PullOperator.Close()
-	r.finish()
+	if r.span != nil {
+		if traced, ok := r.PullOperator.(vmeasure.BatchQueryResult); ok {
+			r.span.AddSubTrace(traced.QueryTrace())
+		}
+	}
 	return err
 }
