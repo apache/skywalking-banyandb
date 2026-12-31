@@ -44,9 +44,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  changes:
-    name: Select checks
+  # Each stage waits for a runner again, so this one job does all that the others wait for.
+  prepare:
+    name: Prepare
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     outputs:
       backend: ${{ steps.filter.outputs.backend }}
       build_system: ${{ steps.filter.outputs.build_system }}
@@ -60,6 +62,10 @@ jobs:
       standalone: ${{ steps.filter.outputs.standalone }}
       distributed: ${{ steps.filter.outputs.distributed }}
       e2e: ${{ steps.filter.outputs.e2e }}
+      e2e_matrix: ${{ steps.filter.outputs.e2e_matrix }}
+      fodc_dashboard: ${{ steps.filter.outputs.fodc_dashboard }}
+      plugin_sidecar: ${{ steps.filter.outputs.plugin_sidecar }}
+      images: ${{ steps.tests.outputs.full == 'true' && steps.filter.outputs.images || steps.filter.outputs.images_on_push }}
       full: ${{ steps.tests.outputs.full }}
     steps:
       - uses: actions/checkout@v7
@@ -96,15 +102,28 @@ jobs:
           else
             python3 scripts/ci/ci_changes.py --all >> "$GITHUB_OUTPUT"
           fi
-  prepare:
-    name: Prepare (Generate)
-    needs: [changes]
-    if: needs.changes.outputs.backend == 'true'
-    uses: ./.github/workflows/prepare.yml
+      - name: Generate codes
+        if: steps.filter.outputs.backend == 'true'
+        uses: ./.github/actions/generate
+      - name: Set up Docker for the E2E image
+        if: steps.tests.outputs.full == 'true' && steps.filter.outputs.e2e != 'none'
+        uses: ./.github/actions/setup-build-env
+        with:
+          download-artifacts: 'false'
+          setup-go: 'false'
+          setup-node: 'false'
+          setup-docker: 'true'
+          setup-qemu: 'false'
+      - name: Build and upload the E2E image
+        if: steps.tests.outputs.full == 'true' && steps.filter.outputs.e2e != 'none'
+        uses: ./.github/actions/build-docker-image
+        with:
+          tag: ${{ github.sha }}
   check:
     name: Check
     runs-on: ubuntu-24.04
     needs: [prepare]
+    if: needs.prepare.outputs.backend == 'true'
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -144,6 +163,7 @@ jobs:
     name: Build and MCP tests
     runs-on: ubuntu-24.04
     needs: [prepare]
+    if: needs.prepare.outputs.backend == 'true'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -157,6 +177,7 @@ jobs:
     name: Lint
     runs-on: ubuntu-24.04
     needs: [prepare]
+    if: needs.prepare.outputs.backend == 'true'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -173,6 +194,7 @@ jobs:
     name: Dependency licenses
     runs-on: ubuntu-24.04
     needs: [prepare]
+    if: needs.prepare.outputs.backend == 'true'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -209,6 +231,7 @@ jobs:
     name: Vulnerability Scan
     runs-on: ubuntu-24.04
     needs: [prepare]
+    if: needs.prepare.outputs.backend == 'true'
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -227,81 +250,94 @@ jobs:
         run: make vuln-check
   test-banyand:
     name: Test Banyand
-    needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.test_banyand != 'none'
+    needs: [prepare]
+    if: needs.prepare.outputs.full == 'true' && needs.prepare.outputs.test_banyand != 'none'
     uses: ./.github/workflows/test-banyand.yml
     with:
-      packages: ${{ needs.changes.outputs.test_banyand != 'all' && needs.changes.outputs.test_banyand || '' }}
+      packages: ${{ needs.prepare.outputs.test_banyand != 'all' && needs.prepare.outputs.test_banyand || '' }}
   test-bydbctl:
     name: Test Bydbctl
-    needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.test_bydbctl != 'none'
+    needs: [prepare]
+    if: needs.prepare.outputs.full == 'true' && needs.prepare.outputs.test_bydbctl != 'none'
     uses: ./.github/workflows/test-bydbctl.yml
   test-fodc:
     name: Test FODC
-    needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.test_fodc != 'none'
+    needs: [prepare]
+    if: needs.prepare.outputs.full == 'true' && needs.prepare.outputs.test_fodc != 'none'
     uses: ./.github/workflows/test-fodc.yml
   build-system:
     name: Build System (Linux / macOS / Windows)
-    needs: [changes]
-    if: needs.changes.outputs.build_system == 'true'
+    needs: [prepare]
+    if: needs.prepare.outputs.build_system == 'true'
     uses: ./.github/workflows/test-build-system.yml
   test-fodc-e2e:
     name: Test FODC E2E
-    needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true'
+    needs: [prepare]
+    if: needs.prepare.outputs.full == 'true' && needs.prepare.outputs.fodc_e2e == 'true'
     uses: ./.github/workflows/test-fodc-e2e.yml
-    with:
-      should_run: ${{ needs.changes.outputs.fodc_e2e == 'true' }}
   test-trace-pipeline-e2e:
     name: Test Trace Pipeline E2E
-    needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true'
+    needs: [prepare]
+    if: needs.prepare.outputs.full == 'true' && needs.prepare.outputs.trace_e2e == 'true'
     uses: ./.github/workflows/test-trace-pipeline-e2e.yml
-    with:
-      should_run: ${{ needs.changes.outputs.trace_e2e == 'true' }}
   test-pkg:
     name: Test Pkg
-    needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.test_pkg != 'none'
+    needs: [prepare]
+    if: needs.prepare.outputs.full == 'true' && needs.prepare.outputs.test_pkg != 'none'
     uses: ./.github/workflows/test-pkg.yml
     with:
-      packages: ${{ needs.changes.outputs.test_pkg != 'all' && needs.changes.outputs.test_pkg || '' }}
+      packages: ${{ needs.prepare.outputs.test_pkg != 'all' && needs.prepare.outputs.test_pkg || '' }}
   test-integration-standalone:
     name: Test Integration Standalone
-    needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.standalone != 'none'
+    needs: [prepare]
+    if: needs.prepare.outputs.full == 'true' && needs.prepare.outputs.standalone != 'none'
     uses: ./.github/workflows/test-integration-standalone.yml
     with:
       timezones: '["UTC"]'
-      packages: ${{ needs.changes.outputs.standalone != 'all' && needs.changes.outputs.standalone || '' }}
+      packages: ${{ needs.prepare.outputs.standalone != 'all' && needs.prepare.outputs.standalone || '' }}
       skip-packages: >-
-        ${{ needs.changes.outputs.integration_transfer != 'true' && ',/backup,/data_collect,/data_export,/data_import,/lifecycle' || '' }}
+        ${{ needs.prepare.outputs.integration_transfer != 'true' && ',/backup,/data_collect,/data_export,/data_import,/lifecycle' || '' }}
   test-integration-distributed:
     name: Test Integration Distributed
-    needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.distributed != 'none'
+    needs: [prepare]
+    if: needs.prepare.outputs.full == 'true' && needs.prepare.outputs.distributed != 'none'
     uses: ./.github/workflows/test-integration-distributed.yml
     with:
       timezones: '["UTC"]'
-      packages: ${{ needs.changes.outputs.distributed != 'all' && needs.changes.outputs.distributed || '' }}
+      packages: ${{ needs.prepare.outputs.distributed != 'all' && needs.prepare.outputs.distributed || '' }}
       skip-packages: >-
-        ${{ needs.changes.outputs.integration_transfer != 'true' && ',/backup,/data_collect,/data_export,/data_import,/lifecycle' || '' }}
+        ${{ needs.prepare.outputs.integration_transfer != 'true' && ',/backup,/data_collect,/data_export,/data_import,/lifecycle' || '' }}
   e2e:
     name: E2E Tests
-    needs: [prepare, changes]
-    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.e2e != 'none'
+    needs: [prepare]
+    if: needs.prepare.outputs.full == 'true' && needs.prepare.outputs.e2e != 'none'
     uses: ./.github/workflows/e2e.yml
     with:
-      cases: ${{ needs.changes.outputs.e2e != 'all' && needs.changes.outputs.e2e || '' }}
+      matrix: ${{ needs.prepare.outputs.e2e_matrix }}
+  test-fodc-dashboard-e2e:
+    name: Test FODC Dashboard E2E
+    needs: [prepare]
+    if: needs.prepare.outputs.full == 'true' && needs.prepare.outputs.fodc_dashboard == 'true'
+    uses: ./.github/workflows/test-fodc-dashboard-e2e.yml
+  test-plugin-sidecar-e2e:
+    name: Test Plugin Sidecar E2E
+    needs: [prepare]
+    if: needs.prepare.outputs.full == 'true' && needs.prepare.outputs.plugin_sidecar == 'true'
+    uses: ./.github/workflows/test-plugin-sidecar-e2e.yml
+  # A push to a pull request builds only the images whose Dockerfile or build files changed.
+  test-images:
+    name: Test Images
+    needs: [prepare]
+    if: needs.prepare.outputs.images != 'none'
+    uses: ./.github/workflows/test-images.yml
+    with:
+      images: ${{ needs.prepare.outputs.images }}
 
   result:
     name: Continuous Integration
     runs-on: ubuntu-24.04
     if: always()
     needs:
-      - changes
       - prepare
       - check
       - build
@@ -318,6 +354,9 @@ jobs:
       - test-integration-standalone
       - test-integration-distributed
       - e2e
+      - test-fodc-dashboard-e2e
+      - test-plugin-sidecar-e2e
+      - test-images
     steps:
       - name: Check required job results
         env:
@@ -330,22 +369,26 @@ jobs:
           import sys
 
           jobs = json.loads(os.environ['NEEDS'])
-          selected = jobs['changes']['outputs']
-          flags = ('backend', 'build_system', 'fodc_e2e', 'trace_e2e', 'integration_transfer', 'full')
-          selections = {'test_banyand': 'test-banyand', 'test_pkg': 'test-pkg', 'test_bydbctl': 'test-bydbctl',
-                        'test_fodc': 'test-fodc', 'standalone': 'test-integration-standalone',
-                        'distributed': 'test-integration-distributed', 'e2e': 'e2e'}
-          if (any(selected.get(key) not in ('true', 'false') for key in flags)
-                  or any(not selected.get(key) for key in selections)):
+          selected = jobs['prepare']['outputs']
+          flags = ('backend', 'build_system', 'integration_transfer', 'full')
+          tests = {'test_banyand': 'test-banyand', 'test_pkg': 'test-pkg', 'test_bydbctl': 'test-bydbctl',
+                   'test_fodc': 'test-fodc', 'standalone': 'test-integration-standalone',
+                   'distributed': 'test-integration-distributed', 'e2e': 'e2e'}
+          test_flags = {'fodc_e2e': 'test-fodc-e2e', 'trace_e2e': 'test-trace-pipeline-e2e',
+                        'fodc_dashboard': 'test-fodc-dashboard-e2e', 'plugin_sidecar': 'test-plugin-sidecar-e2e'}
+          if (any(selected.get(key) not in ('true', 'false') for key in (*flags, *test_flags))
+                  or any(not selected.get(key) for key in ('images', *tests))):
               sys.exit('::error::Change selection did not produce valid outputs')
-          required = {'changes'}
-          if selected.get('backend') == 'true':
-              required.update({'prepare', 'check', 'build', 'lint', 'licenses', 'vuln-check'})
-              if selected.get('full') == 'true':
-                  required.update({'test-fodc-e2e', 'test-trace-pipeline-e2e'})
-                  required.update(job for key, job in selections.items() if selected[key] != 'none')
-          if selected.get('build_system') == 'true':
+          required = {'prepare'}
+          if selected['backend'] == 'true':
+              required.update({'check', 'build', 'lint', 'licenses', 'vuln-check'})
+          if selected['build_system'] == 'true':
               required.add('build-system')
+          if selected['images'] != 'none':
+              required.add('test-images')
+          if selected['full'] == 'true':
+              required.update(job for key, job in tests.items() if selected[key] != 'none')
+              required.update(job for key, job in test_flags.items() if selected[key] == 'true')
           failed = [name for name, job in jobs.items()
                     if job['result'] in ('failure', 'cancelled')
                     or (name in required and job['result'] != 'success')]
