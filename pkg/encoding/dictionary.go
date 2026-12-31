@@ -20,6 +20,7 @@ package encoding
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/bits"
 )
 
@@ -93,8 +94,8 @@ func valuesEqual(a, b []byte) bool {
 func (d *Dictionary) Encode(dst []byte) []byte {
 	dst = VarUint64ToBytes(dst, uint64(len(d.values)))
 	dst = EncodeBytesBlock(dst, d.values)
-	re := encodeRLE(d.tmp, d.indices)
-	be := encodeBitPacking(re)
+	d.tmp = encodeRLE(d.tmp[:0], d.indices)
+	be := encodeBitPacking(d.tmp)
 	dst = append(dst, be...)
 	return dst
 }
@@ -106,9 +107,13 @@ func (d *Dictionary) Decode(dst [][]byte, src []byte, itemsCount uint64) ([][]by
 
 // DecodeWithLimit bounds dictionary payload bytes; zero preserves unlimited decoding.
 func (d *Dictionary) DecodeWithLimit(dst [][]byte, src []byte, itemsCount uint64, limit int) ([][]byte, error) {
+	d.Reset()
 	src, count := BytesToVarUint64(src)
 	if count == 0 {
-		return dst, nil
+		if itemsCount == 0 {
+			return dst, nil
+		}
+		return nil, fmt.Errorf("dictionary has no unique values for %d items", itemsCount)
 	}
 	if count > maxUniqueValues {
 		return nil, fmt.Errorf("dictionary has too many unique values: %d", count)
@@ -121,9 +126,13 @@ func (d *Dictionary) DecodeWithLimit(dst [][]byte, src []byte, itemsCount uint64
 	d.values = values
 
 	if limit > 0 {
-		d.tmp, err = decodeBitPackingLimit(d.tmp, src, itemsCount*2)
+		maxItems := uint64(math.MaxUint64)
+		if itemsCount <= math.MaxUint64/2 {
+			maxItems = itemsCount * 2
+		}
+		d.tmp, err = decodeBitPackingLimit(d.tmp[:0], src, maxItems)
 	} else {
-		d.tmp, err = decodeBitPacking(d.tmp, src)
+		d.tmp, err = decodeBitPacking(d.tmp[:0], src)
 	}
 	if err != nil {
 		return nil, err
@@ -133,12 +142,13 @@ func (d *Dictionary) DecodeWithLimit(dst [][]byte, src []byte, itemsCount uint64
 	}
 	var total uint64
 	for index := 0; index < len(d.tmp); index += 2 {
-		total += uint64(d.tmp[index+1])
-		if total > itemsCount || uint64(d.tmp[index]) >= count {
+		runLen := uint64(d.tmp[index+1])
+		if runLen > itemsCount-total || uint64(d.tmp[index]) >= count {
 			return nil, fmt.Errorf("dictionary run exceeds declared rows or values")
 		}
+		total += runLen
 	}
-	d.indices = decodeRLE(d.indices, d.tmp)
+	d.indices = decodeRLE(d.indices[:0], d.tmp)
 	if uint64(len(d.indices)) != itemsCount {
 		return nil, fmt.Errorf("unexpected item counts; got %d; want %d", len(d.indices), itemsCount)
 	}
@@ -295,6 +305,9 @@ func (bpd *bitPackingDecoder) decode(dst []uint32) ([]uint32, error) {
 	if err != nil {
 		return nil, err
 	}
+	if bitsWidth == 0 || bitsWidth > 32 {
+		return nil, fmt.Errorf("invalid bit-packing width: %d", bitsWidth)
+	}
 	for i := uint64(0); i < length; i++ {
 		value, err := bpd.br.ReadBits(int(bitsWidth))
 		if err != nil {
@@ -336,6 +349,9 @@ func DecodeDictionaryValues(src []byte) ([][]byte, error) {
 	src, count := BytesToVarUint64(src)
 	if count == 0 {
 		return nil, nil
+	}
+	if count > maxUniqueValues {
+		return nil, fmt.Errorf("dictionary has too many unique values: %d", count)
 	}
 
 	// Decode only the values part, skip the indices

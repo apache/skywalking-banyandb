@@ -19,6 +19,7 @@ package encoding
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -276,6 +277,234 @@ func TestEncodeAndDecodeDictionaryNilEmptyStringDistinction(t *testing.T) {
 		// Verify content values
 		assert.Equal(t, []byte("test"), decoded[2], "third value should be 'test'")
 	})
+}
+
+func TestBitPackingValidationAndBounds(t *testing.T) {
+	t.Run("rejects_zero_width", func(t *testing.T) {
+		// 5-byte payload declaring 100000 items with bitsWidth=0.
+		payload := []byte{0x00, 0x01, 0x86, 0xa0, 0x00}
+		_, err := decodeBitPacking(nil, payload)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid bit-packing width: 0")
+
+		// Bounded decoder with bitsWidth=0 and length within budget.
+		boundedPayload := []byte{0x00, 0x00, 0x00, 0x10, 0x00}
+		_, err = decodeBitPackingLimit(nil, boundedPayload, 16)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid bit-packing width: 0")
+	})
+
+	t.Run("rejects_zero_width_max_uint32_length", func(t *testing.T) {
+		// 5-byte payload declaring math.MaxUint32 items with bitsWidth=0 must fail without allocation.
+		payload := []byte{0xff, 0xff, 0xff, 0xff, 0x00}
+		_, err := decodeBitPacking(nil, payload)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid bit-packing width: 0")
+	})
+
+	t.Run("rejects_width_greater_than_32", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload []byte
+			width   uint64
+		}{
+			{
+				name:    "width_33",
+				payload: []byte{0x00, 0x00, 0x00, 0x01, 33, 0x01, 0x23, 0x45, 0x67, 0x89},
+				width:   33,
+			},
+			{
+				name:    "width_40",
+				payload: []byte{0x00, 0x00, 0x00, 0x01, 40, 0x12, 0x34, 0x56, 0x78, 0x9a},
+				width:   40,
+			},
+			{
+				name:    "width_255",
+				payload: append([]byte{0x00, 0x00, 0x00, 0x01, 255}, make([]byte, 32)...),
+				width:   255,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := decodeBitPacking(nil, tc.payload)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), fmt.Sprintf("invalid bit-packing width: %d", tc.width))
+			})
+		}
+	})
+
+	t.Run("accepts_valid_boundary_widths", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			values []uint32
+		}{
+			{
+				name:   "width_1_all_zero",
+				values: []uint32{0, 0, 0, 0},
+			},
+			{
+				name:   "width_1_binary",
+				values: []uint32{0, 1, 1, 0, 1},
+			},
+			{
+				name:   "width_32_max_uint32",
+				values: []uint32{0, 1, 0x80000000, math.MaxUint32},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				encoded := encodeBitPacking(tc.values)
+				decoded, err := decodeBitPacking(nil, encoded)
+				require.NoError(t, err)
+				require.Equal(t, tc.values, decoded)
+			})
+		}
+	})
+
+	t.Run("dictionary_rejects_corrupt_bit_packing_width", func(t *testing.T) {
+		header := VarUint64ToBytes(nil, 1)
+		header = EncodeBytesBlock(header, [][]byte{[]byte("a")})
+
+		// Corrupt bitsWidth=0 payload.
+		zeroWidth := append(append([]byte(nil), header...), 0x00, 0x00, 0x00, 0x02, 0x00)
+		_, err := NewDictionary().Decode(nil, zeroWidth, 1)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid bit-packing width: 0")
+
+		_, err = NewDictionary().DecodeWithLimit(nil, zeroWidth, 1, 1024)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid bit-packing width: 0")
+
+		// Corrupt bitsWidth=33 payload encoding (1<<32, (1<<32)|1), which would silently truncate to (0, 1).
+		wideWidth := append(append([]byte(nil), header...),
+			0x00, 0x00, 0x00, 0x02, 33,
+			0x80, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40,
+		)
+		_, err = NewDictionary().Decode(nil, wideWidth, 1)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid bit-packing width: 33")
+	})
+}
+
+func TestDictionaryDecodeEmptyCountValidation(t *testing.T) {
+	emptyEncoded := NewDictionary().Encode(nil)
+
+	t.Run("empty_dictionary_with_zero_items_succeeds", func(t *testing.T) {
+		dict := NewDictionary()
+		decoded, err := dict.Decode(nil, emptyEncoded, 0)
+		require.NoError(t, err)
+		assert.Empty(t, decoded)
+		assert.Equal(t, 0, dict.DecodedBytes())
+
+		decoded, err = dict.DecodeWithLimit(nil, nil, 0, 1024)
+		require.NoError(t, err)
+		assert.Empty(t, decoded)
+	})
+
+	t.Run("empty_or_zero_count_with_nonzero_items_fails", func(t *testing.T) {
+		inputs := []struct {
+			name string
+			src  []byte
+		}{
+			{name: "encoded_empty_dictionary", src: emptyEncoded},
+			{name: "nil_payload", src: nil},
+			{name: "single_zero_byte", src: []byte{0x00}},
+			{name: "truncated_varint", src: []byte{0x80}},
+		}
+		for _, tc := range inputs {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := NewDictionary().Decode(nil, tc.src, 5)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "dictionary has no unique values")
+
+				_, err = NewDictionary().DecodeWithLimit(nil, tc.src, 5, 1024)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "dictionary has no unique values")
+			})
+		}
+	})
+}
+
+func TestDictionaryReuseWithoutReset(t *testing.T) {
+	firstValues := [][]byte{[]byte("alpha"), []byte("beta"), []byte("alpha")}
+	firstDict := NewDictionary()
+	for _, v := range firstValues {
+		require.True(t, firstDict.Add(v))
+	}
+	firstEncoded := firstDict.Encode(nil)
+
+	secondValues := [][]byte{[]byte("gamma"), []byte("delta"), []byte("delta"), []byte("gamma")}
+	secondDict := NewDictionary()
+	for _, v := range secondValues {
+		require.True(t, secondDict.Add(v))
+	}
+	secondEncoded := secondDict.Encode(nil)
+
+	reused := NewDictionary()
+	gotFirst, err := reused.Decode(nil, firstEncoded, uint64(len(firstValues)))
+	require.NoError(t, err)
+	require.Equal(t, firstValues, gotFirst)
+
+	gotSecond, err := reused.Decode(nil, secondEncoded, uint64(len(secondValues)))
+	require.NoError(t, err)
+	require.Equal(t, secondValues, gotSecond)
+	assert.Equal(t, len("gamma")+len("delta"), reused.DecodedBytes())
+
+	// Reuse again with DecodeWithLimit and then an empty dictionary decode without Reset.
+	gotFirstLimited, err := reused.DecodeWithLimit(nil, firstEncoded, uint64(len(firstValues)), 1024)
+	require.NoError(t, err)
+	require.Equal(t, firstValues, gotFirstLimited)
+
+	// Re-encoding after Decode without Reset must not include stale d.tmp data.
+	reEncoded := reused.Encode(nil)
+	roundTrip, err := NewDictionary().Decode(nil, reEncoded, uint64(len(firstValues)))
+	require.NoError(t, err)
+	require.Equal(t, firstValues, roundTrip)
+
+	// Decoding an empty dictionary clears previous DecodedBytes state.
+	emptyOut, err := reused.Decode(nil, NewDictionary().Encode(nil), 0)
+	require.NoError(t, err)
+	assert.Empty(t, emptyOut)
+	assert.Equal(t, 0, reused.DecodedBytes())
+}
+
+func TestDictionaryDecodeWithLimitItemsCountOverflow(t *testing.T) {
+	payload := VarUint64ToBytes(nil, 1)
+	payload = EncodeBytesBlock(payload, [][]byte{[]byte("a")})
+	// Two RLE pairs (4 uint32s) totaling 2 rows: (index=0, run=1), (index=0, run=1).
+	payload = append(payload, encodeBitPacking([]uint32{0, 1, 0, 1})...)
+
+	// itemsCount = (1<<63)+1 would wrap itemsCount*2 to 2 if unguarded,
+	// triggering a spurious row-budget failure instead of an item-count mismatch.
+	for _, overflowCount := range []uint64{uint64(1) << 63, (uint64(1) << 63) + 1} {
+		_, err := NewDictionary().DecodeWithLimit(nil, payload, overflowCount, 1024)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "dictionary index count exceeds row budget")
+		assert.Contains(t, err.Error(), "unexpected item counts")
+	}
+}
+
+func TestDecodeDictionaryValuesRejectsExcessUniqueValues(t *testing.T) {
+	excessValues := make([][]byte, maxUniqueValues+1)
+	for i := range excessValues {
+		excessValues[i] = []byte(fmt.Sprintf("v-%03d", i))
+	}
+	oversized := VarUint64ToBytes(nil, uint64(len(excessValues)))
+	oversized = EncodeBytesBlock(oversized, excessValues)
+	_, err := DecodeDictionaryValues(oversized)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "dictionary has too many unique values")
+
+	// Exact maxUniqueValues boundary remains valid.
+	dict := NewDictionary()
+	expected := make([][]byte, maxUniqueValues)
+	for i := range expected {
+		expected[i] = []byte(fmt.Sprintf("v-%03d", i))
+		require.True(t, dict.Add(expected[i]))
+	}
+	decoded, err := DecodeDictionaryValues(dict.Encode(nil))
+	require.NoError(t, err)
+	require.Equal(t, expected, decoded)
 }
 
 type parameter struct {
