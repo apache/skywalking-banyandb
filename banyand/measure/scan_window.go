@@ -143,6 +143,8 @@ type scanUnit struct {
 	slice *mergeSlice
 	// windows holds one window for a window unit and two or more for a merge unit.
 	windows []seriesWindow
+	// segment marks a unit of one window that holds a single segment, so that its blocks are merged as well.
+	segment bool
 }
 
 // windowScan streams the units of one queryResult.
@@ -189,6 +191,9 @@ func newWindowScan(qr *queryResult) *windowScan {
 		qr.budget.reuse = &scanDecodeReuse{tracker: qr.budget.shared}
 	}
 	s.units = planUnits(qr, groupWindows(qr.data), s.desc)
+	if qr.aggregatesSeries {
+		s.units = splitSegments(s.units, s.desc)
+	}
 	s.units = sliceUnits(s.units, qr.budget, s.desc, &s.stats)
 	for i := range qr.data {
 		qr.data[i] = nil
@@ -199,6 +204,25 @@ func newWindowScan(qr *queryResult) *windowScan {
 	s.err = s.planDecodes()
 	s.tel.planNS.Add(time.Since(planStart).Nanoseconds())
 	return s
+}
+
+// splitSegments makes a unit of each segment of a series, so that sliceUnits can cut the ones whose blocks overlap.
+func splitSegments(units []scanUnit, desc bool) []scanUnit {
+	out := make([]scanUnit, 0, len(units))
+	for i := range units {
+		w := units[i].windows[0]
+		segments := planSegments(w.cursors, desc)
+		if len(segments) == len(w.cursors) {
+			out = append(out, units[i])
+			continue
+		}
+		for _, segment := range segments {
+			out = append(out, scanUnit{
+				windows: []seriesWindow{{sid: w.sid, cursors: segment.cursors, minTS: w.minTS, maxTS: w.maxTS}}, segment: true,
+			})
+		}
+	}
+	return out
 }
 
 // sliceUnits cuts the merge units into time slices where sliceMergeUnit does.

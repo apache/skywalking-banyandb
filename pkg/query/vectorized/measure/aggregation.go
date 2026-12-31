@@ -574,7 +574,9 @@ func (a *BatchAggregation) consumeSpan(b *vectorized.RecordBatch, active []uint1
 // returned, so partial-batch state stays consistent.
 func (a *BatchAggregation) groupFor(b *vectorized.RecordBatch, rowIdx int, keyBuf []byte) (group *aggGroup, created bool, err error) {
 	if last := a.lastGroup; last != nil && last.key == string(keyBuf) {
-		a.claimTimeRank(last, b, rowIdx, false)
+		if a.timeRanked {
+			a.claimTimeRank(last, b, rowIdx, false)
+		}
 		return last, false, nil
 	}
 	group, exists := a.groups[string(keyBuf)]
@@ -597,7 +599,9 @@ func (a *BatchAggregation) groupFor(b *vectorized.RecordBatch, rowIdx int, keyBu
 		a.insertion = append(a.insertion, newGroup)
 		group = newGroup
 	}
-	a.claimTimeRank(group, b, rowIdx, !exists)
+	if a.timeRanked {
+		a.claimTimeRank(group, b, rowIdx, !exists)
+	}
 	a.lastGroup = group
 	return group, !exists, nil
 }

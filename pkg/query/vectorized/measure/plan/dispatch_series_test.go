@@ -29,6 +29,7 @@ import (
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/index"
+	"github.com/apache/skywalking-banyandb/pkg/query"
 	logicalmeasure "github.com/apache/skywalking-banyandb/pkg/query/logical/measure"
 )
 
@@ -89,6 +90,15 @@ func TestDispatchSeriesBatchesRejectsNonlocalModes(t *testing.T) {
 	}
 }
 
+type monotonicLease struct{}
+
+func (monotonicLease) Charge(uint64) error { return nil }
+func (monotonicLease) Refund(uint64)       {}
+func (monotonicLease) Limit() uint64       { return math.MaxInt64 }
+func (monotonicLease) Used() uint64        { return 0 }
+func (monotonicLease) Peak() uint64        { return 0 }
+func (monotonicLease) Owner() any          { return nil }
+
 // TestAggregationScansInSeriesOrder covers which aggregations may leave the time order.
 func TestAggregationScansInSeriesOrder(t *testing.T) {
 	tags := func(names ...string) *modelv1.TagProjection {
@@ -109,6 +119,10 @@ func TestAggregationScansInSeriesOrder(t *testing.T) {
 				Name: "svc", Op: modelv1.Condition_BINARY_OP_EQ,
 				Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "a"}}},
 			}}}
+		}},
+		{name: "a top, an offset and a limit", series: true, mutate: func(req *measurev1.QueryRequest, _ *databasev1.Measure) {
+			req.Top = &measurev1.QueryRequest_Top{Number: 3, FieldName: fieldValue, FieldValueSort: modelv1.Sort_SORT_DESC}
+			req.Offset, req.Limit = 1, 2
 		}},
 		{name: "a projected tag that is not a group key", mutate: func(req *measurev1.QueryRequest, _ *databasev1.Measure) {
 			req.TagProjection = tags("svc", "region")
@@ -150,15 +164,17 @@ func TestAggregationScansInSeriesOrder(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, ec.called)
 			require.Equal(t, tt.series, ec.lastOpts.Order != nil && ec.lastOpts.Order.Type == index.OrderByTypeSeries)
-			prepared, err := prepareBatchDispatch(req, metadata, measureSchema, logicalSchema, ec, false, false)
+
+			// A lease that takes no refunds keeps every aggregation in time order.
+			lease := query.WithBudgetLease(context.Background(), monotonicLease{})
+			_, _, err = Dispatch(lease, req, metadata, measureSchema, logicalSchema, ec, dispatchCfg(), false, false)
 			require.NoError(t, err)
-			agg := locateGroupByAgg(prepared.plan)
-			require.Equal(t, tt.series, agg != nil && agg.RankByTime, "a series-ordered scan must keep the order of the groups")
+			require.False(t, ec.lastOpts.Order != nil && ec.lastOpts.Order.Type == index.OrderByTypeSeries)
 		})
 	}
 }
 
-// TestAggregationKeepsTheTimeOrderOfItsGroups gives the scan's rows series by series.
+// TestAggregationKeepsTheTimeOrderOfItsGroups gives the scan's rows series by series. The limit keeps the earliest groups.
 func TestAggregationKeepsTheTimeOrderOfItsGroups(t *testing.T) {
 	ec := &mgBatchEC{schema: testMeasureSchema(), batches: [][]mgRowSpec{
 		{{tag: "late", sid: 1, ts: 30, value: 1}}, {{tag: "early", sid: 2, ts: 10, value: 1}}, {{tag: "middle", sid: 3, ts: 20, value: 1}},
@@ -169,6 +185,7 @@ func TestAggregationKeepsTheTimeOrderOfItsGroups(t *testing.T) {
 	req.TagProjection = &modelv1.TagProjection{TagFamilies: []*modelv1.TagProjection_TagFamily{{Name: defaultName, Tags: []string{"svc"}}}}
 	req.GroupBy = &measurev1.QueryRequest_GroupBy{TagProjection: req.TagProjection, FieldName: fieldValue}
 	req.Agg = &measurev1.QueryRequest_Aggregation{Function: modelv1.AggregationFunction_AGGREGATION_FUNCTION_SUM, FieldName: fieldValue}
+	req.Limit = 2
 	iter, _, err := Dispatch(context.Background(), req, ec.schema.GetMetadata(), ec.schema, logicalSchema, ec, dispatchCfg(), false, false)
 	require.NoError(t, err)
 	defer iter.Close()
@@ -176,5 +193,5 @@ func TestAggregationKeepsTheTimeOrderOfItsGroups(t *testing.T) {
 	for iter.Next() {
 		got = append(got, iter.Current()[0].GetDataPoint().GetTagFamilies()[0].GetTags()[0].GetValue().GetStr().GetValue())
 	}
-	require.Equal(t, []string{"early", "middle", "late"}, got)
+	require.Equal(t, []string{"early", "middle"}, got)
 }

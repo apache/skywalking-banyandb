@@ -166,9 +166,6 @@ func (a *BatchAggregation) RankByTime() { a.timeRanked = true }
 
 // claimTimeRank gives group the place of row rowIdx, unless it has an earlier one.
 func (a *BatchAggregation) claimTimeRank(group *aggGroup, b *vectorized.RecordBatch, rowIdx int, created bool) {
-	if !a.timeRanked {
-		return
-	}
 	ts := b.Columns[b.Schema.TimestampIndex()].(*vectorized.TypedColumn[int64]).Data()[rowIdx]
 	if !created && ts > group.rank.scan {
 		return

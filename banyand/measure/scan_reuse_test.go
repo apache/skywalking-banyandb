@@ -291,7 +291,7 @@ func TestSeriesScanReusesDecodedStorageWithinMonotonicLease(t *testing.T) {
 	require.Positive(t, lease.Used(), "closing live owners must not refund cumulative admission")
 }
 
-// An aggregation in series order must not need more memory than in time order, whether its lease takes refunds or not.
+// An aggregation in series order must not need more memory than in time order.
 func TestAggregationInSeriesOrderNeedsNoMoreMemory(t *testing.T) {
 	var growing fxPart
 	for sid := common.SeriesID(1); sid <= 150; sid++ {
@@ -305,30 +305,17 @@ func TestAggregationInSeriesOrderNeedsNoMoreMemory(t *testing.T) {
 		{name: "one row of each block in range", fx: manySeries(t, 300, 400), maxTS: 1},
 		{name: "every block larger than the one before", fx: newFixture(t, growing), maxTS: 3000},
 	} {
-		for _, refunds := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s/refunds=%v", tt.name, refunds), func(t *testing.T) {
-				peak := func(byTime bool) int64 {
-					q := prefetchQuery(1, tt.maxTS, byTime, true)
-					var order *index.OrderBy
-					if !byTime {
-						order = &index.OrderBy{Type: index.OrderByTypeSeries}
-					}
-					var result *queryResult
-					if refunds {
-						var closeResult func()
-						result, closeResult = liveResult(t, tt.fx, q, 1<<30)
-						defer closeResult()
-					} else {
-						result, _, _, _ = reuseTestResult(t.Context(), t, tt.fx, q, 1<<30)
-					}
-					applyMeasureQueryOrdering(model.MeasureQueryOptions{Order: order, Agg: &model.MeasureAgg{}}, result)
-					_, err := drainRowsErr(result)
-					require.NoError(t, err)
-					return result.budget.shared.Peak()
-				}
-				require.LessOrEqual(t, peak(false), peak(true))
-			})
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			peak := func(order *index.OrderBy) int64 {
+				result, closeResult := liveResult(t, tt.fx, prefetchQuery(1, tt.maxTS, true, true), 1<<30)
+				defer closeResult()
+				applyMeasureQueryOrdering(model.MeasureQueryOptions{Order: order, Agg: &model.MeasureAgg{}}, result)
+				_, err := drainRowsErr(result)
+				require.NoError(t, err)
+				return result.budget.shared.Peak()
+			}
+			require.LessOrEqual(t, peak(&index.OrderBy{Type: index.OrderByTypeSeries}), peak(nil))
+		})
 	}
 }
 
@@ -349,4 +336,32 @@ func TestOnlyAggregationInSeriesOrderGoesWithoutReuse(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tt.reuse, result.budget.reuse != nil)
 	}
+}
+
+// Overlapping parts of one series are merged in time slices, as those of several series are.
+func TestAggregationInSeriesOrderSlicesOverlappingParts(t *testing.T) {
+	var parts []fxPart
+	for version := int64(1); version <= 8; version++ {
+		var part fxPart
+		for sid := common.SeriesID(1); sid <= 5; sid++ {
+			part = append(part, fxRange{sid: sid, from: 1, to: 8000, version: version})
+		}
+		parts = append(parts, part)
+	}
+	// The first series has rows after its overlapping parts as well.
+	parts = append(parts, fxPart{{sid: 1, from: 9000, to: 9100, version: 1}})
+	fx := newFixture(t, parts...)
+	q := prefetchQuery(1, 10000, false, true)
+	reference := fx.newResult(t, q, q.schema(t))
+	want := drainRows(t, reference)
+	reference.Release()
+
+	// In time order the scan fits 12 MiB as well.
+	result, closeResult := liveResult(t, fx, q, 12<<20)
+	defer closeResult()
+	applyMeasureQueryOrdering(model.MeasureQueryOptions{Order: &index.OrderBy{Type: index.OrderByTypeSeries}, Agg: &model.MeasureAgg{}}, result)
+	got, err := drainRowsErr(result)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.EqualValues(t, 5, result.scan.stats.slicedUnits)
 }

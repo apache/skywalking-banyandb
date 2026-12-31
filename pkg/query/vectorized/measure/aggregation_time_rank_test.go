@@ -160,6 +160,11 @@ func TestRankByTimeTakesTheEarliestRow(t *testing.T) {
 	t.Run("in a run of several series", func(t *testing.T) {
 		require.Equal(t, []string{"1", "2"}, codes(batch(vectorized.NewConstInt64(1, 2), 1, 5, 1), batch(vectorized.NewConstInt64(2, 1), 3, 2)))
 	})
+	t.Run("in a batch that does not know its series", func(t *testing.T) {
+		first, second := batch(vectorized.NewConstInt64(1, 2), 1, 5, 1), batch(vectorized.NewConstInt64(2, 1), 3, 2)
+		first.Hints, second.Hints = vectorized.BatchHints{}, vectorized.BatchHints{}
+		require.Equal(t, []string{"1", "2"}, codes(first, second))
+	})
 	t.Run("null and zero share a group", func(t *testing.T) {
 		nullThenZero := vectorized.NewColumnForType(vectorized.ColumnTypeInt64, 2).(*vectorized.TypedColumn[int64])
 		nullThenZero.AppendNull()

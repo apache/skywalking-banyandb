@@ -155,6 +155,11 @@ func dispatchBatches(ctx context.Context, req *measurev1.QueryRequest, metadata 
 	if seriesOrder {
 		opts.Order = &index.OrderBy{Type: index.OrderByTypeSeries, Sort: modelv1.Sort_SORT_ASC}
 	}
+	// Without refunds a block is charged for good, so its order saves nothing.
+	if agg := locateGroupByAgg(p); agg != nil && vectorized.QueryMemoryTracker(ctx, 0).Refunds() && aggregatesInAnyOrder(req, measureSchema, scan.BatchSchema) {
+		opts.Order = &index.OrderBy{Type: index.OrderByTypeSeries, Sort: modelv1.Sort_SORT_ASC}
+		agg.RankByTime = true
+	}
 	scan.Params.PatternRequests = patterns
 	opts.PatternRequests = patterns
 	// An empty entity set is an impossible selector, not a storage request
@@ -383,10 +388,6 @@ func prepareBatchDispatch(req *measurev1.QueryRequest, metadata *commonv1.Metada
 		TagProjection:   scan.Params.TagProjection,
 		FieldProjection: scan.Params.FieldProjection,
 		Limit:           scanLimit(req, measureSchema, indexOrder, scan),
-	}
-	if agg := locateGroupByAgg(p); agg != nil && aggregatesInAnyOrder(req, measureSchema, scan.BatchSchema) {
-		opts.Order = &index.OrderBy{Type: index.OrderByTypeSeries, Sort: modelv1.Sort_SORT_ASC}
-		agg.RankByTime = true
 	}
 	return dispatchPreparation{plan: p, scan: scan, options: opts, hidden: hidden}, nil
 }

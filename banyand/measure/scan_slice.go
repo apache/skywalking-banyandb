@@ -362,7 +362,7 @@ func (b *scanBudget) slicingPays(whole, sliced uint64, planned []*mergeSlice) bo
 // It returns the units that replace it, in visiting order, or nil to keep the unit as is.
 // The slices take over the cursors of the replaced unit.
 func sliceMergeUnit(unit *scanUnit, budget *scanBudget, desc bool, stats *scanStats) []scanUnit {
-	if budget == nil || budget.shared == nil || len(unit.windows) < 2 {
+	if budget == nil || budget.shared == nil || len(unit.windows) < 2 && !unit.segment {
 		return nil
 	}
 	var cursors []*blockCursor
