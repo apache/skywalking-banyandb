@@ -103,6 +103,7 @@ const IconEyeOff = (p: React.SVGProps<SVGSVGElement>) => (
 interface SeriesPoint { readonly t: number; readonly v: number; }
 interface Series {
   readonly key: string;
+  readonly sortKey: string;
   readonly idLabel: string;
   readonly color: string;
   readonly points: readonly SeriesPoint[];
@@ -124,15 +125,13 @@ interface GroupResult {
 }
 
 function groupElements(elements: readonly Elem[], idTags: readonly string[], numField: string): GroupResult {
-  const groups = new Map<string, { color: string; tagVals: Record<string, unknown>; points: SeriesPoint[] }>();
+  const groups = new Map<string, { color: string; tagVals: string[]; points: SeriesPoint[] }>();
   let hasTimeAxis = false;
   for (let i = 0; i < elements.length; i++) {
     const e = elements[i];
-    const tagVals: Record<string, unknown> = {};
-    for (const t of idTags) tagVals[t] = e[t];
-    const key = idTags.length === 0
-      ? 'all'
-      : idTags.map((t) => String(tagVals[t] ?? '')).join(' / ');
+    const tagVals = idTags.map((t) => String(e[t] ?? ''));
+    // A tag value can contain the legend's sort separator.
+    const key = JSON.stringify(tagVals);
     if (!groups.has(key)) {
       groups.set(key, {
         color: MR_COLORS[groups.size % MR_COLORS.length],
@@ -163,12 +162,13 @@ function groupElements(elements: readonly Elem[], idTags: readonly string[], num
     const sortedPoints = s.points.slice().sort((a, b) => a.t - b.t);
     series.push({
       key,
-      idLabel: idTags.length === 0 ? 'all data points' : idTags.map((t) => `${t}=${String(s.tagVals[t] ?? '')}`).join(' · '),
+      sortKey: s.tagVals.join(' / '),
+      idLabel: idTags.length === 0 ? 'all data points' : idTags.map((t, i) => `${t}=${s.tagVals[i]}`).join(' · '),
       color: s.color,
       points: sortedPoints,
     });
   }
-  series.sort((a, b) => a.key.localeCompare(b.key));
+  series.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
   return { series, hasTimeAxis };
 }
 

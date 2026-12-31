@@ -3,6 +3,15 @@
 BanyanDB is a distributed time-series database written in Go. Follow nearby code
 and tests; keep changes focused on the requested behavior.
 
+## Never edit CHANGES.md in a pull request
+
+- Do not add, change or remove entries in `CHANGES.md`, whatever older pull requests
+  did. Only the release manager changes it, with `scripts/release_notes.py`, when
+  preparing a release.
+- Write the note in the pull request description instead, under a `### Release note`
+  heading: one or a few lines for users, or `NONE` when users notice nothing. See
+  [CONTRIBUTING.md](CONTRIBUTING.md#release-notes).
+
 ## Completion and scope
 
 - Finish the requested change and relevant verification without asking about

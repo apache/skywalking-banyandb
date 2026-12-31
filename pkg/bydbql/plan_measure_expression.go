@@ -190,6 +190,16 @@ func compileMeasureExpressionRecipe(
 	expression *GrammarExpression, columns *measureColumns, resolveLeaf func(*GrammarExpression) (ql.Expression, error),
 	resolveSubtree ...func(*GrammarExpression) (*measureExpression, bool, error),
 ) (*measureExpression, error) {
+	if expression.Op == "call" {
+		function, found := columns.functions.Lookup(string(expression.Function))
+		if !found {
+			return nil, fmt.Errorf("%w: unknown function %q", ql.ErrInvalidExpression, expression.Function)
+		}
+		// Normalize before group and sort matching without changing shared syntax.
+		normalized := *expression
+		normalized.Function = function
+		expression = &normalized
+	}
 	if len(resolveSubtree) > 0 {
 		if recipe, matched, err := resolveSubtree[0](expression); matched || err != nil {
 			return recipe, err
@@ -197,16 +207,23 @@ func compileMeasureExpressionRecipe(
 	}
 	recipe := &measureExpression{
 		temporal:  expression.Temporal,
-		value:     ql.Expression{Op: expression.Op, Type: expression.Type, Literal: expression.Literal},
+		value:     ql.Expression{Op: expression.Op, Function: expression.Function, Type: expression.Type, Literal: expression.Literal},
 		parameter: expression.Param, paramIndex: expression.ParamIndex,
 	}
+	return recipe.compile(expression, columns, resolveLeaf, resolveSubtree...)
+}
+
+func (m *measureExpression) compile(
+	expression *GrammarExpression, columns *measureColumns, resolveLeaf func(*GrammarExpression) (ql.Expression, error),
+	resolveSubtree ...func(*GrammarExpression) (*measureExpression, bool, error),
+) (*measureExpression, error) {
 	if expression.Op == "time_bucket" {
 		width, err := measureBucketWidth(expression.Literal.String, columns.intervals)
 		if err != nil {
 			return nil, err
 		}
-		recipe.value.Literal.Int64 = int64(width)
-		recipe.value.Literal.String = ""
+		m.value.Literal.Int64 = int64(width)
+		m.value.Literal.String = ""
 		name := "time"
 		argument, err := compileMeasureExpressionRecipe(&GrammarExpression{Op: "column", Identifier: &GrammarIdentifierPath{
 			First: &GrammarIdentifierPart{Ident: &name},
@@ -214,26 +231,30 @@ func compileMeasureExpressionRecipe(
 		if err != nil {
 			return nil, fmt.Errorf("TIME_BUCKET: %w", err)
 		}
-		recipe.args = []*measureExpression{argument}
-		return recipe, nil
+		m.args = []*measureExpression{argument}
+		return m, nil
 	}
 	if expression.Op == "time_compare" {
-		return recipe, nil
+		return m, nil
 	}
 	if expression.Op == "column" || expression.Aggregate != nil {
 		var err error
-		recipe.value, err = resolveLeaf(expression)
-		return recipe, err
+		m.value, err = resolveLeaf(expression)
+		return m, err
 	}
 	for _, child := range expression.Args {
 		next, err := compileMeasureExpressionRecipe(child, columns, resolveLeaf, resolveSubtree...)
 		if err != nil {
 			return nil, err
 		}
-		recipe.args = append(recipe.args, next)
+		m.args = append(m.args, next)
 	}
+	return m.compileMembership(expression, columns)
+}
+
+func (m *measureExpression) compileMembership(expression *GrammarExpression, columns *measureColumns) (*measureExpression, error) {
 	if expression.Op == "contains" || expression.Op == "not_contains" {
-		if len(recipe.args) < 2 || recipe.args[0].value.Op != "column" || recipe.args[0].value.Source.Role != vectorized.RoleTag {
+		if len(m.args) < 2 || m.args[0].value.Op != "column" || m.args[0].value.Source.Role != vectorized.RoleTag {
 			return nil, fmt.Errorf("membership requires a source tag")
 		}
 		leaf := expression.Args[0]
@@ -245,10 +266,10 @@ func compileMeasureExpressionRecipe(
 		if err != nil {
 			return nil, err
 		}
-		recipe.membershipTag = columns.tagSpecs[source.TagFamily+"."+source.Name]
-		recipe.membershipList = expression.MembershipList
+		m.membershipTag = columns.tagSpecs[source.TagFamily+"."+source.Name]
+		m.membershipList = expression.MembershipList
 	}
-	return recipe, nil
+	return m, nil
 }
 
 func measureBucketWidth(raw string, intervals []string) (time.Duration, error) {
@@ -282,7 +303,7 @@ func measureBucketWidth(raw string, intervals []string) (time.Duration, error) {
 	return width, nil
 }
 
-func (m *MeasureTemplate) bindExpressions(bound *BoundQuery, aggregate *ql.AggregatePlan) (*ql.ExpressionPlan, error) {
+func (m *MeasureTemplate) bindExpressions(bound *BoundQuery, aggregate *ql.AggregatePlan, functions *ql.FunctionRegistry) (*ql.ExpressionPlan, error) {
 	if m.expressions == nil {
 		return nil, nil
 	}
@@ -293,25 +314,13 @@ func (m *MeasureTemplate) bindExpressions(bound *BoundQuery, aggregate *ql.Aggre
 		if err != nil {
 			return nil, err
 		}
-		resolved, err := ql.ResolveExpression(expression)
+		resolved, err := ql.ResolveExpressionWithRegistry(expression, functions)
 		if err != nil {
 			return nil, err
 		}
-		if resolved.Type == ql.ExpressionBool {
-			return nil, fmt.Errorf("boolean projection requires an explicit cast to INT or STRING")
-		}
-		if resolved.Type == ql.ExpressionNull {
-			return nil, fmt.Errorf("NULL projection requires an explicit cast")
-		}
-		column := output.column
-		if output.computed || resolved.Source.Role == vectorized.RoleTimestamp {
-			column, err = expressionOutputColumn(column.Name, resolved.Type)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if resolved.Type == ql.ExpressionDecimal {
-			column.Type, column.Scale = vectorized.ColumnTypeDecimal, resolved.Scale
+		column, err := output.bindColumn(resolved)
+		if err != nil {
+			return nil, err
 		}
 		key := measureColumnKey{family: column.TagFamily, name: column.Name, role: column.Role}
 		if seen[key] {
@@ -321,6 +330,27 @@ func (m *MeasureTemplate) bindExpressions(bound *BoundQuery, aggregate *ql.Aggre
 		plan.Outputs = append(plan.Outputs, ql.ExpressionOutput{Expr: resolved, Column: column})
 	}
 	return plan, nil
+}
+
+func (output *measureExpressionOutput) bindColumn(resolved *ql.Expression) (vectorized.ColumnDef, error) {
+	if resolved.Type == ql.ExpressionBool {
+		return vectorized.ColumnDef{}, fmt.Errorf("boolean projection requires an explicit cast to INT or STRING")
+	}
+	if resolved.Type == ql.ExpressionNull {
+		return vectorized.ColumnDef{}, fmt.Errorf("NULL projection requires an explicit cast")
+	}
+	column := output.column
+	if output.computed || resolved.Source.Role == vectorized.RoleTimestamp {
+		var err error
+		column, err = expressionOutputColumn(column.Name, resolved.Type)
+		if err != nil {
+			return vectorized.ColumnDef{}, err
+		}
+	}
+	if resolved.Type == ql.ExpressionDecimal {
+		column.Type, column.Scale = vectorized.ColumnTypeDecimal, resolved.Scale
+	}
+	return column, nil
 }
 
 func (m *measureExpression) bind(bound *BoundQuery) (*ql.Expression, error) {

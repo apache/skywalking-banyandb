@@ -20,4 +20,10 @@
      ==== 🆕 Remove this line WHEN AND ONLY WHEN you're adding a new feature, follow the checklist 👆 ==== -->
 
 - [ ] If this pull request closes/resolves/fixes an existing issue, replace the issue number. Fixes apache/skywalking#<issue number>.
-- [ ] Update the [`CHANGES` log](https://github.com/apache/skywalking-banyandb/blob/main/CHANGES.md).
+
+### Release note
+
+<!--
+    Write one or a few lines for users below this comment, or NONE when users notice nothing.
+    Do not edit CHANGES.md: the release manager generates it from this section.
+-->

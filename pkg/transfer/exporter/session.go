@@ -31,10 +31,12 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	transferv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/transfer/v1"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/run"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/cluster"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
 )
@@ -64,8 +66,17 @@ type SessionOptions struct {
 	// refused the create, given their rendered list; on yes the create is made once more
 	// with Preempt, on no the refusal only says how to take them over or release them.
 	Confirm func(occupants string) bool
+	// PlanSize, when set, bounds the plans the create receives, those of its retries included.
+	PlanSize *allowance.Allowance
+	// Metadata, when set, bounds the list of sessions that a refused create asks for.
+	Metadata *allowance.Allowance
+	// ReleaseLimit bounds the answer to the release of a session that is given back; 0 means
+	// releaseAnswerLimit.
+	ReleaseLimit uint64
 	// Preempt removes every session the data nodes hold and creates ours.
 	Preempt bool
+	// NoTakeover is set by a command without --preempt, so that a refusal does not offer it.
+	NoTakeover bool
 }
 
 // Session is a created export session as seen by the client.
@@ -111,17 +122,33 @@ func unixNano(ns int64) string {
 	return time.Unix(0, ns).Format(time.RFC3339)
 }
 
+// sessionFrameCost is what a kept frame costs beside its encoded bytes. An empty frame encodes to
+// no bytes and is kept all the same, so without it a liaison could send such frames without end.
+const sessionFrameCost = 64
+
+// heartbeatAnswerLimit bounds the frames that one heartbeat call keeps until it has read them
+// all. Tests lower it.
+var heartbeatAnswerLimit uint64 = 32 << 20
+
 // ListSessions collects the ACTION_LIST frames, one per data node.
 func ListSessions(ctx context.Context, conn *grpc.ClientConn) ([]*transferv1.SessionsResponse, error) {
-	frames, err := sessions(ctx, conn, &transferv1.SessionsRequest{Action: transferv1.SessionsRequest_ACTION_LIST})
+	return listSessionsWithin(ctx, conn, nil)
+}
+
+// listSessionsWithin is ListSessions that takes the encoded size of every frame, and
+// sessionFrameCost, from size before it keeps the frame.
+func listSessionsWithin(ctx context.Context, conn *grpc.ClientConn, size *allowance.Allowance) ([]*transferv1.SessionsResponse, error) {
+	frames, err := sessions(ctx, conn, &transferv1.SessionsRequest{Action: transferv1.SessionsRequest_ACTION_LIST}, size)
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
 	return frames, nil
 }
 
-// sessions runs one Sessions call and drains its frames, one per data node.
-func sessions(ctx context.Context, conn *grpc.ClientConn, req *transferv1.SessionsRequest) ([]*transferv1.SessionsResponse, error) {
+// sessions runs one Sessions call and drains its frames, one per data node. size, which may be nil,
+// is asked before a frame is kept.
+func sessions(ctx context.Context, conn *grpc.ClientConn, req *transferv1.SessionsRequest, size *allowance.Allowance,
+) ([]*transferv1.SessionsResponse, error) {
 	stream, err := transferv1.NewExportServiceClient(conn).Sessions(ctx, req)
 	if err != nil {
 		return nil, cluster.Unsupported(err)
@@ -134,6 +161,9 @@ func sessions(ctx context.Context, conn *grpc.ClientConn, req *transferv1.Sessio
 		}
 		if recvErr != nil {
 			return nil, cluster.Unsupported(recvErr)
+		}
+		if err = size.Take(sessionFrameCost + uint64(proto.Size(frame))); err != nil {
+			return nil, err
 		}
 		out = append(out, frame)
 	}
@@ -203,14 +233,14 @@ func CreateSession(ctx context.Context, conn *grpc.ClientConn, selectors []*tran
 	var announced []string
 retry:
 	for attempt := 1; attempt <= createRetries; attempt++ {
-		sess, result, err := createOnce(ctx, conn, req, opts.OnCreated)
+		sess, result, err := createOnce(ctx, conn, req, opts)
 		if err == nil {
 			return sess, result, nil
 		}
 		errs = append(errs, err)
 		last = err
 		if status.Code(err) == codes.AlreadyExists {
-			occupants, refusal := refusedByOccupant(ctx, conn, errs, announced)
+			occupants, refusal := refusedByOccupant(ctx, conn, errs, announced, opts.NoTakeover, opts.Metadata)
 			if occupants == nil || opts.Confirm == nil || opts.Preempt {
 				return nil, nil, refusal
 			}
@@ -278,10 +308,12 @@ func createExitCode(started bool, last error) int {
 // occupant that an earlier attempt of this run announced was not rolled back by the liaison
 // (each attempt's own is): it is this run's to release. occupants are the sessions the
 // operator may take over, nil when there are none to offer.
-func refusedByOccupant(ctx context.Context, conn *grpc.ClientConn, errs []error, announced []string) (occupants *Classification, refusal error) {
+func refusedByOccupant(ctx context.Context, conn *grpc.ClientConn, errs []error, announced []string, noTakeover bool,
+	size *allowance.Allowance,
+) (occupants *Classification, refusal error) {
 	listCtx, cancel := context.WithTimeout(ctx, sessionsCallTimeout)
 	defer cancel()
-	frames, err := ListSessions(listCtx, conn)
+	frames, err := listSessionsWithin(listCtx, conn, size)
 	own := announced
 	if err == nil {
 		own = nil
@@ -299,13 +331,17 @@ func refusedByOccupant(ctx context.Context, conn *grpc.ClientConn, errs []error,
 		return nil, exitcode.Exit(exitcode.ExitRuntime, "create export session: %w; an earlier attempt announced a session that may still be held, release it with: %s",
 			errors.Join(errs...), strings.Join(hints, "; "))
 	}
+	way := "give --preempt to take it over"
+	if noTakeover {
+		way = "wait until it ends, or release it with: " + releaseCommand("")
+	}
 	if err != nil {
 		errs = append(errs, err)
-		return nil, exitcode.Exit(exitcode.ExitPreflight, "another export session is held; give --preempt to take it over: %w", errors.Join(errs...))
+		return nil, exitcode.Exit(exitcode.ExitPreflight, "another export session is held; %s: %w", way, errors.Join(errs...))
 	}
 	c := ClassifySessions(frames)
-	return &c, exitcode.Exit(exitcode.ExitPreflight, "another export session is held; give --preempt to take it over "+
-		"(check its last heartbeat before you do):\n%s%w", c, errors.Join(errs...))
+	return &c, exitcode.Exit(exitcode.ExitPreflight, "another export session is held; %s "+
+		"(check its last heartbeat before you do):\n%s%w", way, c, errors.Join(errs...))
 }
 
 // declinedTakeover is the refusal after the operator chose not to take the occupants over,
@@ -330,7 +366,7 @@ func retryableCreate(err error) bool {
 
 // createOnce runs one create attempt. The returned Session is non-nil as soon as the first
 // frame announced the id, even on failure, so the caller knows snapshots may have existed.
-func createOnce(ctx context.Context, conn *grpc.ClientConn, req *transferv1.PlanRequest, onCreated func(string)) (*Session, *cluster.PlanResult, error) {
+func createOnce(ctx context.Context, conn *grpc.ClientConn, req *transferv1.PlanRequest, opts SessionOptions) (*Session, *cluster.PlanResult, error) {
 	planCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, err := transferv1.NewExportServiceClient(conn).Plan(planCtx, req)
@@ -346,10 +382,10 @@ func createOnce(ctx context.Context, conn *grpc.ClientConn, req *transferv1.Plan
 		return nil, nil, exitcode.Exit(exitcode.ExitRuntime, "the first Plan frame of a create must announce the session id, got %T", first.GetFrame())
 	}
 	sess := &Session{ID: created.GetSessionId()}
-	if onCreated != nil {
-		onCreated(sess.ID)
+	if opts.OnCreated != nil {
+		opts.OnCreated(sess.ID)
 	}
-	result, err := cluster.CollectPlanFrames(stream)
+	result, err := cluster.CollectPlanFramesWithin(stream, opts.PlanSize)
 	if err != nil {
 		return sess, nil, fmt.Errorf("session %s: %w", sess.ID, err)
 	}
@@ -359,7 +395,7 @@ func createOnce(ctx context.Context, conn *grpc.ClientConn, req *transferv1.Plan
 		err = fmt.Errorf("session %s: data nodes %v did not take the snapshot", sess.ID, result.UnreachableNodes)
 		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), sessionsCallTimeout)
 		defer releaseCancel()
-		released, releaseErr := ReleaseSession(releaseCtx, conn, sess.ID)
+		released, releaseErr := releaseSessionWithin(releaseCtx, conn, sess.ID, opts.ReleaseLimit)
 		switch {
 		case releaseErr != nil:
 			err = errors.Join(err, releaseErr)
@@ -451,7 +487,8 @@ func HeartbeatOnce(ctx context.Context, conn *grpc.ClientConn, sessionID string,
 	defer cancel()
 	frames, err := sessions(ctx, conn, &transferv1.SessionsRequest{
 		Action: transferv1.SessionsRequest_ACTION_HEARTBEAT, SessionId: sessionID, RequiredNodes: holders.nodes,
-	})
+		// The frames are dropped when the call returns, so every call has the whole limit.
+	}, allowance.New("the answer to a heartbeat", heartbeatAnswerLimit))
 	if err != nil {
 		return err
 	}
@@ -474,8 +511,25 @@ type ReleaseResult struct {
 	Failed []*transferv1.SessionsResponse
 }
 
-// ReleaseSession asks every data node to drop the session snapshot and sorts their answers.
+// releaseAnswerLimit bounds what one release keeps of its answer until the stream ends. It is the
+// metadata allowance of the design, and every call has the whole of it.
+var releaseAnswerLimit uint64 = 32 << 20
+
+// ReleaseSession asks every data node to drop the session snapshot and sorts their answers. It
+// keeps at most releaseAnswerLimit bytes of them.
 func ReleaseSession(ctx context.Context, conn *grpc.ClientConn, sessionID string) (*ReleaseResult, error) {
+	return releaseSessionWithin(ctx, conn, sessionID, 0)
+}
+
+// releaseSessionWithin is ReleaseSession with a limit of its own on the answer, 0 for
+// releaseAnswerLimit. Every frame leaves something in the result, so every frame is charged, as
+// sessions charges a frame that it keeps. The allowance is new for each call: a metadata limit
+// that is nearly used up must not stand in the way of a release.
+func releaseSessionWithin(ctx context.Context, conn *grpc.ClientConn, sessionID string, limit uint64) (*ReleaseResult, error) {
+	if limit == 0 {
+		limit = releaseAnswerLimit
+	}
+	size := allowance.New("the answer to a release", limit)
 	req := &transferv1.SessionsRequest{Action: transferv1.SessionsRequest_ACTION_RELEASE, SessionId: sessionID}
 	stream, err := transferv1.NewExportServiceClient(conn).Sessions(ctx, req)
 	if err != nil {
@@ -489,6 +543,9 @@ func ReleaseSession(ctx context.Context, conn *grpc.ClientConn, sessionID string
 		}
 		if recvErr != nil {
 			return nil, fmt.Errorf("release session %s: %w", sessionID, cluster.Unsupported(recvErr))
+		}
+		if err = size.Take(sessionFrameCost + uint64(proto.Size(frame))); err != nil {
+			return nil, fmt.Errorf("release session %s: %w", sessionID, err)
 		}
 		switch outcome := frame.GetOutcome().(type) {
 		case *transferv1.SessionsResponse_Done:

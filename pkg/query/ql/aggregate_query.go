@@ -35,7 +35,7 @@ func wrapAggregateQuery(ctx context.Context, source vectorized.PullOperator, pla
 	if err != nil {
 		return nil, err
 	}
-	grouped, err := WrapAggregate(ctx, filtered, plan.Aggregate)
+	grouped, err := WrapAggregateWithRegistry(ctx, filtered, plan.Aggregate, plan.Functions)
 	if err != nil {
 		return nil, err
 	}
@@ -51,5 +51,5 @@ func wrapAggregateQuery(ctx context.Context, source vectorized.PullOperator, pla
 		outputs[index] = Slot{ID: SlotID(index), Source: output.Column, Output: output.Column, Nullable: true, Timestamp: output.Timestamp}
 	}
 	// Pagination applies to finalized groups, never to the raw aggregate input.
-	return WrapRaw(ctx, grouped, &RawPlan{Slots: outputs, Having: plan.Having, Limit: plan.Limit, Offset: plan.Offset})
+	return WrapRaw(ctx, grouped, &RawPlan{Functions: plan.Functions, Slots: outputs, Having: plan.Having, Limit: plan.Limit, Offset: plan.Offset})
 }

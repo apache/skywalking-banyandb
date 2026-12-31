@@ -74,7 +74,8 @@ func (t *topNQueryProcessor) prepareGroupsContext(ctx context.Context, request *
 		if topNSchema.GetFieldValueSort() != modelv1.Sort_SORT_UNSPECIFIED &&
 			topNSchema.GetFieldValueSort() != request.GetFieldValueSort() {
 			t.log.Warn().Str("group", group).Msg("unmatched sort direction")
-			return nil, err
+			return nil, fmt.Errorf("topn aggregation %s/%s only ranks in %s, but the query asks for %s",
+				group, request.GetName(), topNSchema.GetFieldValueSort(), request.GetFieldValueSort())
 		}
 		sourceMeasure, err := t.measureService.Measure(topNSchema.GetSourceMeasure())
 		if err != nil {
@@ -122,6 +123,7 @@ func (t *topNQueryProcessor) Rev(ctx context.Context, message bus.Message) (resp
 	}
 	if request.GetFieldValueSort() == modelv1.Sort_SORT_UNSPECIFIED {
 		t.log.Warn().Msg("invalid requested sort direction")
+		resp = bus.NewMessage(bus.MessageID(now), common.NewError("unspecified requested sort direction"))
 		return
 	}
 	if e := t.log.Debug(); e.Enabled() {
@@ -136,6 +138,12 @@ func (t *topNQueryProcessor) Rev(ctx context.Context, message bus.Message) (resp
 	// Process all groups
 	qc, err := t.prepareGroupsContext(ctx, request, ml)
 	if err != nil {
+		if partial && errors.Is(err, measure.ErrMeasureNotExist) {
+			// The schema can reach this data node later than the liaison. It has no shards to answer with, and the
+			// liaison still merges the answers of the other nodes.
+			return
+		}
+		resp = bus.NewMessage(bus.MessageID(now), protector.QueryFailure(err, "fail to get execution context for topn %s: %v", request.Name, err))
 		return
 	}
 
@@ -164,11 +172,8 @@ func (t *topNQueryProcessor) Rev(ctx context.Context, message bus.Message) (resp
 				d.Trace = tracer.ToProto()
 			case *common.Error:
 				span.Error(errors.New(d.Error()))
-				// A partial answer keeps the error: a trace-only answer has no shards, and the liaison would merge
-				// the other nodes' partials into an incomplete top N.
-				if !partial {
-					resp = bus.NewMessage(bus.MessageID(now), &measurev1.QueryResponse{Trace: tracer.ToProto()})
-				}
+				// Keep the error response: a trace-only answer would turn the failure into an empty result, or, for a
+				// partial one, let the liaison merge the other nodes' partials into an incomplete top N.
 			default:
 				panic("unexpected data type")
 			}

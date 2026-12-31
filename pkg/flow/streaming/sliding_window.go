@@ -18,9 +18,11 @@
 package streaming
 
 import (
+	"cmp"
 	"container/heap"
 	"context"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -45,6 +47,9 @@ var (
 
 	defaultCacheSize = 2
 )
+
+// maxFlushCooldown is the longest pause between two flushes. Shorter windows have a shorter one.
+const maxFlushCooldown = time.Second
 
 func (f *streamingFlow) Window(w flow.WindowAssigner) flow.WindowedFlow {
 	switch v := w.(type) {
@@ -81,13 +86,33 @@ type tumblingTimeWindows struct {
 	in                 chan flow.StreamRecord
 	out                chan flow.StreamRecord
 	errorHandler       func(error)
+	// cooldown fires when the next flush is allowed. It is nil when there is nothing to wait for.
+	cooldown <-chan time.Time
+	// results are the snapshots the downstream has not taken yet: at most windowCount of evicted windows and as many
+	// of the last flush. Elements are still accepted meanwhile, so that a slow downstream does not hold up the upstream.
+	results []flow.StreamRecord
 	flow.ComponentState
 	windowCount      int
 	currentWatermark int64
-	lastFlushTime    int64
-	flushInterval    int64
-	windowSize       int64
-	timerMu          sync.Mutex
+	// newestWindow is the start of the newest window in the cache.
+	newestWindow  int64
+	lastFlushTime int64
+	flushInterval int64
+	windowSize    int64
+	flushCooldown time.Duration
+	// awaitedResults counts the results to be taken before the next flush: those of the last flush and the ones before.
+	awaitedResults int
+	timerMu        sync.Mutex
+	// flushRequested tells that at least one window is pending.
+	flushRequested bool
+}
+
+// windowState is the value of a window in the cache.
+type windowState struct {
+	aggregation flow.AggregationOp
+	// pending is set when a trigger requests to flush the window. The pending windows are flushed together, at
+	// most once per flushCooldown: elements of several windows can arrive mixed, and then nearly each is a trigger.
+	pending bool
 }
 
 func (s *tumblingTimeWindows) In() chan<- flow.StreamRecord {
@@ -104,7 +129,11 @@ func (s *tumblingTimeWindows) Setup(_ context.Context) (err error) {
 			s.windowCount = defaultCacheSize
 		}
 		s.snapshots, err = lru.NewWithEvict(s.windowCount, func(key interface{}, value interface{}) {
-			flushed := s.flushSnapshot(key.(timeWindow), value.(flow.AggregationOp))
+			// only a new window waits for the downstream, if windows are evicted faster than it takes them.
+			for len(s.results) >= s.windowCount {
+				s.sendResult()
+			}
+			flushed := s.flushSnapshot(key.(timeWindow), value.(*windowState).aggregation)
 			if s.l != nil {
 				if e := s.l.Debug(); e.Enabled() {
 					e.Stringer("window", key.(timeWindow)).Bool("flushed", flushed).Msg("evict window on lru cache is full")
@@ -123,33 +152,42 @@ func (s *tumblingTimeWindows) Setup(_ context.Context) (err error) {
 }
 
 func (s *tumblingTimeWindows) flushSnapshot(w timeWindow, snapshot flow.AggregationOp) bool {
-	if snapshot.Dirty() {
-		s.out <- flow.NewStreamRecord(snapshot.Snapshot(), w.start)
-		return true
+	if !snapshot.Dirty() {
+		return false
 	}
-	return false
+	s.results = append(s.results, flow.NewStreamRecord(snapshot.Snapshot(), w.start))
+	return true
 }
 
-func (s *tumblingTimeWindows) flushWindow(w timeWindow) {
-	if snapshot, ok := s.snapshots.Get(w); ok {
-		flushed := s.flushSnapshot(w, snapshot.(flow.AggregationOp))
-		if s.l != nil {
-			if e := s.l.Debug(); e.Enabled() {
-				windowsStr := w.String()
-				e.Str("window", windowsStr).Bool("flushed", flushed).Msg("flush window")
-			}
-		}
-	}
+// sendResult hands the oldest result over to the downstream and blocks until it is taken.
+func (s *tumblingTimeWindows) sendResult() {
+	s.out <- s.results[0]
+	s.dropSentResult()
 }
 
-func (s *tumblingTimeWindows) flushDueWindows() {
+func (s *tumblingTimeWindows) dropSentResult() {
+	s.results[0] = flow.StreamRecord{}
+	s.results = s.results[1:]
+	s.awaitedResults = max(0, s.awaitedResults-1)
+}
+
+func (s *tumblingTimeWindows) requestFlush(state *windowState) {
+	state.pending = true
+	s.flushRequested = true
+}
+
+// requestFlushOfDueWindows requests to flush the windows the watermark has passed.
+func (s *tumblingTimeWindows) requestFlushOfDueWindows() {
 	s.timerMu.Lock()
 	defer s.timerMu.Unlock()
 	for {
 		if lookAhead, ok := s.timerHeap.Peek().(*internalTimer); ok {
 			if lookAhead.w.MaxTimestamp() <= s.currentWatermark {
 				oldestTimer := heap.Pop(s.timerHeap).(*internalTimer)
-				s.flushWindow(oldestTimer.w)
+				// this counts as a use of the window, so a window that is due stays longer in the cache for late elements.
+				if state, cached := s.snapshots.Get(oldestTimer.w); cached {
+					s.requestFlush(state.(*windowState))
+				}
 				continue
 			}
 		}
@@ -157,79 +195,155 @@ func (s *tumblingTimeWindows) flushDueWindows() {
 	}
 }
 
-func (s *tumblingTimeWindows) flushDirtyWindows() {
+// requestFlushOfAllWindows requests to flush every window in the cache.
+func (s *tumblingTimeWindows) requestFlushOfAllWindows() {
 	for _, key := range s.snapshots.Keys() {
-		s.flushWindow(key.(timeWindow))
+		if state, ok := s.snapshots.Peek(key); ok {
+			s.requestFlush(state.(*windowState))
+		}
+	}
+}
+
+// flushPendingWindows flushes the pending windows, the oldest first, and starts the cooldown if one of them has changed.
+func (s *tumblingTimeWindows) flushPendingWindows() {
+	if !s.flushRequested {
+		return
+	}
+	s.flushRequested = false
+	anyFlushed := false
+	keys := s.snapshots.Keys()
+	slices.SortFunc(keys, func(a, b interface{}) int {
+		return cmp.Compare(a.(timeWindow).start, b.(timeWindow).start)
+	})
+	for _, key := range keys {
+		cached, ok := s.snapshots.Peek(key)
+		if !ok {
+			continue
+		}
+		w, state := key.(timeWindow), cached.(*windowState)
+		if !state.pending {
+			continue
+		}
+		state.pending = false
+		flushed := s.flushSnapshot(w, state.aggregation)
+		anyFlushed = anyFlushed || flushed
+		if s.l != nil {
+			if e := s.l.Debug(); e.Enabled() {
+				e.Stringer("window", w).Bool("flushed", flushed).Msg("flush window")
+			}
+		}
+	}
+	if anyFlushed {
+		s.cooldown = time.After(s.flushCooldown)
+		s.awaitedResults = len(s.results)
 	}
 }
 
 func (s *tumblingTimeWindows) receive() {
 	defer s.Done()
+	defer close(s.out)
 
-	for elem := range s.in {
-		assignedWindow, err := s.AssignWindows(elem.TimestampMillis())
-		if err != nil {
-			s.errorHandler(err)
-			continue
+	for {
+		// the next flush waits for the cooldown and for the results of the previous one to be taken.
+		if s.cooldown == nil && s.awaitedResults == 0 {
+			s.flushPendingWindows()
 		}
-		// drop if the window is late
-		if s.isWindowLate(assignedWindow) {
-			continue
+		var out chan<- flow.StreamRecord
+		var result flow.StreamRecord
+		if len(s.results) > 0 {
+			out, result = s.out, s.results[0]
 		}
-		tw := assignedWindow.(timeWindow)
-		// add elem to the bucket
-		if oldAggr, ok := s.snapshots.Get(tw); ok {
-			oldAggr.(flow.AggregationOp).Add([]flow.StreamRecord{elem})
-		} else {
-			newAggr := s.aggregationFactory()
-			newAggr.Add([]flow.StreamRecord{elem})
-			s.snapshots.Add(tw, newAggr)
-			if s.l != nil {
-				if e := s.l.Debug(); e.Enabled() {
-					e.Stringer("window", tw).Msg("create new window")
+		select {
+		case elem, ok := <-s.in:
+			if !ok {
+				s.flushPendingWindows()
+				for len(s.results) > 0 {
+					s.sendResult()
 				}
+				return
 			}
+			s.process(elem)
+		case out <- result:
+			s.dropSentResult()
+		case <-s.cooldown:
+			s.cooldown = nil
 		}
+	}
+}
 
-		result := s.eventTimeTriggerOnElement(tw)
-
-		if result == fire {
-			s.flushWindow(tw)
-		}
-
-		// even if the incoming elements do not follow strict order,
-		// the watermark could increase monotonically.
-		now := time.Now().UnixNano() / int64(time.Millisecond)
-		pastDataDur := elem.TimestampMillis() - s.currentWatermark
-		if s.lastFlushTime == 0 {
-			s.lastFlushTime = now
-		}
-		pastDur := now - s.lastFlushTime
-		if pastDur > 0 || pastDataDur > 0 {
-			previousWaterMark := s.currentWatermark
-			s.currentWatermark = elem.TimestampMillis()
-
-			// Currently, assume the current watermark is t,
-			// then we allow lateness items by not purging the window
-			// of which the flush trigger time is less and equal than t,
-			// i.e. triggerTime <= t
-			s.flushDueWindows()
-
-			// flush dirty windows if the necessary
-			// use 40% of the data point interval as the flush interval,
-			// which means roughly the record located in the same time bucket will be persistent twice.
-			// |---------------------------------|
-			// |    40%     |    40%     |  20%  |
-			// |          flush        flush     |
-			// |---------------------------------|
-			// the max flush interval is 1 minute.
-			if (pastDur > s.flushInterval) || (previousWaterMark > 0 && pastDataDur > s.flushInterval) {
-				s.lastFlushTime = now
-				s.flushDirtyWindows()
+// process adds an element to its window and requests the flushes it triggers.
+func (s *tumblingTimeWindows) process(elem flow.StreamRecord) {
+	assignedWindow, err := s.AssignWindows(elem.TimestampMillis())
+	if err != nil {
+		s.errorHandler(err)
+		return
+	}
+	// drop if the window is late
+	if s.isWindowLate(assignedWindow) {
+		return
+	}
+	tw := assignedWindow.(timeWindow)
+	// add elem to the bucket
+	var state *windowState
+	if cached, ok := s.snapshots.Get(tw); ok {
+		state = cached.(*windowState)
+		state.aggregation.Add([]flow.StreamRecord{elem})
+	} else {
+		state = &windowState{aggregation: s.aggregationFactory()}
+		state.aggregation.Add([]flow.StreamRecord{elem})
+		s.snapshots.Add(tw, state)
+		s.newestWindow = s.newestCachedWindow()
+		if s.l != nil {
+			if e := s.l.Debug(); e.Enabled() {
+				e.Stringer("window", tw).Msg("create new window")
 			}
 		}
 	}
-	close(s.out)
+
+	// an element of an older window than the newest one is late even if the watermark is not past its window.
+	// Otherwise the late elements after the first one would stay in memory until a newer element comes.
+	if s.eventTimeTriggerOnElement(tw) == fire || tw.start < s.newestWindow {
+		s.requestFlush(state)
+	}
+
+	now := time.Now().UnixNano() / int64(time.Millisecond)
+	if s.lastFlushTime == 0 {
+		s.lastFlushTime = now
+	}
+	pastDur := now - s.lastFlushTime
+	previousWaterMark := s.currentWatermark
+	pastDataDur := elem.TimestampMillis() - previousWaterMark
+	// the watermark follows the last element, also back to an older one. An element with a wrong timestamp
+	// in the future would otherwise make every new window up to that time a late one, which is dropped.
+	s.currentWatermark = elem.TimestampMillis()
+
+	// Currently, assume the current watermark is t,
+	// then we allow lateness items by not purging the window
+	// of which the flush trigger time is less and equal than t,
+	// i.e. triggerTime <= t
+	s.requestFlushOfDueWindows()
+
+	// flush dirty windows if the necessary
+	// use 40% of the data point interval as the flush interval,
+	// which means roughly the record located in the same time bucket will be persistent twice.
+	// |---------------------------------|
+	// |    40%     |    40%     |  20%  |
+	// |          flush        flush     |
+	// |---------------------------------|
+	// the max flush interval is 1 minute.
+	if (pastDur > s.flushInterval) || (previousWaterMark > 0 && pastDataDur > s.flushInterval) {
+		s.lastFlushTime = now
+		s.requestFlushOfAllWindows()
+	}
+}
+
+// newestCachedWindow returns the start of the newest window in the cache.
+func (s *tumblingTimeWindows) newestCachedWindow() int64 {
+	newest := int64(math.MinInt64)
+	for _, key := range s.snapshots.Keys() {
+		newest = max(newest, key.(timeWindow).start)
+	}
+	return newest
 }
 
 // isWindowLate checks whether this window is valid. The window is late if and only if
@@ -268,6 +382,7 @@ func NewTumblingTimeWindows(size time.Duration, maxFlushInterval time.Duration) 
 		out:              make(chan flow.StreamRecord),
 		currentWatermark: 0,
 		flushInterval:    it,
+		flushCooldown:    min(time.Duration(it)*time.Millisecond, maxFlushCooldown),
 	}
 }
 
