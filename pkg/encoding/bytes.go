@@ -361,10 +361,6 @@ func compressBlock(dst, src []byte) []byte {
 	return dst
 }
 
-func decompressBlock(dst, src []byte) ([]byte, []byte, error) {
-	return decompressBlockLimit(dst, src, 0)
-}
-
 func decompressBlockLimit(dst, src []byte, limit int) ([]byte, []byte, error) {
 	if len(src) < 1 {
 		return dst, src, fmt.Errorf("cannot decode block type from empty src")

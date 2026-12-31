@@ -507,6 +507,37 @@ func TestDecodeDictionaryValuesRejectsExcessUniqueValues(t *testing.T) {
 	require.Equal(t, expected, decoded)
 }
 
+func TestDictionaryDecodeWithLimitZeroRowsKeepsBudget(t *testing.T) {
+	header := VarUint64ToBytes(nil, 1)
+	header = EncodeBytesBlock(header, [][]byte{[]byte("a")})
+
+	// 8,388,608 packed 1-bit zeros (1 MiB) with itemsCount=0 and limit>0 must be rejected before allocation.
+	oversized := append(append([]byte(nil), header...), 0x00, 0x80, 0x00, 0x00, 0x01)
+	oversized = append(oversized, make([]byte, 1<<20)...)
+	_, err := NewDictionary().DecodeWithLimit(nil, oversized, 0, 1024)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "dictionary index count exceeds row budget")
+
+	// A legitimate empty packed run list (length=0) with itemsCount=0 and limit>0 still succeeds.
+	emptyRuns := append(append([]byte(nil), header...), 0x00, 0x00, 0x00, 0x00)
+	got, err := NewDictionary().DecodeWithLimit(nil, emptyRuns, 0, 1024)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
+func TestRunBudgetAndValidateRuns(t *testing.T) {
+	assert.Equal(t, uint64(1), runBudget(0))
+	assert.Equal(t, uint64(2), runBudget(1))
+	assert.Equal(t, uint64(math.MaxUint64-1), runBudget(math.MaxUint64/2))
+	assert.Equal(t, uint64(math.MaxUint64), runBudget(math.MaxUint64/2+1))
+	assert.Equal(t, uint64(math.MaxUint64), runBudget(math.MaxUint64))
+
+	require.NoError(t, validateRuns([]uint32{0, 2, 1, 3}, 5, 2))
+	require.ErrorContains(t, validateRuns([]uint32{0}, 1, 1), "incomplete pair")
+	require.ErrorContains(t, validateRuns([]uint32{2, 1}, 1, 2), "exceeds declared rows or values")
+	require.ErrorContains(t, validateRuns([]uint32{0, 2, 0, 2}, 3, 1), "exceeds declared rows or values")
+}
+
 type parameter struct {
 	count       int
 	cardinality int

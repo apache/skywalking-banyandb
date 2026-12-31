@@ -108,15 +108,12 @@ func (d *Dictionary) Decode(dst [][]byte, src []byte, itemsCount uint64) ([][]by
 // DecodeWithLimit bounds dictionary payload bytes; zero preserves unlimited decoding.
 func (d *Dictionary) DecodeWithLimit(dst [][]byte, src []byte, itemsCount uint64, limit int) ([][]byte, error) {
 	d.Reset()
-	src, count := BytesToVarUint64(src)
-	if count == 0 {
-		if itemsCount == 0 {
-			return dst, nil
-		}
-		return nil, fmt.Errorf("dictionary has no unique values for %d items", itemsCount)
+	src, count, err := decodeUniqueCount(src, itemsCount)
+	if err != nil {
+		return nil, err
 	}
-	if count > maxUniqueValues {
-		return nil, fmt.Errorf("dictionary has too many unique values: %d", count)
+	if count == 0 {
+		return dst, nil
 	}
 
 	values, src, err := d.decodeBytesBlockWithTail(src, count, limit)
@@ -125,37 +122,72 @@ func (d *Dictionary) DecodeWithLimit(dst [][]byte, src []byte, itemsCount uint64
 	}
 	d.values = values
 
-	if limit > 0 {
-		maxItems := uint64(math.MaxUint64)
-		if itemsCount <= math.MaxUint64/2 {
-			maxItems = itemsCount * 2
-		}
-		d.tmp, err = decodeBitPackingLimit(d.tmp[:0], src, maxItems)
-	} else {
-		d.tmp, err = decodeBitPacking(d.tmp[:0], src)
-	}
-	if err != nil {
+	if err = d.decodeRuns(src, itemsCount, count, limit); err != nil {
 		return nil, err
-	}
-	if len(d.tmp)%2 != 0 {
-		return nil, fmt.Errorf("dictionary run lengths have an incomplete pair")
-	}
-	var total uint64
-	for index := 0; index < len(d.tmp); index += 2 {
-		runLen := uint64(d.tmp[index+1])
-		if runLen > itemsCount-total || uint64(d.tmp[index]) >= count {
-			return nil, fmt.Errorf("dictionary run exceeds declared rows or values")
-		}
-		total += runLen
-	}
-	d.indices = decodeRLE(d.indices[:0], d.tmp)
-	if uint64(len(d.indices)) != itemsCount {
-		return nil, fmt.Errorf("unexpected item counts; got %d; want %d", len(d.indices), itemsCount)
 	}
 	for _, index := range d.indices {
 		dst = append(dst, d.values[index])
 	}
 	return dst, nil
+}
+
+func decodeUniqueCount(src []byte, itemsCount uint64) ([]byte, uint64, error) {
+	src, count := BytesToVarUint64(src)
+	if count == 0 {
+		if itemsCount == 0 {
+			return src, 0, nil
+		}
+		return nil, 0, fmt.Errorf("dictionary has no unique values for %d items", itemsCount)
+	}
+	if count > maxUniqueValues {
+		return nil, 0, fmt.Errorf("dictionary has too many unique values: %d", count)
+	}
+	return src, count, nil
+}
+
+func runBudget(itemsCount uint64) uint64 {
+	if itemsCount == 0 {
+		return 1
+	}
+	if itemsCount > math.MaxUint64/2 {
+		return math.MaxUint64
+	}
+	return itemsCount * 2
+}
+
+func validateRuns(runs []uint32, itemsCount, uniqueCount uint64) error {
+	if len(runs)%2 != 0 {
+		return fmt.Errorf("dictionary run lengths have an incomplete pair")
+	}
+	var total uint64
+	for index := 0; index < len(runs); index += 2 {
+		runLen := uint64(runs[index+1])
+		if runLen > itemsCount-total || uint64(runs[index]) >= uniqueCount {
+			return fmt.Errorf("dictionary run exceeds declared rows or values")
+		}
+		total += runLen
+	}
+	return nil
+}
+
+func (d *Dictionary) decodeRuns(src []byte, itemsCount, uniqueCount uint64, limit int) error {
+	var err error
+	if limit > 0 {
+		d.tmp, err = decodeBitPackingLimit(d.tmp[:0], src, runBudget(itemsCount))
+	} else {
+		d.tmp, err = decodeBitPacking(d.tmp[:0], src)
+	}
+	if err != nil {
+		return err
+	}
+	if err = validateRuns(d.tmp, itemsCount, uniqueCount); err != nil {
+		return err
+	}
+	d.indices = decodeRLE(d.indices[:0], d.tmp)
+	if uint64(len(d.indices)) != itemsCount {
+		return fmt.Errorf("unexpected item counts; got %d; want %d", len(d.indices), itemsCount)
+	}
+	return nil
 }
 
 // DecodedBytes returns the payload bytes of the unique values of the last decode.
@@ -342,10 +374,6 @@ func decodeBitPackingLimit(dst []uint32, src []byte, maxItems uint64) ([]uint32,
 
 // DecodeDictionaryValues extracts only the dictionary values without decoding indices.
 func DecodeDictionaryValues(src []byte) ([][]byte, error) {
-	if len(src) == 0 {
-		return nil, nil
-	}
-
 	src, count := BytesToVarUint64(src)
 	if count == 0 {
 		return nil, nil
@@ -354,45 +382,10 @@ func DecodeDictionaryValues(src []byte) ([][]byte, error) {
 		return nil, fmt.Errorf("dictionary has too many unique values: %d", count)
 	}
 
-	// Decode only the values part, skip the indices
-	u64List := generateBoundedUint64List()
-	defer ReleaseUint64List(u64List)
-
-	var tail []byte
-	var err error
-	u64List.L, tail, err = DecodeUint64Block(u64List.L[:0], src, count)
+	var d Dictionary
+	values, _, err := d.decodeBytesBlockWithTail(src, count, 0)
 	if err != nil {
-		return nil, fmt.Errorf("cannot decode string lengths: %w", err)
+		return nil, err
 	}
-	aLens := u64List.L
-	src = tail
-
-	var decompressedData []byte
-	decompressedData, _, err = decompressBlock(nil, src)
-	if err != nil {
-		return nil, fmt.Errorf("cannot decode bytes block with strings: %w", err)
-	}
-
-	var values [][]byte
-	data := decompressedData
-	for _, sLen := range aLens {
-		if sLen == 0 {
-			values = append(values, nil)
-			continue
-		}
-		// Reverse the offset
-		actualLen := sLen - 1
-		if uint64(len(data)) < actualLen {
-			return nil, fmt.Errorf("cannot decode a string with the length %d bytes from %d bytes", actualLen, len(data))
-		}
-		if actualLen == 0 {
-			// Explicitly create non-nil empty slice for empty strings
-			values = append(values, []byte{})
-		} else {
-			values = append(values, data[:actualLen])
-		}
-		data = data[actualLen:]
-	}
-
 	return values, nil
 }
