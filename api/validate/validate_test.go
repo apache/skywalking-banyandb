@@ -666,3 +666,47 @@ func TestGroupUpdateCloudStorage(t *testing.T) {
 		assert.ErrorContains(t, GroupUpdate(prev, renamed), "cannot be removed or renamed")
 	})
 }
+
+func TestMissingShardingKeyTags(t *testing.T) {
+	tests := []struct {
+		name        string
+		entity      []string
+		shardingKey []string
+		groupBy     []string
+		want        []string
+	}{
+		{name: "group by the sharding key", entity: []string{"service_id", "entity_id"}, shardingKey: []string{"service_id"}, groupBy: []string{"service_id"}},
+		{
+			name: "group by more than the sharding key", entity: []string{"service_id", "entity_id"}, shardingKey: []string{"service_id"},
+			groupBy: []string{"entity_id", "service_id"},
+		},
+		{
+			name: "group by another tag", entity: []string{"service_id", "entity_id"}, shardingKey: []string{"service_id"},
+			groupBy: []string{"attr0"}, want: []string{"service_id"},
+		},
+		{name: "no group by", entity: []string{"service_id", "entity_id"}, shardingKey: []string{"service_id"}, want: []string{"service_id"}},
+		{
+			name: "group by a part of the sharding key", entity: []string{"service_id", "entity_id"}, shardingKey: []string{"service_id", "entity_id"},
+			groupBy: []string{"service_id"}, want: []string{"entity_id"},
+		},
+		{name: "group by the entity", entity: []string{"service_id", "entity_id"}, groupBy: []string{"service_id", "entity_id"}},
+		{
+			name: "group by a part of the entity", entity: []string{"service_id", "entity_id"}, groupBy: []string{"service_id"},
+			want: []string{"entity_id"},
+		},
+		{
+			name: "empty sharding key falls back to the entity", entity: []string{"entity_id"}, shardingKey: []string{},
+			groupBy: []string{"service_id"}, want: []string{"entity_id"},
+		},
+		{name: "sharding key outside the entity", entity: []string{"entity_id"}, shardingKey: []string{"service_id"}, groupBy: []string{"service_id"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			measure := &databasev1.Measure{Entity: &databasev1.Entity{TagNames: tt.entity}}
+			if tt.shardingKey != nil {
+				measure.ShardingKey = &databasev1.ShardingKey{TagNames: tt.shardingKey}
+			}
+			assert.Equal(t, tt.want, MissingShardingKeyTags(measure, &databasev1.TopNAggregation{GroupByTagNames: tt.groupBy}))
+		})
+	}
+}

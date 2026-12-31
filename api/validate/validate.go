@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
@@ -373,6 +374,28 @@ func CheckShardingKeySubset(measure *databasev1.Measure) error {
 		prevPos = pos
 	}
 	return nil
+}
+
+// EffectiveShardingKey returns the tags which decide the shard of a measure's data point:
+// the sharding key, or the entity if the measure has no sharding key.
+func EffectiveShardingKey(measure *databasev1.Measure) []string {
+	if tagNames := measure.GetShardingKey().GetTagNames(); len(tagNames) > 0 {
+		return tagNames
+	}
+	return measure.GetEntity().GetTagNames()
+}
+
+// MissingShardingKeyTags returns the tags of the source measure's effective sharding key which
+// group_by_tag_names of the TopN aggregation doesn't contain. If it returns any, one group can
+// span several shards, so that several liaisons may rank parts of it.
+func MissingShardingKeyTags(measure *databasev1.Measure, topN *databasev1.TopNAggregation) []string {
+	var missing []string
+	for _, tagName := range EffectiveShardingKey(measure) {
+		if !slices.Contains(topN.GetGroupByTagNames(), tagName) {
+			missing = append(missing, tagName)
+		}
+	}
+	return missing
 }
 
 // Trace validates the provided Trace object.
