@@ -19,14 +19,21 @@ package measure
 
 import (
 	"fmt"
+	"path/filepath"
+	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/apache/skywalking-banyandb/api/common"
+	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
+	"github.com/apache/skywalking-banyandb/pkg/query/model"
 )
 
 // recreatedFieldPart describes one part of series 1 whose field "v" is stored as valueType.
@@ -175,4 +182,120 @@ func TestLoadDataReadsRecreatedFieldAsNull(t *testing.T) {
 			releaseBlockCursor(bc)
 		}
 	}
+}
+
+// TestMigrationCopyKeepsValuesOfRecreatedField pins that the row-level copy of a merged part, whose blocks store
+// a field with different types, keeps every value with the type it was written with. The rows of all blocks used
+// to go into one column of the last row's type.
+func TestMigrationCopyKeepsValuesOfRecreatedField(t *testing.T) {
+	const (
+		intType    = pbv1.ValueTypeInt64
+		floatType  = pbv1.ValueTypeFloat64
+		stringType = pbv1.ValueTypeStr
+	)
+	for _, tt := range []struct {
+		name          string
+		before, after pbv1.ValueType
+	}{
+		{name: "int to string", before: intType, after: stringType},
+		{name: "string to int", before: stringType, after: intType},
+		{name: "int to float", before: intType, after: floatType},
+		{name: "float to int", before: floatType, after: intType},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, target := t.TempDir(), t.TempDir()
+			fileSystem := fs.NewLocalFileSystem()
+			day := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
+			hour := int64(time.Hour)
+			// The last row belongs to the next day, so the copy has to split the part.
+			inputs := []*partWrapper{
+				openRecreatedFieldPart(t, fileSystem, root, 1, recreatedFieldPart{day.UnixNano(), hour, 3, tt.before}),
+				openRecreatedFieldPart(t, fileSystem, root, 2, recreatedFieldPart{day.UnixNano() + 10*hour, 14 * hour, 2, tt.after}),
+			}
+			merged, err := (&tsTable{pm: protector.Nop{}}).mergeParts(fileSystem, make(chan struct{}), inputs, 100, root)
+			require.NoError(t, err)
+			t.Cleanup(merged.decRef)
+
+			flushCh := make(chan flushJob)
+			go runFlushWorker(flushCh, fileSystem)
+			defer close(flushCh)
+			decoder := generateColumnValuesDecoder()
+			defer releaseColumnValuesDecoder(decoder)
+			result, err := slowCopyOnePart(processPartInput{
+				decoder:       decoder,
+				fileSystem:    fileSystem,
+				segStates:     newSegStateRegistry(),
+				partIDGen:     &atomic.Uint64{},
+				flushCh:       flushCh,
+				tagProjection: []model.TagProjection{{Family: "default", Names: []string{"tag"}}},
+				shardName:     "shard-0",
+				shardDir:      root,
+				dstGroupRoot:  target,
+				ir:            storage.IntervalRule{Unit: storage.DAY, Num: 1},
+			}, 100)
+			require.NoError(t, err)
+			require.Equal(t, int64(5), result.rows)
+
+			copies, err := filepath.Glob(filepath.Join(target, "*", "shard-0", "*"))
+			require.NoError(t, err)
+			require.Len(t, copies, 2)
+			rows := 0
+			for _, dir := range copies {
+				id, parseErr := strconv.ParseUint(filepath.Base(dir), 16, 64)
+				require.NoError(t, parseErr)
+				copied := newPartWrapper(nil, mustOpenFilePart(id, filepath.Dir(dir), fileSystem))
+				t.Cleanup(copied.decRef)
+				walkMergeTestPart(t, copied.p, func(b *blockPointer) {
+					require.Len(t, b.field.columns, 2)
+					for row, ts := range b.timestamps {
+						valueType := tt.before
+						if b.versions[row] == 2 {
+							valueType = tt.after
+						}
+						require.Equal(t, valueType, b.field.columns[1].valueType)
+						require.Equal(t, recreatedFieldValue(valueType, ts), b.field.columns[1].rowBytes(row))
+						require.Equal(t, convert.Int64ToBytes(ts), b.field.columns[0].rowBytes(row))
+						rows++
+					}
+				})
+			}
+			require.Equal(t, 5, rows)
+		})
+	}
+}
+
+// TestOrderOfSeparateBlocks pins which blocks of a merge stay apart and which of the two is written first.
+func TestOrderOfSeparateBlocks(t *testing.T) {
+	block := func(sid common.SeriesID, first int64, valueType pbv1.ValueType) *blockPointer {
+		b := &blockPointer{}
+		b.timestamps = []int64{first}
+		b.field.columns = []column{{name: "v", valueType: valueType}}
+		b.bm.seriesID = sid
+		b.bm.count = 1
+		b.bm.timestamps.min, b.bm.timestamps.max = first, first
+		b.bm.field.columnMetadata = []columnMetadata{{name: "v", valueType: valueType}}
+		return b
+	}
+	pending := block(1, 10, pbv1.ValueTypeInt64)
+	require.Equal(t, mergeable, orderOfSeparateBlocks(pending, block(1, 5, pbv1.ValueTypeInt64)))
+	require.Equal(t, pendingBlockFirst, orderOfSeparateBlocks(pending, block(2, 5, pbv1.ValueTypeInt64)))
+	require.Equal(t, pendingBlockFirst, orderOfSeparateBlocks(pending, block(1, 10, pbv1.ValueTypeStr)))
+	require.Equal(t, nextBlockFirst, orderOfSeparateBlocks(pending, block(1, 5, pbv1.ValueTypeStr)))
+	pending.bm.count = maxBlockLength
+	require.Equal(t, pendingBlockFirst, orderOfSeparateBlocks(pending, block(1, 11, pbv1.ValueTypeInt64)))
+}
+
+// TestProjectFieldColumns pins that a field the block lacks, or stores with another type, reads as null.
+func TestProjectFieldColumns(t *testing.T) {
+	stored := []columnMetadata{
+		{name: "total", valueType: pbv1.ValueTypeInt64, dataBlock: dataBlock{offset: 1, size: 2}},
+		{name: "v", valueType: pbv1.ValueTypeInt64, dataBlock: dataBlock{offset: 3, size: 4}},
+	}
+	schemaTypes := map[string]pbv1.ValueType{"total": pbv1.ValueTypeInt64, "v": pbv1.ValueTypeStr}
+	require.Equal(t, []columnMetadata{
+		{name: "v", valueType: pbv1.ValueTypeUnknown},
+		stored[0],
+		{name: "missing", valueType: pbv1.ValueTypeUnknown},
+	}, projectFieldColumns([]string{"v", "total", "missing"}, stored, schemaTypes))
+	require.Equal(t, []columnMetadata{stored[1]}, projectFieldColumns([]string{"v"}, stored, nil))
 }

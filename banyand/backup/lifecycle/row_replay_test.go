@@ -86,23 +86,6 @@ func TestTagTypeToValueType(t *testing.T) {
 	}
 }
 
-// TestFieldTypeToValueType verifies every FieldType maps to the expected ValueType.
-func TestFieldTypeToValueType(t *testing.T) {
-	cases := []struct {
-		in   databasev1.FieldType
-		want pbv1.ValueType
-	}{
-		{databasev1.FieldType_FIELD_TYPE_STRING, pbv1.ValueTypeStr},
-		{databasev1.FieldType_FIELD_TYPE_INT, pbv1.ValueTypeInt64},
-		{databasev1.FieldType_FIELD_TYPE_FLOAT, pbv1.ValueTypeFloat64},
-		{databasev1.FieldType_FIELD_TYPE_DATA_BINARY, pbv1.ValueTypeBinaryData},
-		{databasev1.FieldType_FIELD_TYPE_UNSPECIFIED, pbv1.ValueTypeUnknown},
-	}
-	for _, c := range cases {
-		assert.Equal(t, c.want, fieldTypeToValueType(c.in), "FieldType=%v", c.in)
-	}
-}
-
 // TestBuildEntityTagIndex verifies positional mapping of Entity.TagNames to EntityValues.
 func TestBuildEntityTagIndex(t *testing.T) {
 	entity := &databasev1.Entity{TagNames: []string{"service", "region"}}

@@ -114,6 +114,22 @@ func TagValueSpecToValueType(tag databasev1.TagType) ValueType {
 	}
 }
 
+// FieldTypeToValueType converts databasev1.FieldType to the ValueType a field is stored with.
+func FieldTypeToValueType(field databasev1.FieldType) ValueType {
+	switch field {
+	case databasev1.FieldType_FIELD_TYPE_STRING:
+		return ValueTypeStr
+	case databasev1.FieldType_FIELD_TYPE_INT:
+		return ValueTypeInt64
+	case databasev1.FieldType_FIELD_TYPE_FLOAT:
+		return ValueTypeFloat64
+	case databasev1.FieldType_FIELD_TYPE_DATA_BINARY:
+		return ValueTypeBinaryData
+	default:
+		return ValueTypeUnknown
+	}
+}
+
 // MustTagValueToStr converts modelv1.TagValue to string.
 func MustTagValueToStr(tag *modelv1.TagValue) string {
 	switch tag.Value.(type) {

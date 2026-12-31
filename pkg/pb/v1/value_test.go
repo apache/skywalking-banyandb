@@ -23,8 +23,26 @@ import (
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 )
+
+// TestFieldTypeToValueType verifies every FieldType maps to the expected ValueType.
+func TestFieldTypeToValueType(t *testing.T) {
+	cases := []struct {
+		in   databasev1.FieldType
+		want ValueType
+	}{
+		{databasev1.FieldType_FIELD_TYPE_STRING, ValueTypeStr},
+		{databasev1.FieldType_FIELD_TYPE_INT, ValueTypeInt64},
+		{databasev1.FieldType_FIELD_TYPE_FLOAT, ValueTypeFloat64},
+		{databasev1.FieldType_FIELD_TYPE_DATA_BINARY, ValueTypeBinaryData},
+		{databasev1.FieldType_FIELD_TYPE_UNSPECIFIED, ValueTypeUnknown},
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.want, FieldTypeToValueType(c.in), "FieldType=%v", c.in)
+	}
+}
 
 func TestMarshalAndUnmarshalTagValue(t *testing.T) {
 	tests := []struct {

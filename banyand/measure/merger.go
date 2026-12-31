@@ -330,6 +330,13 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 		br.loadBlockData(getDecoder())
 		renameConflictColumns(&br.block.block, conflictColumns)
 	}
+	// The pending block borrows cells from the decoder, so it is written before the decoder is released.
+	replacePending := func() {
+		bw.mustWriteBlock(pendingBlock.bm.seriesID, &pendingBlock.block)
+		releaseDecoder()
+		loadAndRename()
+		pendingBlock.copyFrom(br.block)
+	}
 	for br.nextBlockMetadata() {
 		select {
 		case <-closeCh:
@@ -345,27 +352,14 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 			continue
 		}
 
-		if pendingBlock.bm.seriesID != b.bm.seriesID ||
-			(pendingBlock.isFull() && pendingBlock.bm.timestamps.max < b.bm.timestamps.min) {
-			bw.mustWriteBlock(pendingBlock.bm.seriesID, &pendingBlock.block)
-			releaseDecoder()
-			loadAndRename()
-			pendingBlock.copyFrom(b)
+		order := orderOfSeparateBlocks(pendingBlock, b)
+		if order == pendingBlockFirst {
+			replacePending()
 			continue
 		}
-
-		if fieldTypesConflict(pendingBlock.field.columns, b.bm.field.columnMetadata) {
-			// A column holds values of one type, so rows whose field changed its type stay in separate blocks.
-			// Blocks of a series are written in the order of their first timestamps.
-			if b.bm.timestamps.min < pendingBlock.timestamps[0] {
-				loadAndRename()
-				bw.mustWriteBlock(b.bm.seriesID, &b.block)
-				continue
-			}
-			bw.mustWriteBlock(pendingBlock.bm.seriesID, &pendingBlock.block)
-			releaseDecoder()
+		if order == nextBlockFirst {
 			loadAndRename()
-			pendingBlock.copyFrom(b)
+			bw.mustWriteBlock(b.bm.seriesID, &b.block)
 			continue
 		}
 
@@ -419,6 +413,31 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 	mergedTagType := make(tagType)
 	bw.Flush(&result, &mergedTagType)
 	return &result, &mergedTagType, nil
+}
+
+type separateBlocksOrder int
+
+const (
+	mergeable separateBlocksOrder = iota
+	pendingBlockFirst
+	nextBlockFirst
+)
+
+// orderOfSeparateBlocks reports whether next can be merged into pending, and if not, which of the two is
+// written first. A column holds values of one type, so rows whose field changed its type stay in separate
+// blocks. Blocks of a series are written in the order of their first timestamps.
+func orderOfSeparateBlocks(pending, next *blockPointer) separateBlocksOrder {
+	if pending.bm.seriesID != next.bm.seriesID ||
+		(pending.isFull() && pending.bm.timestamps.max < next.bm.timestamps.min) {
+		return pendingBlockFirst
+	}
+	if !fieldTypesConflict(pending.field.columns, next.bm.field.columnMetadata) {
+		return mergeable
+	}
+	if next.bm.timestamps.min < pending.timestamps[0] {
+		return nextBlockFirst
+	}
+	return pendingBlockFirst
 }
 
 // fieldTypesConflict reports whether a field is stored with different types in two blocks, which happens after

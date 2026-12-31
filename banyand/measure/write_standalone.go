@@ -598,22 +598,6 @@ func (w *writeCallback) Rev(ctx context.Context, message bus.Message) (resp bus.
 	return
 }
 
-// fieldTypeToValueType returns the type encodeFieldValue stores a field of fieldType with.
-func fieldTypeToValueType(fieldType databasev1.FieldType) pbv1.ValueType {
-	switch fieldType {
-	case databasev1.FieldType_FIELD_TYPE_INT:
-		return pbv1.ValueTypeInt64
-	case databasev1.FieldType_FIELD_TYPE_FLOAT:
-		return pbv1.ValueTypeFloat64
-	case databasev1.FieldType_FIELD_TYPE_STRING:
-		return pbv1.ValueTypeStr
-	case databasev1.FieldType_FIELD_TYPE_DATA_BINARY:
-		return pbv1.ValueTypeBinaryData
-	default:
-		return pbv1.ValueTypeUnknown
-	}
-}
-
 func encodeFieldValue(name string, fieldType databasev1.FieldType, fieldValue *modelv1.FieldValue) *nameValue {
 	nv := &nameValue{name: name}
 	switch fieldType {
