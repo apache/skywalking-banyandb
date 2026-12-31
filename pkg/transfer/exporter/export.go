@@ -18,6 +18,7 @@
 package exporter
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -42,6 +43,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/run"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/cluster"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/config"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
@@ -77,6 +79,8 @@ type Env struct {
 	Liaisons *cluster.Liaisons
 	// Groups is the full group list from cluster.FetchGroups; RunExport picks the selected ones.
 	Groups []*commonv1.Group
+	// releaseLimit bounds the answer to each release of the run; 0 means releaseAnswerLimit.
+	releaseLimit uint64
 }
 
 // CheckOutputDir accepts an output directory that does not exist or is empty, or one that
@@ -320,7 +324,7 @@ func RunExport(ctx context.Context, env Env, opts config.Export) error {
 		SourceTimezones: nodeTimezones(env.Cluster, nil),
 		SchemaFiles:     m.SchemaFiles, Groups: m.Groups,
 	}
-	created, err := createTrackedSession(ctx, env, prog, opts, path, state, start)
+	created, err := createTrackedSession(ctx, env, prog, opts, path, state, start, sessionSetup{})
 	if err != nil {
 		return err
 	}
@@ -409,6 +413,15 @@ func (t *trackedSession) close() {
 	t.cancel(nil)
 }
 
+// sessionSetup is what a collection does otherwise than an export when it creates its session.
+// Nil allowances allow everything.
+type sessionSetup struct {
+	plan       *allowance.Allowance // for the plan the nodes send
+	files      *allowance.Allowance // for the progress file
+	metadata   *allowance.Allowance // for the list of sessions after a refused create
+	noTakeover bool                 // the command has no --preempt
+}
+
 // createTrackedSession creates the export session and records its id in the progress file
 // before anything uses it. It owns the tracker and the ids the create announced, and the one way
 // out of a create that gives no usable session: the tracker is stopped, every announced id is
@@ -417,16 +430,20 @@ func (t *trackedSession) close() {
 // (removeCreated), so that the same command (with --preempt, say) can run again without emptying
 // the output directory. On success the caller closes the result.
 func createTrackedSession(ctx context.Context, env Env, prog *output.Progress, opts config.Export, path string, state *exportProgress,
-	start time.Time,
+	start time.Time, setup sessionSetup,
 ) (*trackedSession, error) {
 	runCtx, cancelRun := context.WithCancelCause(ctx)
-	track := startTracker(ctx, path, state, start, cancelRun)
+	track := startTracker(ctx, path, state, start, cancelRun, setup.files)
 	// createdErr is the failure to record the session id; OnCreated runs before CreateSession returns.
 	// announced is every id the attempts of the create announced, the last of which the progress file records.
 	var createdErr error
 	var announced []string
 	sessOpts := SessionOptions{
-		Preempt: opts.Preempt,
+		Preempt:      opts.Preempt,
+		NoTakeover:   setup.noTakeover,
+		PlanSize:     setup.plan,
+		Metadata:     setup.metadata,
+		ReleaseLimit: env.releaseLimit,
 		OnCreated: func(id string) {
 			announced = append(announced, id)
 			prog.Printf("export session %s created", id)
@@ -463,7 +480,7 @@ func createTrackedSession(ctx context.Context, env Env, prog *output.Progress, o
 	trackErr := track.close()
 	switch {
 	case len(ids) > 0:
-		err = abandonedCreate(ctx, env.Log, conn, ids, err)
+		err = abandonedCreate(ctx, env, conn, ids, err)
 	case trackErr != nil:
 		err = exitcode.Exit(exitcode.ExitRuntime, "%w; %w", trackErr, err)
 	case ctx.Err() != nil:
@@ -667,7 +684,7 @@ func finishExport(ctx context.Context, env Env, opts config.Export, path, sessID
 ) error {
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionsCallTimeout)
 	defer cancel()
-	result, err := ReleaseSession(releaseCtx, env.Liaisons.Primary(), sessID)
+	result, err := releaseSessionWithin(releaseCtx, env.Liaisons.Primary(), sessID, env.releaseLimit)
 	switch {
 	case err != nil:
 		warnReleaseFailed(env.Log, sessID, err)
@@ -693,7 +710,8 @@ func finishExport(ctx context.Context, env Env, opts config.Export, path, sessID
 // roll those sessions back, and nothing on disk records all of them, so each is released once, and
 // when that fails the operator is told how to. An interrupted export says on log that it waits
 // for the release.
-func abandonedCreate(ctx context.Context, log io.Writer, conn *grpc.ClientConn, ids []string, err error) error {
+func abandonedCreate(ctx context.Context, env Env, conn *grpc.ClientConn, ids []string, err error) error {
+	log := env.Log
 	ids = uniqueIDs(ids)
 	label, they, was := "session "+ids[0], "it", "was"
 	if len(ids) > 1 {
@@ -709,7 +727,7 @@ func abandonedCreate(ctx context.Context, log io.Writer, conn *grpc.ClientConn, 
 	var released, hints []string
 	var releaseErrs []error
 	for _, id := range ids {
-		result, releaseErr := ReleaseSession(releaseCtx, conn, id)
+		result, releaseErr := releaseSessionWithin(releaseCtx, conn, id, env.releaseLimit)
 		switch {
 		case releaseErr == nil && len(result.Failed) == 0:
 			released = append(released, result.Released...)
@@ -761,6 +779,25 @@ type schemaChangedError struct{ error }
 
 func (e schemaChangedError) Unwrap() error { return e.error }
 
+// keepSession renews the session until stop is called. The context it returns ends with ctx, and
+// with a sessionLostError as its cause when a data node of holders no longer holds the session.
+func keepSession(ctx context.Context, env Env, sessID string, holders func() RequiredNodes) (runCtx context.Context, stop func()) {
+	l := logger.GetLogger("exporter")
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	stopHeartbeat, lost := StartHeartbeat(runCtx, env.Liaisons.Primary(), sessID, holders, 0, l, env.Log)
+	run.Go(runCtx, "export-heartbeat-watch", l, func(ctx context.Context) {
+		select {
+		case lostErr := <-lost:
+			cancelRun(exitcode.Exit(exitcode.ExitRuntime, "%w", sessionLostError{lostErr}))
+		case <-ctx.Done():
+		}
+	})
+	return runCtx, func() {
+		stopHeartbeat()
+		cancelRun(nil)
+	}
+}
+
 // exportSession runs the per-node workers under the heartbeat for the units not done yet;
 // holders are the data nodes that must hold the session. On a resume (resumed) a node leaves them
 // once its worker exported every unit of it, so the heartbeat stops requiring its lease; a fresh
@@ -770,10 +807,6 @@ func exportSession(ctx context.Context, env Env, prog *output.Progress, opts con
 	sessID string, holders []string, resumed bool, jobs []*nodeJob, track *tracker,
 ) error {
 	pending := jobsLeft(jobs)
-	conn := env.Liaisons.Primary()
-	l := logger.GetLogger("exporter")
-	runCtx, cancelRun := context.WithCancelCause(ctx)
-	defer cancelRun(nil)
 	var holdersMu sync.Mutex
 	holders = slices.Clone(holders)
 	holdersNow := func() RequiredNodes {
@@ -781,15 +814,8 @@ func exportSession(ctx context.Context, env Env, prog *output.Progress, opts con
 		defer holdersMu.Unlock()
 		return OnlyNodes(holders)
 	}
-	stopHeartbeat, lost := StartHeartbeat(runCtx, conn, sessID, holdersNow, 0, l, env.Log)
-	defer stopHeartbeat()
-	run.Go(runCtx, "export-heartbeat-watch", l, func(ctx context.Context) {
-		select {
-		case lostErr := <-lost:
-			cancelRun(exitcode.Exit(exitcode.ExitRuntime, "%w", sessionLostError{lostErr}))
-		case <-ctx.Done():
-		}
-	})
+	runCtx, stop := keepSession(ctx, env, sessID, holdersNow)
+	defer stop()
 
 	parallelism, _ := config.ClampParallelism(max(opts.Parallelism, 1), len(pending))
 	prog.Printf("exporting %d node(s), parallelism %d, via %d liaison(s)", len(pending), parallelism, len(env.Liaisons.All))
@@ -1058,13 +1084,20 @@ func nodeTimezones(info *cluster.Info, recorded map[string]string) map[string]st
 // whose stage is the stage of its first source (jobs are in node order). Shards come from the
 // Plan statistics; unitSource says where their totalCount and rowCounts come from.
 func fillManifest(m *manifest.Manifest, tz map[string]string, jobs []*nodeJob) {
-	units := map[string]*manifest.Unit{}
+	// The key shares the strings of the unit: a joined one would copy the stage, which a data node
+	// sets, for every unit. segment tells a segment unit from a property unit of the same group.
+	type unitKey struct {
+		group, stage, suffix string
+		catalog              commonv1.Catalog
+		segment              bool
+	}
+	units := map[unitKey]*manifest.Unit{}
 	for _, job := range jobs {
 		m.Source.Nodes = append(m.Source.Nodes, manifest.Node{ID: job.nodeID, Dir: job.dir, Timezone: tz[job.nodeID]})
 		for _, u := range job.units {
-			key := strings.Join([]string{u.catalog().String(), u.group()}, "\x00")
+			key := unitKey{catalog: u.catalog(), group: u.group()}
 			if u.segment != nil {
-				key = strings.Join([]string{key, u.stage, u.segment.GetUnit().GetSegmentSuffix()}, "\x00")
+				key.segment, key.stage, key.suffix = true, u.stage, u.segment.GetUnit().GetSegmentSuffix()
 			}
 			mu, ok := units[key]
 			if !ok {
@@ -1083,7 +1116,7 @@ func fillManifest(m *manifest.Manifest, tz map[string]string, jobs []*nodeJob) {
 			transfer.MergeRange(&mu.MinTimestamp, &mu.MaxTimestamp, sl.GetMinTimestamp(), sl.GetMaxTimestamp())
 			mu.Sources = append(mu.Sources, src)
 			for _, w := range u.warnings {
-				m.Warnings = append(m.Warnings, fmt.Sprintf("node %s unit %s: %s", job.nodeID, u.label(), w))
+				m.Warnings = append(m.Warnings, unitWarning(job.nodeID, u, w))
 			}
 		}
 	}
@@ -1093,8 +1126,15 @@ func fillManifest(m *manifest.Manifest, tz map[string]string, jobs []*nodeJob) {
 	}
 	sort.Slice(m.Units, func(i, j int) bool {
 		a, b := m.Units[i], m.Units[j]
-		return strings.Join([]string{a.Catalog, a.Group, a.Stage, a.Segment}, "\x00") < strings.Join([]string{b.Catalog, b.Group, b.Stage, b.Segment}, "\x00")
+		// Field by field: a joined string would copy the stage for each comparison.
+		return cmp.Or(strings.Compare(a.Catalog, b.Catalog), strings.Compare(a.Group, b.Group),
+			strings.Compare(a.Stage, b.Stage), strings.Compare(a.Segment, b.Segment)) < 0
 	})
+}
+
+// unitWarning is a warning of a unit as the manifest records it.
+func unitWarning(nodeID string, u *plannedUnit, warning string) string {
+	return fmt.Sprintf("node %s unit %s: %s", nodeID, u.label(), warning)
 }
 
 // unitSource is one node's contribution to a unit. The row counts of a CSV unit come from its

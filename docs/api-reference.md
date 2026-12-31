@@ -532,6 +532,7 @@
     - [Ack](#banyandb-transfer-v1-Ack)
     - [CreateSession](#banyandb-transfer-v1-CreateSession)
     - [DataChunk](#banyandb-transfer-v1-DataChunk)
+    - [EntityTuple](#banyandb-transfer-v1-EntityTuple)
     - [ExportRequest](#banyandb-transfer-v1-ExportRequest)
     - [ExportRequest.Init](#banyandb-transfer-v1-ExportRequest-Init)
     - [ExportResponse](#banyandb-transfer-v1-ExportResponse)
@@ -550,6 +551,8 @@
     - [Ready](#banyandb-transfer-v1-Ready)
     - [SegmentInventory](#banyandb-transfer-v1-SegmentInventory)
     - [SegmentUnit](#banyandb-transfer-v1-SegmentUnit)
+    - [Selection](#banyandb-transfer-v1-Selection)
+    - [SelectionResult](#banyandb-transfer-v1-SelectionResult)
     - [Selector](#banyandb-transfer-v1-Selector)
     - [SessionCreated](#banyandb-transfer-v1-SessionCreated)
     - [SessionLease](#banyandb-transfer-v1-SessionLease)
@@ -564,6 +567,7 @@
   
     - [Compress](#banyandb-transfer-v1-Compress)
     - [Format](#banyandb-transfer-v1-Format)
+    - [Limit](#banyandb-transfer-v1-Limit)
     - [SessionsRequest.Action](#banyandb-transfer-v1-SessionsRequest-Action)
   
     - [ExportService](#banyandb-transfer-v1-ExportService)
@@ -2774,7 +2778,7 @@ BydbQLService provides query interface for BanyanDB Query Language (BydbQL)
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | Query | [QueryRequest](#banyandb-bydbql-v1-QueryRequest) | [QueryResponse](#banyandb-bydbql-v1-QueryResponse) | Query executes a generic BydbQL query with explicit FROM clause This endpoint requires the query to specify the resource type and name in the FROM clause (e.g., &#34;FROM STREAM sw&#34;, &#34;FROM MEASURE metrics&#34;) |
-| StreamQuery | [StreamQueryRequest](#banyandb-bydbql-v1-StreamQueryRequest) | [StreamQueryResponse](#banyandb-bydbql-v1-StreamQueryResponse) stream | StreamQuery executes a BydbQL query and returns its result as a stream of events. Trace and measure queries are supported. Stream, TopN and property queries return UNIMPLEMENTED; use Query for them. |
+| StreamQuery | [StreamQueryRequest](#banyandb-bydbql-v1-StreamQueryRequest) | [StreamQueryResponse](#banyandb-bydbql-v1-StreamQueryResponse) stream | StreamQuery executes a BydbQL query and returns its result as a stream of events. Trace, measure and stream queries are supported. TopN and property queries return UNIMPLEMENTED; use Query for them. |
 
  
 
@@ -8316,6 +8320,21 @@ DataChunk carries the next bytes of the open file.
 
 
 
+<a name="banyandb-transfer-v1-EntityTuple"></a>
+
+### EntityTuple
+EntityTuple is one full entity: a value for every entity tag of the stream, in entity order.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| values | [banyandb.model.v1.TagValue](#banyandb-model-v1-TagValue) | repeated |  |
+
+
+
+
+
+
 <a name="banyandb-transfer-v1-ExportRequest"></a>
 
 ### ExportRequest
@@ -8349,6 +8368,9 @@ Init is the first frame of a stream.
 | rate_limit | [RateLimit](#banyandb-transfer-v1-RateLimit) |  |  |
 | csv_annotations | [bool](#bool) |  | CSV only: write a #datatype line before the header of every file. |
 | liaison_bytes_per_second | [uint64](#uint64) |  | Byte rate of the relaying liaison, shared by every Export stream that liaison relays: the liaison applies the value of the stream opened last, 0 meaning unlimited, and waits on it before it forwards each chunk. Data nodes ignore it. |
+| selection | [Selection](#banyandb-transfer-v1-Selection) |  | Export only the matching rows. Unset exports every row. |
+| max_rows | [uint64](#uint64) | optional | Hard limits of this stream over all its units; absent is unlimited. CSV stream units only. Only whole rows are written: the node ends the unit before the first matching row that does not fit, and writes no row of the later units either. |
+| max_total_bytes | [uint64](#uint64) | optional | CSV bytes, the header of every file included. Refused with COMPRESS_GZIP, where the size of a file is not known before it is finished. |
 
 
 
@@ -8600,7 +8622,16 @@ so the result is the same frozen view CreateSession returned.
 
 ### Ready
 Ready answers init once per stream: the node located the session and renewed its lease,
-so the client may send units.
+so the client may send units. It also confirms the selection and the limits of init: a node
+that predates them ignores them and answers an empty Ready, so a client that asked for them
+sends no unit unless it got back exactly what it asked for.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| selection | [Selection](#banyandb-transfer-v1-Selection) |  | Copied from init, as this node applies them; unset when init had none. |
+| max_rows | [uint64](#uint64) | optional |  |
+| max_total_bytes | [uint64](#uint64) | optional |  |
 
 
 
@@ -8642,6 +8673,48 @@ property of the node, reported read-only on the frame that carries the unit.
 | group | [string](#string) |  |  |
 | segment_suffix | [string](#string) |  | Segment directory suffix without the &#34;seg-&#34; prefix: 8 digits for day segments, 10 for hour segments. |
 | shard_ids | [uint32](#uint32) | repeated | Shards that hold at least one part. Empty means the unit only carries segment-level artifacts (index-mode measure, or a segment whose shards have not flushed yet). No shard is listed twice. |
+
+
+
+
+
+
+<a name="banyandb-transfer-v1-Selection"></a>
+
+### Selection
+Selection limits a CSV export of stream units to the rows of one stream that lie in a time
+range and have one of the given entities. The node refuses it with INVALID_ARGUMENT when the
+range is empty, a tuple repeats or does not fit the entity of the stream, the format is not
+CSV, or a unit is not a stream unit of the group.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| begin | [int64](#int64) |  | Unix nanoseconds, inclusive. |
+| end | [int64](#int64) |  | Unix nanoseconds, exclusive. |
+| group | [string](#string) |  | Units of another group are refused. |
+| stream | [string](#string) |  | Rows of the other streams of the group do not match. |
+| tuples | [EntityTuple](#banyandb-transfer-v1-EntityTuple) | repeated | A row matches when its entity equals one of the tuples. |
+
+
+
+
+
+
+<a name="banyandb-transfer-v1-SelectionResult"></a>
+
+### SelectionResult
+SelectionResult is what the selection and the limits of init did to one unit. Every matching
+row of the unit was written when stopped_by is unspecified and undecidable_rows is 0.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| tuple_rows | [uint64](#uint64) | repeated | Rows written per tuple, in the order of Selection.tuples, zeros included. Empty without a selection. |
+| rows | [uint64](#uint64) |  | Rows written. |
+| bytes | [uint64](#uint64) |  | CSV bytes written, headers included. |
+| stopped_by | [Limit](#banyandb-transfer-v1-Limit) |  | The limit that left a matching row out. A unit that uses up a limit without leaving a row out was not stopped. |
+| undecidable_rows | [uint64](#uint64) |  | Rows in the time range that were left out because their stream or entity could not be read or does not fit the schema, so that they might have matched. |
 
 
 
@@ -8799,6 +8872,7 @@ client may send the next unit before this frame arrives.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | warnings | [string](#string) | repeated | Non-fatal findings, such as dropped rows or columns that are empty for a resource. |
+| selection | [SelectionResult](#banyandb-transfer-v1-SelectionResult) |  | Set when init carried a selection or a limit. |
 
 
 
@@ -8884,6 +8958,19 @@ Format is the artifact format of one export.
 
 
 
+<a name="banyandb-transfer-v1-Limit"></a>
+
+### Limit
+Limit names the limit of ExportRequest.Init that stopped a unit.
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| LIMIT_UNSPECIFIED | 0 | The unit was read to its end. |
+| LIMIT_ROWS | 1 | LIMIT_ROWS is Init.max_rows. It is reported too when one row breaks both limits. |
+| LIMIT_BYTES | 2 | LIMIT_BYTES is Init.max_total_bytes. |
+
+
+
 <a name="banyandb-transfer-v1-SessionsRequest-Action"></a>
 
 ### SessionsRequest.Action
@@ -8914,7 +9001,7 @@ registered in GlobalMethodPolicies(), otherwise the liaison refuses to start.
 | ----------- | ------------ | ------------- | ------------|
 | Plan | [PlanRequest](#banyandb-transfer-v1-PlanRequest) | [PlanResponse](#banyandb-transfer-v1-PlanResponse) stream | Plan enumerates the per-segment units (per-group for property) a selector hits. Each segment unit lists the shards the node holds for that segment. Without a session it reads the live directories. CreateSession snapshots first and announces the new session id in the first frame; ReadSession reads that snapshot and renews its lease. |
 | Sessions | [SessionsRequest](#banyandb-transfer-v1-SessionsRequest) | [SessionsResponse](#banyandb-transfer-v1-SessionsResponse) stream | Sessions runs one lifecycle action (list, heartbeat, release) on every data node and streams one frame per node, stamped with node_id by the liaison. |
-| Export | [ExportRequest](#banyandb-transfer-v1-ExportRequest) stream | [ExportResponse](#banyandb-transfer-v1-ExportResponse) stream | Export streams the files of one data node&#39;s units out of an export session snapshot. The first request frame is init (session, target node, format, limits); every later frame carries exactly one unit. The node produces units one at a time in request order, and the client may send the next unit before unit_finished for the previous one. The liaison forwards the stream to init.target_node; it may split a chunk into smaller ones with the same rows to apply its byte rate. Export neither creates nor removes the snapshot. |
+| Export | [ExportRequest](#banyandb-transfer-v1-ExportRequest) stream | [ExportResponse](#banyandb-transfer-v1-ExportResponse) stream | Export streams the files of one data node&#39;s units out of an export session snapshot. The first request frame is init (session, target node, format, selection, limits); every later frame carries exactly one unit. The node produces units one at a time in request order, and the client may send the next unit before unit_finished for the previous one. The liaison forwards the stream to init.target_node; it may split a chunk into smaller ones with the same rows to apply its byte rate. Export neither creates nor removes the snapshot. |
 
  
 

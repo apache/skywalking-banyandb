@@ -38,7 +38,7 @@ func wrapFilterQuery(ctx context.Context, source vectorized.PullOperator, plan *
 		}
 		source = timed
 	}
-	filtered, err := WrapFilter(ctx, source, plan.Filter)
+	filtered, err := wrapPredicateFilter(ctx, source, plan.Filter, &whereMetrics, plan.Functions)
 	if err != nil {
 		return nil, err
 	}

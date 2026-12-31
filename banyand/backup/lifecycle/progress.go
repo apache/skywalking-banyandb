@@ -33,6 +33,7 @@ type Progress struct {
 	TraceSamplingReports        map[string]samplingReport                                `json:"trace_sampling_reports,omitempty"`
 	logger                      *logger.Logger                                           `json:"-"`
 	CompletedGroups             map[string]bool                                          `json:"completed_groups"`
+	SkippedGroups               map[string]bool                                          `json:"skipped_groups,omitempty"`
 	DeletedStreamGroups         map[string]bool                                          `json:"deleted_stream_groups"`
 	DeletedMeasureGroups        map[string]bool                                          `json:"deleted_measure_groups"`
 	DeletedTraceGroups          map[string]bool                                          `json:"deleted_trace_groups"`
@@ -116,17 +117,29 @@ func (p *Progress) AllGroupsNotFullyCompleted(groups []*commonv1.Group) []string
 
 	result := make([]string, 0)
 	for _, group := range groups {
-		if !p.CompletedGroups[group.Metadata.Name] {
-			result = append(result, group.Metadata.Name)
+		name := group.Metadata.Name
+		if p.CompletedGroups[name] {
+			continue
 		}
+		if p.SkippedGroups[name] && !p.samplingOwnedGroups[name] {
+			continue
+		}
+		result = append(result, name)
 	}
 	return result
+}
+
+func (p *Progress) clearSamplingOwnership(group string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.samplingOwnedGroups, group)
 }
 
 // NewProgress creates a new Progress tracker.
 func NewProgress(path string, l *logger.Logger) *Progress {
 	return &Progress{
 		CompletedGroups:             make(map[string]bool),
+		SkippedGroups:               make(map[string]bool),
 		DeletedStreamGroups:         make(map[string]bool),
 		DeletedMeasureGroups:        make(map[string]bool),
 		DeletedTraceGroups:          make(map[string]bool),
@@ -299,6 +312,25 @@ func (p *Progress) IsGroupCompleted(group string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.CompletedGroups[group]
+}
+
+// MarkGroupSkipped records that a group was intentionally skipped in the current cycle
+// (for example, a cloud-staged group awaiting upload) without marking it completed.
+func (p *Progress) MarkGroupSkipped(group string) {
+	defer p.saveProgress()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.SkippedGroups == nil {
+		p.SkippedGroups = make(map[string]bool)
+	}
+	p.SkippedGroups[group] = true
+}
+
+// IsGroupSkipped checks if a group was skipped in the current cycle.
+func (p *Progress) IsGroupSkipped(group string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.SkippedGroups[group]
 }
 
 // MarkStreamGroupDeleted marks a stream group segments as deleted.

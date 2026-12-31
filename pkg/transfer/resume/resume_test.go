@@ -20,6 +20,7 @@ package resume
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -32,6 +33,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
 )
 
@@ -869,4 +871,123 @@ func TestSidePath(t *testing.T) {
 	assert.Equal(t, filepath.Join("d", ".export-progress-plan.json"), SidePath(filepath.Join("d", ".export-progress.json"), "plan"))
 	assert.Equal(t, "/x/progress-cursor.json", SidePath("/x/progress", "cursor"))
 	assert.Equal(t, "p.json-baseline.json", SidePath("p.json.json", "baseline"))
+}
+
+// While a file is replaced the old one and the new one are both on disk, so both must fit.
+func TestWriteFileWithin(t *testing.T) {
+	size := func(v any) uint64 {
+		data, err := EncodeJSON(v)
+		require.NoError(t, err)
+		return uint64(len(data))
+	}
+	first, second := doc{Items: []int{1}}, doc{Items: []int{1, 2, 3}}
+	both := size(first) + size(second)
+
+	path := filepath.Join(t.TempDir(), "p.json")
+	disk := allowance.New("files", both)
+	require.NoError(t, WriteFileWithin(t.Context(), path, first, disk))
+	require.Equal(t, size(first), disk.Used())
+	require.NoError(t, WriteFileWithin(t.Context(), path, second, disk), "exactly the old and the new file fit")
+	require.Equal(t, size(second), disk.Used(), "the old file is gone")
+
+	path = filepath.Join(t.TempDir(), "p.json")
+	disk = allowance.New("files", both-1)
+	require.NoError(t, WriteFileWithin(t.Context(), path, first, disk))
+	var exceeded *allowance.ExceededError
+	require.ErrorAs(t, WriteFileWithin(t.Context(), path, second, disk), &exceeded)
+	require.Equal(t, size(first), disk.Used())
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	want, err := EncodeJSON(first)
+	require.NoError(t, err)
+	require.Equal(t, string(want), string(body), "the old file stays as it was")
+	entries, err := os.ReadDir(filepath.Dir(path))
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "no temporary file is left")
+
+	// A write that fails gives its bytes back.
+	require.Error(t, WriteFileWithin(t.Context(), filepath.Join(t.TempDir(), "missing", "p.json"), first, disk))
+	require.Equal(t, size(first), disk.Used())
+}
+
+// The two ways to write a file must give the same bytes: a manifest is read by the same readers.
+func TestWriteFileWithin_WritesTheBytesOfWriteFile(t *testing.T) {
+	type item struct {
+		Rows map[string]uint64 `json:"rows"`
+		Name string            `json:"name"`
+		Raw  json.RawMessage   `json:"raw,omitempty"`
+		At   int64             `json:"at,omitempty"`
+	}
+	for name, v := range map[string]any{
+		"nested": item{
+			Rows: map[string]uint64{"z": 1, "a": 1<<64 - 1}, Raw: json.RawMessage(`{"b":[1,{"c":[]}],"a":{}}`), Name: "<a> & \"b\" \u2028 \t\n \x7f é", At: -1,
+		},
+		"empty": item{},
+		"lists": struct {
+			None  []item `json:"none"`
+			Empty []item `json:"empty"`
+			One   []item `json:"one"`
+		}{Empty: []item{}, One: []item{{Name: "x"}}},
+		"invalid UTF-8": item{Name: "a\xffb"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			whole, streamed := filepath.Join(dir, "whole.json"), filepath.Join(dir, "streamed.json")
+			require.NoError(t, WriteFile(whole, v))
+			require.NoError(t, WriteFileWithin(t.Context(), streamed, v, nil))
+			want, err := os.ReadFile(whole)
+			require.NoError(t, err)
+			got, err := os.ReadFile(streamed)
+			require.NoError(t, err)
+			require.Equal(t, string(want), string(got))
+		})
+	}
+}
+
+// countedItem counts how many items were encoded.
+type countedItem struct{ encoded *int }
+
+func (c countedItem) MarshalJSON() ([]byte, error) {
+	*c.encoded++
+	return []byte(`"0123456789"`), nil
+}
+
+// A value far over the limit must not be encoded to its end before the limit is noticed.
+func TestWriteFileWithin_StopsEncodingAtTheLimit(t *testing.T) {
+	const items, limit = 200_000, 10_000
+	encoded := 0
+	list := make([]countedItem, items)
+	for i := range list {
+		list[i].encoded = &encoded
+	}
+	dir := t.TempDir()
+	disk := allowance.New("the files", limit)
+	var exceeded *allowance.ExceededError
+	require.ErrorAs(t, WriteFileWithin(t.Context(), filepath.Join(dir, "m.json"), list, disk), &exceeded)
+	require.Less(t, encoded, items/10)
+	require.Zero(t, disk.Used(), "what was taken is given back")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries, "no file and no temporary file")
+}
+
+// cancelingItem cancels when it is encoded.
+type cancelingItem struct{ cancel context.CancelFunc }
+
+func (c cancelingItem) MarshalJSON() ([]byte, error) {
+	c.cancel()
+	return []byte(`0`), nil
+}
+
+func TestWriteFileWithin_StopsWhenCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dir := t.TempDir()
+	disk := allowance.New("the files", 1<<20)
+	path := filepath.Join(dir, "m.json")
+	require.ErrorIs(t, WriteFileWithin(ctx, path, []cancelingItem{{cancel: cancel}}, disk), context.Canceled)
+	require.Zero(t, disk.Used())
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries, "no file and no temporary file")
 }

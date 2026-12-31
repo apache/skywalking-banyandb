@@ -37,6 +37,8 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/convert"
 )
 
+var errNoNodesAvailable = errors.New("no nodes available")
+
 type roundRobinSelector struct {
 	schemaRegistry metadata.Repo
 	nodeSelector   *pub.LabelSelector
@@ -47,21 +49,7 @@ type roundRobinSelector struct {
 }
 
 func (r *roundRobinSelector) String() string {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	result := make(map[string]string)
-	for _, entry := range r.lookupTable {
-		copies := entry.replicas + 1
-		for i := range copies {
-			n, err := r.Pick(entry.group, "", entry.shardID, i)
-			key := fmt.Sprintf("%s-%d-%d", entry.group, entry.shardID, i)
-			if err != nil {
-				result[key] = fmt.Sprintf("%v", err)
-				continue
-			}
-			result[key] = n
-		}
-	}
+	result := r.routeTable()
 	if len(result) < 1 {
 		return ""
 	}
@@ -70,6 +58,26 @@ func (r *roundRobinSelector) String() string {
 		return fmt.Sprintf("%v", err)
 	}
 	return convert.BytesToString(jsonBytes)
+}
+
+func (r *roundRobinSelector) routeTable() map[string]string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.lookupTable) == 0 {
+		return nil
+	}
+	result := make(map[string]string, len(r.lookupTable))
+	for idx, entry := range r.lookupTable {
+		for i := range entry.replicas + 1 {
+			key := fmt.Sprintf("%s-%d-%d", entry.group, entry.shardID, i)
+			if len(r.nodes) == 0 {
+				result[key] = errNoNodesAvailable.Error()
+				continue
+			}
+			result[key] = r.selectNode(idx, i)
+		}
+	}
+	return result
 }
 
 // NewRoundRobinSelector creates a new round-robin selector.
@@ -198,7 +206,7 @@ func (r *roundRobinSelector) Pick(group, _ string, shardID, replicaID uint32) (s
 	defer r.mu.RUnlock()
 	k := key{group: group, shardID: shardID}
 	if len(r.nodes) == 0 {
-		return "", errors.New("no nodes available")
+		return "", errNoNodesAvailable
 	}
 	i := sort.Search(len(r.lookupTable), func(i int) bool {
 		if r.lookupTable[i].group == group {

@@ -55,9 +55,9 @@ func newMeasureCheck(schema *session.SchemaSnapshot) *measureCheck {
 	return check
 }
 
-func validateMeasureSelect(stmt *corebydbql.GrammarSelectStatement, schema *session.SchemaSnapshot, query string) string {
+func validateMeasureSelect(stmt *corebydbql.GrammarSelectStatement, schema *session.SchemaSnapshot) string {
 	check := newMeasureCheck(schema)
-	check.filters(stmt, query)
+	check.filters(stmt)
 	if check.message != "" {
 		return check.message
 	}
@@ -77,7 +77,7 @@ func validateMeasureSelect(stmt *corebydbql.GrammarSelectStatement, schema *sess
 	return check.message
 }
 
-func (check *measureCheck) filters(stmt *corebydbql.GrammarSelectStatement, query string) {
+func (check *measureCheck) filters(stmt *corebydbql.GrammarSelectStatement) {
 	if where := stmt.Where; where != nil {
 		check.predicates(where.Expr)
 		check.expression("WHERE", where.Expression)
@@ -86,7 +86,7 @@ func (check *measureCheck) filters(stmt *corebydbql.GrammarSelectStatement, quer
 	switch {
 	case stmt.Time == nil && !check.hasTime:
 		check.message = missingTimeMessage
-	case !limitClausePattern.MatchString(query):
+	case stmt.Limit == nil:
 		check.message = missingLimitMessage
 	}
 }

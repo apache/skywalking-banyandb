@@ -176,6 +176,7 @@ func newSeriesIndex(ctx context.Context, root string, flushTimeoutSeconds int64,
 		IdentifierDocValues: true,
 		PersistInterval:     persistInterval,
 		TimeMetrics:         si.metrics.NativeTimeMetrics(si.p.SegLabelValues()...),
+		Metrics:             si.metrics.Owner(si.p.SegLabelValues()...),
 	})
 	if err != nil {
 		return nil, err
@@ -329,19 +330,6 @@ func (s *seriesIndex) Stats() (dataCount int64, dataSizeBytes int64) {
 		return 0, 0
 	}
 	return s.owner.Stats()
-}
-
-// collectMetrics reports the series index's native-owner stats and activity
-// counters under the segment's label values.
-func (s *seriesIndex) collectMetrics() {
-	if s == nil || s.metrics == nil {
-		return
-	}
-	labelValues := s.p.SegLabelValues()
-	dataCount, dataSizeBytes := s.owner.Stats()
-	s.metrics.ObserveNative(dataCount, dataSizeBytes, labelValues...)
-	admitted, acquired := s.owner.Activity()
-	s.metrics.ObserveNativeActivity(admitted, acquired, labelValues...)
 }
 
 // ResetCache drops the series index's insert-presence cache. It never
@@ -1365,7 +1353,6 @@ func (s *seriesIndex) Close() error {
 	if s == nil {
 		return nil
 	}
-	s.metrics.DeleteAll(s.p.SegLabelValues()...)
 	return s.owner.Close()
 }
 

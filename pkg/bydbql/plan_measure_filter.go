@@ -371,7 +371,7 @@ func (m *MeasureTemplate) bindWhere(bound *BoundQuery, now time.Time, request *m
 		if err != nil {
 			return nil, err
 		}
-		plan.Filter, err = ql.ResolvePredicate(plan.Filter)
+		plan.Filter, err = ql.ResolvePredicateWithRegistry(plan.Filter, plan.Functions)
 		if err != nil {
 			return nil, err
 		}
