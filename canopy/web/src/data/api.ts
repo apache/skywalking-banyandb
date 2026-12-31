@@ -535,6 +535,16 @@ function inferPropertyTagType(v: PropertyTagValue): string {
   return 'TAG_TYPE_STRING';
 }
 
+function normalizePropertyTimestamp(raw: string): string {
+  // ProtoJSON timestamps can carry nanoseconds. Normalize the whole
+  // seconds to UTC separately so Date cannot truncate the fraction.
+  const precise = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{4,9})(Z|[+-]\d{2}:\d{2})$/i.exec(raw);
+  const ms = Date.parse(precise ? precise[1] + precise[3] : raw);
+  if (!Number.isFinite(ms)) return raw;
+  const iso = new Date(ms).toISOString();
+  return precise ? iso.replace('.000', precise[2]) : iso;
+}
+
 export function encodePropertyTagValue(valueType: PropertyDocTag['valueType'], raw: string): PropertyTagValue {
   switch (valueType) {
     case 'int':
@@ -545,10 +555,8 @@ export function encodePropertyTagValue(valueType: PropertyDocTag['valueType'], r
       return { strArray: { value: raw.split(',').map((v) => v.trim()).filter(Boolean) } };
     case 'binary':
       return { binaryData: raw };
-    case 'timestamp': {
-      const ms = Date.parse(raw);
-      return { timestamp: Number.isFinite(ms) ? new Date(ms).toISOString() : raw };
-    }
+    case 'timestamp':
+      return { timestamp: normalizePropertyTimestamp(raw) };
     case 'null':
       return { null: null };
     case 'str':
