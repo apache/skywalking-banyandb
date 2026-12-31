@@ -86,7 +86,7 @@ func TestImportWithoutArtifactSchemaRefusesColumnsTheTargetLacks(t *testing.T) {
 	f := newFakeLiaison()
 	li := f.serve(t)
 	target := dataSchemas()
-	cpm := target.Measures[ResourceKey{"sw_metric", "cpm"}]
+	cpm := target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}]
 	cpm.TagFamilies[0].Tags = append(cpm.TagFamilies[0].Tags, &databasev1.TagSpec{Name: "added", Type: databasev1.TagType_TAG_TYPE_STRING})
 	mirrorFake(f, target)
 	run := dryRun(t, f, writeSchemalessArtifact(t), li)

@@ -3,6 +3,9 @@
 `bydbctl` is the command line tool for interacting with BanyanDB. It is a powerful tool that can be used to create, update, read, and delete
 schemas. It can also be used to query data stored in streams, measures, traces, and properties.
 
+`bydbctl schema diff` compares schema files with a server or another complete snapshot without
+applying changes. See [Schema compatibility comparison](schema/diff.md) for supported targets and CI outcomes.
+
 `bydbctl query` runs a BydbQL statement, and `bydbctl query --stream` prints its result while the query runs. See
 [Query with BydbQL](query/bydbql.md) for details.
 

@@ -143,13 +143,13 @@ func artifactSchemas() *Schemas {
 	} {
 		s.Groups[g.GetMetadata().GetName()] = g
 	}
-	s.Measures[ResourceKey{"sw_metric", "cpm"}] = testMeasure("sw_metric", "cpm")
-	s.IndexRules[ResourceKey{"sw_metric", "tier"}] = testIndexRule("sw_metric", "tier")
-	s.IndexRuleBindings[ResourceKey{"sw_metric", "cpm"}] = testBinding("sw_metric", "cpm")
-	s.TopNs[ResourceKey{"sw_metric", "top"}] = testTopN("sw_metric", "top")
-	s.Streams[ResourceKey{"sw_stream", "log"}] = testStream("sw_stream", "log")
-	s.Traces[ResourceKey{"sw_trace", "segment"}] = testTrace("sw_trace", "segment")
-	s.Properties[ResourceKey{"sw_prop", "ui"}] = testProperty("sw_prop", "ui")
+	s.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}] = testMeasure("sw_metric", "cpm")
+	s.IndexRules[ResourceKey{Group: "sw_metric", Name: "tier"}] = testIndexRule("sw_metric", "tier")
+	s.IndexRuleBindings[ResourceKey{Group: "sw_metric", Name: "cpm"}] = testBinding("sw_metric", "cpm")
+	s.TopNs[ResourceKey{Group: "sw_metric", Name: "top"}] = testTopN("sw_metric", "top")
+	s.Streams[ResourceKey{Group: "sw_stream", Name: "log"}] = testStream("sw_stream", "log")
+	s.Traces[ResourceKey{Group: "sw_trace", Name: "segment"}] = testTrace("sw_trace", "segment")
+	s.Properties[ResourceKey{Group: "sw_prop", Name: "ui"}] = testProperty("sw_prop", "ui")
 	return &s
 }
 
