@@ -83,15 +83,15 @@ func registerGeneratedQLGroupingScenarios(suite qlgen.Suite, base *time.Time) {
 }
 
 func prepareGeneratedGroupingFixtures(base time.Time, fixtures []qlgen.AggregateFixture) {
-	ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
-	defer cancel()
 	registry := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection)
 	for _, fixture := range fixtures {
+		ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
 		schema := qlgen.T16FixtureSchema(fixture.Name)
 		_, createErr := registry.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: schema})
 		gm.Expect(createErr).NotTo(gm.HaveOccurred())
 		registered, getErr := registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 		gm.Expect(getErr).NotTo(gm.HaveOccurred())
+		cancel()
 		writes := qlgen.T16FixtureWrites(fixture.Name, base)
 		for ordinal, request := range writes {
 			request.Metadata = nil
@@ -105,10 +105,7 @@ func prepareGeneratedGroupingFixtures(base time.Time, fixtures []qlgen.Aggregate
 			inner.Expect(writeGeneratedQLFixture(writeCtx, SharedContext.Connection, writes)).To(gm.Succeed())
 			for _, c := range fixture.Cases {
 				query, expected := renderGeneratedQLCase(base, c)
-				// Comparing a full result is slow under the race detector, so each query has its own deadline.
-				queryCtx, queryCancel := context.WithTimeout(context.Background(), 20*time.Second)
-				_, queryErr := measuredata.VerifyQL(queryCtx, SharedContext.Connection, query, expected, true)
-				queryCancel()
+				_, queryErr := verifyGeneratedReadiness(query, expected, true)
 				inner.Expect(queryErr).NotTo(gm.HaveOccurred())
 			}
 		}, 3*flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
