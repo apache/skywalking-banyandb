@@ -216,4 +216,5 @@ func (s *sidx) replaceSnapshot(next *Snapshot) {
 		s.snapshot.decRef()
 	}
 	s.snapshot = next
+	s.syncState(next)
 }
