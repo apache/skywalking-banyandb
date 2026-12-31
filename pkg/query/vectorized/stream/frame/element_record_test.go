@@ -668,7 +668,7 @@ func TestElementReaderReservesWhatArrives(t *testing.T) {
 	r := NewElementReader(&elementCollector{}, tracker)
 	defer r.Close()
 	require.NoError(t, write(r, record[:3]))
-	require.Equal(t, int64(minBlockBuffer), tracker.Used())
+	require.Equal(t, int64(baseframe.MinRowBlockBuffer), tracker.Used())
 	const identity = 1 + size + 16
 	for i := 3; i < 2+identity; i += 100 {
 		require.NoError(t, write(r, record[i:min(i+100, 2+identity)]))
