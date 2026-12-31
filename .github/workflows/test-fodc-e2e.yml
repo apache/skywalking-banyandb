@@ -19,10 +19,6 @@ name: FODC E2E (Kind)
 on:
   workflow_call:
     inputs:
-      should_run:
-        required: false
-        type: boolean
-        default: true
       enable_sys_admin_fallback:
         required: false
         type: boolean
@@ -36,15 +32,7 @@ on:
         default: false
 
 jobs:
-  skip:
-    if: ${{ !inputs.should_run }}
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Skip FODC E2E
-        run: echo "Skipping FODC E2E because this change does not affect FODC-related paths."
-
   fodc-kind:
-    if: ${{ inputs.should_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     continue-on-error: true
@@ -151,7 +139,6 @@ jobs:
   # eBPF/KTM check above, this one is a hard gate (no continue-on-error). It runs via
   # the skywalking-infra-e2e harness (test/e2e-v2/cases/fodc-pressure/e2e.yaml).
   fodc-pressure-kind:
-    if: ${{ inputs.should_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

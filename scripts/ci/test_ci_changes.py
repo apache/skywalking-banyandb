@@ -29,8 +29,8 @@ import textwrap
 import unittest
 
 from ci_changes import (
-    CHECKS, E2E_BINARIES, FLAGS, IMAGES, SELECTIONS, SERVER, TRANSFER_CASES, changed_paths, classify, everything, images,
-    import_graph)
+    CHECKS, E2E_BINARIES, E2E_CASES, FLAGS, IMAGES, PATH_CHECKS, SELECTIONS, SERVER, TRANSFER_CASES, changed_paths, classify, everything, images,
+    import_graph, outputs)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,11 +49,6 @@ def go_file(directory):
     """Return a real source file of the package, as a changed path."""
     return next(
         f"{directory}/{f.name}" for f in sorted((ROOT / directory).glob("*.go")) if not f.name.endswith("_test.go"))
-
-
-def e2e_cases():
-    workflow = (ROOT / ".github/workflows/e2e.yml").read_text()
-    return json.loads(re.search(r"CASES: \|\n(\s+\[\n.*?\n\s+\])\n", workflow, re.S)[1])
 
 
 class ClassifyTests(unittest.TestCase):
@@ -212,13 +207,13 @@ class CouplingGuardTests(unittest.TestCase):
     """Fail when the repository gains a dependency that the selection cannot see."""
 
     def test_e2e_tables_name_real_cases(self):
-        names = {case["name"] for case in e2e_cases()}
+        names = {case["name"] for case in E2E_CASES}
         self.assertLessEqual({name for cases in E2E_BINARIES.values() for name in cases}, names)
 
     def test_e2e_cases_that_run_a_binary_are_listed(self):
         # The healthchecks of the shared compose files run "bydbctl health" in every case; the RBAC cases cover it.
         binaries = {"backup": "banyand/cmd/backup", "lifecycle": "banyand/cmd/lifecycle", "bydbctl": "bydbctl/cmd/cli"}
-        for case in e2e_cases():
+        for case in E2E_CASES:
             directory = (ROOT / case["config"]).parent
             shared = [directory.parent / "common"] if "transfer" in directory.parts else []
             text = "".join(
@@ -268,19 +263,24 @@ class GateTests(unittest.TestCase):
 
     JOBS = {"test_banyand": "test-banyand", "test_pkg": "test-pkg", "test_bydbctl": "test-bydbctl",
             "test_fodc": "test-fodc", "standalone": "test-integration-standalone",
-            "distributed": "test-integration-distributed", "e2e": "e2e"}
+            "distributed": "test-integration-distributed", "e2e": "e2e", "images": "test-images"}
+    FLAG_JOBS = {"fodc_e2e": "test-fodc-e2e", "trace_e2e": "test-trace-pipeline-e2e",
+                 "fodc_dashboard": "test-fodc-dashboard-e2e", "plugin_sidecar": "test-plugin-sidecar-e2e"}
+
+    def result_job(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        return workflow[workflow.index("\n  result:"):]
 
     def gate(self, selected, skipped=()):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        script = textwrap.dedent(re.search(r"<<'PYTHON'\n(.*?)\n\s+PYTHON\n", workflow, re.S)[1])
-        needs = re.findall(r"^      - (\S+)$", workflow[workflow.index("\n  result:"):], re.M)
+        script = textwrap.dedent(re.search(r"<<'PYTHON'\n(.*?)\n\s+PYTHON\n", self.result_job(), re.S)[1])
+        needs = re.findall(r"^      - (\S+)$", self.result_job(), re.M)
         jobs = {job: {"result": "skipped" if job in skipped else "success"} for job in needs}
-        jobs["changes"]["outputs"] = selected
+        jobs["prepare"]["outputs"] = selected
         env = {**os.environ, "NEEDS": json.dumps(jobs), "EVENT_NAME": "merge_group"}
         return subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, check=False).returncode
 
     def outputs(self, **changes):
-        selected = {**everything(), "full": True, **changes}
+        selected = {**outputs(None), "full": True, **changes}
         return {k: str(v).lower() if isinstance(v, bool) else v for k, v in selected.items()}
 
     def test_a_selected_job_must_not_be_skipped(self):
@@ -291,8 +291,30 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(self.gate(self.outputs(**{key: "./some/package"}), skipped=[job]), 1)
                 self.assertEqual(self.gate(self.outputs(**{key: "none"}), skipped=[job]), 0)
 
+        for key, job in self.FLAG_JOBS.items():
+            with self.subTest(job=job):
+                self.assertEqual(self.gate(self.outputs(), skipped=[job]), 1)
+                self.assertEqual(self.gate(self.outputs(**{key: False}), skipped=[job]), 0)
+
+    def test_a_push_needs_only_the_light_checks(self):
+        tests = {*self.JOBS.values(), *self.FLAG_JOBS.values()}
+        self.assertEqual(self.gate(self.outputs(full=False, images="none"), skipped=tests), 0)
+        self.assertEqual(self.gate(self.outputs(full=False, images="mcp"), skipped=tests), 1)
+        for job in ("prepare", "check", "build", "lint", "licenses", "vuln-check", "build-system"):
+            with self.subTest(job=job):
+                self.assertEqual(self.gate(self.outputs(full=False, images="none"), skipped={*tests, job}), 1)
+
+    def test_the_documentation_needs_only_the_selection(self):
+        jobs = set(re.findall(r"^      - (\S+)$", self.result_job(), re.M)) - {"prepare"}
+        self.assertEqual(self.gate(self.outputs(**outputs(["README.md"])), skipped=jobs), 0)
+
+    def test_every_output_is_passed_on(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        passed = set(re.findall(r"^      (\w+): \$\{\{ steps\.", workflow[:workflow.index("    steps:")], re.M))
+        self.assertEqual(passed, {*outputs(None), "full"} - {"images_on_push"})
+
     def test_a_missing_output_fails(self):
-        for key in (*CHECKS, "full"):
+        for key in (*CHECKS, *PATH_CHECKS, "images", "full"):
             with self.subTest(key=key):
                 selected = self.outputs()
                 del selected[key]
@@ -357,6 +379,43 @@ class GitDiffTests(unittest.TestCase):
         self.assertEqual(changed_paths(self.base, self.base, cwd=self.root), [])
 
 
+class OutputTests(unittest.TestCase):
+    def test_path_checks(self):
+        for path, expected in (
+            (go_file("fodc/proxy/internal/api"), {"fodc_dashboard"}),
+            ("docs/operation/grafana-fodc-nodes.json", {"fodc_dashboard"}),
+            (go_file("banyand/trace"), {"plugin_sidecar"}),
+            ("scripts/build/docker.mk", {"plugin_sidecar"}),
+            (".github/workflows/test-plugin-sidecar-e2e.yml", {"plugin_sidecar"}),
+            (go_file("banyand/measure"), set()),
+            ("go.mod", set()),
+        ):
+            with self.subTest(path=path):
+                selected = outputs([path])
+                self.assertEqual({check for check in PATH_CHECKS if selected[check]}, expected)
+
+    def test_path_checks_name_real_paths(self):
+        for check, prefixes in PATH_CHECKS.items():
+            for prefix in prefixes:
+                with self.subTest(check=check, prefix=prefix):
+                    self.assertTrue(subprocess.check_output(["git", "ls-files", prefix + "*"], cwd=ROOT))
+
+    def test_a_push_builds_images_only_for_build_files(self):
+        for path, expected in (
+            ("mcp/Dockerfile", "mcp"), ("banyand/Dockerfile", "banyand plugins"), ("test/docker/Dockerfile", "banyand"),
+            ("scripts/build/docker.mk", " ".join(IMAGES)), (".dockerignore", " ".join(IMAGES)),
+            (go_file("banyand/measure"), "none"), ("go.mod", "none"), ("README.md", "none"), ("canopy/Dockerfile", "none"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(outputs([path])["images_on_push"], expected)
+
+    def test_e2e_matrix(self):
+        self.assertEqual(json.loads(outputs(None)["e2e_matrix"]), list(E2E_CASES))
+        self.assertEqual(outputs(["README.md"])["e2e_matrix"], "[]")
+        matrix = json.loads(outputs([go_file("banyand/backup")])["e2e_matrix"])
+        self.assertEqual([case["name"] for case in matrix], ["Native Logs Producers"])
+
+
 class ImageTests(unittest.TestCase):
     def test_changes_that_no_image_holds(self):
         self.assertEqual(images([
@@ -367,7 +426,7 @@ class ImageTests(unittest.TestCase):
 
     def test_changes_that_every_image_may_hold(self):
         for path in (
-            "go.mod", "Makefile", "scripts/build/docker.mk", ".github/workflows/publish-docker.yml",
+            "go.mod", "Makefile", "scripts/build/docker.mk", ".github/workflows/test-images.yml",
             ".github/actions/setup-build-env/action.yml", "banyand/Makefile", "api/proto/banyandb/v1/new.proto",
             "pkg/new/new.go", "unknown/file",
         ):
