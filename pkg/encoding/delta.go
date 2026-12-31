@@ -44,7 +44,7 @@ func int64ListDeltaToBytes(dst []byte, src []int64) (result []byte, firstValue i
 
 func bytesDeltaToInt64List(dst []int64, src []byte, firstValue int64, itemsCount int) ([]int64, error) {
 	if itemsCount < 1 {
-		logger.Panicf("BUG: itemsCount must be greater than 0; got %d", itemsCount)
+		return nil, fmt.Errorf("cannot decode nearest delta data: itemsCount must be greater than 0; got %d", itemsCount)
 	}
 
 	is := generateBoundedInt64List(itemsCount - 1)
@@ -52,10 +52,13 @@ func bytesDeltaToInt64List(dst []int64, src []byte, firstValue int64, itemsCount
 
 	tail, err := BytesToVarInt64List(is.L, src)
 	if err != nil {
-		return nil, fmt.Errorf("cannot decode nearest delta from %d bytes; src=%X: %w", len(src), src, err)
+		return nil, fmt.Errorf("cannot decode nearest delta data: cannot decode nearest delta from %d bytes; src=%X: %w", len(src), src, err)
 	}
 	if len(tail) > 0 {
-		return nil, fmt.Errorf("unexpected tail left after decodeing %d items from %d bytes; tail size=%d; src=%X; tail=%X", itemsCount, len(src), len(tail), src, tail)
+		return nil, fmt.Errorf(
+			"cannot decode nearest delta data: unexpected tail left after decodeing %d items from %d bytes; tail size=%d; src=%X; tail=%X",
+			itemsCount, len(src), len(tail), src, tail,
+		)
 	}
 
 	v := firstValue
@@ -90,7 +93,7 @@ func int64sDeltaOfDeltaToBytes(dst []byte, src []int64) (result []byte, firstVal
 
 func bytesDeltaOfDeltaToInt64s(dst []int64, src []byte, firstValue int64, itemsCount int) ([]int64, error) {
 	if itemsCount < 2 {
-		logger.Panicf("itemsCount must be greater than 1; got %d", itemsCount)
+		return nil, fmt.Errorf("cannot decode nearest delta2 data: itemsCount must be greater than 1; got %d", itemsCount)
 	}
 
 	is := generateBoundedInt64List(itemsCount - 1)
@@ -98,10 +101,13 @@ func bytesDeltaOfDeltaToInt64s(dst []int64, src []byte, firstValue int64, itemsC
 
 	tail, err := BytesToVarInt64List(is.L, src)
 	if err != nil {
-		return nil, fmt.Errorf("cannot decode nearest delta from %d bytes; src=%X: %w", len(src), src, err)
+		return nil, fmt.Errorf("cannot decode nearest delta2 data: cannot decode nearest delta from %d bytes; src=%X: %w", len(src), src, err)
 	}
 	if len(tail) > 0 {
-		return nil, fmt.Errorf("unexpected tail left after decodeing %d items from %d bytes; tail size=%d; src=%X; tail=%X", itemsCount, len(src), len(tail), src, tail)
+		return nil, fmt.Errorf(
+			"cannot decode nearest delta2 data: unexpected tail left after decodeing %d items from %d bytes; tail size=%d; src=%X; tail=%X",
+			itemsCount, len(src), len(tail), src, tail,
+		)
 	}
 
 	v := firstValue
