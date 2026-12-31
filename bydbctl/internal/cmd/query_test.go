@@ -24,10 +24,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +53,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/test/setup"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 	test_cases "github.com/apache/skywalking-banyandb/test/cases"
+	cases_stream_data "github.com/apache/skywalking-banyandb/test/cases/stream/data"
 	cases_trace_data "github.com/apache/skywalking-banyandb/test/cases/trace/data"
 )
 
@@ -212,14 +213,14 @@ var _ = Describe("BydbQL query", Ordered, func() {
 	})
 
 	DescribeTable("streams the result of the plain query for every fixture", func(
-		model string, minWithRows int, compare func(g Gomega, plain, streamed, messages string) int, row proto.Message,
+		qlFS fs.FS, minWithRows int, compare func(g Gomega, plain, streamed, messages string) int, row proto.Message,
 	) {
-		files, err := filepath.Glob("../../../test/cases/" + model + "/data/input/*.ql")
+		files, err := fs.Glob(qlFS, "input/*.ql")
 		Expect(err).NotTo(HaveOccurred())
 		withRows := 0
 		for _, file := range files {
-			By(filepath.Base(file))
-			content, readErr := os.ReadFile(file)
+			By(path.Base(file))
+			content, readErr := fs.ReadFile(qlFS, file)
 			Expect(readErr).NotTo(HaveOccurred())
 			query, params, extractErr := helpers.ExtractQL(string(content))
 			Expect(extractErr).NotTo(HaveOccurred())
@@ -233,15 +234,15 @@ var _ = Describe("BydbQL query", Ordered, func() {
 			entries := 0
 			Eventually(func(g Gomega) {
 				entries = expectSameResult(g, addr, string(input), compare, row)
-			}, flags.EventuallyTimeout).Should(Succeed(), filepath.Base(file))
+			}, flags.EventuallyTimeout).Should(Succeed(), path.Base(file))
 			if entries > 0 {
 				withRows++
 			}
 		}
 		Expect(withRows).To(BeNumerically(">", minWithRows), "most fixtures must select rows")
 	},
-		Entry("trace", "trace", 20, expectSameTraces, &tracev1.Trace{}),
-		Entry("stream", "stream", 50, expectSameStreamResult, &streamv1.Element{}),
+		Entry("trace", cases_trace_data.QLFS(), 20, expectSameTraces, &tracev1.Trace{}),
+		Entry("stream", cases_stream_data.QLFS(), 50, expectSameStreamResult, &streamv1.Element{}),
 	)
 
 	DescribeTable("prints the rows before the stream ends", func(query func() string, chunkKey, rowMarker string, count func(string) int) {
