@@ -72,7 +72,8 @@ type Measure interface {
 var _ Measure = (*measure)(nil)
 
 type queryOptions struct {
-	schemaTagTypes map[string]pbv1.ValueType
+	schemaTagTypes   map[string]pbv1.ValueType
+	schemaFieldTypes map[string]pbv1.ValueType
 	model.MeasureQueryOptions
 	vectorized   vmeasure.VectorizedConfig
 	minTimestamp int64
@@ -221,11 +222,19 @@ func (m *measure) queryRound(ctx context.Context, mqo model.MeasureQueryOptions,
 			}
 		}
 	}
+	schemaFieldTypes := make(map[string]pbv1.ValueType, len(m.schema.GetFields()))
+	for _, field := range m.schema.GetFields() {
+		vt := fieldTypeToValueType(field.GetFieldType())
+		if vt != pbv1.ValueTypeUnknown {
+			schemaFieldTypes[field.GetName()] = vt
+		}
+	}
 
 	var parts []partRef
 	qo := queryOptions{
 		MeasureQueryOptions: mqo,
 		schemaTagTypes:      schemaTagTypes,
+		schemaFieldTypes:    schemaFieldTypes,
 		minTimestamp:        mqo.TimeRange.Start.UnixNano(),
 		maxTimestamp:        mqo.TimeRange.End.UnixNano(),
 		vectorized:          m.vectorized,

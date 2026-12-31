@@ -172,6 +172,7 @@ func cloneForSlice(bc *blockCursor, lo, hi int64) *blockCursor {
 	c.tagProjection = bc.tagProjection
 	c.fieldProjection = bc.fieldProjection
 	c.schemaTagTypes = bc.schemaTagTypes
+	c.schemaFieldTypes = bc.schemaFieldTypes
 	c.shardID = bc.shardID
 	return c
 }

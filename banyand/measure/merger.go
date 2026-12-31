@@ -354,6 +354,21 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 			continue
 		}
 
+		if fieldTypesConflict(pendingBlock.field.columns, b.bm.field.columnMetadata) {
+			// A column holds values of one type, so rows whose field changed its type stay in separate blocks.
+			// Blocks of a series are written in the order of their first timestamps.
+			if b.bm.timestamps.min < pendingBlock.timestamps[0] {
+				loadAndRename()
+				bw.mustWriteBlock(b.bm.seriesID, &b.block)
+				continue
+			}
+			bw.mustWriteBlock(pendingBlock.bm.seriesID, &pendingBlock.block)
+			releaseDecoder()
+			loadAndRename()
+			pendingBlock.copyFrom(b)
+			continue
+		}
+
 		if tmpBlock == nil {
 			tmpBlock = generateBlockPointer()
 			defer releaseBlockPointer(tmpBlock)
@@ -404,6 +419,25 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 	mergedTagType := make(tagType)
 	bw.Flush(&result, &mergedTagType)
 	return &result, &mergedTagType, nil
+}
+
+// fieldTypesConflict reports whether a field is stored with different types in two blocks, which happens after
+// the field, or its measure, is deleted and created again with another type.
+func fieldTypesConflict(columns []column, metadata []columnMetadata) bool {
+	for i := range columns {
+		if i < len(metadata) && columns[i].name == metadata[i].name {
+			if columns[i].valueType != metadata[i].valueType {
+				return true
+			}
+			continue
+		}
+		for j := range metadata {
+			if columns[i].name == metadata[j].name && columns[i].valueType != metadata[j].valueType {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func renameConflictColumns(b *block, conflictColumns map[string]map[string]struct{}) {

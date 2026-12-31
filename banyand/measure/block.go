@@ -477,6 +477,9 @@ var blockPool = pool.Register[*block]("measure-block")
 // until the last batch that holds it is released.
 type blockCursor struct {
 	schemaTagTypes map[string]pbv1.ValueType
+	// schemaFieldTypes holds the current type of each field. A block that stores a field with another type
+	// was written before the field was recreated, and its values read as null.
+	schemaFieldTypes map[string]pbv1.ValueType
 	// res is the scan's memory reservation for this cursor, released when the
 	// last reference goes (see releaseBlockCursor). It is nil outside a window scan.
 	res *scanReservation
@@ -529,6 +532,7 @@ func (bc *blockCursor) reset() {
 	bc.tagProjection = bc.tagProjection[:0]
 	bc.fieldProjection = bc.fieldProjection[:0]
 	bc.schemaTagTypes = nil
+	bc.schemaFieldTypes = nil
 
 	bc.timestamps = bc.timestamps[:0]
 	bc.versions = bc.versions[:0]
@@ -550,6 +554,7 @@ func (bc *blockCursor) init(p *part, bm *blockMetadata, queryOpts queryOptions) 
 	bc.tagProjection = queryOpts.TagProjection
 	bc.fieldProjection = queryOpts.FieldProjection
 	bc.schemaTagTypes = queryOpts.schemaTagTypes
+	bc.schemaFieldTypes = queryOpts.schemaFieldTypes
 }
 
 func (bc *blockCursor) copyAllTo(r *model.MeasureResult, storedIndexValue map[common.SeriesID]map[string]*modelv1.TagValue,
@@ -873,8 +878,9 @@ func (bc *blockCursor) loadData(tmpBlock *block, typedNumeric bool) bool {
 	cfm := make([]columnMetadata, 0, len(bc.fieldProjection))
 NEXT_FIELD:
 	for _, fp := range bc.fieldProjection {
+		schemaType, hasSchemaType := bc.schemaFieldTypes[fp]
 		for _, cm := range bc.bm.field.columnMetadata {
-			if cm.name == fp {
+			if cm.name == fp && (!hasSchemaType || cm.valueType == schemaType) {
 				cfm = append(cfm, cm)
 				continue NEXT_FIELD
 			}
