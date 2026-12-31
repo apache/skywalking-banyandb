@@ -184,7 +184,8 @@ func newWindowScan(qr *queryResult) *windowScan {
 	s.tel.deep.Store(s.span != nil)
 	s.tel.poolWorkers, s.tel.poolQueued = qr.dp.snapshot()
 	s.stats.blocks = int64(len(qr.data))
-	if !qr.orderByTS && qr.budget != nil && qr.budget.shared != nil && len(qr.data) > 0 && uniqueDecodeProjection(qr.data[0]) {
+	// Reused slots hold their whole reservations, together more than an aggregation holds at once in time order.
+	if !qr.orderByTS && !qr.aggregatesSeries && qr.budget != nil && qr.budget.shared != nil && len(qr.data) > 0 && uniqueDecodeProjection(qr.data[0]) {
 		qr.budget.reuse = &scanDecodeReuse{tracker: qr.budget.shared}
 	}
 	s.units = planUnits(qr, groupWindows(qr.data), s.desc)

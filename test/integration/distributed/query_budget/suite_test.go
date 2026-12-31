@@ -58,6 +58,8 @@ func init() {
 	registerBudgetSuite("measure query budget (distributed)", measurebudget.QueryPoolBytes, func(conn *grpc.ClientConn, base time.Time) {
 		measurebudget.Write(conn, base)
 		measurebudget.ExpectFitsAndExceeds(conn, base)
+		measurebudget.WriteEntities(conn, base)
+		measurebudget.ExpectAggregatesEveryEntity(conn, base)
 	})
 }
 
