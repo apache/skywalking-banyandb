@@ -128,7 +128,7 @@ class ClassifyTests(unittest.TestCase):
     def test_lifecycle(self):
         self.assert_selects(
             [go_file("banyand/backup/lifecycle")], test_banyand="./banyand/backup/lifecycle",
-            distributed=suites("distributed", "data_import", "lifecycle"),
+            distributed=suites("distributed", "data_import", "lifecycle", "stage_aggregation"),
             e2e=e2e("Lifecycle DNS Discovery", "Lifecycle File Discovery", "Native Logs Producers", *TRANSFER_CASES))
 
     def test_data_transfer(self):
