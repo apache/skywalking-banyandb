@@ -62,6 +62,7 @@ const combinedGenerationCount = nidx01bVisibleCount + nidx01bRestoredCount
 //	      unsatisfiable document count each produce a bounded, typed error.
 //	      Reserved CRC32 bytes decide neither the count nor the classification.
 func TestReadOnlyDocCountCommittedGenerations(t *testing.T) {
+	t.Parallel()
 	manifest := loadNIDX01BProvenance(t)
 
 	t.Run("corpus_matches_its_provenance_manifest", func(t *testing.T) {

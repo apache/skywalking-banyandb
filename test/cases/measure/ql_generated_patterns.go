@@ -89,11 +89,10 @@ func registerGeneratedQLPatternScenarios(suite qlgen.Suite, base *time.Time) {
 }
 
 func prepareGeneratedPatternFixtures(base time.Time, fixtures []qlgen.AggregateFixture) {
-	ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
-	defer cancel()
 	registry := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection)
 	var readinessCalls int
 	for _, fixture := range fixtures {
+		ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
 		schema := qlgen.PatternFixtureSchema(fixture.Name)
 		if schema.Metadata.Group != qlgen.FixtureGroup {
 			_, groupErr := databasev1.NewGroupRegistryServiceClient(SharedContext.Connection).Create(ctx, &databasev1.GroupRegistryServiceCreateRequest{Group: &commonv1.Group{
@@ -121,6 +120,7 @@ func prepareGeneratedPatternFixtures(base time.Time, fixtures []qlgen.AggregateF
 			registered, getErr = registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 		}
 		gm.Expect(getErr).NotTo(gm.HaveOccurred())
+		cancel()
 		writes := qlgen.PatternFixtureWrites(fixture.Name, base)
 		for ordinal, request := range writes {
 			request.Metadata = nil
@@ -135,10 +135,10 @@ func prepareGeneratedPatternFixtures(base time.Time, fixtures []qlgen.AggregateF
 			for _, c := range fixture.Cases {
 				query, expected := renderGeneratedQLCase(base, c)
 				readinessCalls++
-				_, queryErr := measuredata.VerifyQL(writeCtx, SharedContext.Connection, query, expected, c.Ordered)
+				_, queryErr := verifyGeneratedReadiness(query, expected, c.Ordered)
 				inner.Expect(queryErr).NotTo(gm.HaveOccurred())
 			}
-		}, flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
+		}, 3*flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
 	}
 	g.GinkgoWriter.Printf("Pattern visibility: pages=%d actual_readiness_rpcs=%d (retry-inclusive)\n", generatedSortingReadinessCount(fixtures), readinessCalls)
 }

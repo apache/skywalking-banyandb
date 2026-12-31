@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -359,35 +360,50 @@ func (p *pub) BroadcastContext(ctx context.Context, timeout time.Duration, topic
 type nativeReceiveLimitKey struct{}
 
 // selectNodes resolves the active nodes a message targets: every active node when
-// the message carries no node selectors, otherwise the nodes matching any selector.
-func (p *pub) selectNodes(messages bus.Message) (map[string]struct{}, error) {
+// the message carries no node selectors for its group, otherwise the nodes matching any
+// of them. A message that names no group uses the selectors of every group. The value is the node's stage, see bus.NodeStream.
+func (p *pub) selectNodes(messages bus.Message) (map[string]int, error) {
 	nodes := p.connMgr.ActiveRegisteredNodes()
 	if len(nodes) == 0 {
 		return nil, errors.New("no active nodes")
 	}
-	names := make(map[string]struct{})
-	if len(messages.NodeSelectors()) == 0 {
+	names := make(map[string]int)
+	selectors := messages.NodeSelectors()
+	if group := messages.Group(); group != "" {
+		own, ok := selectors[group]
+		selectors = nil
+		if ok {
+			selectors = map[string][]string{group: own}
+		}
+	}
+	if len(selectors) == 0 {
 		for _, n := range nodes {
-			names[n.Metadata.GetName()] = struct{}{}
+			names[n.Metadata.GetName()] = 0
 		}
 	} else {
-		for _, sel := range messages.NodeSelectors() {
+		for _, sel := range selectors {
 			var matches []MatchFunc
 			if sel == nil {
 				matches = bypassMatches
 			} else {
 				for _, s := range sel {
-					selector, err := ParseLabelSelector(s)
-					if err != nil {
-						return nil, fmt.Errorf("failed to parse node selector: %w", err)
+					var alternatives []MatchFunc
+					for _, alternative := range strings.Split(s, bus.NodeSelectorOr) {
+						selector, err := ParseLabelSelector(alternative)
+						if err != nil {
+							return nil, fmt.Errorf("failed to parse node selector: %w", err)
+						}
+						alternatives = append(alternatives, selector.Matches)
 					}
-					matches = append(matches, selector.Matches)
+					matches = append(matches, func(labels map[string]string) bool {
+						return slices.ContainsFunc(alternatives, func(m MatchFunc) bool { return m(labels) })
+					})
 				}
 			}
 			for _, n := range nodes {
-				for _, m := range matches {
+				for stage, m := range matches {
 					if m(n.Labels) {
-						names[n.Metadata.Name] = struct{}{}
+						names[n.Metadata.Name] = stage
 						break
 					}
 				}
@@ -396,11 +412,11 @@ func (p *pub) selectNodes(messages bus.Message) (map[string]struct{}, error) {
 	}
 
 	if l := p.log.Debug(); l.Enabled() {
-		l.Msgf("selected nodes %s", names)
+		l.Msgf("selected nodes %v", names)
 	}
 
 	if len(names) == 0 {
-		return nil, fmt.Errorf("no nodes match the selector %v", messages.NodeSelectors())
+		return nil, fmt.Errorf("no nodes match the selector %v", selectors)
 	}
 	return names, nil
 }

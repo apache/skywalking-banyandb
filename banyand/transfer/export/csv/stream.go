@@ -18,6 +18,7 @@
 package csv
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 
@@ -92,6 +93,10 @@ func produceStreamCSV(run *unitRun, unit *transferv1.SegmentUnit, segDir string)
 	if err != nil {
 		return status.Errorf(codes.FailedPrecondition, "stream group %s cannot be exported as CSV: %v", group, err)
 	}
+	match, err := run.settings.matcherFor(streams)
+	if err != nil {
+		return err
+	}
 	resources := make(map[string]*streamResource, len(streams))
 	revisions := make(map[string]int64, len(streams))
 	for _, s := range streams {
@@ -108,67 +113,135 @@ func produceStreamCSV(run *unitRun, unit *transferv1.SegmentUnit, segDir string)
 		return snapshot.ReadError("open the series index of "+segDir, err)
 	}
 	defer resolver.Close()
-	fixed := fixedColumns(layout)
+	w := &shardWriter{
+		run: run, layout: layout, fixed: fixedColumns(layout), resources: resources, match: match, resolver: resolver,
+		cells: layout.NewRow(),
+	}
 	for i, shard := range unit.GetShardIds() {
 		fw := run.newWriter(layout, shardPrefix(unit, shard), shard, uint32(i), false, revisions)
 		shardDir := filepath.Join(segDir, nativefmt.ShardDir(shard))
-		if err = writeStreamShard(run, fw, shardDir, resolver, layout, fixed, resources); err != nil {
+		if err = w.writeShard(fw, shardDir); err != nil {
 			return err
 		}
 		if err = fw.close(); err != nil {
 			return snapshot.ReadError("finish "+shardDir, err)
 		}
+		if run.stopped() {
+			return nil
+		}
 	}
 	return nil
 }
 
-func writeStreamShard(run *unitRun, fw *fileWriter, shardDir string, resolver *dump.IndexResolver, layout *csvfmt.Layout,
-	fixed map[csvfmt.ColumnKind]int, resources map[string]*streamResource,
-) error {
+// shardWriter writes the rows of the shards of one unit that match, until a limit stops the unit.
+type shardWriter struct {
+	run       *unitRun
+	layout    *csvfmt.Layout
+	fixed     map[csvfmt.ColumnKind]int
+	resources map[string]*streamResource
+	match     *matcher
+	resolver  *dump.IndexResolver
+	cells     []string
+	series    seriesDecoder
+}
+
+// writeShard writes the matching rows of the parts of one shard to fw.
+func (w *shardWriter) writeShard(fw *fileWriter, shardDir string) error {
 	partIDs, err := snapshot.SessionPartIDs(shardDir)
 	if err != nil {
 		return snapshot.ReadError("list parts of "+shardDir, err)
 	}
-	cells := layout.NewRow()
-	var series seriesDecoder
 	for _, id := range partIDs {
-		part, openErr := openSnapshotPart(dumpstream.OpenPart, id, shardDir)
-		if openErr != nil {
-			return openErr
-		}
-		part.SetIndexResolver(resolver)
-		part.SetReuseBuffers(true)
-		it := part.Iterator()
-		for it.Next() {
-			row := it.Row()
-			subject, entityValues, ok := subjectOf(run, &series, "stream", row.EntityValues)
-			if !ok {
-				continue
-			}
-			res, known := resources[subject]
-			if !known {
-				run.dropRow("stream " + subject + " is not in the schema registry")
-				continue
-			}
-			resetRow(cells)
-			cells[fixed[csvfmt.KindElementID]] = csvfmt.EncodeElementID(row.ElementID)
-			cells[fixed[csvfmt.KindTimestamp]] = csvfmt.EncodeTimestamp(row.Timestamp)
-			setStoredTags(cells, layout, row.Tags, row.TagTypes, res.tags, run, subject)
-			fillEntity(cells, res.entity, entityValues)
-			if err = fw.writeRow(subject, cells); err != nil {
-				_ = it.Close()
-				_ = part.Close()
-				return snapshot.ReadError("write "+subject+" row", err)
-			}
-		}
-		err = it.Err()
-		_ = it.Close()
-		_ = part.Close()
-		if err != nil {
-			return snapshot.ReadError(fmt.Sprintf("read part %016x of %s", id, shardDir), err)
+		refusedRow, partErr := w.writePart(fw, shardDir, id)
+		if partErr != nil || refusedRow {
+			return partErr
 		}
 	}
 	return nil
+}
+
+// writePart writes the matching rows of one part. refusedRow says that the writer refused a row,
+// which ends the shard and is no error. The part and its iterator are closed on every way out.
+func (w *shardWriter) writePart(fw *fileWriter, shardDir string, id uint64) (refusedRow bool, err error) {
+	part, err := openSnapshotPart(dumpstream.OpenPart, id, shardDir)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = part.Close() }()
+	part.SetIndexResolver(w.resolver)
+	part.SetReuseBuffers(true)
+	if w.match != nil {
+		part.SetTimeRange(w.match.begin, w.match.end)
+	}
+	it := part.Iterator()
+	defer func() { _ = it.Close() }()
+	for it.Next() {
+		// A row that does not match sends nothing, so only this notices that the client is gone.
+		if w.match != nil && w.run.ctx.Err() != nil {
+			return false, snapshot.ReadError("read "+shardDir, w.run.ctx.Err())
+		}
+		row := it.Row()
+		choice, write := w.chooseRow(&row)
+		if !write {
+			continue
+		}
+		resetRow(w.cells)
+		w.cells[w.fixed[csvfmt.KindElementID]] = csvfmt.EncodeElementID(row.ElementID)
+		w.cells[w.fixed[csvfmt.KindTimestamp]] = csvfmt.EncodeTimestamp(row.Timestamp)
+		setStoredTags(w.cells, w.layout, row.Tags, row.TagTypes, choice.res.tags, w.run, choice.subject)
+		fillEntity(w.cells, choice.res.entity, choice.entityValues)
+		if err = fw.writeRow(choice.subject, w.cells); err != nil {
+			if errors.Is(err, csvfmt.ErrRowRefused) {
+				return true, nil
+			}
+			return false, snapshot.ReadError("write "+choice.subject+" row", err)
+		}
+		if choice.tuple >= 0 {
+			w.run.tupleRows[choice.tuple]++
+		}
+	}
+	if err = it.Err(); err != nil {
+		return false, snapshot.ReadError(fmt.Sprintf("read part %016x of %s", id, shardDir), err)
+	}
+	return false, nil
+}
+
+// rowChoice is a row that is written: the stream it belongs to and its resource, its entity
+// values, and the tuple it counts for, -1 when it counts for none.
+type rowChoice struct {
+	res          *streamResource
+	subject      string
+	entityValues []*modelv1.TagValue
+	tuple        int
+}
+
+// chooseRow tells whether a row is written. It also counts every row in the range whose match
+// cannot be decided, here and nowhere else.
+func (w *shardWriter) chooseRow(row *dumpstream.Row) (rowChoice, bool) {
+	// The time first: a row outside the range counts nowhere, readable or not.
+	if !w.match.inRange(row.Timestamp) {
+		return rowChoice{}, false
+	}
+	subject, entityValues, ok := subjectOf(w.run, &w.series, "stream", row.EntityValues)
+	if !ok {
+		w.run.undecidable++
+		return rowChoice{}, false
+	}
+	tuple, matched, decidable := w.match.match(row.EntityValues, subject, entityValues)
+	if !decidable {
+		w.run.undecidable++
+		w.run.dropRow("stream " + subject + " rows whose entity does not fit the schema")
+	}
+	if !matched {
+		return rowChoice{}, false
+	}
+	res, known := w.resources[subject]
+	if !known {
+		w.run.undecidable++
+		w.run.dropRow("stream " + subject + " is not in the schema registry")
+		return rowChoice{}, false
+	}
+	return rowChoice{res: res, subject: subject, entityValues: entityValues, tuple: tuple}, true
 }
 
 // fillEntity places the entity tag values decoded from the series into their columns,

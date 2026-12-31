@@ -53,11 +53,9 @@ tag_families:
 fields:
   - name: total
     field_type: FIELD_TYPE_INT
-    encoding_method: ENCODING_METHOD_GORILLA
     compression_method: COMPRESSION_METHOD_ZSTD
   - name: value
     field_type: FIELD_TYPE_INT
-    encoding_method: ENCODING_METHOD_GORILLA
     compression_method: COMPRESSION_METHOD_ZSTD
 entity:
   tagNames:

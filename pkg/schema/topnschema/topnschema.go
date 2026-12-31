@@ -59,7 +59,6 @@ func Measure(md *commonv1.Metadata) *databasev1.Measure {
 		Fields: []*databasev1.FieldSpec{{
 			Name:              FieldName,
 			FieldType:         databasev1.FieldType_FIELD_TYPE_DATA_BINARY,
-			EncodingMethod:    databasev1.EncodingMethod_ENCODING_METHOD_GORILLA,
 			CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
 		}},
 		Entity: &databasev1.Entity{TagNames: TagNames},

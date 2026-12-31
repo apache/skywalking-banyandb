@@ -32,6 +32,7 @@ import (
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/banyand/backup/snapshot"
+	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/banyand/liaison/grpc"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
@@ -247,6 +248,8 @@ type GroupConfig struct {
 	// names (e.g. "hot" -> "warm"), surfaced in the migration report's errors.
 	SourceStage       string
 	TargetStage       string
+	CloudStorage      *commonv1.CloudStorage
+	SelfNodeID        string
 	SamplingHost      samplingHostConfig
 	TargetShardNum    uint32
 	TargetReplicas    uint32
@@ -271,130 +274,199 @@ func cloneIntervalRule(ir *commonv1.IntervalRule) *commonv1.IntervalRule {
 	return proto.Clone(ir).(*commonv1.IntervalRule)
 }
 
-//nolint:contextcheck // health check goroutine uses context.Background()
-func parseGroup(
-	g *commonv1.Group, selfGRPCAddr string, nodeLabels map[string]string, nodes []*databasev1.Node,
-	l *logger.Logger, metadata metadata.Repo, clusterStateMgr *clusterStateManager,
-	omr observability.MetricsRegistry,
-) (group *GroupConfig, senderNode, senderRole, senderTier string, err error) {
+func cloneCloudStorage(cs *commonv1.CloudStorage) *commonv1.CloudStorage {
+	if cs == nil {
+		return nil
+	}
+	return proto.Clone(cs).(*commonv1.CloudStorage)
+}
+
+func isCloudStage(groupName string, st *commonv1.LifecycleStage, cloudIdx *cloud.GroupsIndex) bool {
+	if _, ok := cloudIdx.LookupStage(groupName, st.Name); ok {
+		return true
+	}
+	return st.CloudStorage != nil
+}
+
+func resolveCloudTarget(groupName string, nst *commonv1.LifecycleStage, cloudIdx *cloud.GroupsIndex) *commonv1.CloudStorage {
+	if entry, ok := cloudIdx.LookupStage(groupName, nst.Name); ok {
+		cs := cloneCloudStorage(nst.CloudStorage)
+		if cs == nil {
+			cs = &commonv1.CloudStorage{}
+		}
+		cs.Provider = entry.Provider
+		cs.Target = entry.Target
+		cs.Prefix = entry.Prefix
+		return cs
+	}
+	return cloneCloudStorage(nst.CloudStorage)
+}
+
+type resolvedGroupStage struct {
+	nextStage             *commonv1.LifecycleStage
+	segmentInterval       *commonv1.IntervalRule
+	targetSegmentInterval *commonv1.IntervalRule
+	accumulatedTTL        *commonv1.IntervalRule
+	sourceStage           string
+}
+
+type senderIdentity struct {
+	host     string
+	node     string
+	role     string
+	tier     string
+	resolved bool
+}
+
+func validateGroupIntervals(g *commonv1.Group) (*commonv1.ResourceOpts, error) {
 	ro := g.ResourceOpts
 	if ro == nil {
-		return nil, "", "", "", fmt.Errorf("no resource opts in group %s", g.Metadata.Name)
+		return nil, fmt.Errorf("no resource opts in group %s", g.Metadata.Name)
 	}
 	if len(ro.Stages) == 0 {
-		return nil, "", "", "", fmt.Errorf("no stages in group %s", g.Metadata.Name)
+		return nil, fmt.Errorf("no stages in group %s", g.Metadata.Name)
 	}
 	// Validate IntervalRules up-front so later derefs (incl. Stages[i+1]) are safe.
 	if ro.Ttl == nil {
-		return nil, "", "", "", fmt.Errorf("group %s: missing ttl", g.Metadata.Name)
+		return nil, fmt.Errorf("group %s: missing ttl", g.Metadata.Name)
 	}
 	if ro.SegmentInterval == nil {
-		return nil, "", "", "", fmt.Errorf("group %s: missing segment_interval", g.Metadata.Name)
+		return nil, fmt.Errorf("group %s: missing segment_interval", g.Metadata.Name)
 	}
 	for _, st := range ro.Stages {
 		if st.SegmentInterval == nil {
-			return nil, "", "", "", fmt.Errorf("group %s stage %s: missing segment_interval", g.Metadata.Name, st.Name)
+			return nil, fmt.Errorf("group %s stage %s: missing segment_interval", g.Metadata.Name, st.Name)
 		}
 		if st.Ttl == nil {
-			return nil, "", "", "", fmt.Errorf("group %s stage %s: missing ttl", g.Metadata.Name, st.Name)
+			return nil, fmt.Errorf("group %s stage %s: missing ttl", g.Metadata.Name, st.Name)
 		}
 	}
-	ttlTime := proto.Clone(ro.Ttl).(*commonv1.IntervalRule)
-	segmentInterval := cloneIntervalRule(ro.SegmentInterval)
-	var nst *commonv1.LifecycleStage
-	var targetSegmentInterval *commonv1.IntervalRule
-	var sourceStage string
-	for i, st := range ro.Stages {
-		selector, parseErr := pub.ParseLabelSelector(st.NodeSelector)
-		if parseErr != nil {
-			return nil, "", "", "", errors.WithMessagef(parseErr, "failed to parse node selector %s", st.NodeSelector)
-		}
-		ttlTime.Num += st.Ttl.Num
-		if !selector.Matches(nodeLabels) {
-			continue
-		}
-		if i+1 >= len(ro.Stages) {
-			l.Info().Msgf("no next stage for group %s at stage %s", g.Metadata.Name, st.Name)
-			return nil, "", "", "", nil
-		}
-		nst = ro.Stages[i+1]
-		sourceStage = st.Name
-		// Clone before exposing through GroupConfig so callers cannot mutate
-		// the shared proto Stages[*] sub-objects.
-		segmentInterval = cloneIntervalRule(st.SegmentInterval)
-		targetSegmentInterval = cloneIntervalRule(nst.SegmentInterval)
+	return ro, nil
+}
+
+func logNoNextStage(l *logger.Logger, groupName, stageName string, cloudStage bool) {
+	if l == nil {
+		return
+	}
+	if cloudStage {
+		l.Info().Msgf("no next stage for group %s at cloud stage %s", groupName, stageName)
+		return
+	}
+	l.Info().Msgf("no next stage for group %s at stage %s", groupName, stageName)
+}
+
+func buildMatchedGroupStage(
+	groupName string, st, nst *commonv1.LifecycleStage, ttlTime *commonv1.IntervalRule, l *logger.Logger,
+) *resolvedGroupStage {
+	// Clone before exposing through GroupConfig so callers cannot mutate
+	// the shared proto Stages[*] sub-objects.
+	segmentInterval := cloneIntervalRule(st.SegmentInterval)
+	targetSegmentInterval := cloneIntervalRule(nst.SegmentInterval)
+	if l != nil {
 		l.Info().Msgf("migrating group %s at stage %s to stage %s, source segment interval: %d(%s), target segment interval: %d(%s), total ttl needs: %d(%s)",
-			g.Metadata.Name, st.Name, nst.Name,
+			groupName, st.Name, nst.Name,
 			segmentInterval.Num, segmentInterval.Unit.String(),
 			targetSegmentInterval.Num, targetSegmentInterval.Unit.String(),
 			ttlTime.Num, ttlTime.Unit.String())
-		break
 	}
-	if nst == nil {
-		nst = ro.Stages[0]
-		// No stage matched this node (e.g. the initial hot tier is not listed in
-		// Stages): the source stage is the running node's own tier label.
-		sourceStage = nodeLabels["type"]
-		ttlTime = proto.Clone(ro.Ttl).(*commonv1.IntervalRule)
-		targetSegmentInterval = cloneIntervalRule(nst.SegmentInterval)
+	return &resolvedGroupStage{
+		nextStage:             nst,
+		segmentInterval:       segmentInterval,
+		targetSegmentInterval: targetSegmentInterval,
+		accumulatedTTL:        ttlTime,
+		sourceStage:           st.Name,
+	}
+}
+
+func buildDefaultGroupStage(
+	groupName string, ro *commonv1.ResourceOpts, nodeLabels map[string]string, l *logger.Logger,
+) *resolvedGroupStage {
+	nst := ro.Stages[0]
+	// No stage matched this node (e.g. the initial hot tier is not listed in
+	// Stages): the source stage is the running node's own tier label.
+	segmentInterval := cloneIntervalRule(ro.SegmentInterval)
+	ttlTime := proto.Clone(ro.Ttl).(*commonv1.IntervalRule)
+	targetSegmentInterval := cloneIntervalRule(nst.SegmentInterval)
+	if l != nil {
 		l.Info().Msgf("no matching stage for group %s, defaulting to first stage %s segment interval: %d(%s), total ttl needs: %d(%s)",
-			g.Metadata.Name, nst.Name, segmentInterval.Num, segmentInterval.Unit.String(), ttlTime.Num, ttlTime.Unit.String())
+			groupName, nst.Name, segmentInterval.Num, segmentInterval.Unit.String(), ttlTime.Num, ttlTime.Unit.String())
 	}
-	listCtx, cancelList := context.WithTimeout(context.Background(), 10*time.Second)
-	nodeSel, nsl, err := node.NewStageSelector(listCtx, nst.NodeSelector, metadata.GroupRegistry().ListGroup)
-	cancelList()
+	return &resolvedGroupStage{
+		nextStage:             nst,
+		segmentInterval:       segmentInterval,
+		targetSegmentInterval: targetSegmentInterval,
+		accumulatedTTL:        ttlTime,
+		sourceStage:           nodeLabels["type"],
+	}
+}
+
+func resolveGroupStage(
+	g *commonv1.Group, nodeLabels map[string]string, l *logger.Logger, cloudIdx *cloud.GroupsIndex,
+) (*resolvedGroupStage, error) {
+	ro, err := validateGroupIntervals(g)
 	if err != nil {
-		return nil, "", "", "", errors.WithMessagef(err, "failed to initialize node selector %s for group %s", nst.NodeSelector, g.Metadata.Name)
+		return nil, err
 	}
-	client := pub.NewWithoutMetadata(omr) //nolint:contextcheck // health check goroutine uses context.Background()
-	// Stamp the lifecycle's self identity onto the publisher so the wire
-	// SenderNode / SenderRole / SenderTier fields and the parallel
-	// banyandb_lifecycle_migration_* labels are populated. The
-	// resolveSelfIdentity algorithm first matches the lifecycle's
-	// --grpc-addr against the data-node registry's GrpcAddress
-	// (full host:port, so co-located nodes sharing a host are still
-	// disambiguated), then falls back to the sidecar's own pod hostname
-	// (host.PodName: POD_NAME, else os.Hostname()) with loopback-alias and port-strip
-	// normalization. The first matching registry entry is the
-	// co-located data pod; its Metadata.Name is the BanyanDB NodeID the
-	// receiver records as remote_node, and its Labels["type"] is the
-	// receiver's remote_tier. SenderRole is hard-coded to "lifecycle" to
-	// mirror the liaison's "liaison" pattern at
-	// pkg/cmdsetup/liaison.go:170-171.
-	//
-	// The (senderNode, "lifecycle", senderTier) tuple returned here is
-	// consumed by three downstream emissions, all sharing the same
-	// (remote_node, remote_role, remote_tier) label form: (a) the wire
-	// SenderNode/Role/Tier fields on every SendRequest
-	// (banyand/queue/queue.go:62-68), (b) the per-message
-	// banyandb_lifecycle_migration_* family emitted by the
-	// lifecycle-tier pub (file-sync: banyand/queue/pub/chunked_sync.go:67-82;
-	// batch-write: banyand/queue/pub/batch.go:215, 271, 291-292, 421,
-	// 471-472, 488, 511, 520, 532), and (c) the cycle-level
-	// banyandb_lifecycle_cycles_total + last_run_* metrics stamped by
-	// the caller (process*Group). The two families describe different
-	// sides (sender vs destination) and are not cross-joinable — see
-	// the struct comment in service.go and CHANGES.md for the
-	// asymmetry.
+	ttlTime := proto.Clone(ro.Ttl).(*commonv1.IntervalRule)
+	for i, st := range ro.Stages {
+		ttlTime.Num += st.Ttl.Num
+		cloudStage := isCloudStage(g.Metadata.Name, st, cloudIdx)
+		matched, matchErr := pub.StageMatchesNode(st.GetNodeSelector(), cloudStage, nodeLabels)
+		if matchErr != nil {
+			return nil, matchErr
+		}
+		if !matched {
+			continue
+		}
+		if cloudStage || i+1 >= len(ro.Stages) {
+			logNoNextStage(l, g.Metadata.Name, st.Name, cloudStage)
+			return nil, nil
+		}
+		return buildMatchedGroupStage(g.Metadata.Name, st, ro.Stages[i+1], ttlTime, l), nil
+	}
+	return buildDefaultGroupStage(g.Metadata.Name, ro, nodeLabels, l), nil
+}
+
+func resolveSenderIdentity(selfGRPCAddr string, nodes []*databasev1.Node) senderIdentity {
 	selfHost := host.PodName()
-	senderNode, senderTier, resolvedOK := resolveSelfIdentity(selfGRPCAddr, selfHost, nodes)
-	if resolvedOK {
+	senderNode, senderTier, ok := resolveSelfIdentity(selfGRPCAddr, selfHost, nodes)
+	var senderRole string
+	if ok {
 		senderRole = lifecycleRoleName
-		client.SetSelfNode(senderNode, senderRole, senderTier)
-		// Info log so operators can see which identity the agent
-		// stamped on the wire, and which co-located data pod the
-		// registry picked. This is the log line that surfaces the
-		// "remote node" the user wants visible at startup.
-		l.Info().
-			Str("data_pod", selfHost).
-			Str("sender_node", senderNode).
-			Str("sender_tier", senderTier).
-			Msg("lifecycle: stamped sender identity on wire (SenderNode, SenderTier)")
-	} else {
+	}
+	return senderIdentity{
+		host:     selfHost,
+		node:     senderNode,
+		role:     senderRole,
+		tier:     senderTier,
+		resolved: ok,
+	}
+}
+
+// stampSenderIdentity populates the wire SenderNode / SenderRole / SenderTier
+// fields and the parallel banyandb_lifecycle_migration_* labels on client.
+// See resolveSelfIdentity for the two-pass (--grpc-addr, pod hostname) matching
+// rules and service.go / CHANGES.md for the sender-vs-destination label layout.
+func stampSenderIdentity(client queue.Client, id senderIdentity, l *logger.Logger) {
+	if id.resolved {
+		client.SetSelfNode(id.node, id.role, id.tier)
+		if l != nil {
+			l.Info().
+				Str("data_pod", id.host).
+				Str("sender_node", id.node).
+				Str("sender_tier", id.tier).
+				Msg("lifecycle: stamped sender identity on wire (SenderNode, SenderTier)")
+		}
+		return
+	}
+	if l != nil {
 		l.Warn().
-			Str("data_pod", selfHost).
+			Str("data_pod", id.host).
 			Msg("lifecycle: sender identity resolution returned empty; SenderNode on wire will be empty (pre-fix regression)")
 	}
+}
+
+func registerCatalogTopic(g *commonv1.Group, client queue.Client, nodeSel node.Selector) error {
 	switch g.Catalog {
 	case commonv1.Catalog_CATALOG_STREAM:
 		_ = grpc.NewClusterNodeRegistry(data.TopicStreamWrite, client, nodeSel)
@@ -403,43 +475,87 @@ func parseGroup(
 	case commonv1.Catalog_CATALOG_MEASURE:
 		_ = grpc.NewClusterNodeRegistry(data.TopicMeasureWrite, client, nodeSel)
 	default:
-		return nil, "", "", "", fmt.Errorf("unsupported catalog %s for lifecycle migration of group %s", g.Catalog, g.Metadata.Name)
+		return fmt.Errorf("unsupported catalog %s for lifecycle migration of group %s", g.Catalog, g.Metadata.Name)
 	}
+	return nil
+}
 
+func registerTargetNodes(client queue.Client, nsl *pub.LabelSelector, nodes []*databasev1.Node) bool {
 	var existed bool
 	for _, n := range nodes {
-		if n.Labels == nil {
+		if n.Labels == nil || !nsl.Matches(n.Labels) {
 			continue
 		}
-		if nsl.Matches(n.Labels) {
-			existed = true
-			client.OnAddOrUpdate(schema.Metadata{
-				TypeMeta: schema.TypeMeta{
-					Kind: schema.KindNode,
-				},
-				Spec: n,
-			})
-		}
+		existed = true
+		client.OnAddOrUpdate(schema.Metadata{
+			TypeMeta: schema.TypeMeta{
+				Kind: schema.KindNode,
+			},
+			Spec: n,
+		})
 	}
-	if !existed {
-		return nil, "", "", "", errors.New("no nodes matched")
-	}
+	return existed
+}
 
+//nolint:contextcheck // health check goroutine uses context.Background()
+func attachPhysicalTarget(
+	gc *GroupConfig, targetSelector string, id senderIdentity, nodes []*databasev1.Node,
+	l *logger.Logger, metadata metadata.Repo, clusterStateMgr *clusterStateManager,
+	omr observability.MetricsRegistry,
+) error {
+	listCtx, cancelList := context.WithTimeout(context.Background(), 10*time.Second)
+	nodeSel, nsl, err := node.NewStageSelector(listCtx, targetSelector, metadata.GroupRegistry().ListGroup)
+	cancelList()
+	if err != nil {
+		return errors.WithMessagef(err, "failed to initialize node selector %s for group %s", targetSelector, gc.Metadata.Name)
+	}
+	client := pub.NewWithoutMetadata(omr) //nolint:contextcheck // health check goroutine uses context.Background()
+	stampSenderIdentity(client, id, l)
+	if err := registerCatalogTopic(gc.Group, client, nodeSel); err != nil {
+		return err
+	}
+	if !registerTargetNodes(client, nsl, nodes) {
+		return errors.New("no nodes matched")
+	}
 	if t := client.GetRouteTable(); t != nil {
 		clusterStateMgr.addRouteTable(t)
 	}
-	return &GroupConfig{
+	gc.NodeSelector = nodeSel
+	gc.QueueClient = client
+	return nil
+}
+
+//nolint:contextcheck // health check goroutine uses context.Background()
+func parseGroup(
+	g *commonv1.Group, selfGRPCAddr string, nodeLabels map[string]string, nodes []*databasev1.Node,
+	l *logger.Logger, metadata metadata.Repo, clusterStateMgr *clusterStateManager,
+	omr observability.MetricsRegistry, cloudIdx *cloud.GroupsIndex,
+) (group *GroupConfig, senderNode, senderRole, senderTier string, err error) {
+	stageRes, err := resolveGroupStage(g, nodeLabels, l, cloudIdx)
+	if err != nil || stageRes == nil {
+		return nil, "", "", "", err
+	}
+	id := resolveSenderIdentity(selfGRPCAddr, nodes)
+	nst := stageRes.nextStage
+	gc := &GroupConfig{
 		Group:                 g,
 		TargetShardNum:        nst.ShardNum,
 		TargetReplicas:        nst.Replicas,
-		AccumulatedTTL:        ttlTime,
-		SegmentInterval:       segmentInterval,
-		TargetSegmentInterval: targetSegmentInterval,
-		SourceStage:           sourceStage,
+		AccumulatedTTL:        stageRes.accumulatedTTL,
+		SegmentInterval:       stageRes.segmentInterval,
+		TargetSegmentInterval: stageRes.targetSegmentInterval,
+		SourceStage:           stageRes.sourceStage,
 		TargetStage:           nst.Name,
-		NodeSelector:          nodeSel,
-		QueueClient:           client,
-	}, senderNode, senderRole, senderTier, nil
+		CloudStorage:          resolveCloudTarget(g.Metadata.Name, nst, cloudIdx),
+		SelfNodeID:            id.node,
+	}
+	if gc.CloudStorage != nil {
+		return gc, id.node, id.role, id.tier, nil
+	}
+	if err := attachPhysicalTarget(gc, nst.NodeSelector, id, nodes, l, metadata, clusterStateMgr, omr); err != nil {
+		return nil, "", "", "", err
+	}
+	return gc, id.node, id.role, id.tier, nil
 }
 
 type fileInfo struct {

@@ -183,6 +183,7 @@ func TestLadderFieldIsWrittenAndSurvivesPersistAndMerge(t *testing.T) {
 }
 
 func TestTopFieldHitsMatchesExhaustiveSort(t *testing.T) {
+	t.Parallel()
 	const span = int64(1) << 44
 	shapes := map[string]topFieldShape{
 		"wide":    {span: span, batches: 4, perBatch: 1500, missing: 7, upserts: 9, negatives: true},

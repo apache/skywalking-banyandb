@@ -33,6 +33,7 @@ import (
 
 	transferv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/transfer/v1"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
+	"github.com/apache/skywalking-banyandb/pkg/transfer/allowance"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/cluster"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/config"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
@@ -451,8 +452,11 @@ type tracker struct {
 
 // startTracker starts the persister of state at path; the first write failure cancels the run
 // (cancelRun) with the error close returns too.
-// Every write adds the time since start, when this run began, to the time the earlier runs took.
-func startTracker(ctx context.Context, path string, state *exportProgress, start time.Time, cancelRun context.CancelCauseFunc) *tracker {
+// Every write adds the time since start, when this run began, to the time the earlier runs took,
+// and takes its bytes from files, which may be nil.
+func startTracker(ctx context.Context, path string, state *exportProgress, start time.Time, cancelRun context.CancelCauseFunc,
+	files *allowance.Allowance,
+) *tracker {
 	if state.Inflight == nil {
 		state.Inflight = map[string]inflightUnit{}
 	}
@@ -468,6 +472,10 @@ func startTracker(ctx context.Context, path string, state *exportProgress, start
 	t.p = resume.NewPersisterWith(ctx, state, func(s *exportProgress) error {
 		s.UpdatedAt = time.Now()
 		s.ElapsedMs = (prior + time.Since(start)).Milliseconds()
+		if files != nil {
+			// What close writes after an interrupt still names the session to release.
+			return resume.WriteFileWithin(context.WithoutCancel(ctx), path, s, files)
+		}
 		return writeProgress(path, s)
 	}, func(err error) {
 		t.failErr = exitcode.Exit(exitcode.ExitRuntime, "write progress file %s: %w", path, err)
