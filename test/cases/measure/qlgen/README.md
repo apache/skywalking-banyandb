@@ -117,6 +117,11 @@ orders, and its use after expression WHERE, HAVING, and ORDER BY clauses.
 The fingerprint includes the duplicate-option syntax guard. Trace execution is
 outside this measure inventory and is tested in `pkg/bydbql/with_clause_test.go`.
 
+The function-call audit covers what the call syntax refuses: a malformed or reserved
+name and a malformed argument list. Unknown names are refused against the function
+registry and belong to `t14.invalid_reference`. Successful calls have no generated
+witnesses yet, so `scalar.function_call` stays pending.
+
 ## T03 typed raw-query coverage
 
 The `t03_*.go` model generates extended raw queries independently of the legacy

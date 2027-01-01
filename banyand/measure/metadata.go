@@ -633,6 +633,13 @@ func (sr *schemaRepo) collectPendingSyncInfo(groupName string) (partCount int64,
 }
 
 func (sr *schemaRepo) createTopNResultMeasure(ctx context.Context, measureSchemaRegistry schema.Measure, group string) {
+	// On shutdown, the registry closes before this repository and waits for the event being handled, which may be this call.
+	if registry, ok := measureSchemaRegistry.(schema.Closable); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(registry.RunContext(), cancel)() //nolint:contextcheck // the lifetime of the registry, not of this call.
+	}
 	md := GetTopNSchemaMetadata(group)
 	operation := func() error {
 		m, err := measureSchemaRegistry.GetMeasure(ctx, md)
