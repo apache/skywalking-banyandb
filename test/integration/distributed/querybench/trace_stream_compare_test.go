@@ -20,11 +20,9 @@ package querybench
 import (
 	"cmp"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"math"
 	"net/http"
@@ -63,7 +61,6 @@ import (
 const (
 	envStreamCompare     = "DQB_STREAM_COMPARE"
 	envStreamCompareNode = "DQB_STREAM_COMPARE_NODE"
-	envStreamRepeats     = "DQB_STREAM_REPEATS"
 	envStreamSeconds     = "DQB_STREAM_CASE_SECONDS"
 	envStreamSizes       = "DQB_CARDINALITIES"
 	envStreamModes       = "DQB_STREAM_MODES"
@@ -460,61 +457,6 @@ func (c *streamCompareCluster) finishUsage(usage map[string]*roleUsage) {
 			usage[role].AllocBytes, usage[role].Mallocs = allocs[role][0]-usage[role].startAlloc, allocs[role][1]-usage[role].startMallocs
 		}
 	}
-}
-
-// traceChecksum is a checksum of ordered traces that needs no more than the current trace. The spans of a trace have no
-// order, so their hashes are added up.
-type traceChecksum struct {
-	sum    uint64
-	traces int
-	spans  int
-}
-
-func (c *traceChecksum) add(trace *tracev1.Trace) {
-	var spans uint64
-	for _, span := range trace.GetSpans() {
-		var tags uint64
-		for _, tag := range span.GetTags() {
-			tags += tagChecksum(tag.GetKey(), tag.GetValue())
-		}
-		spans += spanChecksum(span.GetSpanId(), span.GetSpan(), tags)
-	}
-	c.addTrace(trace.GetTraceId(), spans, len(trace.GetSpans()))
-}
-
-func (c *traceChecksum) addTrace(id string, spans uint64, count int) {
-	h := fnv.New64a()
-	var buf [16]byte
-	binary.LittleEndian.PutUint64(buf[:8], c.sum)
-	binary.LittleEndian.PutUint64(buf[8:], spans)
-	_, _ = h.Write(buf[:])
-	_, _ = h.Write([]byte(id))
-	c.sum = h.Sum64()
-	c.traces++
-	c.spans += count
-}
-
-// spanChecksum takes the sum of the checksums of the projected tags, which have no order either.
-func spanChecksum(id string, payload []byte, tags uint64) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(id))
-	_, _ = h.Write(payload)
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], tags)
-	_, _ = h.Write(buf[:])
-	return h.Sum64()
-}
-
-func tagChecksum(name string, value *modelv1.TagValue) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(name))
-	body, err := proto.MarshalOptions{Deterministic: true}.Marshal(value)
-	if err != nil {
-		panic(fmt.Sprintf("cannot encode the value of tag %s: %v", name, err))
-	}
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write(body)
-	return h.Sum64()
 }
 
 // streamCompareCase is one query and its result as the data generator knows it.

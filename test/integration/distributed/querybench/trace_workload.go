@@ -19,6 +19,7 @@ package querybench
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -40,7 +41,9 @@ import (
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 	vtrace "github.com/apache/skywalking-banyandb/pkg/query/vectorized/trace"
+	"github.com/apache/skywalking-banyandb/pkg/run"
 )
 
 const (
@@ -234,52 +237,68 @@ func writeTraceChunk(
 	targetMatches int,
 	serviceCardinality int,
 ) error {
+	return sendTraceWrites(ctx, client, func(send func(*tracev1.WriteRequest) error) error {
+		requestMetadata := &commonv1.Metadata{Name: benchTraceName, Group: benchTraceGroupName}
+		for traceIdx := startTrace; traceIdx < endTrace; traceIdx++ {
+			traceID := traceIDForIndex(traceIdx)
+			serviceID := traceServiceID(traceIdx, targetMatches, serviceCardinality)
+			for spanIdx := 0; spanIdx < shape.SpansByTrace[traceIdx]; spanIdx++ {
+				globalSpanIdx := shape.Offsets[traceIdx] + spanIdx
+				version := uint64(globalSpanIdx + 1)
+				req := &tracev1.WriteRequest{
+					Metadata: requestMetadata,
+					Tags:     traceTags(base, version, traceIdx, spanIdx, traceID, serviceID, cfg.Cardinality),
+					Span:     traceSpanPayload(cfg.SpanBytes, traceID, spanIdx),
+					Version:  version,
+				}
+				if sendErr := send(req); sendErr != nil {
+					return sendErr
+				}
+				requestMetadata = nil
+			}
+		}
+		return nil
+	})
+}
+
+// sendTraceWrites sends the requests of produce on one write stream and returns once the server has answered all of them.
+func sendTraceWrites(ctx context.Context, client tracev1.TraceServiceClient, produce func(send func(*tracev1.WriteRequest) error) error) error {
 	stream, streamErr := client.Write(ctx)
 	if streamErr != nil {
 		return fmt.Errorf("open trace write stream: %w", streamErr)
 	}
-	recvErrCh := make(chan error, 1)
-	go func() {
+	// The receiver reads to the end of the stream, so a rejected write cannot block the sender.
+	var responseErr error
+	receiver := run.Go(ctx, "querybench.trace-write-receive", logger.GetLogger("querybench"), func(context.Context) {
 		for {
 			resp, recvErr := stream.Recv()
 			if errors.Is(recvErr, io.EOF) {
-				recvErrCh <- nil
 				return
 			}
 			if recvErr != nil {
-				recvErrCh <- fmt.Errorf("receive trace write response: %w", recvErr)
+				responseErr = cmp.Or(responseErr, fmt.Errorf("receive trace write response: %w", recvErr))
 				return
 			}
 			if resp.GetStatus() != modelv1.Status_STATUS_SUCCEED.String() {
-				recvErrCh <- fmt.Errorf("trace write failed version=%d status=%s", resp.GetVersion(), resp.GetStatus())
-				return
+				responseErr = cmp.Or(responseErr, fmt.Errorf("trace write failed version=%d status=%s", resp.GetVersion(), resp.GetStatus()))
 			}
 		}
-	}()
-	metadata := &commonv1.Metadata{Name: benchTraceName, Group: benchTraceGroupName}
-	requestMetadata := metadata
-	for traceIdx := startTrace; traceIdx < endTrace; traceIdx++ {
-		traceID := traceIDForIndex(traceIdx)
-		serviceID := traceServiceID(traceIdx, targetMatches, serviceCardinality)
-		for spanIdx := 0; spanIdx < shape.SpansByTrace[traceIdx]; spanIdx++ {
-			globalSpanIdx := shape.Offsets[traceIdx] + spanIdx
-			version := uint64(globalSpanIdx + 1)
-			req := &tracev1.WriteRequest{
-				Metadata: requestMetadata,
-				Tags:     traceTags(base, version, traceIdx, spanIdx, traceID, serviceID, cfg.Cardinality),
-				Span:     traceSpanPayload(cfg.SpanBytes, traceID, spanIdx),
-				Version:  version,
-			}
-			if sendErr := stream.Send(req); sendErr != nil {
-				return fmt.Errorf("send trace write request: %w", sendErr)
-			}
-			requestMetadata = nil
+	})
+	sendErr := produce(func(req *tracev1.WriteRequest) error {
+		if err := stream.Send(req); err != nil {
+			return fmt.Errorf("send trace write request: %w", err)
 		}
+		return nil
+	})
+	closeErr := stream.CloseSend()
+	if closeErr != nil {
+		closeErr = fmt.Errorf("close trace write stream: %w", closeErr)
 	}
-	if closeErr := stream.CloseSend(); closeErr != nil {
-		return fmt.Errorf("close trace write stream: %w", closeErr)
+	if outcome := receiver.Wait(); outcome.Panicked {
+		return fmt.Errorf("trace write receiver panicked: %v", outcome.PanicValue)
 	}
-	return <-recvErrCh
+	// The answer of the server says more than the send that failed because of it.
+	return cmp.Or(responseErr, sendErr, closeErr)
 }
 
 func runTraceScenarioBenchmark(ctx context.Context, conn *grpc.ClientConn, cfg Config, scenario Scenario, cardinality int, mode string, base time.Time) (Result, error) {
