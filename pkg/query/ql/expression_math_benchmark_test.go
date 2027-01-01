@@ -123,7 +123,7 @@ func checkMathBenchValue(tb testing.TB, column vectorized.Column, row int, want 
 
 func evalBenchFunction(expr *Expression, batch *vectorized.RecordBatch, row int) expressionBenchCell {
 	switch expr.Function {
-	case "NUM", "FN_OPTION", "FN_TEXT":
+	case "NUM", "FN_OPTION", "FN_TEXT", "LOWER", "UPPER", "LENGTH", "TRIM", "SUBSTR", "CONCAT":
 		return evalBenchCall(expr, batch, row)
 	}
 	value := evalExpressionBenchScalar(expr.Args[0], batch, row)

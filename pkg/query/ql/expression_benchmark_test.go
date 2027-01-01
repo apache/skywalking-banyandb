@@ -43,6 +43,7 @@ type expressionBenchFixture struct {
 	expression *Expression
 	batch      *vectorized.RecordBatch
 	kind       string
+	want       []expressionBenchCell
 	mathWant   []float64
 	scalars    uint64
 	resultType ExpressionType
@@ -67,6 +68,9 @@ func BenchmarkExpressions(b *testing.B) {
 			benchmarkExpressionFixture(b, fixture)
 		}
 		for _, fixture := range expressionCallBenchFixtures(b, size) {
+			benchmarkExpressionFixture(b, fixture)
+		}
+		for _, fixture := range stringBenchFixtures(size) {
 			benchmarkExpressionFixture(b, fixture)
 		}
 	}
@@ -133,7 +137,7 @@ func startExpressionBench(tb testing.TB, fixture expressionBenchFixture) (contex
 func validateBenchWork(tb testing.TB, fixture expressionBenchFixture, stats ExpressionStats) {
 	tb.Helper()
 	switch fixture.kind {
-	case "constant", "call_constant_param", "call_constant_negative", "math_constant_round":
+	case "constant", "call_constant_param", "call_constant_negative", "string_constant", "math_constant_round":
 		if stats.FullColumnAllocations != 0 {
 			tb.Fatal("constant allocated a full vector")
 		}
@@ -142,7 +146,7 @@ func validateBenchWork(tb testing.TB, fixture expressionBenchFixture, stats Expr
 			tb.Fatal("unreachable arm executed")
 		}
 	}
-	if fixture.functions != nil && stats.ScalarEvaluations != fixture.scalars {
+	if fixture.expression.Op == "call" && stats.ScalarEvaluations != fixture.scalars {
 		tb.Fatalf("scalar evaluations: got %d want %d", stats.ScalarEvaluations, fixture.scalars)
 	}
 }
@@ -174,6 +178,10 @@ func benchmarkExpressionVector(b *testing.B, fixture expressionBenchFixture) {
 
 func validateBenchColumn(tb testing.TB, fixture expressionBenchFixture, column vectorized.Column) {
 	tb.Helper()
+	if len(fixture.want) > 0 {
+		validateStringBench(tb, fixture, column)
+		return
+	}
 	if fixture.mathWant != nil {
 		validateMathBench(tb, fixture, column)
 		return
@@ -377,7 +385,14 @@ func evalExpressionBenchScalar(expr *Expression, batch *vectorized.RecordBatch, 
 	case "literal":
 		return expressionBenchCell{integer: expr.Literal.Int64, floating: expr.Literal.Float64, text: expr.Literal.String, null: expr.Literal.Null, typ: expr.Type}
 	case "column":
-		return expressionBenchColumn(batch.Columns[0], row)
+		index := 0
+		if len(batch.Columns) > 1 {
+			var ok bool
+			if index, ok = batch.Schema.FieldIndex(expr.Source.Name); !ok {
+				panic("unknown benchmark column")
+			}
+		}
+		return expressionBenchColumn(batch.Columns[index], row)
 	case "cast":
 		return expressionBenchCast(expr, batch, row)
 	case "call":

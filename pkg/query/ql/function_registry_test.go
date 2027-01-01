@@ -233,6 +233,7 @@ func TestFunctionRegistryDefaultIsolation(t *testing.T) {
 	for name, want := range map[string]FunctionID{
 		"aBs": "ABS", "ceil": "CEIL", "CeIlInG": "CEIL", "floor": "FLOOR",
 		"ROUND": "ROUND", "power": "POWER", "pOw": "POWER", "SQRT": "SQRT",
+		"lower": "LOWER", "Upper": "UPPER", "LENGTH": "LENGTH", "trim": "TRIM", "sUbStR": "SUBSTR", "concat": "CONCAT",
 	} {
 		id, ok := DefaultFunctionRegistry().Lookup(name)
 		require.True(t, ok, name)
