@@ -27,6 +27,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -116,84 +117,112 @@ type cluster struct {
 	nodes       [2]dataNode
 }
 
-func newCluster(ctx context.Context, binary, dir string) (_ *cluster, err error) {
-	if err = os.RemoveAll(dir); err != nil {
-		return nil, err
-	}
-	if err = os.MkdirAll(dir, 0o750); err != nil {
-		return nil, err
-	}
-	ports, err := freePorts(18)
+func newCluster(ctx context.Context, binary, dir string) (*cluster, error) {
+	c, err := configureCluster(binary, dir)
 	if err != nil {
 		return nil, err
 	}
-	c := &cluster{binary: binary, dir: dir}
-	defer func() {
-		if err != nil {
-			c.close()
-		}
-	}()
-	port := func() string {
-		next := ports[0]
-		ports = ports[1:]
-		return fmt.Sprint(next)
-	}
-	common := func(root string) []string {
-		return []string{
-			"--node-host-provider=flag", "--node-host=" + host, "--grpc-host=" + host,
-			"--stream-root-path=" + root, "--measure-root-path=" + root, "--trace-root-path=" + root,
-			"--node-discovery-mode=file", "--node-discovery-file-path=" + filepath.Join(dir, "nodes.yaml"),
-			"--node-discovery-file-fetch-interval=1s",
-			"--observability-listener-addr=" + host + ":" + port(), "--pprof-listener-addr=" + host + ":" + port(),
-			"--logging-level=warn",
-		}
-	}
-	discovery := "nodes:\n"
-	var nodeNames []string
-	for i := range c.nodes {
-		root, grpcPort := filepath.Join(dir, fmt.Sprintf("data-%d", i)), port()
-		node := &c.nodes[i]
-		node.addr = host + ":" + grpcPort
-		node.args = append([]string{
-			"data", "--grpc-port=" + grpcPort, "--http-port=" + port(), "--property-repair-gossip-grpc-port=" + port(),
-			"--schema-server-grpc-host=" + host, "--schema-server-grpc-port=" + port(),
-			"--property-root-path=" + root, "--schema-server-root-path=" + root,
-		}, common(root)...)
-		nodeNames = append(nodeNames, node.addr)
-		discovery += fmt.Sprintf("  - name: data-%d\n    grpc_address: %s\n", i, node.addr)
-	}
-	serverPort := port()
-	liaisonPort := port()
-	c.liaisonAddr = host + ":" + liaisonPort
-	discovery += fmt.Sprintf("  - name: liaison\n    grpc_address: %s:%s\n", host, serverPort)
-	c.liaisonArgs = append([]string{
-		"liaison", "--grpc-port=" + liaisonPort, "--http-host=" + host, "--http-port=" + port(), "--http-grpc-addr=" + c.liaisonAddr,
-		"--liaison-server-grpc-host=" + host, "--liaison-server-grpc-port=" + serverPort, "--liaison-server-http-port=" + port(),
-		"--data-node-list=" + strings.Join(nodeNames, ","),
-		"--trace-flush-timeout=500ms", "--trace-sync-interval=1s",
-	}, common(filepath.Join(dir, "liaison"))...)
-	if err = os.WriteFile(filepath.Join(dir, "nodes.yaml"), []byte(discovery), 0o600); err != nil {
-		return nil, err
-	}
-
-	for i := range c.nodes {
-		if err = c.startNode(ctx, i); err != nil {
-			return nil, err
-		}
-	}
-	if err = c.startLiaison(ctx); err != nil {
-		return nil, err
-	}
-	if err = c.waitActive(ctx, 0, 1); err != nil {
-		return nil, err
-	}
-	if err = createSchema(ctx, c.conn); err != nil {
-		return nil, err
-	}
-	if err = warmUp(ctx, c); err != nil {
+	if err = c.start(ctx); err != nil {
+		c.close()
 		return nil, err
 	}
 	return c, nil
+}
+
+// configureCluster prepares an empty directory and the arguments of every process, but starts none.
+func configureCluster(binary, dir string) (*cluster, error) {
+	if err := os.RemoveAll(dir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return nil, err
+	}
+	c := &cluster{binary: binary, dir: dir}
+	var ports portReserver
+	for i := range c.nodes {
+		c.nodes[i] = c.configureNode(i, &ports)
+	}
+	internalAddr := c.configureLiaison(&ports)
+	// The processes need the ports now.
+	if err := ports.release(); err != nil {
+		return nil, fmt.Errorf("reserve ports: %w", err)
+	}
+	if err := os.WriteFile(c.discoveryPath(), []byte(c.discovery(internalAddr)), 0o600); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *cluster) configureNode(i int, ports *portReserver) dataNode {
+	root, grpcPort := filepath.Join(c.dir, fmt.Sprintf("data-%d", i)), ports.next()
+	return dataNode{
+		addr: net.JoinHostPort(host, grpcPort),
+		args: append([]string{
+			"data", "--grpc-port=" + grpcPort, "--http-port=" + ports.next(), "--property-repair-gossip-grpc-port=" + ports.next(),
+			"--schema-server-grpc-host=" + host, "--schema-server-grpc-port=" + ports.next(),
+			"--property-root-path=" + root, "--schema-server-root-path=" + root,
+		}, c.commonArgs(root, ports)...),
+	}
+}
+
+// configureLiaison returns the address that the data nodes use. Clients use c.liaisonAddr.
+func (c *cluster) configureLiaison(ports *portReserver) string {
+	clientPort, internalPort := ports.next(), ports.next()
+	c.liaisonAddr = net.JoinHostPort(host, clientPort)
+	nodeAddrs := make([]string, 0, len(c.nodes))
+	for i := range c.nodes {
+		nodeAddrs = append(nodeAddrs, c.nodes[i].addr)
+	}
+	c.liaisonArgs = append([]string{
+		"liaison", "--grpc-port=" + clientPort, "--http-host=" + host, "--http-port=" + ports.next(), "--http-grpc-addr=" + c.liaisonAddr,
+		"--liaison-server-grpc-host=" + host, "--liaison-server-grpc-port=" + internalPort, "--liaison-server-http-port=" + ports.next(),
+		"--data-node-list=" + strings.Join(nodeAddrs, ","),
+		"--trace-flush-timeout=500ms", "--trace-sync-interval=1s",
+	}, c.commonArgs(filepath.Join(c.dir, "liaison"), ports)...)
+	return net.JoinHostPort(host, internalPort)
+}
+
+func (c *cluster) commonArgs(root string, ports *portReserver) []string {
+	return []string{
+		"--node-host-provider=flag", "--node-host=" + host, "--grpc-host=" + host,
+		"--stream-root-path=" + root, "--measure-root-path=" + root, "--trace-root-path=" + root,
+		"--node-discovery-mode=file", "--node-discovery-file-path=" + c.discoveryPath(),
+		"--node-discovery-file-fetch-interval=1s",
+		"--observability-listener-addr=" + net.JoinHostPort(host, ports.next()),
+		"--pprof-listener-addr=" + net.JoinHostPort(host, ports.next()),
+		"--logging-level=warn",
+	}
+}
+
+func (c *cluster) discoveryPath() string { return filepath.Join(c.dir, "nodes.yaml") }
+
+func (c *cluster) discovery(liaisonAddr string) string {
+	var b strings.Builder
+	b.WriteString("nodes:\n")
+	for i := range c.nodes {
+		fmt.Fprintf(&b, "  - name: data-%d\n    grpc_address: %s\n", i, c.nodes[i].addr)
+	}
+	fmt.Fprintf(&b, "  - name: liaison\n    grpc_address: %s\n", liaisonAddr)
+	return b.String()
+}
+
+// start runs the processes and waits until the cluster takes traces.
+func (c *cluster) start(ctx context.Context) error {
+	for i := range c.nodes {
+		if err := c.startNode(ctx, i); err != nil {
+			return err
+		}
+	}
+	if err := c.startLiaison(ctx); err != nil {
+		return err
+	}
+	if err := c.waitActive(ctx, 0, 1); err != nil {
+		return err
+	}
+	if err := createSchema(ctx, c.conn); err != nil {
+		return err
+	}
+	return warmUp(ctx, c)
 }
 
 func (c *cluster) close() {
@@ -420,16 +449,28 @@ func (c *cluster) importQueue(src string, node int) error {
 	return os.WriteFile(filepath.Join(dst, ".node_info"), []byte(c.nodes[node].addr), 0o600)
 }
 
-func freePorts(n int) ([]int, error) {
-	ports := make([]int, 0, n)
-	for range n {
-		listener, err := net.Listen("tcp", host+":0")
-		if err != nil {
-			return nil, err
-		}
-		// Close them together, so that no port is returned twice.
-		defer listener.Close()
-		ports = append(ports, listener.Addr().(*net.TCPAddr).Port)
+// portReserver hands out free ports. It listens on them until release, so that none is handed out twice.
+type portReserver struct {
+	err       error
+	listeners []net.Listener
+}
+
+// next returns a free port. Any error is returned by release.
+func (r *portReserver) next() string {
+	listener, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		r.err = errors.Join(r.err, err)
+		return "0"
 	}
-	return ports, nil
+	r.listeners = append(r.listeners, listener)
+	return strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+}
+
+func (r *portReserver) release() error {
+	err := r.err
+	for _, listener := range r.listeners {
+		err = errors.Join(err, listener.Close())
+	}
+	r.err, r.listeners = nil, nil
+	return err
 }

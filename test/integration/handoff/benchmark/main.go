@@ -93,14 +93,8 @@ func main() {
 }
 
 func run(ctx context.Context, cfg *config) error {
-	for version, binary := range cfg.Binaries {
-		if _, err := os.Stat(binary); err != nil {
-			return fmt.Errorf("server binary of %s: %w", version, err)
-		}
-	}
-	w := cfg.Workload
-	if min(w.Traces, w.SpansPerTrace, w.SpanBytes, w.Services, w.Writers, w.BulkTraces) <= 0 {
-		return errors.New("the workload sizes must be positive")
+	if err := cfg.validate(); err != nil {
+		return err
 	}
 	if cfg.workDir == "" {
 		dir, err := os.MkdirTemp("", "banyandb-handoff-bench-")
@@ -113,31 +107,73 @@ func run(ctx context.Context, cfg *config) error {
 	if err := os.MkdirAll(cfg.outDir, 0o750); err != nil {
 		return err
 	}
-
-	var trials []*trial
-	record := func(t *trial, err error) error {
-		if err != nil {
-			return err
-		}
-		trials = append(trials, t)
-		line, err := json.Marshal(t)
-		if err != nil {
-			return err
-		}
-		logf("%s", line)
-		// A later failure must not lose the finished runs.
-		return writeReport(cfg, trials)
+	r := &recorder{cfg: cfg}
+	if err := runWriteTrials(ctx, cfg, r); err != nil {
+		return err
 	}
+	return runReplayTrials(ctx, cfg, r)
+}
+
+func (cfg *config) validate() error {
+	for _, version := range []string{versionBase, versionPR} {
+		if _, err := os.Stat(cfg.Binaries[version]); err != nil {
+			return fmt.Errorf("server binary of %s: %w", version, err)
+		}
+	}
+	w := cfg.Workload
+	if min(w.Traces, w.SpansPerTrace, w.SpanBytes, w.Services, w.Writers, w.BulkTraces) <= 0 {
+		return errors.New("the workload sizes must be positive")
+	}
+	if min(cfg.Runs, cfg.ReplayRuns) < 0 {
+		return errors.New("the numbers of runs must not be negative")
+	}
+	return nil
+}
+
+// recorder collects the finished trials.
+type recorder struct {
+	cfg    *config
+	trials []*trial
+}
+
+// record adds a trial and writes the report again: a later failure must not lose the finished trials.
+func (r *recorder) record(t *trial) error {
+	line, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	logf("%s", line)
+	r.trials = append(r.trials, t)
+	return writeReport(r.cfg, r.trials)
+}
+
+func runWriteTrials(ctx context.Context, cfg *config, r *recorder) error {
 	for i := range cfg.Runs {
-		for _, version := range runOrder(i) {
-			for _, scenario := range []string{scenarioHealthy, scenarioOutage} {
-				t := &trial{Scenario: scenario, Version: version, Run: i + 1}
-				if err := record(t, runWrites(ctx, cfg, t)); err != nil {
-					return fmt.Errorf("%s run %d of %s: %w", scenario, i+1, version, err)
-				}
+		for _, t := range writeTrials(i) {
+			err := runWrites(ctx, cfg, t)
+			if err == nil {
+				err = r.record(t)
+			}
+			if err != nil {
+				return fmt.Errorf("%s run %d of %s: %w", t.Scenario, t.Run, t.Version, err)
 			}
 		}
 	}
+	return nil
+}
+
+// writeTrials returns the trials of one round in the order to run them.
+func writeTrials(round int) []*trial {
+	var trials []*trial
+	for _, version := range runOrder(round) {
+		for _, scenario := range []string{scenarioHealthy, scenarioOutage} {
+			trials = append(trials, &trial{Scenario: scenario, Version: version, Run: round + 1})
+		}
+	}
+	return trials
+}
+
+func runReplayTrials(ctx context.Context, cfg *config, r *recorder) error {
 	if cfg.ReplayRuns == 0 {
 		return nil
 	}
@@ -148,7 +184,10 @@ func run(ctx context.Context, cfg *config) error {
 	for i := range cfg.ReplayRuns {
 		for _, version := range runOrder(i) {
 			t := &trial{Scenario: scenarioPreload, Version: version, Run: i + 1}
-			if err := record(t, runReplay(ctx, cfg, queue, t)); err != nil {
+			if err = runReplay(ctx, cfg, queue, t); err == nil {
+				err = r.record(t)
+			}
+			if err != nil {
 				return fmt.Errorf("preload run %d of %s: %w", i+1, version, err)
 			}
 		}
