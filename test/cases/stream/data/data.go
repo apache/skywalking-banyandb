@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,6 +68,11 @@ var dataFS embed.FS
 
 //go:embed input/*.ql
 var qlFS embed.FS
+
+// QLFS returns the embedded BydbQL input fixtures.
+func QLFS() fs.FS {
+	return qlFS
+}
 
 // collectWriteStatuses drains a write stream to EOF and returns the status string of every
 // response, in receive order. Callers must open Write with a deadline so a stalled Recv
