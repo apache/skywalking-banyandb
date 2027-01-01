@@ -27,6 +27,20 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
+// StageMatchesNode checks whether a lifecycle stage selects this node.
+// Cloud stages require at least one condition, while physical stages retain
+// their historical match-all behavior for empty selectors.
+func StageMatchesNode(rawSelector string, cloudStage bool, nodeLabels map[string]string) (bool, error) {
+	selector, err := ParseLabelSelector(rawSelector)
+	if err != nil {
+		return false, fmt.Errorf("failed to parse node selector %q: %w", rawSelector, err)
+	}
+	if cloudStage && len(selector.criteria) == 0 {
+		return false, nil
+	}
+	return selector.Matches(nodeLabels), nil
+}
+
 // ResolveStageResourceOpts resolves the effective ResourceOpts for a data node whose
 // lifecycle stage is selected by nodeLabels. It returns a deep clone of ro with
 // SegmentInterval, Ttl (cumulative through the matched stage) and ShardNum overridden
@@ -62,12 +76,12 @@ func ResolveStageResourceOpts(ro *commonv1.ResourceOpts, nodeLabels map[string]s
 			return nil, nil, -1, fmt.Errorf("ttl unit %v is not consistent with stage %s ttl unit %v",
 				ro.GetTtl().GetUnit(), st.GetName(), st.GetTtl().GetUnit())
 		}
-		selector, parseErr := ParseLabelSelector(st.GetNodeSelector())
-		if parseErr != nil {
-			return nil, nil, -1, fmt.Errorf("failed to parse node selector %q: %w", st.GetNodeSelector(), parseErr)
-		}
 		ttlNum += st.GetTtl().GetNum()
-		if !selector.Matches(nodeLabels) {
+		matched, matchErr := StageMatchesNode(st.GetNodeSelector(), st.GetCloudStorage() != nil, nodeLabels)
+		if matchErr != nil {
+			return nil, nil, -1, matchErr
+		}
+		if !matched {
 			continue
 		}
 		resolved.SegmentInterval = proto.Clone(st.GetSegmentInterval()).(*commonv1.IntervalRule)

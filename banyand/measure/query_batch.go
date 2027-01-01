@@ -276,9 +276,7 @@ func (qr *queryResult) loadCursorsForBatch() error {
 // Typed-column variant: appends rows from the segResult heap directly into a
 // *model.MeasureBatch via copyToBatch, bypassing the *modelv1.TagValue /
 // *MeasureResult intermediate that the row-path Pull() constructs. This
-// mirrors what queryResult.mergeBatch does for blockCursor (committed in
-// 36140ca9) but on the segResult side. Pull() and copyTo() are untouched —
-// the row path remains byte-identical for legacy consumers (C1 invariant).
+// mirrors what queryResult.mergeBatch does for blockCursor on the segResult side.
 func (iqr *indexSortResult) PullBatch(ctx context.Context) (*model.MeasureBatch, error) {
 	if iqr.batchSchema == nil {
 		return nil, fmt.Errorf("indexSortResult.PullBatch: batchSchema not initialized; " +
@@ -377,8 +375,7 @@ func (iqr *indexSortResult) copyToBatch(b *model.MeasureBatch, schema *vectorize
 	b.Timestamps = append(b.Timestamps, src.Timestamps[rowIdx])
 	b.Versions = append(b.Versions, src.Versions[rowIdx])
 	b.SeriesIDs = append(b.SeriesIDs, src.SeriesList[rowIdx].ID)
-	// indexSortResult has no shardID; use zero value (matches copyTo behavior).
-	b.ShardIDs = append(b.ShardIDs, 0)
+	b.ShardIDs = append(b.ShardIDs, iqr.shardRouter.locate(src, rowIdx))
 
 	var fr storage.FieldResult
 	if src.Fields != nil {

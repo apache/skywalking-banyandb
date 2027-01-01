@@ -132,12 +132,12 @@ func BytesToVarInt64List(dst []int64, src []byte) ([]byte, error) {
 			if idx >= uint(len(src)) {
 				return nil, fmt.Errorf("unexpected end of encoded varint at byte %d; src=%x", idx-startIdx, src[startIdx:])
 			}
-			if idx-startIdx > 9 {
-				return src[idx:], fmt.Errorf("too long encoded varint; the maximum allowed length is 10 bytes; got %d bytes; src=%x",
-					(idx-startIdx)+1, src[startIdx:])
-			}
 			c = src[idx]
 			idx++
+			// Nine bytes already carry 63 bits. Only one bit fits in the last byte.
+			if idx-startIdx == binary.MaxVarintLen64 && c > 1 {
+				return src[idx:], fmt.Errorf("varint overflows 64 bits at byte %d", idx-1)
+			}
 			shift += 7
 			u |= uint64(c&0x7f) << shift
 		}
@@ -230,12 +230,11 @@ func BytesToVarUint64s(dst []uint64, src []byte) ([]byte, error) {
 			if idx >= uint(len(src)) {
 				return nil, fmt.Errorf("unexpected end of encoded varint at byte %d; src=%x", idx-startIdx, src[startIdx:])
 			}
-			if idx-startIdx > 9 {
-				return src[idx:], fmt.Errorf("too long encoded varint; the maximum allowed length is 10 bytes; got %d bytes; src=%x",
-					(idx-startIdx)+1, src[startIdx:])
-			}
 			c = src[idx]
 			idx++
+			if idx-startIdx == binary.MaxVarintLen64 && c > 1 {
+				return src[idx:], fmt.Errorf("varuint overflows 64 bits at byte %d", idx-1)
+			}
 			shift += 7
 			u |= uint64(c&0x7f) << shift
 		}

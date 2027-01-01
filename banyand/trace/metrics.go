@@ -23,9 +23,9 @@ import (
 	"time"
 
 	"github.com/apache/skywalking-banyandb/api/common"
+	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/banyand/observability"
-	idxmetrics "github.com/apache/skywalking-banyandb/pkg/index/metrics"
 	"github.com/apache/skywalking-banyandb/pkg/meter"
 	"github.com/apache/skywalking-banyandb/pkg/pipeline/sdk"
 )
@@ -34,6 +34,7 @@ var (
 	tbScope       = traceScope.SubScope("tst")
 	storageScope  = traceScope.SubScope("storage")
 	pipelineScope = traceScope.SubScope("pipeline")
+	sidxScope     = traceScope.SubScope("sidx")
 )
 
 type metrics struct {
@@ -101,7 +102,7 @@ type metrics struct {
 	pipelineDropSetBudgetBytes meter.Gauge
 	pipelineDropSetEntries     meter.Histogram
 	totalBatch                 meter.Counter
-	indexMetrics               *idxmetrics.Metrics
+	sidxMetrics                *sidx.Metrics
 	pipelinePluginNames        sync.Map
 	fileSyncTargets            sync.Map
 	pipelinePluginLifecycleMu  sync.RWMutex
@@ -702,7 +703,7 @@ func (s *supplier) newMetrics(p common.Position) storage.Metrics {
 			pendingDataCount:               factory.NewGauge("pending_data_count", common.ShardLabelNames()...),
 			mergeQuarantinedParts:          factory.NewGauge("merge_quarantined_parts", common.ShardLabelNames()...),
 		},
-		indexMetrics: idxmetrics.NewMetrics(factory, common.SegLabelNames()...),
+		sidxMetrics: newSidxMetrics(s.omr, p),
 	}
 	// Create the series at zero so increase() sees the first recovered panic.
 	m.totalMergePanicRecovered.Inc(0)
@@ -783,7 +784,7 @@ func (qs *queueSupplier) newMetrics(p common.Position) (storage.Metrics, observa
 			oldestUnsyncedPartAgeSeconds:   factory.NewGauge("oldest_unsynced_part_age_seconds", common.ShardLabelNames()...),
 			mergeQuarantinedParts:          factory.NewGauge("merge_quarantined_parts", common.ShardLabelNames()...),
 		},
-		indexMetrics: idxmetrics.NewMetrics(factory, common.SegLabelNames()...),
+		sidxMetrics: newSidxMetrics(qs.omr, p),
 	}
 	// Create the series at zero so increase() sees the first failure or recovered panic.
 	m.totalSyncFailedParts.Inc(0)
@@ -863,7 +864,23 @@ func (tst *tsTable) deleteMetrics() {
 		tst.metrics.tbMetrics.oldestUnsyncedPartAgeSeconds.Delete(labels...)
 	}
 	tst.metrics.tbMetrics.mergeQuarantinedParts.Delete(tst.p.ShardLabelValues()...)
-	tst.metrics.indexMetrics.DeleteAll(tst.p.SegLabelValues()...)
+}
+
+// sidxLabelNames identifies one trace secondary index: its shard and its name.
+// The names are the trace_sidx scope's own, so they cannot collide with the
+// storage series index (trace_storage) or the tsTable (trace_tst) series.
+func sidxLabelNames() []string {
+	return append(common.ShardLabelNames(), "index")
+}
+
+func newSidxMetrics(omr observability.MetricsRegistry, p common.Position) *sidx.Metrics {
+	factory := omr.With(sidxScope.ConstLabels(meter.ToLabelPairs(common.DBLabelNames(), p.DBLabelValues())))
+	return sidx.NewMetrics(factory, sidxLabelNames()...)
+}
+
+// sidxMetricLabels returns the label values of the sidx named name in tst.
+func (tst *tsTable) sidxMetricLabels(name string) []string {
+	return append(tst.p.ShardLabelValues(), name)
 }
 
 type tbMetrics struct {

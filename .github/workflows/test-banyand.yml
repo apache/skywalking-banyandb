@@ -18,9 +18,16 @@ name: Test Banyand
 
 on:
   workflow_call:
+    inputs:
+      packages:
+        description: 'Space-separated test packages to run in one job instead of the lanes; empty runs the lanes'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   test-banyand:
+    if: inputs.packages == ''
     # The combined suite reached the 30-minute deadline while still passing.
     # Measure takes about seven minutes on its own; keep the remainder separate
     # so compilation and runner variation do not consume all the headroom.
@@ -40,4 +47,13 @@ jobs:
       options: --vv --fail-fast --label-filter \\!slow ${{ matrix.lane.extra-options }}
       timeout-minutes: 30
       pkg: ${{ matrix.lane.pkg }}
+      coverage-flag: banyand
+  selected:
+    if: inputs.packages != ''
+    uses: ./.github/workflows/test.yml
+    with:
+      test-name: Banyand Tests - Selected
+      options: --vv --fail-fast --label-filter \\!slow
+      timeout-minutes: 30
+      pkg: ${{ inputs.packages }}
       coverage-flag: banyand

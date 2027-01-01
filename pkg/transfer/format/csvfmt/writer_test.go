@@ -340,3 +340,133 @@ func TestWriterSinkErrorSticks(t *testing.T) {
 	require.ErrorIs(t, err, boom)
 	require.ErrorIs(t, w.WriteRow("alpha", l.NewRow()), errWriterClosed)
 }
+
+// byteBudget is an Admit that lets rows through until limit bytes are used, and records the
+// sizes it was asked about.
+type byteBudget struct {
+	asked []uint64
+	limit uint64
+	used  uint64
+}
+
+func (b *byteBudget) admit(size uint64) bool {
+	b.asked = append(b.asked, size)
+	if size > b.limit-b.used {
+		return false
+	}
+	b.used += size
+	return true
+}
+
+// The expected bytes are counted by hand: the header has 46, the rows 26 and 22.
+func TestWriterAdmitBoundary(t *testing.T) {
+	const (
+		header = "_name,_element_id,_timestamp,f.msg,f.n,f.blob\n"
+		first  = "alpha,1,1000,\"a, b\",\\N,\\N\n"
+		second = "alpha,2,2000,cc,\\N,\\N\n"
+	)
+	require.Len(t, header, 46)
+	require.Len(t, first, 26)
+	require.Len(t, second, 22)
+	l := testLayout(t)
+	for _, tc := range []struct {
+		name  string
+		want  string
+		asked []uint64
+		limit uint64
+	}{
+		{name: "everything fits exactly", limit: 94, want: header + first + second, asked: []uint64{72, 22}},
+		{name: "one byte short for the second row", limit: 93, want: header + first, asked: []uint64{72, 22}},
+		{name: "the header and the first row fit exactly", limit: 72, want: header + first, asked: []uint64{72, 22}},
+		{name: "one byte short for the first row", limit: 71, asked: []uint64{72}},
+		{name: "the header alone would fit", limit: 46, asked: []uint64{72}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink, budget := &memSink{}, &byteBudget{limit: tc.limit}
+			w := NewWriter(sink, WriterOptions{Layout: l, PathPrefix: "p", Admit: budget.admit})
+			var rows uint64
+			for i, msg := range []string{"a, b", "cc"} {
+				err := w.WriteRow("alpha", rowFor(t, l, "alpha", msg, i+1))
+				if errors.Is(err, ErrRowRefused) {
+					break
+				}
+				require.NoError(t, err)
+				rows++
+			}
+			require.NoError(t, w.Close(), "a refused row is not a failure of the writer")
+			assert.Equal(t, tc.asked, budget.asked)
+			assert.Equal(t, rows, w.Rows())
+			if tc.want == "" {
+				assert.Empty(t, sink.files, "no file for a header without a row")
+				return
+			}
+			require.Len(t, sink.files, 1)
+			checkIntegrity(t, sink.files[0])
+			assert.Equal(t, tc.want, string(sink.files[0].data))
+			assert.Equal(t, map[string]uint64{"alpha": rows}, sink.files[0].rowCounts)
+			assert.Equal(t, uint64(len(tc.want)), budget.used)
+		})
+	}
+}
+
+// Every file starts with the header and the annotation line, so each file a row opens costs
+// them again: what Admit let through must be what is on disk.
+func TestWriterAdmitCountsEveryFile(t *testing.T) {
+	l := testLayout(t)
+	sink, budget := &memSink{}, &byteBudget{limit: 1 << 20}
+	w := NewWriter(sink, WriterOptions{Layout: l, PathPrefix: "p", MaxFileSize: 400, Annotations: true, Admit: budget.admit})
+	for i := range 40 {
+		msg := strings.Repeat("x", 20)
+		if i%10 == 5 {
+			msg = strings.Repeat("y", 500) // larger than a file: gets one of its own
+		}
+		require.NoError(t, w.WriteRow("alpha", rowFor(t, l, "alpha", msg, i)))
+	}
+	require.NoError(t, w.Close())
+	require.Greater(t, len(sink.files), 5)
+	var onDisk uint64
+	for _, f := range sink.files {
+		checkIntegrity(t, f)
+		onDisk += f.size
+	}
+	assert.Equal(t, onDisk, budget.used)
+	assert.Len(t, budget.asked, 40, "each row is asked about once")
+}
+
+// A refused oversized row must not close the open file, which may still take smaller rows.
+func TestWriterAdmitRefusedOversizedRowKeepsTheOpenFile(t *testing.T) {
+	l := testLayout(t)
+	sink := &memSink{}
+	w := NewWriter(sink, WriterOptions{Layout: l, PathPrefix: "p", MaxFileSize: 4096, Admit: func(size uint64) bool { return size < 1000 }})
+	require.NoError(t, w.WriteRow("alpha", rowFor(t, l, "alpha", "small", 1)))
+	require.ErrorIs(t, w.WriteRow("alpha", rowFor(t, l, "alpha", strings.Repeat("y", 5000), 2)), ErrRowRefused)
+	require.NoError(t, w.WriteRow("alpha", rowFor(t, l, "alpha", "after", 3)))
+	require.NoError(t, w.Close())
+	require.Len(t, sink.files, 1)
+	records := readCSV(t, sink.files[0], false)
+	require.Len(t, records, 3)
+	assert.Equal(t, []string{"1", "3"}, []string{records[1][1], records[2][1]})
+	rows, _ := w.Oversized()
+	assert.Zero(t, rows, "a row that was not written is not counted")
+}
+
+// An Admit that lets every row through changes nothing in the files.
+func TestWriterAdmitAllWritesTheSameFiles(t *testing.T) {
+	l := testLayout(t)
+	for _, gz := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gzip=%v", gz), func(t *testing.T) {
+			write := func(admit func(uint64) bool) []*sinkFile {
+				sink := &memSink{}
+				w := NewWriter(sink, WriterOptions{Layout: l, PathPrefix: "p", MaxFileSize: 2048, Gzip: gz, Admit: admit})
+				for i := range 200 {
+					require.NoError(t, w.WriteRow("alpha", rowFor(t, l, "alpha", fmt.Sprintf("message %d", i*i), i)))
+				}
+				require.NoError(t, w.Close())
+				return sink.files
+			}
+			want := write(nil)
+			require.NotEmpty(t, want)
+			assert.Equal(t, want, write(func(uint64) bool { return true }))
+		})
+	}
+}

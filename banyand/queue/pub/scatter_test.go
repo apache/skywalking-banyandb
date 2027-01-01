@@ -603,3 +603,36 @@ func TestScatterCloseEndsTheWaitForRoom(t *testing.T) {
 	require.True(t, isClosed(ns.done))
 	require.Zero(t, lease.Used())
 }
+
+func TestScatterReportsTheStageOfANode(t *testing.T) {
+	p := newPub()
+	t.Cleanup(p.GracefulStop)
+	for _, stage := range []string{"hot", "warm", "cold"} {
+		addr, _ := startScanServer(t, func(_ *clusterv1.ScanRequest, stream clusterv1.Service_ScanServer) error {
+			return stream.Send(&clusterv1.ScanResponse{Last: true})
+		})
+		p.OnAddOrUpdate(getDataNodeWithLabels(stage, addr, map[string]string{"type": stage}))
+	}
+	selectors := map[string][]string{
+		"g": {"type=hot", "type=warm"}, "other": {"type=cold", "type=warm"},
+		"either": {"type=hot" + bus.NodeSelectorOr + "type=cold", "type=warm"},
+	}
+	for group, want := range map[string]map[string]int{
+		"g":     {"hot": 0, "warm": 1},
+		"other": {"cold": 0, "warm": 1},
+		// Two selectors of one stage.
+		"either": {"hot": 0, "cold": 0, "warm": 1},
+		// A group without stages keeps its data, replicas included, on any node.
+		"plain": {"hot": 0, "warm": 0, "cold": 0},
+	} {
+		msg := bus.NewMessageWithSelectorsAndGroup(1, selectors, nil, group, &tracev1.QueryRequest{})
+		streams, err := p.Scatter(context.Background(), data.TopicTraceQuery, msg, queue.ScatterOptions{})
+		require.NoError(t, err)
+		got := map[string]int{}
+		for _, s := range streams {
+			got[s.Node()] = s.Stage()
+			s.Close()
+		}
+		assert.Equal(t, want, got, group)
+	}
+}

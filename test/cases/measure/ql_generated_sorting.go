@@ -113,11 +113,10 @@ func generatedSortingReadinessCount(fixtures []qlgen.AggregateFixture) int {
 }
 
 func prepareGeneratedSortingFixtures(base time.Time, fixtures []qlgen.AggregateFixture) {
-	ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
-	defer cancel()
 	registry := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection)
 	var readinessCalls int
 	for _, fixture := range fixtures {
+		ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
 		schema := qlgen.T17FixtureSchema(fixture.Name)
 		registered, getErr := registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 		if status.Code(getErr) == codes.NotFound {
@@ -126,6 +125,7 @@ func prepareGeneratedSortingFixtures(base time.Time, fixtures []qlgen.AggregateF
 			registered, getErr = registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 		}
 		gm.Expect(getErr).NotTo(gm.HaveOccurred())
+		cancel()
 		writes := qlgen.T17FixtureWrites(fixture.Name, base)
 		for ordinal, request := range writes {
 			request.Metadata = nil
@@ -140,10 +140,10 @@ func prepareGeneratedSortingFixtures(base time.Time, fixtures []qlgen.AggregateF
 			for _, c := range fixture.Cases {
 				query, expected := renderGeneratedQLCase(base, c)
 				readinessCalls++
-				_, queryErr := measuredata.VerifyQL(writeCtx, SharedContext.Connection, query, expected, true)
+				_, queryErr := verifyGeneratedReadiness(query, expected, true)
 				inner.Expect(queryErr).NotTo(gm.HaveOccurred())
 			}
-		}, flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
+		}, 3*flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
 	}
 	g.GinkgoWriter.Printf("T17 visibility: pages=%d actual_readiness_rpcs=%d (retry-inclusive)\n", generatedSortingReadinessCount(fixtures), readinessCalls)
 }

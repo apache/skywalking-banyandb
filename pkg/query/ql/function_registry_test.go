@@ -226,11 +226,17 @@ func TestFunctionRegistryRejectsUnsupportedResult(t *testing.T) {
 func TestFunctionRegistryDefaultIsolation(t *testing.T) {
 	handle := DefaultFunctionRegistry()
 	*handle = *testCallRegistry(t)
-	_, found := DefaultFunctionRegistry().Lookup("NUM")
+	_, found := handle.Lookup("ABS")
 	require.False(t, found)
-	for _, name := range []string{"lower", "Upper", "LENGTH", "trim", "sUbStR", "concat"} {
+	_, found = DefaultFunctionRegistry().Lookup("NUM")
+	require.False(t, found)
+	for name, want := range map[string]FunctionID{
+		"aBs": "ABS", "ceil": "CEIL", "CeIlInG": "CEIL", "floor": "FLOOR",
+		"ROUND": "ROUND", "power": "POWER", "pOw": "POWER", "SQRT": "SQRT",
+		"lower": "LOWER", "Upper": "UPPER", "LENGTH": "LENGTH", "trim": "TRIM", "sUbStR": "SUBSTR", "concat": "CONCAT",
+	} {
 		id, ok := DefaultFunctionRegistry().Lookup(name)
 		require.True(t, ok, name)
-		require.Equal(t, FunctionID(strings.ToUpper(name)), id)
+		require.Equal(t, want, id, name)
 	}
 }

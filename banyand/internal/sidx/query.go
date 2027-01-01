@@ -62,12 +62,18 @@ func (s *sidx) QuerySync(ctx context.Context, req QueryRequest) ([]*QueryRespons
 		return nil, validateErr
 	}
 	s.totalQueries.Add(1)
+	finish := s.rec.beginQuery()
+	results, err := s.querySync(ctx, req)
+	finish(err)
+	return results, err
+}
 
+func (s *sidx) querySync(ctx context.Context, req QueryRequest) ([]*QueryResponse, error) {
 	snap := s.currentSnapshot()
 	if snap == nil {
 		return nil, nil
 	}
-	cursor := NewQueryCursor(ctx, req, []*Snapshot{snap}, s.pm, s.l)
+	cursor := newQueryCursor(ctx, req, []*Snapshot{snap}, s.pm, s.l)
 	defer cursor.Close() //nolint:contextcheck // reference counting cleanup does not require context.
 
 	var results []*QueryResponse
@@ -125,6 +131,8 @@ func (s *batchMetrics) record(chunk *QueryResponse) {
 // runStreamingQuery executes the streaming query workflow and pushes batches to resultsCh.
 func (s *sidx) runStreamingQuery(ctx context.Context, req QueryRequest, resultsCh chan<- *QueryResponse) (err error) {
 	s.totalQueries.Add(1)
+	finish := s.rec.beginQuery()
+	defer func() { finish(err) }()
 
 	ctx, span := startStreamingSpan(ctx, req)
 	defer func() {

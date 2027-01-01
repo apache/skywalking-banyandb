@@ -165,3 +165,22 @@ describe('apiDataSource — IndexRuleBinding encoder/decoder', () => {
     await expect(api.updateIndexRuleBinding('demo_logs', 'b-1', broken)).rejects.toThrow(/missing indexRuleBinding/);
   });
 });
+
+describe('apiDataSource — query results', () => {
+  it('keeps distinct int64 tag values when flattening measure results', async () => {
+    const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+    const ids = [maxSafe, maxSafe + 1n, maxSafe + 2n, -(1n << 63n)].map(String);
+    fetchMock.mockResolvedValueOnce(okJson({
+      measureResult: {
+        dataPoints: ids.map((value) => ({
+          tagFamilies: [{ tags: [{ key: 'host_id', value: { int: { value } } }] }],
+        })),
+      },
+    }));
+
+    const api = await loadApi();
+    const result = await api.runQuery({ query: 'SELECT host_id FROM MEASURE cpu' });
+
+    expect(result.elements.map((row) => row.host_id)).toEqual([Number.MAX_SAFE_INTEGER, ...ids.slice(1)]);
+  });
+});

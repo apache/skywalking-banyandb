@@ -206,8 +206,12 @@ func TestRoundtrip_MeasureSend(t *testing.T) {
 	req.NoError(err)
 	defer r.Close()
 
-	partDirs := findRoundtripPartDirs(groupRoot)
-	req.NotEmpty(partDirs, "expected at least one part dir under %s", groupRoot)
+	// The series index can be saved before the rows are flushed, so wait for the rows too.
+	var partDirs []string
+	require.Eventually(t, func() bool {
+		partDirs = findRoundtripPartDirs(groupRoot)
+		return roundtripPartsRowCount(partDirs) == roundtripE2EPointCount
+	}, roundtripE2EFlushWait, 100*time.Millisecond, "the parts under %s should hold all %d rows", groupRoot, roundtripE2EPointCount)
 
 	// Stop the services so the native sidx writer releases its lock before the
 	// resolver opens it read-only inside replayPart.

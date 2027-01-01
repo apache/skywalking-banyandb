@@ -61,6 +61,9 @@ type SearcherOptions struct {
 	// owner NewStore creates serves; see native.OwnerOptions.TimeMetrics. It
 	// is read only by NewStore, not by NewSearcher.
 	TimeMetrics native.TimeMetrics
+	// Metrics receives the owner's lifecycle events and state changes; see
+	// native.OwnerOptions.Metrics. It is read only by NewStore.
+	Metrics native.OwnerMetrics
 }
 
 // Searcher binds one request context and one immutable native ReadView. The

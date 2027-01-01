@@ -34,6 +34,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query"
+	"github.com/apache/skywalking-banyandb/pkg/query/model"
 )
 
 // blockLease counts the blocks a cursor reads: each one is charged once.
@@ -229,4 +230,87 @@ func TestQueryCursorReportsLateFailures(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		require.False(t, ok)
 	})
+}
+
+// A block that holds the same data more than once returns the row the query meets first in its direction: the smallest key
+// ascending and the largest one descending, among the rows the tag filter matches.
+func TestQueriesKeepTheFirstRowOfRepeatedData(t *testing.T) {
+	s := createTestSIDX(t)
+	defer closeSIDX(t, s)
+	// One part, so the rows of the series are in one block.
+	writeTestData(t, s, []WriteRequest{
+		createTestWriteRequest(1, 1, "a", createTestTag("span", "outer")),
+		createTestWriteRequest(1, 2, "b", createTestTag("span", "inner")),
+		createTestWriteRequest(1, 3, "a", createTestTag("span", "inner")),
+		createTestWriteRequest(1, 4, "a", createTestTag("span", "inner")),
+		createTestWriteRequest(1, 5, "a", createTestTag("span", "outer")),
+	}, 1, 1)
+
+	// inner matches the rows tagged "inner" only, so it rejects both ends of "a".
+	inner := &mockTagFilterMatcher{decoder: testTagValueDecoder, matchFunc: func(tags []*modelv1.Tag) (bool, error) {
+		return len(tags) == 1 && tags[0].GetValue().GetStr().GetValue() == "inner", nil
+	}}
+	for _, tc := range []struct {
+		filter *mockTagFilterMatcher
+		name   string
+		data   []string
+		keys   []int64
+		sort   modelv1.Sort
+	}{
+		{name: "ascending", sort: modelv1.Sort_SORT_ASC, data: []string{"a", "b"}, keys: []int64{1, 2}},
+		{name: "descending", sort: modelv1.Sort_SORT_DESC, data: []string{"a", "b"}, keys: []int64{5, 2}},
+		{name: "ascending filtered", sort: modelv1.Sort_SORT_ASC, filter: inner, data: []string{"b", "a"}, keys: []int64{2, 3}},
+		{name: "descending filtered", sort: modelv1.Sort_SORT_DESC, filter: inner, data: []string{"a", "b"}, keys: []int64{4, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			req := createTestQueryRequest(1)
+			req.Order = &index.OrderBy{Sort: tc.sort}
+			req.MaxBatchSize = 10
+			if tc.filter != nil {
+				req.TagFilter = tc.filter
+				req.TagProjection = []model.TagProjection{{Names: []string{"span"}}}
+			}
+			requireRows := func(responses []*QueryResponse) {
+				var data []string
+				var keys []int64
+				for _, response := range responses {
+					for _, d := range response.Data {
+						data = append(data, string(d))
+					}
+					keys = append(keys, response.Keys...)
+				}
+				require.Equal(t, tc.data, data)
+				require.Equal(t, tc.keys, keys)
+			}
+
+			synced, err := s.QuerySync(ctx, req)
+			require.NoError(t, err)
+			requireRows(synced)
+
+			results, errs := s.StreamingQuery(ctx, req)
+			var streamed []*QueryResponse
+			for response := range results {
+				require.NoError(t, response.Error)
+				streamed = append(streamed, response)
+			}
+			require.NoError(t, <-errs)
+			requireRows(streamed)
+
+			// The cursor returns every row its blocks keep, so each data comes once from a single block.
+			cursor := openTestCursor(ctx, req, s)
+			defer cursor.Close()
+			rows := &QueryResponse{}
+			for {
+				row, ok, nextErr := cursor.Next(ctx)
+				require.NoError(t, nextErr)
+				if !ok {
+					break
+				}
+				rows.Data = append(rows.Data, row.Data)
+				rows.Keys = append(rows.Keys, row.Key)
+			}
+			requireRows([]*QueryResponse{rows})
+		})
+	}
 }

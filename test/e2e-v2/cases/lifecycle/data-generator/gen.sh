@@ -34,7 +34,11 @@ found=false
 for i in {1..60}; do
   if docker exec "$CONTAINER_ID" sh -c '[ -n "$(ls /tmp/measure/data/sw_metricsDay/seg* 2>/dev/null)" ]'; then
     echo "✅ found segment files"
-    sleep 180
+    # OAP writes its aggregated metrics every 25 seconds. The segment files appear
+    # with the first write; wait for one more in case that one was partial.
+    sleep 30
+    # A clean stop flushes the data that is still in memory.
+    docker compose -f "$COMPOSE_FILE" stop -t 60 banyandb
     # copy out data
     docker cp "$CONTAINER_ID":/tmp "$DIR/tmp"
     docker cp "$CONTAINER_ID":/tmp/measure/data/sw_metadata "$DIR/tmp"

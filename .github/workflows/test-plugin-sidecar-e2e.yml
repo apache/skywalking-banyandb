@@ -16,20 +16,11 @@
 
 name: Plugin Sidecar E2E (Kind)
 
-# Self-contained, isolated job (like the plugins publish job in
-# publish-docker.yml): triggers on its own on PRs/pushes that touch plugin
-# packaging paths, with no dependency on the main CI orchestrator. Path
-# filters keep it off unrelated changes; workflow_dispatch allows manual runs.
+# Self-contained: it builds everything it tests. ci.yml calls it in the merge
+# queue, for the paths in PATH_CHECKS of scripts/ci/ci_changes.py. It also runs
+# on every push to main and by hand.
 on:
-  pull_request:
-    paths:
-      - 'plugins/**'
-      - 'pkg/pipeline/sdk/**'
-      - 'banyand/trace/**'
-      - 'banyand/Dockerfile'
-      - 'scripts/build/docker.mk'
-      - 'test/plugin-sidecar/**'
-      - '.github/workflows/test-plugin-sidecar-e2e.yml'
+  workflow_call:
   push:
     branches:
       - main

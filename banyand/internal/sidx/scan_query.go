@@ -29,7 +29,13 @@ func (s *sidx) ScanQuery(ctx context.Context, req ScanQueryRequest) ([]*QueryRes
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
+	finish := s.rec.beginQuery()
+	results, err := s.scanQuery(ctx, req)
+	finish(err)
+	return results, err
+}
 
+func (s *sidx) scanQuery(ctx context.Context, req ScanQueryRequest) ([]*QueryResponse, error) {
 	snap := s.currentSnapshot()
 	if snap == nil {
 		return nil, nil

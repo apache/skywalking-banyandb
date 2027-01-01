@@ -72,7 +72,7 @@ type FunctionRegistry struct {
 var defaultFunctions = newDefaultFunctions()
 
 func newDefaultFunctions() FunctionRegistry {
-	registry, err := NewFunctionRegistry(stringFunctions()...)
+	registry, err := NewFunctionRegistry(append(mathFunctions(), stringFunctions()...)...)
 	if err != nil {
 		panic(err)
 	}
