@@ -41,6 +41,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/grpchelper"
 	"github.com/apache/skywalking-banyandb/pkg/index"
+	"github.com/apache/skywalking-banyandb/pkg/pool"
 )
 
 // TestHandoffRecovery_UnreachableStandInIsQueued loses an owner, which moves the shard to other nodes, and then one of
@@ -209,6 +210,27 @@ func TestHandoffRecovery_MissingClientIsUnreachable(t *testing.T) {
 	c.waitSynced(tst)
 	require.NoError(t, tst.Close())
 	require.Equal(t, []int{3}, c.queued("b"))
+}
+
+// TestHandoffRecovery_MissingClientLeaksNoReaders syncs a part on disk to a node without a client. It compares a global
+// counter, so it must not run in parallel with other tests.
+func TestHandoffRecovery_MissingClientLeaksNoReaders(t *testing.T) {
+	c := newHandoffCluster(t, map[string]uint32{copiesGroup: 1}, "a")
+	noClient := fmt.Errorf("no active client: %w", grpchelper.ErrClientNotFound)
+	c.onConnect = func(string) error { return noClient }
+	mp := generateMemPart()
+	defer releaseMemPart(mp)
+	mp.mustInitFromTraces(tracesWithSpans(3))
+	mp.mustFlush(c.fileSystem, partPath(c.root, 1))
+	pw := newPartWrapper(nil, mustOpenFilePart(1, c.root, c.fileSystem))
+	defer pw.decRef()
+
+	const readers = "fs-bufReader"
+	before := pool.AllRefsCount()[readers]
+	tst := &tsTable{l: c.l, group: copiesGroup, option: option{tire2Client: c.client}}
+	_, err := tst.syncPartsToNode(context.Background(), "a", []*part{pw.p}, nil)
+	require.ErrorIs(t, err, noClient)
+	require.Equal(t, before, pool.AllRefsCount()[readers])
 }
 
 // seriesDocs returns documents with IDs from 1 and entity values of the given size.
