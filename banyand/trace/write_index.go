@@ -23,10 +23,20 @@ import (
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
+	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/encoding"
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
+
+// encodeSeriesIndexMessage builds the payload of data.TopicTraceSidxSeriesWrite: the group name and a timestamp
+// that selects the segment, followed by the marshaled documents.
+func encodeSeriesIndexMessage(group string, timestamp int64, docs []byte) []byte {
+	payload := make([]byte, 0, len(docs)+len(group)+16)
+	payload = encoding.EncodeBytes(payload, convert.StringToBytes(group))
+	payload = encoding.Int64ToBytes(payload, timestamp)
+	return append(payload, docs...)
+}
 
 type seriesIndexCallback struct {
 	l          *logger.Logger
@@ -44,6 +54,8 @@ func (s *seriesIndexCallback) CheckHealth() *common.Error {
 	return nil
 }
 
+// Rev inserts the documents into the series index. It replies with an error when sending the message again may help,
+// such as when the node has not loaded the group yet. A malformed message is only logged.
 func (s *seriesIndexCallback) Rev(_ context.Context, message bus.Message) (resp bus.Message) {
 	data, ok := message.Data().([]byte)
 	if !ok {
@@ -88,7 +100,7 @@ func (s *seriesIndexCallback) Rev(_ context.Context, message bus.Message) (resp 
 	tsdb, err := s.schemaRepo.loadTSDB(group)
 	if err != nil {
 		s.l.Error().Err(err).Str("group", group).Msg("failed to load TSDB for group")
-		return
+		return bus.NewMessage(message.ID(), common.NewError("failed to load TSDB for group %s: %v", group, err))
 	}
 
 	// Use the timestamp to get the segment directly
@@ -96,14 +108,14 @@ func (s *seriesIndexCallback) Rev(_ context.Context, message bus.Message) (resp 
 	segment, err := tsdb.CreateSegmentIfNotExist(segmentTime)
 	if err != nil {
 		s.l.Error().Err(err).Str("group", group).Time("segmentTime", segmentTime).Msg("failed to create segment")
-		return
+		return bus.NewMessage(message.ID(), common.NewError("failed to create segment for group %s: %v", group, err))
 	}
 	defer segment.DecRef()
 
 	// Insert all documents into the segment's index
 	if err := segment.IndexDB().Insert(documents); err != nil {
 		s.l.Error().Err(err).Str("group", group).Int("documentCount", len(documents)).Msg("failed to insert documents to index")
-		return
+		return bus.NewMessage(message.ID(), common.NewError("failed to insert series documents of group %s: %v", group, err))
 	}
 
 	if dl := s.l.Debug(); dl.Enabled() {

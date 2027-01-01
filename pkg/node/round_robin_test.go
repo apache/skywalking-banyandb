@@ -99,6 +99,67 @@ func TestPickConsistentSelectionAfterRemoval(t *testing.T) {
 	assert.Equal(t, "node3", node)
 }
 
+func TestOwnersIncludeNodesThatAreDown(t *testing.T) {
+	selector := NewRoundRobinSelector("test", nil)
+	// group0 takes the first position, so the shard ID alone does not tell where a shard of group1 sits.
+	selector.(*roundRobinSelector).OnAddOrUpdate(schema.Metadata{
+		TypeMeta: schema.TypeMeta{Kind: schema.KindGroup},
+		Spec: &commonv1.Group{
+			Metadata:     &commonv1.Metadata{Name: "group0"},
+			Catalog:      commonv1.Catalog_CATALOG_TRACE,
+			ResourceOpts: &commonv1.ResourceOpts{ShardNum: 1},
+		},
+	})
+	setupGroup(selector)
+	expected := []string{"node3", "node1", "node2"}
+	for _, name := range expected {
+		selector.AddNode(&databasev1.Node{Metadata: &commonv1.Metadata{Name: name}})
+	}
+	for shardID, want := range [][]string{{"node2", "node3"}, {"node1", "node3"}} {
+		for replica := range uint32(2) {
+			picked, err := selector.Pick("group1", "", uint32(shardID), replica)
+			assert.NoError(t, err)
+			assert.Contains(t, want, picked)
+		}
+	}
+
+	selector.RemoveNode(&databasev1.Node{Metadata: &commonv1.Metadata{Name: "node3"}})
+	// node4 is up but not configured. It sorts last, where it takes the second copy of shard 1 from node1.
+	for _, tc := range []struct {
+		available string
+		want      [][]string
+	}{
+		{want: [][]string{{"node2", "node3"}, {"node1", "node3"}}},
+		{available: "node4", want: [][]string{{"node2", "node3"}, {"node3", "node4"}}},
+	} {
+		if tc.available != "" {
+			selector.AddNode(&databasev1.Node{Metadata: &commonv1.Metadata{Name: tc.available}})
+		}
+		for shardID, want := range tc.want {
+			owners, err := selector.Owners("group1", uint32(shardID), 2, expected)
+			assert.NoError(t, err)
+			assert.Equal(t, want, owners)
+		}
+	}
+	assert.Equal(t, []string{"node3", "node1", "node2"}, expected, "the configured list must not be reordered")
+
+	owners, err := selector.Owners("group1", 0, 9, expected)
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"node1", "node2", "node3", "node4"}, owners)
+	_, err = selector.Owners("unknown", 0, 2, expected)
+	assert.Error(t, err)
+}
+
+func TestOwnersWithoutNodes(t *testing.T) {
+	selector := NewRoundRobinSelector("test", nil)
+	setupGroup(selector)
+	_, err := selector.Owners("group1", 0, 1, nil)
+	assert.ErrorIs(t, err, errNoNodesAvailable)
+	owners, err := selector.Owners("group1", 0, 1, []string{"node1"})
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"node1"}, owners)
+}
+
 func TestCleanupGroup(t *testing.T) {
 	selector := &roundRobinSelector{
 		nodes: make([]string, 0),

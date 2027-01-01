@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
@@ -33,10 +34,12 @@ import (
 
 	internalencoding "github.com/apache/skywalking-banyandb/banyand/internal/encoding"
 	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
+	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	pkgbytes "github.com/apache/skywalking-banyandb/pkg/bytes"
 	"github.com/apache/skywalking-banyandb/pkg/cgroups"
 	"github.com/apache/skywalking-banyandb/pkg/encoding"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
+	"github.com/apache/skywalking-banyandb/pkg/index"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/pipeline/sdk"
 	pkgpool "github.com/apache/skywalking-banyandb/pkg/pool"
@@ -1298,6 +1301,7 @@ func (tst *tsTable) mergeParts(fileSystem fs.FileSystem, closeCh <-chan struct{}
 	tf.mustWriteTraceIDFilter(fileSystem, dstPath)
 	tf.reset()
 	tt.mustWriteTagType(fileSystem, dstPath)
+	tst.mustWriteMergedSeriesMetadata(fileSystem, parts, dstPath)
 	pm.MinTimestamp = minTimestamp
 	pm.MaxTimestamp = maxTimestamp
 	pm.QueuedAtUnixNano = oldestQueuedAtUnixNano(parts)
@@ -1326,6 +1330,53 @@ func (tst *tsTable) mergeParts(fileSystem fs.FileSystem, closeCh <-chan struct{}
 	outputPublished = true
 	droppedTransferred = true
 	return newPartWrapper(nil, p), dropped, nil
+}
+
+// mustWriteMergedSeriesMetadata carries the series documents of the merged parts over to the new part.
+// Only the parts of a liaison have them. They are optional, so unreadable ones are skipped.
+func (tst *tsTable) mustWriteMergedSeriesMetadata(fileSystem fs.FileSystem, parts []*partWrapper, dstPath string) {
+	var merged index.Documents
+	seen := make(map[uint64]struct{})
+	for _, pw := range parts {
+		if pw.p.seriesMetadata == nil {
+			continue
+		}
+		docs, err := readSeriesDocs(pw.p.seriesMetadata)
+		if err != nil {
+			tst.l.Warn().Err(err).Uint64("partID", pw.p.partMetadata.ID).Msg("cannot read series metadata, skipping it")
+			continue
+		}
+		for i := range docs {
+			if _, ok := seen[docs[i].DocID]; ok {
+				continue
+			}
+			seen[docs[i].DocID] = struct{}{}
+			merged = append(merged, docs[i])
+		}
+	}
+	if len(merged) == 0 {
+		return
+	}
+	content, err := merged.Marshal()
+	if err != nil {
+		tst.l.Warn().Err(err).Msg("cannot marshal merged series metadata, skipping it")
+		return
+	}
+	fs.MustFlushAtomic(fileSystem, content, filepath.Join(dstPath, seriesMetadataFilename), storage.FilePerm)
+}
+
+func readSeriesDocs(reader fs.Reader) (index.Documents, error) {
+	seqReader := reader.SequentialRead()
+	defer fs.MustClose(seqReader)
+	content, err := io.ReadAll(seqReader)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read series metadata: %w", err)
+	}
+	var docs index.Documents
+	if err = docs.Unmarshal(content); err != nil {
+		return nil, fmt.Errorf("cannot unmarshal series metadata: %w", err)
+	}
+	return docs, nil
 }
 
 var errClosed = fmt.Errorf("the merger is closed")

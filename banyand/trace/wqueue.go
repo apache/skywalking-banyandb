@@ -41,6 +41,9 @@ func newWriteQueue(fileSystem fs.FileSystem, rootPath string, p common.Position,
 	t.group = group
 	t.shardID = shardID
 	t.handoffCtrl = handoffCtrl
+	// The handoff queue keeps a part after this queue has synced and removed it. A new part with the same ID would
+	// pass for the one that is queued already.
+	t.observePartID(handoffCtrl.maxPartID(group, shardID))
 	t.startLoopWithConditionalMerge(epoch)
 	return t, nil
 }

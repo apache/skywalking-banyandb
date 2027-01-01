@@ -320,6 +320,8 @@ func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[
 	if tst.loopCloser != nil && tst.loopCloser.Closed() {
 		return 0, errClosed
 	}
+	// Decided before the sync: an owner that recovers while it runs is not in nodes and would miss the parts.
+	offlineNodes := tst.offlineShardOwners(nodes)
 
 	sidxMap := tst.getAllSidx()
 
@@ -374,7 +376,7 @@ func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[
 	}
 
 	// After sync attempts, enqueue parts for offline nodes
-	tst.enqueueForOfflineNodes(nodes, partsToSync, partIDsToSync)
+	tst.enqueueForOfflineNodes(offlineNodes, partsToSync, partIDsToSync)
 
 	// If there are failed parts, use the retry handler
 	var failedCount int

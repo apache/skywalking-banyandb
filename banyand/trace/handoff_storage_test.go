@@ -18,13 +18,13 @@
 package trace
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,6 +32,7 @@ import (
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
+	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/test"
@@ -48,6 +49,10 @@ func (f *fakeQueueClient) HealthyNodes() []string {
 }
 
 func (f *fakeQueueClient) NewChunkedSyncClient(string, uint32) (queue.ChunkedSyncClient, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (f *fakeQueueClient) Publish(context.Context, bus.Topic, ...bus.Message) (bus.Future, error) {
 	return nil, errors.New("not implemented")
 }
 
@@ -100,19 +105,13 @@ func TestHandoffNodeQueue_EnqueueCore(t *testing.T) {
 	nodeQueue, err := newHandoffNodeQueue("node1.example.com:17912", queueRoot, fileSystem, l)
 	require.NoError(t, err)
 
-	// Test enqueue core part
-	meta := &handoffMetadata{
-		EnqueueTimestamp: time.Now().UnixNano(),
-		Group:            "default",
-		ShardID:          0,
-		PartType:         PartTypeCore,
-	}
+	key := handoffPartKey{Group: "default", PartID: partID}
 
-	err = nodeQueue.enqueue(partID, PartTypeCore, sourcePath, meta)
+	_, err = nodeQueue.enqueue(key, []handoffSource{{partType: PartTypeCore, path: sourcePath}})
 	require.NoError(t, err)
 
 	// Verify nested structure: <partID>/core/
-	dstPath := nodeQueue.getPartTypePath(partID, PartTypeCore)
+	dstPath := nodeQueue.getPartTypePath(key, PartTypeCore)
 	entries := fileSystem.ReadDir(dstPath)
 	assert.NotEmpty(t, entries)
 
@@ -138,23 +137,16 @@ func TestHandoffNodeQueue_EnqueueMultiplePartTypes(t *testing.T) {
 	require.NoError(t, err)
 
 	// Enqueue core part
-	meta := &handoffMetadata{
-		EnqueueTimestamp: time.Now().UnixNano(),
-		Group:            "default",
-		ShardID:          0,
-		PartType:         PartTypeCore,
-	}
-	err = nodeQueue.enqueue(partID, PartTypeCore, sourcePath, meta)
+	key := handoffPartKey{Group: "default", PartID: partID}
+	_, err = nodeQueue.enqueue(key, []handoffSource{{partType: PartTypeCore, path: sourcePath}})
 	require.NoError(t, err)
 
 	// Enqueue sidx part (simulated with same source)
-	meta.PartType = "sidx_trace_id"
-	err = nodeQueue.enqueue(partID, "sidx_trace_id", sourcePath, meta)
+	_, err = nodeQueue.enqueue(key, []handoffSource{{partType: "sidx_trace_id", path: sourcePath}})
 	require.NoError(t, err)
 
 	// Enqueue another sidx part
-	meta.PartType = "sidx_service"
-	err = nodeQueue.enqueue(partID, "sidx_service", sourcePath, meta)
+	_, err = nodeQueue.enqueue(key, []handoffSource{{partType: "sidx_service", path: sourcePath}})
 	require.NoError(t, err)
 
 	// List pending - should have 3 part types for same partID
@@ -192,17 +184,11 @@ func TestHandoffNodeQueue_Complete(t *testing.T) {
 	require.NoError(t, err)
 
 	// Enqueue core and sidx parts
-	meta := &handoffMetadata{
-		EnqueueTimestamp: time.Now().UnixNano(),
-		Group:            "default",
-		ShardID:          0,
-		PartType:         PartTypeCore,
-	}
-	err = nodeQueue.enqueue(partID, PartTypeCore, sourcePath, meta)
+	key := handoffPartKey{Group: "default", PartID: partID}
+	_, err = nodeQueue.enqueue(key, []handoffSource{{partType: PartTypeCore, path: sourcePath}})
 	require.NoError(t, err)
 
-	meta.PartType = "sidx_trace_id"
-	err = nodeQueue.enqueue(partID, "sidx_trace_id", sourcePath, meta)
+	_, err = nodeQueue.enqueue(key, []handoffSource{{partType: "sidx_trace_id", path: sourcePath}})
 	require.NoError(t, err)
 
 	// Verify both are pending
@@ -211,7 +197,7 @@ func TestHandoffNodeQueue_Complete(t *testing.T) {
 	assert.Len(t, pending, 2)
 
 	// Complete core part only
-	err = nodeQueue.complete(partID, PartTypeCore)
+	err = nodeQueue.complete(key, PartTypeCore)
 	require.NoError(t, err)
 
 	// Verify only sidx remains
@@ -221,7 +207,7 @@ func TestHandoffNodeQueue_Complete(t *testing.T) {
 	assert.Equal(t, "sidx_trace_id", pending[0].PartType)
 
 	// Complete remaining part
-	err = nodeQueue.complete(partID, "sidx_trace_id")
+	err = nodeQueue.complete(key, "sidx_trace_id")
 	require.NoError(t, err)
 
 	// Verify nothing pending
@@ -230,80 +216,9 @@ func TestHandoffNodeQueue_Complete(t *testing.T) {
 	assert.Len(t, pending, 0)
 
 	// Verify partID directory is also removed
-	partIDDir := nodeQueue.getPartIDDir(partID)
+	partIDDir := nodeQueue.getPartDir(key)
 	_, err = os.Stat(partIDDir)
 	assert.True(t, os.IsNotExist(err))
-}
-
-func TestHandoffNodeQueue_CompleteAll(t *testing.T) {
-	tempDir, fileSystem, l := setupHandoffTest(t)
-
-	// Create source part
-	sourceRoot := filepath.Join(tempDir, "source")
-	fileSystem.MkdirIfNotExist(sourceRoot, storage.DirPerm)
-	partID := uint64(0x1d)
-	sourcePath := createTestPart(t, fileSystem, sourceRoot, partID)
-
-	// Create handoff node queue
-	queueRoot := filepath.Join(tempDir, "handoff", "node1")
-	nodeQueue, err := newHandoffNodeQueue("node1.example.com:17912", queueRoot, fileSystem, l)
-	require.NoError(t, err)
-
-	// Enqueue multiple part types
-	meta := &handoffMetadata{
-		EnqueueTimestamp: time.Now().UnixNano(),
-		Group:            "default",
-		ShardID:          0,
-		PartType:         PartTypeCore,
-	}
-	err = nodeQueue.enqueue(partID, PartTypeCore, sourcePath, meta)
-	require.NoError(t, err)
-	err = nodeQueue.enqueue(partID, "sidx_trace_id", sourcePath, meta)
-	require.NoError(t, err)
-	err = nodeQueue.enqueue(partID, "sidx_service", sourcePath, meta)
-	require.NoError(t, err)
-
-	// Verify all are pending
-	pending, err := nodeQueue.listPending()
-	require.NoError(t, err)
-	assert.Len(t, pending, 3)
-
-	// Complete all at once
-	err = nodeQueue.completeAll(partID)
-	require.NoError(t, err)
-
-	// Verify nothing pending
-	pending, err = nodeQueue.listPending()
-	require.NoError(t, err)
-	assert.Len(t, pending, 0)
-}
-
-func TestHandoffController_EnqueueForNodes(t *testing.T) {
-	tempDir, fileSystem, l := setupHandoffTest(t)
-
-	// Create source part
-	sourceRoot := filepath.Join(tempDir, "source")
-	fileSystem.MkdirIfNotExist(sourceRoot, storage.DirPerm)
-	partID := uint64(0x1e)
-	sourcePath := createTestPart(t, fileSystem, sourceRoot, partID)
-
-	// Create handoff controller
-	offlineNodes := []string{"node1.example.com:17912", "node2.example.com:17912"}
-	controller, err := newHandoffController(fileSystem, tempDir, nil, offlineNodes, 0, l, nil)
-	require.NoError(t, err)
-
-	// Enqueue for multiple nodes
-	err = controller.enqueueForNodes(offlineNodes, partID, PartTypeCore, sourcePath, "default", 0)
-	require.NoError(t, err)
-
-	// Verify both nodes have the part
-	for _, nodeAddr := range offlineNodes {
-		pending, err := controller.listPendingForNode(nodeAddr)
-		require.NoError(t, err)
-		assert.Len(t, pending, 1)
-		assert.Equal(t, partID, pending[0].PartID)
-		assert.Equal(t, PartTypeCore, pending[0].PartType)
-	}
 }
 
 func TestHandoffController_GetPartPath(t *testing.T) {
@@ -325,7 +240,7 @@ func TestHandoffController_GetPartPath(t *testing.T) {
 	require.NoError(t, err)
 
 	// Get part path
-	partPath := controller.getPartPath(nodeAddr, partID, PartTypeCore)
+	partPath := controller.getPartPath(nodeAddr, handoffPartKey{Group: "default", PartID: partID}, PartTypeCore)
 	assert.NotEmpty(t, partPath)
 
 	// Verify path exists
@@ -524,12 +439,12 @@ func TestHandoffController_SizeTracking(t *testing.T) {
 	tester.Equal(uint64(6*1024*1024), hc.getTotalSize())
 
 	// Complete first part
-	err = hc.completeSend("node1:17912", partID, PartTypeCore)
+	err = hc.completeSend("node1:17912", handoffPartKey{Group: "group1", PartID: partID, ShardID: 1}, PartTypeCore)
 	tester.NoError(err)
 	tester.Equal(uint64(3*1024*1024), hc.getTotalSize())
 
 	// Complete second part
-	err = hc.completeSend("node1:17912", partID+1, PartTypeCore)
+	err = hc.completeSend("node1:17912", handoffPartKey{Group: "group1", PartID: partID + 1, ShardID: 1}, PartTypeCore)
 	tester.NoError(err)
 	tester.Equal(uint64(0), hc.getTotalSize())
 }
@@ -575,7 +490,7 @@ func TestHandoffController_NodeQueueHelpers(t *testing.T) {
 	tester.NoError(err)
 	tester.Greater(queueSize, uint64(0))
 
-	err = hc.completeSendAll(node, partID)
+	err = hc.completeSend(node, handoffPartKey{Group: "group1", PartID: partID, ShardID: 1}, PartTypeCore)
 	tester.NoError(err)
 
 	queueSize, err = hc.getNodeQueueSize(node)

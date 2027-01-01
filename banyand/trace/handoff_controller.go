@@ -32,6 +32,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
+	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/bytes"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
@@ -43,10 +44,11 @@ type handoffController struct {
 	fileSystem              fs.FileSystem
 	tire2Client             queueClient
 	resolveShardAssignments func(group string, shardID uint32) ([]string, error)
-	inFlightSends           map[string]map[uint64]struct{}
+	inFlightSends           map[string]map[handoffPartKey]struct{}
 	l                       *logger.Logger
 	replayTriggerChan       chan string
 	nodeQueues              map[string]*handoffNodeQueue
+	maxPartIDs              map[handoffShard]uint64
 	replayStopChan          chan struct{}
 	replayCancel            context.CancelFunc
 	healthyNodes            map[string]struct{}
@@ -72,10 +74,17 @@ type nodeStatusChange struct {
 	isOnline bool
 }
 
-// queueClient interface combines health checking and sync client creation.
+// queueClient interface combines health checking, publishing and sync client creation.
 type queueClient interface {
+	bus.Publisher
 	HealthyNodes() []string
 	NewChunkedSyncClient(node string, chunkSize uint32) (queue.ChunkedSyncClient, error)
+}
+
+// handoffShard identifies a shard, which numbers its parts on its own.
+type handoffShard struct {
+	group   string
+	shardID uint32
 }
 
 // newHandoffController creates a new handoff controller.
@@ -99,6 +108,7 @@ func newHandoffController(fileSystem fs.FileSystem, root string, tire2Client que
 		l:                       l,
 		fileSystem:              fileSystem,
 		nodeQueues:              make(map[string]*handoffNodeQueue),
+		maxPartIDs:              make(map[handoffShard]uint64),
 		root:                    handoffRoot,
 		tire2Client:             tire2Client,
 		allDataNodes:            dataNodeList,
@@ -108,7 +118,7 @@ func newHandoffController(fileSystem fs.FileSystem, root string, tire2Client que
 		checkInterval:           5 * time.Second,
 		replayStopChan:          make(chan struct{}),
 		replayTriggerChan:       make(chan string, 100),
-		inFlightSends:           make(map[string]map[uint64]struct{}),
+		inFlightSends:           make(map[string]map[handoffPartKey]struct{}),
 		replayBatchSize:         10,
 		replayPollInterval:      1 * time.Second,
 		maxTotalSizeBytes:       maxTotalSizeBytes,
@@ -176,7 +186,8 @@ func (hc *handoffController) loadExistingQueues() error {
 		}
 		var queueSize uint64
 		for _, ptp := range pending {
-			meta, err := nodeQueue.getMetadata(ptp.PartID, ptp.PartType)
+			hc.observePartID(ptp.handoffPartKey)
+			meta, err := nodeQueue.getMetadata(ptp.handoffPartKey, ptp.PartType)
 			if err != nil {
 				hc.l.Warn().Err(err).
 					Str("node", nodeAddr).
@@ -218,12 +229,29 @@ func (hc *handoffController) loadExistingQueues() error {
 	return nil
 }
 
-// enqueueForNode adds a part to the handoff queue for a specific node.
+// enqueueForNode adds one type of a part to the handoff queue for a specific node.
 func (hc *handoffController) enqueueForNode(nodeAddr string, partID uint64, partType string, sourcePath string,
 	group string, shardID uint32,
 ) error {
-	// Read part size from metadata
-	partSize := hc.readPartSizeFromMetadata(sourcePath, partType)
+	return hc.enqueuePartForNode(nodeAddr, handoffPartKey{Group: group, PartID: partID, ShardID: shardID},
+		[]handoffSource{hc.newSource(partType, sourcePath)})
+}
+
+// newSource describes one type of a part to enqueue, with the size its metadata records.
+func (hc *handoffController) newSource(partType, sourcePath string) handoffSource {
+	return handoffSource{
+		partType:  partType,
+		path:      sourcePath,
+		sizeBytes: hc.readPartSizeFromMetadata(sourcePath, partType),
+	}
+}
+
+// enqueuePartForNode adds a part to the handoff queue for a specific node: all the given types or none.
+func (hc *handoffController) enqueuePartForNode(nodeAddr string, key handoffPartKey, sources []handoffSource) error {
+	var partSize uint64
+	for _, source := range sources {
+		partSize += source.sizeBytes
+	}
 
 	// Atomically check and reserve size to prevent TOCTOU race between check and update.
 	if !hc.tryReserveSize(partSize) {
@@ -235,83 +263,33 @@ func (hc *handoffController) enqueueForNode(nodeAddr string, partID uint64, part
 	hc.mu.Lock()
 	defer hc.mu.Unlock()
 
-	meta := &handoffMetadata{
-		EnqueueTimestamp: time.Now().UnixNano(),
-		Group:            group,
-		ShardID:          shardID,
-		PartType:         partType,
-		PartSizeBytes:    partSize,
-	}
-
 	nodeQueue, err := hc.getOrCreateNodeQueue(nodeAddr)
 	if err != nil {
 		hc.updateTotalSize(-int64(partSize))
 		return fmt.Errorf("failed to get node queue for %s: %w", nodeAddr, err)
 	}
 
-	if enqueueErr := nodeQueue.enqueue(partID, partType, sourcePath, meta); enqueueErr != nil {
-		hc.updateTotalSize(-int64(partSize))
-		return enqueueErr
-	}
-
-	return nil
+	hc.observePartID(key)
+	addedSize, err := nodeQueue.enqueue(key, sources)
+	// Give back what was reserved for types that are queued already or could not be added.
+	hc.updateTotalSize(-int64(partSize - addedSize))
+	return err
 }
 
-// enqueueForNodes adds a part to the handoff queues for multiple offline nodes.
-func (hc *handoffController) enqueueForNodes(offlineNodes []string, partID uint64, partType string, sourcePath string,
-	group string, shardID uint32,
-) error {
-	meta := &handoffMetadata{
-		EnqueueTimestamp: time.Now().UnixNano(),
-		Group:            group,
-		ShardID:          shardID,
-		PartType:         partType,
+// observePartID records the ID of a queued part. Caller must hold hc.mu lock, except while hc is created.
+func (hc *handoffController) observePartID(key handoffPartKey) {
+	shard := handoffShard{group: key.Group, shardID: key.ShardID}
+	hc.maxPartIDs[shard] = max(hc.maxPartIDs[shard], key.PartID)
+}
+
+// maxPartID returns the highest ID among the parts of a shard that were queued for any node, or 0.
+func (hc *handoffController) maxPartID(group string, shardID common.ShardID) uint64 {
+	if hc == nil {
+		return 0
 	}
-
-	hc.mu.Lock()
-	defer hc.mu.Unlock()
-
-	var firstErr error
-	successCount := 0
-
-	// For each offline node, create hard-linked copy
-	for _, nodeAddr := range offlineNodes {
-		nodeQueue, err := hc.getOrCreateNodeQueue(nodeAddr)
-		if err != nil {
-			hc.l.Error().Err(err).Str("node", nodeAddr).Msg("failed to get node queue")
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-
-		if err := nodeQueue.enqueue(partID, partType, sourcePath, meta); err != nil {
-			hc.l.Error().Err(err).Str("node", nodeAddr).Uint64("partId", partID).Str("partType", partType).
-				Msg("failed to enqueue part")
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-
-		successCount++
-	}
-
-	if successCount > 0 {
-		hc.l.Info().
-			Int("successCount", successCount).
-			Int("totalNodes", len(offlineNodes)).
-			Uint64("partId", partID).
-			Str("partType", partType).
-			Msg("part enqueued to handoff queues")
-	}
-
-	// Return error only if all enqueues failed
-	if successCount == 0 && firstErr != nil {
-		return firstErr
-	}
-
-	return nil
+	hc.mu.RLock()
+	defer hc.mu.RUnlock()
+	return hc.maxPartIDs[handoffShard{group: group, shardID: uint32(shardID)}]
 }
 
 // getOrCreateNodeQueue gets an existing node queue or creates a new one.
@@ -349,7 +327,7 @@ func (hc *handoffController) listPendingForNode(nodeAddr string) ([]partTypePair
 }
 
 // getPartPath returns the path to a specific part type directory in a node's handoff queue.
-func (hc *handoffController) getPartPath(nodeAddr string, partID uint64, partType string) string {
+func (hc *handoffController) getPartPath(nodeAddr string, key handoffPartKey, partType string) string {
 	hc.mu.RLock()
 	defer hc.mu.RUnlock()
 
@@ -358,11 +336,11 @@ func (hc *handoffController) getPartPath(nodeAddr string, partID uint64, partTyp
 		return ""
 	}
 
-	return nodeQueue.getPartTypePath(partID, partType)
+	return nodeQueue.getPartTypePath(key, partType)
 }
 
 // getPartMetadata returns the handoff metadata for a specific part type.
-func (hc *handoffController) getPartMetadata(nodeAddr string, partID uint64, partType string) (*handoffMetadata, error) {
+func (hc *handoffController) getPartMetadata(nodeAddr string, key handoffPartKey, partType string) (*handoffMetadata, error) {
 	hc.mu.RLock()
 	defer hc.mu.RUnlock()
 
@@ -371,14 +349,14 @@ func (hc *handoffController) getPartMetadata(nodeAddr string, partID uint64, par
 		return nil, fmt.Errorf("node queue not found for %s", nodeAddr)
 	}
 
-	return nodeQueue.getMetadata(partID, partType)
+	return nodeQueue.getMetadata(key, partType)
 }
 
 // completeSend removes a specific part type from a node's handoff queue after successful delivery.
-func (hc *handoffController) completeSend(nodeAddr string, partID uint64, partType string) error {
+func (hc *handoffController) completeSend(nodeAddr string, key handoffPartKey, partType string) error {
 	// Get part size before removing
 	var partSize uint64
-	meta, err := hc.getPartMetadata(nodeAddr, partID, partType)
+	meta, err := hc.getPartMetadata(nodeAddr, key, partType)
 	if err == nil && meta.PartSizeBytes > 0 {
 		partSize = meta.PartSizeBytes
 	}
@@ -391,7 +369,7 @@ func (hc *handoffController) completeSend(nodeAddr string, partID uint64, partTy
 		return fmt.Errorf("node queue not found for %s", nodeAddr)
 	}
 
-	if err := nodeQueue.complete(partID, partType); err != nil {
+	if err := nodeQueue.complete(key, partType); err != nil {
 		return err
 	}
 
@@ -401,19 +379,6 @@ func (hc *handoffController) completeSend(nodeAddr string, partID uint64, partTy
 	}
 
 	return nil
-}
-
-// completeSendAll removes all part types for a given partID from a node's handoff queue.
-func (hc *handoffController) completeSendAll(nodeAddr string, partID uint64) error {
-	hc.mu.RLock()
-	defer hc.mu.RUnlock()
-
-	nodeQueue, exists := hc.nodeQueues[nodeAddr]
-	if !exists {
-		return fmt.Errorf("node queue not found for %s", nodeAddr)
-	}
-
-	return nodeQueue.completeAll(partID)
 }
 
 // getNodeQueueSize returns the total size of pending parts for a specific node.
@@ -461,6 +426,15 @@ func (hc *handoffController) calculateOfflineNodes(onlineNodes []string, group s
 		onlineSet[node] = struct{}{}
 	}
 
+	// Ask the client instead of the polled status: a node that has just gone down still looks healthy there,
+	// and its parts of that moment would be lost to it.
+	healthySet := make(map[string]struct{})
+	if hc.tire2Client != nil {
+		for _, node := range hc.tire2Client.HealthyNodes() {
+			healthySet[node] = struct{}{}
+		}
+	}
+
 	candidates := hc.nodesForShard(group, uint32(shardID))
 	seen := make(map[string]struct{}, len(candidates))
 	var offlineNodes []string
@@ -473,13 +447,10 @@ func (hc *handoffController) calculateOfflineNodes(onlineNodes []string, group s
 		if _, isOnline := onlineSet[node]; isOnline {
 			continue
 		}
-		if !hc.isNodeHealthy(node) {
-			offlineNodes = append(offlineNodes, node)
+		if _, isHealthy := healthySet[node]; isHealthy {
 			continue
 		}
-		if hc.tire2Client == nil {
-			offlineNodes = append(offlineNodes, node)
-		}
+		offlineNodes = append(offlineNodes, node)
 	}
 
 	return offlineNodes
@@ -508,42 +479,31 @@ func (hc *handoffController) enqueueForOfflineNodes(
 		offlineNodes = filtered
 	}
 
+	// The secondary indexes of a part are queued with it: a data node cannot use them on their own.
+	sidxSources := make(map[uint64][]handoffSource, len(coreParts))
+	for sidxName, parts := range sidxParts {
+		for _, sidxInfo := range parts {
+			sidxSources[sidxInfo.partID] = append(sidxSources[sidxInfo.partID], hc.newSource(sidxName, sidxInfo.path))
+		}
+	}
+
 	// Track enqueue statistics
-	totalCoreEnqueued := 0
-	totalSidxEnqueued := 0
+	totalEnqueued := 0
 	var lastErr error
 
-	// For each offline node, enqueue all parts
-	for _, nodeAddr := range offlineNodes {
-		// Enqueue core parts
-		for _, coreInfo := range coreParts {
-			err := hc.enqueueForNode(nodeAddr, coreInfo.partID, PartTypeCore, coreInfo.path, coreInfo.group, uint32(coreInfo.shardID))
-			if err != nil {
+	for _, coreInfo := range coreParts {
+		key := handoffPartKey{Group: coreInfo.group, PartID: coreInfo.partID, ShardID: uint32(coreInfo.shardID)}
+		sources := append([]handoffSource{hc.newSource(PartTypeCore, coreInfo.path)}, sidxSources[coreInfo.partID]...)
+		for _, nodeAddr := range offlineNodes {
+			if err := hc.enqueuePartForNode(nodeAddr, key, sources); err != nil {
 				hc.l.Warn().Err(err).
 					Str("node", nodeAddr).
 					Uint64("partID", coreInfo.partID).
-					Msg("failed to enqueue core part")
+					Msg("failed to enqueue part")
 				lastErr = err
-			} else {
-				totalCoreEnqueued++
+				continue
 			}
-		}
-
-		// Enqueue sidx parts
-		for sidxName, parts := range sidxParts {
-			for _, sidxInfo := range parts {
-				err := hc.enqueueForNode(nodeAddr, sidxInfo.partID, sidxName, sidxInfo.path, sidxInfo.group, uint32(sidxInfo.shardID))
-				if err != nil {
-					hc.l.Warn().Err(err).
-						Str("node", nodeAddr).
-						Str("sidx", sidxName).
-						Uint64("partID", sidxInfo.partID).
-						Msg("failed to enqueue sidx part")
-					lastErr = err
-				} else {
-					totalSidxEnqueued++
-				}
-			}
+			totalEnqueued++
 		}
 	}
 
@@ -552,8 +512,7 @@ func (hc *handoffController) enqueueForOfflineNodes(
 		Int("offlineNodes", len(offlineNodes)).
 		Str("group", group).
 		Uint32("shardID", shardID).
-		Int("corePartsEnqueued", totalCoreEnqueued).
-		Int("sidxPartsEnqueued", totalSidxEnqueued).
+		Int("partsEnqueued", totalEnqueued).
 		Msg("enqueued parts for offline nodes")
 
 	return lastErr
@@ -631,7 +590,7 @@ func (hc *handoffController) deletePartsByGroup(group string) {
 			continue
 		}
 		for _, ptp := range pending {
-			meta, metaErr := nodeQueue.getMetadata(ptp.PartID, ptp.PartType)
+			meta, metaErr := nodeQueue.getMetadata(ptp.handoffPartKey, ptp.PartType)
 			if metaErr != nil {
 				hc.l.Warn().Err(metaErr).
 					Str("node", nodeAddr).
@@ -643,7 +602,7 @@ func (hc *handoffController) deletePartsByGroup(group string) {
 			if meta.Group != group {
 				continue
 			}
-			if completeErr := nodeQueue.complete(ptp.PartID, ptp.PartType); completeErr != nil {
+			if completeErr := nodeQueue.complete(ptp.handoffPartKey, ptp.PartType); completeErr != nil {
 				hc.l.Warn().Err(completeErr).
 					Str("node", nodeAddr).
 					Uint64("partID", ptp.PartID).
@@ -1040,91 +999,167 @@ func (hc *handoffController) replayBatchForNode(ctx context.Context, nodeAddr st
 		return 0, nil
 	}
 
-	// Limit to batch size
-	if len(pending) > maxParts {
-		pending = pending[:maxParts]
+	// A part travels with its secondary indexes, so the batch counts parts and not part types
+	parts := groupPendingParts(pending)
+	if len(parts) > maxParts {
+		parts = parts[:maxParts]
 	}
 
 	successCount := 0
 
-	for _, ptp := range pending {
+	for _, part := range parts {
 		// Check if already in-flight
-		if hc.isInFlight(nodeAddr, ptp.PartID) {
+		if hc.isInFlight(nodeAddr, part.key) {
 			hc.l.Debug().
 				Str("node", nodeAddr).
-				Uint64("partID", ptp.PartID).
-				Str("partType", ptp.PartType).
+				Uint64("partID", part.key.PartID).
 				Msg("skipping in-flight part")
 			continue
 		}
 
-		// Mark as in-flight
-		hc.markInFlight(nodeAddr, ptp.PartID, true)
-
-		// Read part from handoff queue
-		streamingPart, release, err := hc.readPartFromHandoff(nodeAddr, ptp.PartID, ptp.PartType)
-		if err != nil {
-			hc.l.Error().Err(err).
+		hc.markInFlight(nodeAddr, part.key, true)
+		replayErr := hc.replayPart(ctx, nodeAddr, part)
+		hc.markInFlight(nodeAddr, part.key, false)
+		if replayErr != nil {
+			hc.l.Warn().Err(replayErr).
 				Str("node", nodeAddr).
-				Uint64("partID", ptp.PartID).
-				Str("partType", ptp.PartType).
-				Msg("failed to read part from handoff")
-			hc.markInFlight(nodeAddr, ptp.PartID, false)
+				Str("group", part.key.Group).
+				Uint32("shardID", part.key.ShardID).
+				Uint64("partID", part.key.PartID).
+				Strs("partTypes", part.partTypes).
+				Msg("failed to replay part")
 			continue
 		}
-
-		// Send part to node
-		err = hc.sendPartToNode(ctx, nodeAddr, streamingPart)
-		release()
-		if err != nil {
-			hc.l.Warn().Err(err).
-				Str("node", nodeAddr).
-				Uint64("partID", ptp.PartID).
-				Str("partType", ptp.PartType).
-				Msg("failed to send part during replay")
-			hc.markInFlight(nodeAddr, ptp.PartID, false)
-			continue
-		}
-
-		// Mark as complete
-		if err := hc.completeSend(nodeAddr, ptp.PartID, ptp.PartType); err != nil {
-			hc.l.Warn().Err(err).
-				Str("node", nodeAddr).
-				Uint64("partID", ptp.PartID).
-				Str("partType", ptp.PartType).
-				Msg("failed to mark part as complete")
-		}
-
-		// Remove from in-flight
-		hc.markInFlight(nodeAddr, ptp.PartID, false)
 
 		successCount++
-
-		hc.l.Info().
-			Str("node", nodeAddr).
-			Uint64("partID", ptp.PartID).
-			Str("partType", ptp.PartType).
-			Msg("successfully replayed part")
 	}
 
 	return successCount, nil
 }
 
+// pendingPart is a part in a handoff queue with all its types, the core part first.
+type pendingPart struct {
+	partTypes []string
+	key       handoffPartKey
+}
+
+// groupPendingParts gathers the types of each part and keeps the order of the parts.
+func groupPendingParts(pending []partTypePair) []pendingPart {
+	var parts []pendingPart
+	index := make(map[handoffPartKey]int, len(pending))
+	for _, ptp := range pending {
+		i, ok := index[ptp.handoffPartKey]
+		if !ok {
+			i = len(parts)
+			index[ptp.handoffPartKey] = i
+			parts = append(parts, pendingPart{key: ptp.handoffPartKey})
+		}
+		if ptp.PartType == PartTypeCore {
+			parts[i].partTypes = append([]string{PartTypeCore}, parts[i].partTypes...)
+			continue
+		}
+		parts[i].partTypes = append(parts[i].partTypes, ptp.PartType)
+	}
+	return parts
+}
+
+// replayPart sends a part and its secondary indexes to a node in one session, because the node gives up
+// indexes that arrive without their core part, and then removes them from the queue.
+func (hc *handoffController) replayPart(ctx context.Context, nodeAddr string, part pendingPart) error {
+	if part.partTypes[0] != PartTypeCore {
+		// Left by an earlier version, which sent and removed each type on its own, or by an interrupted completePart.
+		hc.l.Warn().
+			Str("node", nodeAddr).
+			Uint64("partID", part.key.PartID).
+			Strs("partTypes", part.partTypes).
+			Msg("dropping queued secondary indexes without a core part")
+		return hc.completePart(nodeAddr, part)
+	}
+
+	streamingParts := make([]queue.StreamingPartData, 0, len(part.partTypes))
+	for _, partType := range part.partTypes {
+		streamingPart, release, err := hc.readPartFromHandoff(nodeAddr, part.key, partType)
+		if err != nil {
+			return fmt.Errorf("failed to read part type %s from handoff: %w", partType, err)
+		}
+		defer release()
+		streamingParts = append(streamingParts, *streamingPart)
+	}
+
+	if err := hc.sendSeriesDocs(ctx, nodeAddr, part.key, streamingParts[0].MinTimestamp); err != nil {
+		return err
+	}
+	if err := hc.sendPartsToNode(ctx, nodeAddr, streamingParts); err != nil {
+		return err
+	}
+	if err := hc.completePart(nodeAddr, part); err != nil {
+		return err
+	}
+
+	hc.l.Info().
+		Str("node", nodeAddr).
+		Str("group", part.key.Group).
+		Uint32("shardID", part.key.ShardID).
+		Uint64("partID", part.key.PartID).
+		Strs("partTypes", part.partTypes).
+		Msg("successfully replayed part")
+	return nil
+}
+
+// sendSeriesDocs sends the series documents saved in a queued core part to a node. The write path publishes them
+// only to the nodes that are up, and a node can't resolve the series of its secondary indexes without them.
+// Inserting a document that exists is a no-op, so they may be sent again when the replay is retried.
+func (hc *handoffController) sendSeriesDocs(ctx context.Context, nodeAddr string, key handoffPartKey, minTimestamp int64) error {
+	docsPath := filepath.Join(hc.getPartPath(nodeAddr, key, PartTypeCore), seriesMetadataFilename)
+	docs, err := hc.fileSystem.Read(docsPath)
+	if err != nil {
+		var fsErr *fs.FileSystemError
+		if errors.As(err, &fsErr) && fsErr.Code == fs.IsNotExistError {
+			return nil
+		}
+		return fmt.Errorf("failed to read series documents from handoff: %w", err)
+	}
+	if len(docs) == 0 {
+		return nil
+	}
+	message := bus.NewMessageWithNodeAndGroup(bus.MessageID(time.Now().UnixNano()), nodeAddr, key.Group,
+		encodeSeriesIndexMessage(key.Group, minTimestamp, docs))
+	future, err := hc.tire2Client.Publish(ctx, data.TopicTraceSidxSeriesWrite, message)
+	if err != nil {
+		return fmt.Errorf("failed to publish series documents: %w", err)
+	}
+	if _, err = future.Get(); err != nil {
+		return fmt.Errorf("failed to get response from publish series documents: %w", err)
+	}
+	return nil
+}
+
+// completePart removes all types of a part from a node's handoff queue. The core part goes first: if a
+// crash interrupts this, the indexes left behind are dropped, while a core part would be sent without them.
+func (hc *handoffController) completePart(nodeAddr string, part pendingPart) error {
+	for _, partType := range part.partTypes {
+		if err := hc.completeSend(nodeAddr, part.key, partType); err != nil {
+			return fmt.Errorf("failed to mark part as complete: %w", err)
+		}
+	}
+	return nil
+}
+
 // markInFlight marks a part as being sent (or removes the mark).
-func (hc *handoffController) markInFlight(nodeAddr string, partID uint64, inFlight bool) {
+func (hc *handoffController) markInFlight(nodeAddr string, key handoffPartKey, inFlight bool) {
 	hc.inFlightMu.Lock()
 	defer hc.inFlightMu.Unlock()
 
 	if inFlight {
 		// Add to in-flight set
 		if hc.inFlightSends[nodeAddr] == nil {
-			hc.inFlightSends[nodeAddr] = make(map[uint64]struct{})
+			hc.inFlightSends[nodeAddr] = make(map[handoffPartKey]struct{})
 		}
-		hc.inFlightSends[nodeAddr][partID] = struct{}{}
+		hc.inFlightSends[nodeAddr][key] = struct{}{}
 	} else {
 		// Remove from in-flight set
 		if nodeSet, exists := hc.inFlightSends[nodeAddr]; exists {
-			delete(nodeSet, partID)
+			delete(nodeSet, key)
 			if len(nodeSet) == 0 {
 				delete(hc.inFlightSends, nodeAddr)
 			}
@@ -1133,12 +1168,12 @@ func (hc *handoffController) markInFlight(nodeAddr string, partID uint64, inFlig
 }
 
 // isInFlight checks if a part is currently being sent to a node.
-func (hc *handoffController) isInFlight(nodeAddr string, partID uint64) bool {
+func (hc *handoffController) isInFlight(nodeAddr string, key handoffPartKey) bool {
 	hc.inFlightMu.RLock()
 	defer hc.inFlightMu.RUnlock()
 
 	if nodeSet, exists := hc.inFlightSends[nodeAddr]; exists {
-		_, inFlight := nodeSet[partID]
+		_, inFlight := nodeSet[key]
 		return inFlight
 	}
 	return false
@@ -1161,21 +1196,20 @@ func (hc *handoffController) getNodesWithPendingParts() []string {
 }
 
 // readPartFromHandoff reads a part from the handoff queue and prepares it for sending.
-func (hc *handoffController) readPartFromHandoff(nodeAddr string, partID uint64, partType string) (*queue.StreamingPartData, func(), error) {
+func (hc *handoffController) readPartFromHandoff(nodeAddr string, key handoffPartKey, partType string) (*queue.StreamingPartData, func(), error) {
 	// Get the path to the hard-linked part
-	partPath := hc.getPartPath(nodeAddr, partID, partType)
+	partPath := hc.getPartPath(nodeAddr, key, partType)
 	if partPath == "" {
 		return nil, func() {}, fmt.Errorf("part not found in handoff queue")
 	}
 
 	// Get the metadata for this part
-	meta, err := hc.getPartMetadata(nodeAddr, partID, partType)
+	meta, err := hc.getPartMetadata(nodeAddr, key, partType)
 	if err != nil {
 		return nil, func() {}, fmt.Errorf("failed to get part metadata: %w", err)
 	}
 
 	// Read files directly from the filesystem (both core and sidx parts)
-	// The handoff storage uses nested structure: <nodeRoot>/<partID>/<partType>/
 	entries := hc.fileSystem.ReadDir(partPath)
 	var files []queue.FileInfo
 	var buffers []*bytes.Buffer
@@ -1217,7 +1251,7 @@ func (hc *handoffController) readPartFromHandoff(nodeAddr string, partID uint64,
 
 	// Create streaming part data
 	streamingPart := &queue.StreamingPartData{
-		ID:       partID,
+		ID:       key.PartID,
 		Group:    meta.Group,
 		ShardID:  meta.ShardID,
 		Topic:    data.TopicTracePartSync.String(),
@@ -1287,7 +1321,7 @@ func (hc *handoffController) readPartFromHandoff(nodeAddr string, partID uint64,
 			streamingPart.MinTimestamp = pm.SegmentID
 		default:
 			release()
-			return nil, func() {}, fmt.Errorf("sidx part %d has no valid timestamp (MinTimestamp=nil, SegmentID=0)", partID)
+			return nil, func() {}, fmt.Errorf("sidx part %d has no valid timestamp (MinTimestamp=nil, SegmentID=0)", key.PartID)
 		}
 		if pm.MaxTimestamp != nil {
 			streamingPart.MaxTimestamp = *pm.MaxTimestamp
@@ -1355,8 +1389,8 @@ func mapStreamingFileName(partType, fileName string) (string, bool) {
 	return "", false
 }
 
-// sendPartToNode sends a single part to a node using ChunkedSyncClient.
-func (hc *handoffController) sendPartToNode(ctx context.Context, nodeAddr string, streamingPart *queue.StreamingPartData) error {
+// sendPartsToNode sends the types of one part to a node in a single ChunkedSyncClient session.
+func (hc *handoffController) sendPartsToNode(ctx context.Context, nodeAddr string, streamingParts []queue.StreamingPartData) error {
 	// Create chunked sync client
 	chunkedClient, err := hc.tire2Client.NewChunkedSyncClient(nodeAddr, 1024*1024)
 	if err != nil {
@@ -1364,20 +1398,19 @@ func (hc *handoffController) sendPartToNode(ctx context.Context, nodeAddr string
 	}
 	defer chunkedClient.Close()
 
-	// Send the part
-	result, err := chunkedClient.SyncStreamingParts(ctx, []queue.StreamingPartData{*streamingPart})
+	result, err := chunkedClient.SyncStreamingParts(ctx, streamingParts)
 	if err != nil {
-		return fmt.Errorf("failed to sync streaming part: %w", err)
+		return fmt.Errorf("failed to sync streaming parts: %w", err)
 	}
 
-	if !result.Success {
-		return fmt.Errorf("sync failed: %s", result.FailedParts)
+	// The client reports success as long as one of the parts arrived
+	if !result.Success || len(result.FailedParts) > 0 {
+		return fmt.Errorf("sync failed: %v", result.FailedParts)
 	}
 
 	hc.l.Debug().
 		Str("node", nodeAddr).
-		Uint64("partID", streamingPart.ID).
-		Str("partType", streamingPart.PartType).
+		Int("parts", len(streamingParts)).
 		Str("session", result.SessionID).
 		Uint64("bytes", result.TotalBytes).
 		Msg("part sent successfully during replay")

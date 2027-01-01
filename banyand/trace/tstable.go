@@ -434,13 +434,11 @@ func (tst *tsTable) getAllSidx() map[string]sidx.SIDX {
 	return result
 }
 
-// enqueueForOfflineNodes enqueues parts for offline nodes via the handoff controller.
-func (tst *tsTable) enqueueForOfflineNodes(onlineNodes []string, partsToSync []*part, partIDsToSync map[uint64]struct{}) {
+// offlineShardOwners returns the owners of the shard that are down and so are not among onlineNodes.
+func (tst *tsTable) offlineShardOwners(onlineNodes []string) []string {
 	if tst.handoffCtrl == nil {
-		return
+		return nil
 	}
-
-	// Check if there are any offline nodes before doing expensive preparation work
 	offlineNodes := tst.handoffCtrl.calculateOfflineNodes(onlineNodes, tst.group, tst.shardID)
 	tst.l.Debug().
 		Str("group", tst.group).
@@ -448,7 +446,12 @@ func (tst *tsTable) enqueueForOfflineNodes(onlineNodes []string, partsToSync []*
 		Strs("onlineNodes", onlineNodes).
 		Strs("offlineNodes", offlineNodes).
 		Msg("handoff enqueue evaluation")
-	if len(offlineNodes) == 0 {
+	return offlineNodes
+}
+
+// enqueueForOfflineNodes enqueues parts for offline nodes via the handoff controller.
+func (tst *tsTable) enqueueForOfflineNodes(offlineNodes []string, partsToSync []*part, partIDsToSync map[uint64]struct{}) {
+	if tst.handoffCtrl == nil || len(offlineNodes) == 0 {
 		return
 	}
 

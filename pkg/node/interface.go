@@ -48,6 +48,9 @@ type Selector interface {
 	RemoveNode(node *databasev1.Node)
 	SetNodeSelector(selector *pub.LabelSelector)
 	Pick(group, name string, shardID, replicaID uint32) (string, error)
+	// Owners returns the distinct nodes that hold the copies of a shard when every node of expected is up
+	// too. Unlike Pick, which only knows the available nodes, it still names an owner that is down.
+	Owners(group string, shardID uint32, copies int, expected []string) ([]string, error)
 	run.PreRunner
 	fmt.Stringer
 }
@@ -133,4 +136,24 @@ func (p *pickFirstSelector) Pick(_, _ string, _, _ uint32) (string, error) {
 		return "", ErrNoAvailableNode
 	}
 	return p.nodeIDs[0], nil
+}
+
+// Owners implements Selector.
+func (p *pickFirstSelector) Owners(_ string, _ uint32, _ int, expected []string) ([]string, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	nodes := mergeNodes(p.nodeIDs, expected)
+	if len(nodes) == 0 {
+		return nil, ErrNoAvailableNode
+	}
+	return nodes[:1], nil
+}
+
+// mergeNodes returns the sorted distinct names of both lists.
+func mergeNodes(available, expected []string) []string {
+	nodes := make([]string, 0, len(available)+len(expected))
+	nodes = append(nodes, available...)
+	nodes = append(nodes, expected...)
+	slices.Sort(nodes)
+	return slices.Compact(nodes)
 }

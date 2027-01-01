@@ -34,8 +34,6 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
-	"github.com/apache/skywalking-banyandb/pkg/convert"
-	"github.com/apache/skywalking-banyandb/pkg/encoding"
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/meter"
@@ -266,11 +264,7 @@ func (w *writeQueueCallback) Rev(ctx context.Context, message bus.Message) (resp
 
 			// Handle series index writing
 			if len(seriesMetadataBytes) > 0 {
-				// Encode group name, start timestamp from timeRange, and prepend to docData
-				combinedData := make([]byte, 0, len(seriesMetadataBytes)+len(g.name)+8)
-				combinedData = encoding.EncodeBytes(combinedData, convert.StringToBytes(g.name))
-				combinedData = encoding.Int64ToBytes(combinedData, es.timeRange.Start.UnixNano())
-				combinedData = append(combinedData, seriesMetadataBytes...)
+				combinedData := encodeSeriesIndexMessage(g.name, es.timeRange.Start.UnixNano(), seriesMetadataBytes)
 
 				// Send to all nodes for this shard
 				for _, node := range nodes {
