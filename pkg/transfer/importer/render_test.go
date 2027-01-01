@@ -68,7 +68,7 @@ func TestRenderGoldenRefused(t *testing.T) {
 	in := decideInputs(t, Flags{ForceTTL: true})
 	art := in.Artifact
 	target := mirrorTarget(&art.Schemas)
-	tm := target.Measures[ResourceKey{"sw_metric", "cpm"}]
+	tm := target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}]
 	tm.TagFamilies[0].Tags[1].Type = databasev1.TagType_TAG_TYPE_INT
 	target.Groups["sw_stream"].ResourceOpts.ShardNum = 4
 	d := DiffSchemas(&art.Schemas, target, SchemaOptions{
