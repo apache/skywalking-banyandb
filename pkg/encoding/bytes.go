@@ -19,6 +19,7 @@ package encoding
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/apache/skywalking-banyandb/pkg/bytes"
 	"github.com/apache/skywalking-banyandb/pkg/compress/zstd"
@@ -31,10 +32,22 @@ func EncodeBytes(dst, b []byte) []byte {
 	return dst
 }
 
+func decodeVarUint64(src []byte) ([]byte, uint64, error) {
+	var tmp [1]uint64
+	tail, err := BytesToVarUint64s(tmp[:], src)
+	return tail, tmp[0], err
+}
+
 // DecodeBytes decodes a string from src.
 func DecodeBytes(src []byte) ([]byte, []byte, error) {
-	var n uint64
-	src, n = BytesToVarUint64(src)
+	var (
+		n   uint64
+		err error
+	)
+	src, n, err = decodeVarUint64(src)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot decode string size: %w", err)
+	}
 	if uint64(len(src)) < n {
 		return nil, nil, fmt.Errorf("src is too short for reading string with size %d; len(src)=%d", n, len(src))
 	}
@@ -302,15 +315,15 @@ func decodeUint64List(dst []uint64, src []byte, itemsCount uint64) ([]uint64, er
 
 	switch blockType {
 	case uintBlockType8:
-		if uint64(len(src)) != itemsCount {
-			return dst, fmt.Errorf("unexpected block length for %d items; got %d bytes; want %d bytes", itemsCount, len(src), itemsCount)
+		if err := checkUintBlockLen(len(src), itemsCount, 1); err != nil {
+			return dst, err
 		}
 		for _, v := range src {
 			dst = append(dst, uint64(v))
 		}
 	case uintBlockType16:
-		if uint64(len(src)) != 2*itemsCount {
-			return dst, fmt.Errorf("unexpected block length for %d items; got %d bytes; want %d bytes", itemsCount, len(src), 2*itemsCount)
+		if err := checkUintBlockLen(len(src), itemsCount, 2); err != nil {
+			return dst, err
 		}
 		for len(src) > 0 {
 			v := BytesToUint16(src)
@@ -318,8 +331,8 @@ func decodeUint64List(dst []uint64, src []byte, itemsCount uint64) ([]uint64, er
 			dst = append(dst, uint64(v))
 		}
 	case uintBlockType32:
-		if uint64(len(src)) != 4*itemsCount {
-			return dst, fmt.Errorf("unexpected block length for %d items; got %d bytes; want %d bytes", itemsCount, len(src), 4*itemsCount)
+		if err := checkUintBlockLen(len(src), itemsCount, 4); err != nil {
+			return dst, err
 		}
 		for len(src) > 0 {
 			v := BytesToUint32(src)
@@ -327,8 +340,8 @@ func decodeUint64List(dst []uint64, src []byte, itemsCount uint64) ([]uint64, er
 			dst = append(dst, uint64(v))
 		}
 	case uintBlockType64:
-		if uint64(len(src)) != 8*itemsCount {
-			return dst, fmt.Errorf("unexpected block length for %d items; got %d bytes; want %d bytes", itemsCount, len(src), 8*itemsCount)
+		if err := checkUintBlockLen(len(src), itemsCount, 8); err != nil {
+			return dst, err
 		}
 		for len(src) > 0 {
 			v := BytesToUint64(src)
@@ -339,6 +352,17 @@ func decodeUint64List(dst []uint64, src []byte, itemsCount uint64) ([]uint64, er
 		return dst, fmt.Errorf("unexpected uint64 block type: %d; want 0, 1, 2 or 3", blockType)
 	}
 	return dst, nil
+}
+
+func checkUintBlockLen(srcLen int, itemsCount, itemSize uint64) error {
+	if itemsCount > math.MaxUint64/itemSize {
+		return fmt.Errorf("unexpected block length for %d items of %d bytes; got %d bytes", itemsCount, itemSize, srcLen)
+	}
+	want := itemSize * itemsCount
+	if uint64(srcLen) != want {
+		return fmt.Errorf("unexpected block length for %d items; got %d bytes; want %d bytes", itemsCount, srcLen, want)
+	}
+	return nil
 }
 
 const (
@@ -375,7 +399,7 @@ func decompressBlockLimit(dst, src []byte, limit int) ([]byte, []byte, error) {
 		blockLen := int(src[0])
 		src = src[1:]
 		if len(src) < blockLen {
-			return dst, src, fmt.Errorf("cannot read plain block with the size %d bytes from %b bytes", blockLen, len(src))
+			return dst, src, fmt.Errorf("cannot read plain block with the size %d bytes from %d bytes", blockLen, len(src))
 		}
 
 		if limit > 0 && len(dst)+blockLen > limit {
@@ -385,7 +409,10 @@ func decompressBlockLimit(dst, src []byte, limit int) ([]byte, []byte, error) {
 		src = src[blockLen:]
 		return dst, src, nil
 	case compressTypeZSTD:
-		tail, blockLen := BytesToVarUint64(src)
+		tail, blockLen, err := decodeVarUint64(src)
+		if err != nil {
+			return dst, src, fmt.Errorf("cannot decode compressed block size: %w", err)
+		}
 		src = tail
 		if uint64(len(src)) < blockLen {
 			return dst, src, fmt.Errorf("cannot read compressed block with the size %d bytes from %d bytes", blockLen, len(src))
@@ -394,7 +421,6 @@ func decompressBlockLimit(dst, src []byte, limit int) ([]byte, []byte, error) {
 		src = src[blockLen:]
 
 		// Decompress the block
-		var err error
 		if limit > 0 && len(dst) == 0 {
 			// The bounded result is owned by the caller, so an empty dst takes it without a second copy.
 			owned, boundedErr := zstd.DecompressBounded(compressedBlock, limit)
