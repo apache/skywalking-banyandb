@@ -296,7 +296,7 @@ func cleanBydbqlCandidate(text string) string {
 	if candidate == "" {
 		return ""
 	}
-	if strings.Contains(candidate, ";") {
+	if !hasSafeCandidateSemicolons(candidate) {
 		return ""
 	}
 	if !looksLikeBydbql(candidate) {
@@ -307,6 +307,34 @@ func cleanBydbqlCandidate(text string) string {
 		return ""
 	}
 	return candidate
+}
+
+func hasSafeCandidateSemicolons(candidate string) bool {
+	// Leave incomplete drafts without semicolons to the validator for revision.
+	if !strings.Contains(candidate, ";") {
+		return true
+	}
+	// Match the quote and escape rules in pkg/bydbql.checkParenDepth.
+	var quote byte
+	for i := 0; i < len(candidate); i++ {
+		c := candidate[i]
+		if quote != 0 {
+			switch c {
+			case '\\':
+				i++
+			case quote:
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case ';':
+			return false
+		}
+	}
+	return quote == 0
 }
 
 func looksLikeBydbql(text string) bool {
