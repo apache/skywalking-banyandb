@@ -45,6 +45,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
+	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/node"
 )
 
@@ -61,6 +62,8 @@ type delivery struct {
 	node      string
 	partTypes []string
 	spans     int
+	// docs is the number of messages with series documents that the node had got by then.
+	docs int
 }
 
 // handoffCluster runs the write queues of a liaison against fake data nodes. Everything that decides where a part
@@ -73,7 +76,12 @@ type handoffCluster struct {
 	liaison  *liaison
 	groups   map[string]*commonv1.Group
 	// onSync decides the outcome of a sync session to a healthy node. attempt counts the sessions of the node from 1.
-	onSync   func(node string, attempt int, parts []queue.StreamingPartData) ([]queue.FailedPart, error)
+	onSync func(node string, attempt int, parts []queue.StreamingPartData) ([]queue.FailedPart, error)
+	// onConnect and onDocs can fail the creation of a sync client, and a message with series documents.
+	onConnect func(node string) error
+	onDocs    func(node string) error
+	// docs holds the series documents that each node got, one message after the other.
+	docs     map[string][][]byte
 	attempts map[string]int
 	healthy  map[string]struct{}
 	writeQueueFixture
@@ -88,6 +96,7 @@ func newHandoffCluster(t *testing.T, replicas map[string]uint32, nodes ...string
 	tempDir, fileSystem, l := setupHandoffTest(t)
 	c := &handoffCluster{
 		t: t, groups: make(map[string]*commonv1.Group), attempts: make(map[string]int), healthy: make(map[string]struct{}),
+		docs:              make(map[string][][]byte),
 		selector:          node.NewRoundRobinSelector("test", nil),
 		writeQueueFixture: writeQueueFixture{fileSystem: fileSystem, l: l, root: tempDir},
 	}
@@ -97,8 +106,14 @@ func newHandoffCluster(t *testing.T, replicas map[string]uint32, nodes ...string
 	c.client.EXPECT().HealthyNodes().DoAndReturn(c.healthyNodes).AnyTimes()
 	c.client.EXPECT().NewChunkedSyncClient(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(node string, _ uint32) (queue.ChunkedSyncClient, error) {
+			if c.onConnect != nil {
+				if err := c.onConnect(node); err != nil {
+					return nil, err
+				}
+			}
 			return &clusterSyncClient{cluster: c, node: node}, nil
 		}).AnyTimes()
+	c.client.EXPECT().Publish(gomock.Any(), data.TopicTraceSidxSeriesWrite, gomock.Any()).DoAndReturn(c.publishDocs).AnyTimes()
 	c.registry = grpc.NewClusterNodeRegistry(data.TopicTracePartSync, c.client, c.selector)
 
 	groupRegistry := schema.NewMockGroup(ctrl)
@@ -165,6 +180,27 @@ func (c *handoffCluster) healthyNodes() []string {
 		nodes = append(nodes, name)
 	}
 	return nodes
+}
+
+func (c *handoffCluster) publishDocs(_ context.Context, _ bus.Topic, messages ...bus.Message) (bus.Future, error) {
+	for _, message := range messages {
+		name := message.Node()
+		if c.onDocs != nil {
+			if err := c.onDocs(name); err != nil {
+				return nil, err
+			}
+		}
+		c.mu.Lock()
+		_, up := c.healthy[name]
+		if up {
+			c.docs[name] = append(c.docs[name], message.Data().([]byte))
+		}
+		c.mu.Unlock()
+		if !up {
+			return nil, fmt.Errorf("node %s is down", name)
+		}
+	}
+	return publishedFuture{}, nil
 }
 
 // openQueue opens the write queue of the only shard of a group the way queueSupplier.OpenDB does.
@@ -292,7 +328,7 @@ func (s *clusterSyncClient) SyncStreamingParts(_ context.Context, parts []queue.
 		}) {
 			continue
 		}
-		d := delivery{node: s.node, spans: int(parts[i].TotalCount)}
+		d := delivery{node: s.node, spans: int(parts[i].TotalCount), docs: len(c.docs[s.node])}
 		for j := range parts {
 			if parts[j].ID == parts[i].ID {
 				d.partTypes = append(d.partTypes, parts[j].PartType)

@@ -19,6 +19,7 @@ package index
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -814,4 +815,61 @@ func TestDocuments_Marshal_Unmarshal_RoundTrip(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestSplitDocuments(t *testing.T) {
+	newDocs := func(entityBytes ...int) Documents {
+		docs := make(Documents, len(entityBytes))
+		for i, size := range entityBytes {
+			docs[i] = Document{DocID: uint64(i + 1), EntityValues: bytes.Repeat([]byte{'e'}, size)}
+		}
+		return docs
+	}
+	whole := newDocs(100, 100, 100)
+	wholeData, err := whole.Marshal()
+	require.NoError(t, err)
+	for _, tt := range []struct {
+		name     string
+		docs     Documents
+		want     []int // The number of documents in each piece.
+		maxBytes int
+	}{
+		{name: "empty", maxBytes: 10},
+		{name: "exactly the limit", docs: whole, maxBytes: len(wholeData), want: []int{3}},
+		{name: "one byte too much", docs: whole, maxBytes: len(wholeData) - 1, want: []int{2, 1}},
+		{name: "one by one", docs: whole, maxBytes: 130, want: []int{1, 1, 1}},
+		{name: "a document over the limit", docs: newDocs(10, 500, 10, 10), maxBytes: 100, want: []int{1, 1, 2}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data, marshalErr := tt.docs.Marshal()
+			require.NoError(t, marshalErr)
+			var got []int
+			var all Documents
+			require.NoError(t, SplitDocuments(data, tt.maxBytes, func(piece []byte) error {
+				var docs Documents
+				require.NoError(t, docs.Unmarshal(piece))
+				if len(docs) > 1 {
+					require.LessOrEqual(t, len(piece), tt.maxBytes)
+				}
+				got = append(got, len(docs))
+				all = append(all, docs...)
+				return nil
+			}))
+			require.Equal(t, tt.want, got)
+			require.Len(t, all, len(tt.docs))
+			for i := range all {
+				require.Equal(t, tt.docs[i].DocID, all[i].DocID)
+				require.Equal(t, tt.docs[i].EntityValues, all[i].EntityValues)
+			}
+		})
+	}
+
+	failed := errors.New("failed")
+	calls := 0
+	require.ErrorIs(t, SplitDocuments(wholeData, 130, func([]byte) error {
+		calls++
+		return failed
+	}), failed)
+	require.Equal(t, 1, calls)
+	require.Error(t, SplitDocuments(wholeData[:len(wholeData)-50], 130, func([]byte) error { return nil }))
 }
