@@ -51,15 +51,17 @@ type elementRow struct {
 
 // elementCollector copies the elements it receives. fail names the call that returns an error.
 type elementCollector struct {
-	fail    string
-	rows    []elementRow
-	cur     elementRow
-	discard bool
+	fail       string
+	rows       []elementRow
+	cur        elementRow
+	identities int
+	discard    bool
 }
 
 var errHandler = errors.New("handler failed")
 
 func (c *elementCollector) Identity(_ context.Context, id ElementIdentity) error {
+	c.identities++
 	if id.OrderKey != nil {
 		id.OrderKey = append([]byte{}, id.OrderKey...)
 	}
@@ -634,21 +636,46 @@ func TestElementReaderRejectsMixedRecords(t *testing.T) {
 	r := NewElementReader(c, nil)
 	defer r.Close()
 	require.Error(t, r.WriteSegment(t.Context(), 1, data.RecordKindNativeMeasureDataPoint, 0, record))
+	require.Error(t, r.EndRecord(t.Context(), 1, data.RecordKindNativeMeasureDataPoint, 0))
 	require.NoError(t, readElement(t.Context(), r, record, 100))
 	require.NoError(t, readElement(t.Context(), r, record, 100))
 	require.Len(t, c.rows, 2)
 	require.Equal(t, c.rows[0], c.rows[1])
-	require.NoError(t, r.WriteSegment(t.Context(), 3, data.RecordKindNativeStreamElement, 0, record[:10]))
+	require.NoError(t, r.WriteSegment(t.Context(), 3, data.RecordKindNativeStreamElement, 0, record))
 	require.ErrorContains(t, r.WriteSegment(t.Context(), 4, data.RecordKindNativeStreamElement, 0, record), "record 4 starts before record 3 ends")
+	require.ErrorContains(t, r.EndRecord(t.Context(), 4, data.RecordKindNativeStreamElement, 0), "record 4 ends before record 3 ends")
+	require.Error(t, r.EndRecord(t.Context(), 3, data.RecordKindNativeMeasureDataPoint, uint64(len(record))))
+	require.Len(t, c.rows, 2)
+	require.NoError(t, r.EndRecord(t.Context(), 3, data.RecordKindNativeStreamElement, uint64(len(record))))
+	require.Len(t, c.rows, 3)
+
+	// FragmentReceiver skips WriteSegment for an empty final fragment, so EndRecord must reject an interleaved record.
+	rc := &elementCollector{}
+	rr := NewElementReader(rc, nil)
+	defer rr.Close()
+	receiver, err := data.NewFragmentReceiver(t.Context(), data.FragmentValidatorConfig{MaxActiveRecords: 2, MaxDataBytes: elementCeiling}, rr)
+	require.NoError(t, err)
+	defer receiver.Close()
+	first, err := (data.RecordFragment{RecordID: 1, Kind: data.RecordKindNativeStreamElement, Data: []byte{1, 0, 0}}).AppendEncoded(nil)
+	require.NoError(t, err)
+	require.NoError(t, receiver.Receive(t.Context(), first))
+	empty, err := (data.RecordFragment{RecordID: 2, Kind: data.RecordKindNativeStreamElement, IsLast: true}).AppendEncoded(nil)
+	require.NoError(t, err)
+	require.ErrorContains(t, receiver.Receive(t.Context(), empty), "record 2 ends before record 1 ends")
+	require.Empty(t, rc.rows)
 }
 
 func TestElementReaderReturnsHandlerErrors(t *testing.T) {
 	record := encodeElement(t, elementBatch(), 0)
 	for _, call := range []string{"identity", "cell", "data", "end"} {
+		c := &elementCollector{fail: call}
 		tracker := vectorized.NewMemoryTracker(1 << 20)
-		r := NewElementReader(&elementCollector{fail: call}, tracker)
+		r := NewElementReader(c, tracker)
 		require.ErrorIs(t, readElement(t.Context(), r, record, 100), errHandler, call)
 		require.Zero(t, tracker.Used(), call)
+		require.ErrorIs(t, r.WriteSegment(t.Context(), 2, data.RecordKindNativeStreamElement, 0, record), errHandler, call)
+		require.ErrorIs(t, r.EndRecord(t.Context(), 2, data.RecordKindNativeStreamElement, uint64(len(record))), errHandler, call)
+		require.Equal(t, 1, c.identities, call)
 		r.Close()
 	}
 }

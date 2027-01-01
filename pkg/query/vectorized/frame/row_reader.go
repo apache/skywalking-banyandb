@@ -93,11 +93,8 @@ func (r *RowReader) WriteSegment(ctx context.Context, recordID uint64, kind data
 	if r.err != nil {
 		return r.err
 	}
-	if kind != r.spec.Kind {
-		return fmt.Errorf("%s record: unexpected record kind %d", r.spec.Name, kind)
-	}
-	if r.active && recordID != r.recordID {
-		return fmt.Errorf("%s record: record %d starts before record %d ends", r.spec.Name, recordID, r.recordID)
+	if err := r.checkRecord(recordID, kind, "starts"); err != nil {
+		return err
 	}
 	r.recordID, r.active = recordID, true
 	for len(p) > 0 {
@@ -118,16 +115,31 @@ func (r *RowReader) WriteSegment(ctx context.Context, recordID uint64, kind data
 }
 
 // EndRecord implements data.SegmentSink.
-func (r *RowReader) EndRecord(ctx context.Context, _ uint64, _ data.RecordKind, _ uint64) error {
+func (r *RowReader) EndRecord(ctx context.Context, recordID uint64, kind data.RecordKind, _ uint64) error {
 	if r.err != nil {
 		return r.err
+	}
+	if err := r.checkRecord(recordID, kind, "ends"); err != nil {
+		return err
 	}
 	if r.stage != rowStageCells || len(r.layout) > 0 || r.left > 0 || r.shift > 0 {
 		return r.fail(fmt.Errorf("%w: %s record ends early", ErrTruncated, r.spec.Name))
 	}
-	err := r.handler.EndRow(ctx)
+	if err := r.handler.EndRow(ctx); err != nil {
+		return r.fail(err)
+	}
 	r.Close()
-	return err
+	return nil
+}
+
+func (r *RowReader) checkRecord(recordID uint64, kind data.RecordKind, action string) error {
+	if kind != r.spec.Kind {
+		return fmt.Errorf("%s record: unexpected record kind %d", r.spec.Name, kind)
+	}
+	if r.active && recordID != r.recordID {
+		return fmt.Errorf("%s record: record %d %s before record %d ends", r.spec.Name, recordID, action, r.recordID)
+	}
+	return nil
 }
 
 // Close drops the current row, clears any sticky error and releases what it reserved.

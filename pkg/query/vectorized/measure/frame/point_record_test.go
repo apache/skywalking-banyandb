@@ -49,15 +49,17 @@ type pointRow struct {
 
 // pointCollector copies the points it receives. fail names the call that returns an error.
 type pointCollector struct {
-	fail    string
-	rows    []pointRow
-	cur     pointRow
-	discard bool
+	fail       string
+	rows       []pointRow
+	cur        pointRow
+	identities int
+	discard    bool
 }
 
 var errHandler = errors.New("handler failed")
 
 func (c *pointCollector) Identity(_ context.Context, id PointIdentity) error {
+	c.identities++
 	if id.SortKey != nil {
 		id.SortKey = append([]byte{}, id.SortKey...)
 	}
@@ -403,15 +405,17 @@ func TestLargePointIsNotCopied(t *testing.T) {
 	w := newPointWriter(t)
 	for name, b := range batches {
 		r := NewPointReader(&pointCollector{discard: true}, vectorized.NewMemoryTracker(32<<10))
+		var recordID uint64
 		sent := 0
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		require.NoError(t, sendPoint(t, w, b, 0, nil, func(f data.RecordFragment) error {
+			recordID = f.RecordID
 			sent += len(f.Data)
 			return r.WriteSegment(t.Context(), f.RecordID, f.Kind, f.ByteOffset, f.Data)
 		}))
 		runtime.ReadMemStats(&after)
-		require.NoError(t, r.EndRecord(t.Context(), 1, data.RecordKindNativeMeasureDataPoint, 0))
+		require.NoError(t, r.EndRecord(t.Context(), recordID, data.RecordKindNativeMeasureDataPoint, 0))
 		require.Greater(t, sent, largeSize, name)
 		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2*pointCeiling), name)
 	}
@@ -574,21 +578,31 @@ func TestPointReaderRejectsMixedRecords(t *testing.T) {
 	r := NewPointReader(c, nil)
 	defer r.Close()
 	require.Error(t, r.WriteSegment(t.Context(), 1, data.RecordKindNativeMeasurePartialAggregate, 0, record))
+	require.Error(t, r.EndRecord(t.Context(), 1, data.RecordKindNativeMeasurePartialAggregate, 0))
 	require.NoError(t, readPoint(t.Context(), r, record, 100))
 	require.NoError(t, readPoint(t.Context(), r, record, 100))
 	require.Len(t, c.rows, 2)
 	require.Equal(t, c.rows[0], c.rows[1])
-	require.NoError(t, r.WriteSegment(t.Context(), 3, data.RecordKindNativeMeasureDataPoint, 0, record[:10]))
+	require.NoError(t, r.WriteSegment(t.Context(), 3, data.RecordKindNativeMeasureDataPoint, 0, record))
 	require.ErrorContains(t, r.WriteSegment(t.Context(), 4, data.RecordKindNativeMeasureDataPoint, 0, record), "record 4 starts before record 3 ends")
+	require.ErrorContains(t, r.EndRecord(t.Context(), 4, data.RecordKindNativeMeasureDataPoint, 0), "record 4 ends before record 3 ends")
+	require.Error(t, r.EndRecord(t.Context(), 3, data.RecordKindNativeMeasurePartialAggregate, uint64(len(record))))
+	require.Len(t, c.rows, 2)
+	require.NoError(t, r.EndRecord(t.Context(), 3, data.RecordKindNativeMeasureDataPoint, uint64(len(record))))
+	require.Len(t, c.rows, 3)
 }
 
 func TestPointReaderReturnsHandlerErrors(t *testing.T) {
 	record := encodePoint(t, pointBatch(), 0, nil)
 	for _, call := range []string{"identity", "cell", "data", "end"} {
+		c := &pointCollector{fail: call}
 		tracker := vectorized.NewMemoryTracker(1 << 20)
-		r := NewPointReader(&pointCollector{fail: call}, tracker)
+		r := NewPointReader(c, tracker)
 		require.ErrorIs(t, readPoint(t.Context(), r, record, 100), errHandler, call)
 		require.Zero(t, tracker.Used(), call)
+		require.ErrorIs(t, r.WriteSegment(t.Context(), 2, data.RecordKindNativeMeasureDataPoint, 0, record), errHandler, call)
+		require.ErrorIs(t, r.EndRecord(t.Context(), 2, data.RecordKindNativeMeasureDataPoint, uint64(len(record))), errHandler, call)
+		require.Equal(t, 1, c.identities, call)
 		r.Close()
 	}
 }
