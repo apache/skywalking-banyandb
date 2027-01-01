@@ -69,7 +69,8 @@ jobs:
 
   StoragePlugins:
     name: ${{ matrix.test.name }}
-    runs-on: ${{ matrix.test.runs-on || 'ubuntu-24.04' }}
+    # Keep this literal: automation that approves the workflow runs of a fork has to see where they run.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     needs: [DockerImage]
     # The image job is skipped when the caller built the image.
