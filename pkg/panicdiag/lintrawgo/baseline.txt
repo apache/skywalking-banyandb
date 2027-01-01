@@ -203,8 +203,8 @@ fodc/proxy/internal/registry/registry_test.go:634
 pkg/accesslog/file.go:73
 pkg/bus/bus_test.go:206
 pkg/bus/bus_test.go:246
-pkg/flow/streaming/sliding_window.go:149
-pkg/flow/streaming/sliding_window.go:365
+pkg/flow/streaming/sliding_window.go:157
+pkg/flow/streaming/sliding_window.go:373
 pkg/flow/streaming/sources/channel.go:44
 pkg/flow/streaming/sources/channel.go:72
 pkg/flow/streaming/sources/channel_test.go:57

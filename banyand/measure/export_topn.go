@@ -30,7 +30,7 @@ import (
 // MergeTopNResults combines two stored field values of one data point of the Top-N result
 // measure the way a query and a part merge do. entity holds the data point's entity values
 // in the order of TopNTagNames.
-func MergeTopNResults(entity []*modelv1.TagValue, timestamp, leftVersion, rightVersion int64, left, right []byte) ([]byte, error) {
+func MergeTopNResults(entity []*modelv1.TagValue, _, leftVersion, rightVersion int64, left, right []byte) ([]byte, error) {
 	if err := checkTopNEntity(entity); err != nil {
 		return nil, err
 	}
@@ -46,7 +46,7 @@ func MergeTopNResults(entity []*modelv1.TagValue, timestamp, leftVersion, rightV
 	decoder := GenerateTopNValuesDecoder()
 	defer ReleaseTopNValuesDecoder(decoder)
 	return MergeTopNBinaryValues(left, right, int32(params.Limit), modelv1.Sort(entity[1].GetInt().GetValue()), decoder,
-		uint64(timestamp), leftVersion, rightVersion, params.FieldType)
+		leftVersion, rightVersion, params.FieldType)
 }
 
 // RenderTopNResult renders a stored field value of one data point of the Top-N result

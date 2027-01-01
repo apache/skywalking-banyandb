@@ -570,3 +570,27 @@ func TestDecodeUint64BlockOverflowAndBoundaryLengths(t *testing.T) {
 		}
 	})
 }
+
+func TestBytesBlockSurplus(t *testing.T) {
+	long := bytes.Repeat([]byte("abc"), 100)
+	for name, strs := range map[string][][]byte{
+		"no string": {}, "nil and empty": {nil, {}}, "plain": {[]byte("a"), []byte("bc")}, "compressed": {long, nil, long},
+	} {
+		for _, surplus := range [][]byte{nil, {1}, long} {
+			t.Run(fmt.Sprintf("%s/surplus=%d", name, len(surplus)), func(t *testing.T) {
+				data := encoding.EncodeBytesBlockWithSurplus([]byte("dst"), strs, surplus)[3:]
+				if len(surplus) == 0 {
+					assert.Equal(t, encoding.EncodeBytesBlock(nil, strs), data)
+				}
+				decoder := &encoding.BytesBlockDecoder{}
+				got, gotSurplus, err := decoder.DecodeWithSurplus([][]byte{}, data, uint64(len(strs)))
+				require.NoError(t, err)
+				assert.Equal(t, strs, got)
+				assert.Equal(t, string(surplus), string(gotSurplus))
+				got, err = decoder.Decode([][]byte{}, data, uint64(len(strs)))
+				require.NoError(t, err, "a reader that doesn't know of the surplus")
+				assert.Equal(t, strs, got)
+			})
+		}
+	}
+}

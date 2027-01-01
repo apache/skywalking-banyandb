@@ -262,9 +262,9 @@ func (tt topNTarget) nodeSelectors() map[string][]string {
 // TopN groups the item is reported under when the query reads every group-by value. An item can then rank below
 // N on every shard and still belong to the global top N. Each shard returns its best K items, "more than the
 // request asks": K is the counters number of the TopN aggregation (the size of the list the TopN keeps for
-// every window), and at least N. Every window keeps at most K items of a TopN group, so a shard returns all of
-// them unless the items change over the range; the merged result is exact then, and approximate otherwise,
-// which is consistent with the pre-built TopN being approximate itself.
+// every window), and at least N. Every window keeps at most K items of a TopN group per liaison that ranks it, so
+// with one of them a shard returns all the items unless they change over the range; the merged result is exact
+// then, and approximate otherwise, which is consistent with the pre-built TopN being approximate itself.
 func (t *topNQueryProcessor) partialLimit(ctx context.Context, request *measurev1.TopNRequest, targets int) (int32, error) {
 	topN := request.GetTopN()
 	limit := topN

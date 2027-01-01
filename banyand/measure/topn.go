@@ -589,8 +589,12 @@ func (t *topNStreamingProcessor[K]) writeStreamRecord(record flow.StreamRecord, 
 		// The tags in the block make a merge join the rows of this window instead of keeping the newest one. Only a group
 		// which several liaisons can rank needs that. The others leave them out and don't pay for it.
 		resultTags := &modelv1.TagFamilyForWrite{}
+		version := time.Now().UnixNano()
 		if t.splitGroups && shardNum > 1 {
 			resultTags.Tags = entityValues
+			if origin := record.Origin(); origin != 0 {
+				topNValue.sources = append(topNValue.sources, topNSource{id: origin, version: version, entries: len(topNValue.values)})
+			}
 		}
 		buf = buf[:0]
 		if buf, err = topNValue.marshal(buf); err != nil {
@@ -610,7 +614,7 @@ func (t *topNStreamingProcessor[K]) writeStreamRecord(record flow.StreamRecord, 
 							},
 						},
 					},
-					Version: time.Now().UnixNano(),
+					Version: version,
 				},
 			},
 			EntityValues: entityValues,
@@ -1141,6 +1145,7 @@ type TopNValue[K streaming.TopSortKey] struct {
 	entities        [][]*modelv1.TagValue
 	entityValues    [][]byte
 	entityValuesBuf [][]byte
+	sources         []topNSource // the snapshots the entries come from, see topNSource
 	buf             []byte
 	intScratch      []int64
 	firstValue      int64
@@ -1190,6 +1195,7 @@ func (t *TopNValue[K]) Reset() {
 	}
 	t.entityValuesBuf = t.entityValuesBuf[:0]
 	t.entityValues = t.entityValues[:0]
+	t.sources = t.sources[:0]
 }
 
 func (t *TopNValue[K]) resizeEntityValues(size int) [][]byte {
@@ -1231,8 +1237,9 @@ func (t *TopNValue[K]) marshal(dst []byte) ([]byte, error) {
 }
 
 func (t *TopNValue[K]) appendEntityValues(dst []byte) ([]byte, error) {
+	t.buf = appendSources(t.buf[:0], t.sources)
 	if t.encodedEntities {
-		return encoding.EncodeBytesBlock(dst, t.entityValuesBuf), nil
+		return encoding.EncodeBytesBlockWithSurplus(dst, t.entityValuesBuf, t.buf), nil
 	}
 	evv := t.resizeEntityValues(len(t.entities))
 	for i, tvv := range t.entities {
@@ -1243,7 +1250,7 @@ func (t *TopNValue[K]) appendEntityValues(dst []byte) ([]byte, error) {
 		}
 		evv[i] = ev
 	}
-	return encoding.EncodeBytesBlock(dst, evv), nil
+	return encoding.EncodeBytesBlockWithSurplus(dst, evv, t.buf), nil
 }
 
 func (t *TopNValue[K]) marshalHeader(dst []byte) []byte {
@@ -1296,91 +1303,8 @@ func (t *TopNValue[K]) marshalFloat64(dst []byte) ([]byte, error) {
 	return t.appendEntityValues(dst)
 }
 
-// MergeTopNBinaryValues merges two TopN binary values and returns the merged binary value.
-func MergeTopNBinaryValues(
-	left, right []byte, topN int32, sort modelv1.Sort, decoder *encoding.BytesBlockDecoder,
-	timestamp uint64, leftVersion, rightVersion int64, fieldType databasev1.FieldType,
-) ([]byte, error) {
-	if fieldType == databasev1.FieldType_FIELD_TYPE_FLOAT {
-		topNPostAggregator := CreateTopNPostProcessorFloat(topN, sort)
-		return mergeTopNBinaryValues[float64](left, right, topNPostAggregator, decoder, timestamp, leftVersion, rightVersion)
-	}
-	topNPostAggregator := CreateTopNPostProcessorInt(topN, sort)
-	return mergeTopNBinaryValues[int64](left, right, topNPostAggregator, decoder, timestamp, leftVersion, rightVersion)
-}
-
-func mergeTopNBinaryValues[K streaming.TopSortKey](
-	left, right []byte, topNPostAggregator PostProcessor[K], decoder *encoding.BytesBlockDecoder,
-	timestamp uint64, leftVersion, rightVersion int64,
-) ([]byte, error) {
-	topNValue := GenerateTopNValue[K]()
-	defer ReleaseTopNValue(topNValue)
-
-	topNPostAggregator.Reset()
-
-	// The older value goes first, so that the newer one corrects its items before it adds others. Otherwise an item
-	// whose newer value is trimmed would come back with the older one.
-	if leftVersion > rightVersion {
-		left, right = right, left
-		leftVersion, rightVersion = rightVersion, leftVersion
-	}
-
-	var valueName string
-	var entityTagNames []string
-	hasValidData := false
-
-	if err := topNValue.Unmarshal(left, decoder); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal left topN value, ignoring left side")
-	} else {
-		valueName = topNValue.valueName
-		entityTagNames = topNValue.entityTagNames
-		putEntitiesToAggregator(topNValue, topNPostAggregator, timestamp, leftVersion)
-		hasValidData = true
-	}
-
-	topNValue.Reset()
-	if err := topNValue.Unmarshal(right, decoder); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal right topN value, ignoring right side")
-	} else {
-		if !hasValidData {
-			valueName = topNValue.valueName
-			entityTagNames = topNValue.entityTagNames
-		}
-		putEntitiesToAggregator(topNValue, topNPostAggregator, timestamp, rightVersion)
-		hasValidData = true
-	}
-
-	if !hasValidData {
-		return []byte{}, nil
-	}
-
-	topNValue.Reset()
-	topNValue.setMetadata(valueName, entityTagNames)
-
-	items, err := topNPostAggregator.Flush()
-	if err != nil {
-		return nil, fmt.Errorf("failed to flush aggregator: %w", err)
-	}
-
-	for _, item := range items {
-		topNValue.addValue(item.val, item.values)
-	}
-
-	return topNValue.marshal(make([]byte, 0, 128))
-}
-
-func putEntitiesToAggregator[K streaming.TopSortKey](topNValue *TopNValue[K], aggregator PostProcessor[K], timestamp uint64, version int64) {
-	// A stored ranking begins with its best item. The last one goes first, so that an item whose value got worse is
-	// corrected before a better one needs its place.
-	for i := len(topNValue.entities) - 1; i >= 0; i-- {
-		entityList := topNValue.entities[i]
-		entityValues := make(pbv1.EntityValues, len(entityList))
-		copy(entityValues, entityList)
-		aggregator.Put(entityValues, topNValue.values[i], timestamp, version)
-	}
-}
-
-// unmarshalEncodedEntities unmarshals the TopNValue but leaves its entities in their stored form, in entityValuesBuf.
+// unmarshalEncodedEntities unmarshals the TopNValue and its sources, but leaves its entities in their stored form, in
+// entityValuesBuf.
 // It adds them to the decoder's buffer without resetting it, so they are valid as long as the decoder is not reset.
 func (t *TopNValue[K]) unmarshalEncodedEntities(src []byte, decoder *encoding.BytesBlockDecoder) error {
 	t.encodedEntities = true
@@ -1429,10 +1353,12 @@ func (t *TopNValue[K]) Unmarshal(src []byte, decoder *encoding.BytesBlockDecoder
 
 func (t *TopNValue[K]) unmarshalEntities(decoder *encoding.BytesBlockDecoder, src []byte, valuesCount uint64, entityTagNamesCount int) error {
 	if t.encodedEntities {
+		var surplus []byte
 		var err error
-		if t.entityValuesBuf, err = decoder.Decode(t.entityValuesBuf[:0], src, valuesCount); err != nil {
+		if t.entityValuesBuf, surplus, err = decoder.DecodeWithSurplus(t.entityValuesBuf[:0], src, valuesCount); err != nil {
 			return fmt.Errorf("cannot unmarshal topNValue.entityValues: %w", err)
 		}
+		t.sources = readSources(t.sources[:0], surplus, int(valuesCount))
 		return nil
 	}
 	decoder.Reset()

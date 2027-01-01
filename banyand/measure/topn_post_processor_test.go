@@ -20,14 +20,13 @@ package measure
 import (
 	"testing"
 
-	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/testing/protocmp"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/convert"
+	"github.com/apache/skywalking-banyandb/pkg/flow/streaming"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 )
@@ -150,9 +149,7 @@ func TestBlockCursor_MergeTopNResult(t *testing.T) {
 
 			require.Equal(t, tt.wantTopNVal.valueName, gotTopNVal.valueName)
 			require.Equal(t, tt.wantTopNVal.entityTagNames, gotTopNVal.entityTagNames)
-			require.Equal(t, tt.wantTopNVal.values, gotTopNVal.values)
-			diff := cmp.Diff(tt.wantTopNVal.entities, gotTopNVal.entities, protocmp.Transform())
-			require.Empty(t, diff, "entities differ: %s", diff)
+			require.Equal(t, topNValuesByEntity(tt.wantTopNVal), topNValuesByEntity(gotTopNVal))
 		})
 	}
 }
@@ -332,9 +329,17 @@ func TestBlockCursor_MergeTopNResult_Float64(t *testing.T) {
 
 			require.Equal(t, tt.wantTopNVal.valueName, gotTopNVal.valueName)
 			require.Equal(t, tt.wantTopNVal.entityTagNames, gotTopNVal.entityTagNames)
-			require.Equal(t, tt.wantTopNVal.values, gotTopNVal.values)
-			diff := cmp.Diff(tt.wantTopNVal.entities, gotTopNVal.entities, protocmp.Transform())
-			require.Empty(t, diff, "entities differ: %s", diff)
+			require.Equal(t, topNValuesByEntity(tt.wantTopNVal), topNValuesByEntity(gotTopNVal))
 		})
 	}
+}
+
+// topNValuesByEntity returns the entries without their order, which a stored value doesn't define.
+func topNValuesByEntity[K streaming.TopSortKey](value *TopNValue[K]) map[string][]K {
+	entries := make(map[string][]K, len(value.values))
+	for i, entity := range value.entities {
+		key := pbv1.EntityValues(entity).String()
+		entries[key] = append(entries[key], value.values[i])
+	}
+	return entries
 }

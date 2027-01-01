@@ -275,16 +275,16 @@ func TestMergeTopNVersionsBeforeTrimming(t *testing.T) {
 			}
 			const fieldType = databasev1.FieldType_FIELD_TYPE_FLOAT
 			// A's correction at version 20 must still apply if C pushes it out of the heap.
-			first, versions, err := joinTopNValues(ranking("a", 100.5), ranking("c", 110.5), 2, sort, decoder,
-				topNVersions{row: 10}, topNVersions{row: 30}, fieldType)
+			first, err := MergeTopNBinaryValues(ranking("a", 100.5), ranking("c", 110.5), 2, sort, decoder,
+				10, 30, fieldType)
 			require.NoError(t, err)
-			merged, versions, err := joinTopNValues(first, ranking("ba", 50.5, 10.5), 2, sort, decoder,
-				topNVersions{row: 30, entries: versions}, topNVersions{row: 20}, fieldType)
+			merged, err := MergeTopNBinaryValues(first, ranking("ba", 50.5, 10.5), 2, sort, decoder,
+				30, 20, fieldType)
 			require.NoError(t, err)
 			got := &TopNValue[float64]{}
 			require.NoError(t, got.Unmarshal(merged, decoder))
 			require.Equal(t, []float64{sign * 50.5, sign * 110.5}, got.values)
-			require.Equal(t, []int64{20, 30}, versions)
+			require.Equal(t, []int64{20, 30}, topNEntryVersions[float64](t, merged, 30))
 			require.Equal(t, "b", got.entities[0][0].GetStr().GetValue())
 			require.Equal(t, "c", got.entities[1][0].GetStr().GetValue())
 		})

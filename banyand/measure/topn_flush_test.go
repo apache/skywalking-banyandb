@@ -95,7 +95,7 @@ func mergeTopNRows(t *testing.T, rows []*measurev1.InternalWriteRequest, limit, 
 	for _, row := range rows[1:] {
 		dp := row.Request.DataPoint
 		var err error
-		merged, err = MergeTopNBinaryValues(merged, dp.Fields[0].GetBinaryData(), limit, sort, decoder, 0, version, dp.Version,
+		merged, err = MergeTopNBinaryValues(merged, dp.Fields[0].GetBinaryData(), limit, sort, decoder, version, dp.Version,
 			databasev1.FieldType_FIELD_TYPE_INT)
 		require.NoError(t, err)
 		version = max(version, dp.Version)

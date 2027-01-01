@@ -91,8 +91,9 @@ type AggregationOpFactory func() AggregationOp
 // StreamRecord is a container wraps user data and timestamp.
 // It is the underlying transmission medium for the streaming processing.
 type StreamRecord struct {
-	data interface{}
-	ts   int64
+	data   interface{}
+	ts     int64
+	origin uint64
 }
 
 // NewStreamRecord returns a StreamRecord with data and timestamp.
@@ -125,6 +126,18 @@ func (sr StreamRecord) WithNewData(data interface{}) StreamRecord {
 		ts:   sr.ts,
 		data: data,
 	}
+}
+
+// WithOrigin sets the identity of the window instance that a snapshot is taken of.
+func (sr StreamRecord) WithOrigin(origin uint64) StreamRecord {
+	sr.origin = origin
+	return sr
+}
+
+// Origin returns the identity of the window instance whose snapshot the record holds, or 0 if it holds none. A window that
+// is created again, for example after a restart, has another identity, because its state doesn't include the former one.
+func (sr StreamRecord) Origin() uint64 {
+	return sr.origin
 }
 
 // TimestampMillis returns the timestamp in millisecond.

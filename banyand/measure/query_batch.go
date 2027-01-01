@@ -92,7 +92,7 @@ func (qr *queryResult) PullBatch(ctx context.Context) (*model.MeasureBatch, erro
 		return b, nil
 	}
 	// Multi-block: TopN aggregation requires mergeTopNResult which rewrites
-	// field binary payloads via the row path's PostProcessor. The vectorized
+	// field binary payloads via MergeTopNBinaryValues. The vectorized
 	// batch path defers TopN merge support; fall back to the row path so
 	// correctness is preserved. Non-topN queries take the native batch merge.
 	if qr.topNQueryOptions != nil {

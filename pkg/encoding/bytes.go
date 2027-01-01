@@ -20,6 +20,7 @@ package encoding
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/apache/skywalking-banyandb/pkg/bytes"
 	"github.com/apache/skywalking-banyandb/pkg/compress/zstd"
@@ -56,6 +57,12 @@ func DecodeBytes(src []byte) ([]byte, []byte, error) {
 
 // EncodeBytesBlock encodes a block of strings into dst.
 func EncodeBytesBlock(dst []byte, a [][]byte) []byte {
+	return EncodeBytesBlockWithSurplus(dst, a, nil)
+}
+
+// EncodeBytesBlockWithSurplus encodes a block of strings followed by surplus bytes which belong to none of them.
+// Decode ignores the surplus, as it has in every release, so a reader that doesn't know of it still gets the strings.
+func EncodeBytesBlockWithSurplus(dst []byte, a [][]byte, surplus []byte) []byte {
 	u64s := GenerateUint64List(len(a))
 	aLens := u64s.L[:0]
 	for _, s := range a {
@@ -75,6 +82,7 @@ func EncodeBytesBlock(dst []byte, a [][]byte) []byte {
 	for _, s := range a {
 		b = append(b, s...)
 	}
+	b = append(b, surplus...)
 	bb.Buf = b
 	dst = compressBlock(dst, bb.Buf)
 	bbPool.Release(bb)
@@ -146,6 +154,13 @@ func (bbd *BytesBlockDecoder) ensureBacking() {
 
 // Decode decodes a block of strings from src.
 func (bbd *BytesBlockDecoder) Decode(dst [][]byte, src []byte, itemsCount uint64) ([][]byte, error) {
+	dst, _, err := bbd.DecodeWithSurplus(dst, src, itemsCount)
+	return dst, err
+}
+
+// DecodeWithSurplus decodes like Decode and also returns the surplus that EncodeBytesBlockWithSurplus has added. It is
+// empty for a block without one. The surplus is valid as long as the strings are.
+func (bbd *BytesBlockDecoder) DecodeWithSurplus(dst [][]byte, src []byte, itemsCount uint64) ([][]byte, []byte, error) {
 	bbd.ensureBacking()
 
 	u64List := generateBoundedUint64List()
@@ -155,7 +170,7 @@ func (bbd *BytesBlockDecoder) Decode(dst [][]byte, src []byte, itemsCount uint64
 	var err error
 	u64List.L, tail, err = decodeUint64BlockLimit(u64List.L[:0], src, itemsCount, bbd.maxBytes)
 	if err != nil {
-		return dst, fmt.Errorf("cannot decode string lengths: %w", err)
+		return dst, nil, fmt.Errorf("cannot decode string lengths: %w", err)
 	}
 	aLens := u64List.L
 	src = tail
@@ -163,10 +178,10 @@ func (bbd *BytesBlockDecoder) Decode(dst [][]byte, src []byte, itemsCount uint64
 	dataLen := len(bbd.data)
 	bbd.data, tail, err = decompressBlockLimit(bbd.data, src, bbd.maxBytes)
 	if err != nil {
-		return dst, fmt.Errorf("cannot decode bytes block with strings: %w", err)
+		return dst, nil, fmt.Errorf("cannot decode bytes block with strings: %w", err)
 	}
 	if len(tail) > 0 {
-		return dst, fmt.Errorf("unexpected non-empty tail after reading bytes block with strings; len(tail)=%d", len(tail))
+		return dst, nil, fmt.Errorf("unexpected non-empty tail after reading bytes block with strings; len(tail)=%d", len(tail))
 	}
 
 	data := bbd.data[dataLen:]
@@ -178,7 +193,7 @@ func (bbd *BytesBlockDecoder) Decode(dst [][]byte, src []byte, itemsCount uint64
 		// Reverse the offset
 		actualLen := sLen - 1
 		if uint64(len(data)) < actualLen {
-			return dst, fmt.Errorf("cannot decode a string with the length %d bytes from %d bytes", actualLen, len(data))
+			return dst, nil, fmt.Errorf("cannot decode a string with the length %d bytes from %d bytes", actualLen, len(data))
 		}
 		if actualLen == 0 {
 			// Explicitly create non-nil empty slice for empty strings
@@ -189,7 +204,7 @@ func (bbd *BytesBlockDecoder) Decode(dst [][]byte, src []byte, itemsCount uint64
 		data = data[actualLen:]
 	}
 
-	return dst, nil
+	return dst, data, nil
 }
 
 // DecodeWithTail decodes a block of strings from src and returns the remaining tail.
@@ -318,6 +333,7 @@ func decodeUint64List(dst []uint64, src []byte, itemsCount uint64) ([]uint64, er
 		if err := checkUintBlockLen(len(src), itemsCount, 1); err != nil {
 			return dst, err
 		}
+		dst = slices.Grow(dst, int(itemsCount))
 		for _, v := range src {
 			dst = append(dst, uint64(v))
 		}
@@ -325,6 +341,7 @@ func decodeUint64List(dst []uint64, src []byte, itemsCount uint64) ([]uint64, er
 		if err := checkUintBlockLen(len(src), itemsCount, 2); err != nil {
 			return dst, err
 		}
+		dst = slices.Grow(dst, int(itemsCount))
 		for len(src) > 0 {
 			v := BytesToUint16(src)
 			src = src[2:]
@@ -334,6 +351,7 @@ func decodeUint64List(dst []uint64, src []byte, itemsCount uint64) ([]uint64, er
 		if err := checkUintBlockLen(len(src), itemsCount, 4); err != nil {
 			return dst, err
 		}
+		dst = slices.Grow(dst, int(itemsCount))
 		for len(src) > 0 {
 			v := BytesToUint32(src)
 			src = src[4:]
@@ -343,6 +361,7 @@ func decodeUint64List(dst []uint64, src []byte, itemsCount uint64) ([]uint64, er
 		if err := checkUintBlockLen(len(src), itemsCount, 8); err != nil {
 			return dst, err
 		}
+		dst = slices.Grow(dst, int(itemsCount))
 		for len(src) > 0 {
 			v := BytesToUint64(src)
 			src = src[8:]

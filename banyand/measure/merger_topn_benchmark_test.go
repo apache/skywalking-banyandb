@@ -34,7 +34,8 @@ import (
 )
 
 // BenchmarkMergeTopNParts merges two parts whose rows all share their series and timestamps, the worst case.
-// "covered" rows have no tags, as the ones of a rule that one liaison ranks. "split" rows have them.
+// "covered" rows have no tags, as the ones of a rule that one liaison ranks. "split" rows have them, and
+// the rows of each part come from another liaison.
 func BenchmarkMergeTopNParts(b *testing.B) {
 	const series, windows = 10, 10
 	for _, entries := range []int{100, 1000} {
@@ -88,6 +89,9 @@ func benchTopNPart(b *testing.B, fileSystem fs.FileSystem, root string, partID u
 				// Spread the values and names, so that they compress like real ones.
 				h := (uint64(e)+1)*11400714819323198485 ^ partID*uint64(w)*2654435761
 				value.addValue(int64(h%100000), []*modelv1.TagValue{str(fmt.Sprintf("svc-%d.1_%x", h%50, uint64(e)*6364136223846793005+partID))})
+			}
+			if withTags {
+				value.sources = []topNSource{{id: partID, version: int64(partID), entries: entries}}
 			}
 			data, err := value.marshal(nil)
 			require.NoError(b, err)

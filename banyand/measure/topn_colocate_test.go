@@ -143,9 +143,17 @@ func TestTopNResultTagsOnlyForSplitGroups(t *testing.T) {
 				modelv1.Sort_SORT_DESC, nil, nil, &captureClient{publisher: publisher}, "", func(string) uint32 { return tt.shardNum },
 			)
 			proc.splitGroups = tt.splitGroups
-			require.NoError(t, proc.writeStreamRecord(flow.NewStreamRecord(map[string][]*streaming.Tuple2[int64]{"g": {topNTuple("e0", 10)}}, 0), nil))
+			require.NoError(t, proc.writeStreamRecord(flow.NewStreamRecord(map[string][]*streaming.Tuple2[int64]{"g": {topNTuple("e0", 10)}}, 0).WithOrigin(7), nil))
 			require.Len(t, publisher.rows, 1)
 			row := publisher.rows[0]
+			value, decoder := &TopNValue[int64]{}, GenerateTopNValuesDecoder()
+			defer ReleaseTopNValuesDecoder(decoder)
+			require.NoError(t, value.unmarshalEncodedEntities(row.GetRequest().GetDataPoint().GetFields()[0].GetBinaryData(), decoder))
+			if tt.wantTags > 0 {
+				assert.Equal(t, []topNSource{{id: 7, version: row.GetRequest().GetDataPoint().GetVersion(), entries: len(value.values)}}, value.sources)
+			} else {
+				assert.Empty(t, value.sources)
+			}
 			assert.Len(t, row.GetEntityValues(), len(TopNTagNames), "the series identity doesn't depend on the tags")
 
 			schema := topnschema.Measure(topnschema.Metadata("g"))

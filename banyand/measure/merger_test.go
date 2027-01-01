@@ -313,9 +313,8 @@ func Test_mergeTwoBlocks(t *testing.T) {
 				},
 			},
 			want: &blockPointer{
-				block:        mergedTopNBlock,
-				bm:           blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}},
-				topNVersions: map[int64][]int64{2: {2, 3, 3, 3, 3, 3, 2}},
+				block: mergedTopNBlock,
+				bm:    blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}},
 			},
 		},
 		{
@@ -413,9 +412,8 @@ func Test_mergeTwoBlocks(t *testing.T) {
 				},
 			},
 			want: &blockPointer{
-				block:        mergedTopNBlock2,
-				bm:           blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}},
-				topNVersions: map[int64][]int64{1: {1, 2, 2, 2, 2, 2, 1}},
+				block: mergedTopNBlock2,
+				bm:    blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}},
 			},
 		},
 		{
@@ -513,9 +511,8 @@ func Test_mergeTwoBlocks(t *testing.T) {
 				},
 			},
 			want: &blockPointer{
-				block:        mergedTopNBlock3,
-				bm:           blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}},
-				topNVersions: map[int64][]int64{1: {2, 2, 2, 2, 2}},
+				block: mergedTopNBlock3,
+				bm:    blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}},
 			},
 		},
 		{
@@ -656,15 +653,15 @@ var (
 	mergedTopNValue = &TopNValue[int64]{
 		valueName:      "value",
 		entityTagNames: []string{"entity_id"},
-		values:         []int64{1000, 600, 550, 530, 400, 300, 200},
+		values:         []int64{1000, 200, 600, 550, 530, 400, 300},
 		entities: [][]*modelv1.TagValue{
 			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_1"}}}},
+			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_2"}}}},
 			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_6"}}}},
 			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_3"}}}},
 			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_5"}}}},
 			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_7"}}}},
 			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_4"}}}},
-			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_2"}}}},
 		},
 	}
 
@@ -676,10 +673,13 @@ var (
 		b, _ := rightTopNValue.marshal(make([]byte, 0, 256))
 		return b
 	}()
-	mergedTopNBinaryData = func() []byte {
-		b, _ := mergedTopNValue.marshal(make([]byte, 0, 256))
+	// mergedTopNBinaryData is mergedTopNValue with the versions of the rows its entries come from.
+	mergedTopNBinaryData = func(leftVersion, rightVersion int64) []byte {
+		value := *mergedTopNValue
+		value.sources = []topNSource{{version: leftVersion, entries: 2}, {version: rightVersion, entries: 5}}
+		b, _ := value.marshal(make([]byte, 0, 256))
 		return b
-	}()
+	}
 
 	topNParams1000 = []byte((&TopNParameters{Limit: 1000, FieldType: databasev1.FieldType_FIELD_TYPE_INT}).String())
 	topNParams2000 = []byte((&TopNParameters{Limit: 2000, FieldType: databasev1.FieldType_FIELD_TYPE_INT}).String())
@@ -835,7 +835,7 @@ var mergedTopNBlock = block{
 	},
 	field: columnFamily{
 		columns: []column{
-			{name: "value", valueType: pbv1.ValueTypeStr, values: [][]byte{[]byte("field1"), mergedTopNBinaryData, []byte("field3")}},
+			{name: "value", valueType: pbv1.ValueTypeStr, values: [][]byte{[]byte("field1"), mergedTopNBinaryData(2, 3), []byte("field3")}},
 		},
 	},
 }
@@ -884,7 +884,7 @@ var mergedTopNBlock2 = block{
 	},
 	field: columnFamily{
 		columns: []column{
-			{name: "value", valueType: pbv1.ValueTypeStr, values: [][]byte{mergedTopNBinaryData, []byte("field1"), []byte("field3")}},
+			{name: "value", valueType: pbv1.ValueTypeStr, values: [][]byte{mergedTopNBinaryData(1, 2), []byte("field1"), []byte("field3")}},
 		},
 	},
 }
