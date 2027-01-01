@@ -509,10 +509,10 @@ func TestHandoffController_FiltersNonOwningOfflineNodes(t *testing.T) {
 	const groupName = "group1"
 	const shardID uint32 = 0
 
-	resolver := func(group string, shard uint32) ([]string, error) {
+	resolver := func(group string, shard uint32) ([]string, int, error) {
 		tester.Equal(groupName, group)
 		tester.Equal(shardID, shard)
-		return []string{"node2:17912"}, nil
+		return []string{"node2:17912"}, 1, nil
 	}
 
 	queueClient := &fakeQueueClient{healthy: dataNodes}
@@ -533,7 +533,7 @@ func TestHandoffController_FiltersNonOwningOfflineNodes(t *testing.T) {
 		shardID: common.ShardID(shardID),
 	}}
 
-	err = hc.enqueueForOfflineNodes([]string{"node1:17912"}, coreParts, nil)
+	err = hc.enqueueForOfflineNodes([]string{"node1:17912"}, coreParts, nil, nil)
 	tester.NoError(err)
 
 	nodeDir := filepath.Join(hc.root, sanitizeNodeAddr("node1:17912"))
@@ -553,8 +553,8 @@ func TestHandoffController_OnlineNodeSkipsStaleHealthCheck(t *testing.T) {
 	const groupName = "group1"
 	const shardID uint32 = 0
 
-	resolver := func(string, uint32) ([]string, error) {
-		return dataNodes, nil
+	resolver := func(string, uint32) ([]string, int, error) {
+		return dataNodes, len(dataNodes), nil
 	}
 
 	// Health check reports only node1 (simulating stale health after node2 restart).
@@ -586,8 +586,8 @@ func TestHandoffController_OfflineNodeNotInOnlineSet(t *testing.T) {
 	const groupName = "group1"
 	const shardID uint32 = 0
 
-	resolver := func(string, uint32) ([]string, error) {
-		return dataNodes, nil
+	resolver := func(string, uint32) ([]string, int, error) {
+		return dataNodes, len(dataNodes), nil
 	}
 
 	// Health check reports only node1 — node2 is offline.

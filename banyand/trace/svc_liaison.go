@@ -239,26 +239,7 @@ func (l *liaison) PreRun(ctx context.Context) error {
 			Msg("handoff max size")
 
 		// nolint:contextcheck
-		resolveAssignments := func(group string, shardID uint32) ([]string, error) {
-			if l.metadata == nil {
-				return nil, fmt.Errorf("metadata repo is not initialized")
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			groupSchema, getErr := l.metadata.GroupRegistry().GetGroup(ctx, group)
-			if getErr != nil {
-				return nil, getErr
-			}
-			if groupSchema == nil || groupSchema.ResourceOpts == nil {
-				return nil, fmt.Errorf("group %s missing resource options", group)
-			}
-			copies := groupSchema.ResourceOpts.Replicas + 1
-			// A node that goes down leaves the selector, so the owners come from the configured nodes as well.
-			return l.dataNodeSelector.Owners(group, shardID, int(copies), l.dataNodeList)
-		}
-
-		// nolint:contextcheck
-		l.handoffCtrl, err = newHandoffController(l.lfs, l.dataPath, l.option.tire2Client, l.dataNodeList, maxSizeBytes, l.l, resolveAssignments)
+		l.handoffCtrl, err = newHandoffController(l.lfs, l.dataPath, l.option.tire2Client, l.dataNodeList, maxSizeBytes, l.l, l.shardAssignments)
 		if err != nil {
 			return err
 		}
@@ -295,6 +276,27 @@ func (l *liaison) PreRun(ctx context.Context) error {
 	}
 
 	return l.pipeline.Subscribe(data.TopicTraceWrite, l.writeListener)
+}
+
+// shardAssignments returns the nodes that own a shard and the number of copies its group asks for, which is higher
+// than the number of owners if there are not enough nodes.
+func (l *liaison) shardAssignments(group string, shardID uint32) ([]string, int, error) {
+	if l.metadata == nil {
+		return nil, 0, fmt.Errorf("metadata repo is not initialized")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	groupSchema, err := l.metadata.GroupRegistry().GetGroup(ctx, group)
+	if err != nil {
+		return nil, 0, err
+	}
+	if groupSchema == nil || groupSchema.ResourceOpts == nil {
+		return nil, 0, fmt.Errorf("group %s missing resource options", group)
+	}
+	copies := int(groupSchema.ResourceOpts.Replicas) + 1
+	// A node that goes down leaves the selector, so the owners come from the configured nodes as well.
+	owners, err := l.dataNodeSelector.Owners(group, shardID, copies, l.dataNodeList)
+	return owners, copies, err
 }
 
 func (l *liaison) Serve() run.StopNotify {

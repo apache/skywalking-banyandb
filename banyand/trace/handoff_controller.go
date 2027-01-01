@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,7 +44,7 @@ import (
 type handoffController struct {
 	fileSystem              fs.FileSystem
 	tire2Client             queueClient
-	resolveShardAssignments func(group string, shardID uint32) ([]string, error)
+	resolveShardAssignments func(group string, shardID uint32) (nodes []string, copies int, err error)
 	inFlightSends           map[string]map[handoffPartKey]struct{}
 	l                       *logger.Logger
 	replayTriggerChan       chan string
@@ -90,7 +91,7 @@ type handoffShard struct {
 // newHandoffController creates a new handoff controller.
 func newHandoffController(fileSystem fs.FileSystem, root string, tire2Client queueClient,
 	dataNodeList []string, maxTotalSizeBytes uint64, l *logger.Logger,
-	resolveShardAssignments func(group string, shardID uint32) ([]string, error),
+	resolveShardAssignments func(group string, shardID uint32) ([]string, int, error),
 ) (*handoffController, error) {
 	if fileSystem == nil {
 		return nil, fmt.Errorf("fileSystem is nil")
@@ -435,7 +436,7 @@ func (hc *handoffController) calculateOfflineNodes(onlineNodes []string, group s
 		}
 	}
 
-	candidates := hc.nodesForShard(group, uint32(shardID))
+	candidates, _ := hc.nodesForShard(group, uint32(shardID))
 	seen := make(map[string]struct{}, len(candidates))
 	var offlineNodes []string
 	for _, node := range candidates {
@@ -456,19 +457,22 @@ func (hc *handoffController) calculateOfflineNodes(onlineNodes []string, group s
 	return offlineNodes
 }
 
-// enqueueForOfflineNodes enqueues the provided core and sidx parts for each offline node.
+// enqueueForOfflineNodes enqueues the provided core and sidx parts for the offline nodes that own the shard. received holds
+// the distinct nodes that have each part. A part is queued only for as many nodes as it lacks copies.
 func (hc *handoffController) enqueueForOfflineNodes(
 	offlineNodes []string,
 	coreParts []partInfo,
 	sidxParts map[string][]partInfo,
+	received map[uint64][]string,
 ) error {
 	if hc == nil || len(offlineNodes) == 0 {
 		return nil
 	}
 
+	var copies int
 	group, shardID, hasShardInfo := extractShardDetails(coreParts, sidxParts)
 	if hasShardInfo {
-		filtered := hc.filterNodesForShard(offlineNodes, group, shardID)
+		filtered, required := hc.filterNodesForShard(offlineNodes, group, shardID)
 		if len(filtered) == 0 {
 			hc.l.Debug().
 				Str("group", group).
@@ -476,7 +480,7 @@ func (hc *handoffController) enqueueForOfflineNodes(
 				Msg("no offline shard owners to enqueue")
 			return nil
 		}
-		offlineNodes = filtered
+		offlineNodes, copies = filtered, required
 	}
 
 	// The secondary indexes of a part are queued with it: a data node cannot use them on their own.
@@ -492,9 +496,20 @@ func (hc *handoffController) enqueueForOfflineNodes(
 	var lastErr error
 
 	for _, coreInfo := range coreParts {
+		holders := received[coreInfo.partID]
+		missing := copies - len(holders)
+		if missing <= 0 {
+			continue
+		}
 		key := handoffPartKey{Group: coreInfo.group, PartID: coreInfo.partID, ShardID: uint32(coreInfo.shardID)}
 		sources := append([]handoffSource{hc.newSource(PartTypeCore, coreInfo.path)}, sidxSources[coreInfo.partID]...)
 		for _, nodeAddr := range offlineNodes {
+			if missing == 0 {
+				break
+			}
+			if slices.Contains(holders, nodeAddr) {
+				continue
+			}
 			if err := hc.enqueuePartForNode(nodeAddr, key, sources); err != nil {
 				hc.l.Warn().Err(err).
 					Str("node", nodeAddr).
@@ -503,8 +518,12 @@ func (hc *handoffController) enqueueForOfflineNodes(
 				lastErr = err
 				continue
 			}
+			missing--
 			totalEnqueued++
 		}
+	}
+	if totalEnqueued == 0 {
+		return lastErr
 	}
 
 	// Log summary
@@ -531,14 +550,17 @@ func extractShardDetails(coreParts []partInfo, sidxParts map[string][]partInfo) 
 	return "", 0, false
 }
 
-func (hc *handoffController) nodesForShard(group string, shardID uint32) []string {
+// nodesForShard returns the nodes that own a shard and the number of copies it must have. If the owners are unknown,
+// every configured node counts as one. If the number of copies is unknown too, each of them must have a copy, so that a
+// part is rather queued without need than lost to a node.
+func (hc *handoffController) nodesForShard(group string, shardID uint32) ([]string, int) {
 	if hc == nil {
-		return nil
+		return nil, 0
 	}
 	if hc.resolveShardAssignments == nil {
-		return hc.allDataNodes
+		return hc.allDataNodes, len(hc.allDataNodes)
 	}
-	nodes, err := hc.resolveShardAssignments(group, shardID)
+	nodes, copies, err := hc.resolveShardAssignments(group, shardID)
 	if err != nil {
 		if hc.l != nil {
 			hc.l.Warn().
@@ -547,18 +569,22 @@ func (hc *handoffController) nodesForShard(group string, shardID uint32) []strin
 				Uint32("shardID", shardID).
 				Msg("failed to resolve shard assignments, using configured node list")
 		}
-		return hc.allDataNodes
+		if copies <= 0 {
+			copies = len(hc.allDataNodes)
+		}
+		return hc.allDataNodes, copies
 	}
 	if len(nodes) == 0 {
-		return hc.allDataNodes
+		return hc.allDataNodes, copies
 	}
-	return nodes
+	return nodes, copies
 }
 
-func (hc *handoffController) filterNodesForShard(nodes []string, group string, shardID uint32) []string {
-	candidates := hc.nodesForShard(group, shardID)
+// filterNodesForShard returns the distinct nodes that own a shard and the number of copies it must have.
+func (hc *handoffController) filterNodesForShard(nodes []string, group string, shardID uint32) ([]string, int) {
+	candidates, copies := hc.nodesForShard(group, shardID)
 	if len(candidates) == 0 {
-		return nil
+		return nil, copies
 	}
 	candidateSet := make(map[string]struct{}, len(candidates))
 	for _, node := range candidates {
@@ -575,7 +601,7 @@ func (hc *handoffController) filterNodesForShard(nodes []string, group string, s
 			filtered = append(filtered, node)
 		}
 	}
-	return filtered
+	return filtered, copies
 }
 
 func (hc *handoffController) deletePartsByGroup(group string) {

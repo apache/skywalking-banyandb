@@ -449,8 +449,9 @@ func (tst *tsTable) offlineShardOwners(onlineNodes []string) []string {
 	return offlineNodes
 }
 
-// enqueueForOfflineNodes enqueues parts for offline nodes via the handoff controller.
-func (tst *tsTable) enqueueForOfflineNodes(offlineNodes []string, partsToSync []*part, partIDsToSync map[uint64]struct{}) {
+// enqueueForOfflineNodes enqueues parts for offline nodes via the handoff controller. received holds the distinct nodes
+// that have each part.
+func (tst *tsTable) enqueueForOfflineNodes(offlineNodes []string, partsToSync []*part, partIDsToSync map[uint64]struct{}, received map[uint64][]string) {
 	if tst.handoffCtrl == nil || len(offlineNodes) == 0 {
 		return
 	}
@@ -488,7 +489,7 @@ func (tst *tsTable) enqueueForOfflineNodes(offlineNodes []string, partsToSync []
 	}
 
 	// Call handoff controller with offline nodes
-	if err := tst.handoffCtrl.enqueueForOfflineNodes(offlineNodes, coreParts, sidxParts); err != nil {
+	if err := tst.handoffCtrl.enqueueForOfflineNodes(offlineNodes, coreParts, sidxParts, received); err != nil {
 		tst.l.Warn().Err(err).Msg("handoff enqueue completed with errors")
 	}
 }

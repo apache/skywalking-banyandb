@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bytes"
 	"github.com/apache/skywalking-banyandb/pkg/compress/zstd"
+	"github.com/apache/skywalking-banyandb/pkg/grpchelper"
 	"github.com/apache/skywalking-banyandb/pkg/watcher"
 )
 
@@ -301,6 +303,34 @@ func (tst *tsTable) syncPartsToNodesHelper(
 	return allFailedParts, nil
 }
 
+// collectPartsInfo builds the part info map for the failed parts handler.
+// Each part ID can have multiple entries (core + SIDX parts).
+func collectPartsInfo(partsToSync []*part, partIDsToSync map[uint64]struct{}, sidxMap map[string]sidx.SIDX) map[uint64][]*storage.PartInfo {
+	partsInfo := make(map[uint64][]*storage.PartInfo)
+	// Add core parts
+	for _, part := range partsToSync {
+		partsInfo[part.partMetadata.ID] = []*storage.PartInfo{
+			{
+				PartID:     part.partMetadata.ID,
+				SourcePath: part.path,
+				PartType:   PartTypeCore,
+			},
+		}
+	}
+	// Add SIDX parts
+	for sidxName, sidxInstance := range sidxMap {
+		partPaths := sidxInstance.PartPaths(partIDsToSync)
+		for partID, partPath := range partPaths {
+			partsInfo[partID] = append(partsInfo[partID], &storage.PartInfo{
+				PartID:     partID,
+				SourcePath: partPath,
+				PartType:   sidxName,
+			})
+		}
+	}
+	return partsInfo
+}
+
 // executeSyncOperation performs the actual synchronization of parts to nodes.
 // It returns the number of parts that still failed after all retries.
 func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[uint64]struct{}, failedPartsHandler *storage.FailedPartsHandler) (int, error) {
@@ -325,33 +355,11 @@ func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[
 
 	sidxMap := tst.getAllSidx()
 
-	// Build part info map for failed parts handler
-	// Each part ID can have multiple entries (core + SIDX parts)
-	partsInfo := make(map[uint64][]*storage.PartInfo)
-	// Add core parts
-	for _, part := range partsToSync {
-		partsInfo[part.partMetadata.ID] = []*storage.PartInfo{
-			{
-				PartID:     part.partMetadata.ID,
-				SourcePath: part.path,
-				PartType:   PartTypeCore,
-			},
-		}
-	}
-	// Add SIDX parts
-	for sidxName, sidxInstance := range sidxMap {
-		partPaths := sidxInstance.PartPaths(partIDsToSync)
-		for partID, partPath := range partPaths {
-			partsInfo[partID] = append(partsInfo[partID], &storage.PartInfo{
-				PartID:     partID,
-				SourcePath: partPath,
-				PartType:   sidxName,
-			})
-		}
-	}
+	partsInfo := collectPartsInfo(partsToSync, partIDsToSync, sidxMap)
 
 	// Initial sync attempt - track failures per node
-	perNodeFailures := make(map[string][]queue.FailedPart) // node -> failed parts
+	perNodeFailures := make(map[string][]queue.FailedPart)  // node -> failed parts
+	received := make(map[uint64][]string, len(partsToSync)) // part ID -> distinct nodes that have the part
 	for _, node := range nodes {
 		if tst.loopCloser != nil && tst.loopCloser.Closed() {
 			return 0, errClosed
@@ -359,6 +367,10 @@ func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[
 		failedParts, err := tst.syncPartsToNodesHelper(ctx, partsToSync, partIDsToSync, []string{node}, sidxMap, &releaseFuncs)
 		if err != nil {
 			tst.l.Error().Err(err).Str("node", node).Msg("sync error")
+			// The health check may take longer than the retries to notice that the node is down.
+			if grpchelper.IsFailoverError(err) {
+				offlineNodes = append(offlineNodes, node)
+			}
 			// Mark all parts as failed for this node
 			var allPartsFailed []queue.FailedPart
 			for _, part := range partsToSync {
@@ -370,13 +382,11 @@ func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[
 			perNodeFailures[node] = allPartsFailed
 			continue
 		}
+		addReceiver(received, node, partsToSync, failedParts)
 		if len(failedParts) > 0 {
 			perNodeFailures[node] = failedParts
 		}
 	}
-
-	// After sync attempts, enqueue parts for offline nodes
-	tst.enqueueForOfflineNodes(offlineNodes, partsToSync, partIDsToSync)
 
 	// If there are failed parts, use the retry handler
 	var failedCount int
@@ -439,6 +449,9 @@ func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[
 				// Retry only on this specific node
 				failedParts, err := tst.syncPartsToNodesHelper(ctx, partsToRetry, partIDsMap, []string{node}, sidxMap, &retryReleaseFuncs)
 				if err != nil {
+					if grpchelper.IsFailoverError(err) {
+						offlineNodes = append(offlineNodes, node)
+					}
 					// On error, mark all parts as failed for this node
 					for _, partID := range partIDs {
 						retryFailedParts = append(retryFailedParts, queue.FailedPart{
@@ -448,6 +461,7 @@ func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[
 					}
 					continue
 				}
+				addReceiver(received, node, partsToRetry, failedParts)
 				retryFailedParts = append(retryFailedParts, failedParts...)
 			}
 
@@ -458,6 +472,10 @@ func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[
 		if err != nil {
 			tst.l.Warn().Err(err).Msg("error during retry process")
 		}
+		// Closing the table interrupts the retries. The parts stay in the write queue and are synced after a restart.
+		if tst.loopCloser != nil && tst.loopCloser.Closed() {
+			return 0, errClosed
+		}
 		if len(permanentlyFailedParts) > 0 {
 			failedCount = len(permanentlyFailedParts)
 			tst.l.Error().
@@ -465,9 +483,30 @@ func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[
 				Int("count", len(permanentlyFailedParts)).
 				Msg("parts permanently failed after all retries and have been copied to failed-parts directory")
 		}
+		// An owner may have gone down since the sync started.
+		offlineNodes = append(offlineNodes, tst.offlineShardOwners(nil)...)
 	}
 
+	// Only now it is known how many copies each part has. The parts are still in the write queue.
+	tst.enqueueForOfflineNodes(offlineNodes, partsToSync, partIDsToSync, received)
+
 	return failedCount, nil
+}
+
+// addReceiver records that a node has the given parts, except for the failed ones. A node counts once for each part,
+// however often it receives the part.
+func addReceiver(received map[uint64][]string, node string, parts []*part, failedParts []queue.FailedPart) {
+	failedPartIDs := make(map[string]struct{}, len(failedParts))
+	for _, failedPart := range failedParts {
+		failedPartIDs[failedPart.PartID] = struct{}{}
+	}
+	for _, part := range parts {
+		partID := part.partMetadata.ID
+		if _, failed := failedPartIDs[strconv.FormatUint(partID, 10)]; failed || slices.Contains(received[partID], node) {
+			continue
+		}
+		received[partID] = append(received[partID], node)
+	}
 }
 
 // handleSyncIntroductions creates and processes sync introductions for both core and sidx parts.

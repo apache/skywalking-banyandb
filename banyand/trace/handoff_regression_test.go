@@ -132,8 +132,9 @@ func TestHandoffRegression_OfflineOwnerIsDetected(t *testing.T) {
 	sel.RemoveNode(&databasev1.Node{Metadata: &commonv1.Metadata{Name: "node2"}})
 	client := &recordingSyncClient{healthy: []string{"node1", "node3"}}
 	hc, err := newHandoffController(fileSystem, tempDir, client, dataNodes, 0, l,
-		func(group string, shardID uint32) ([]string, error) {
-			return sel.Owners(group, shardID, copies, dataNodes)
+		func(group string, shardID uint32) ([]string, int, error) {
+			shardOwners, ownersErr := sel.Owners(group, shardID, copies, dataNodes)
+			return shardOwners, copies, ownersErr
 		})
 	require.NoError(t, err)
 	defer hc.close()
@@ -228,7 +229,7 @@ func newHandoffFixture(t *testing.T, fileSystem fs.FileSystem, root string) hand
 func (f handoffFixture) enqueue(hc *handoffController) error {
 	return hc.enqueueForOfflineNodes([]string{testNodeAddrPrimary},
 		[]partInfo{{partID: fixturePartID, path: f.core.path, group: "group1"}},
-		map[string][]partInfo{f.sidx.partType: {{partID: fixturePartID, path: f.sidx.path, group: "group1"}}})
+		map[string][]partInfo{f.sidx.partType: {{partID: fixturePartID, path: f.sidx.path, group: "group1"}}}, nil)
 }
 
 // TestHandoffController_NodeThatJustWentDownIsOffline covers the time until the next status poll.
@@ -537,7 +538,7 @@ func TestHandoffController_RetryAfterRestartIsNotQueuedTwice(t *testing.T) {
 	waitForLocalParts(t, tst, 1)
 	snp := tst.currentSnapshot()
 	parts, partIDs := tst.collectPartsToSync(snp)
-	tst.enqueueForOfflineNodes([]string{testNodeAddrSecondary}, parts, partIDs)
+	tst.enqueueForOfflineNodes([]string{testNodeAddrSecondary}, parts, partIDs, nil)
 	snp.decRef()
 	require.Equal(t, map[string][]int{"group1-0": {3}}, f.queuedCounts(t, testNodeAddrSecondary))
 	queuedSize := f.hc.getTotalSize()
