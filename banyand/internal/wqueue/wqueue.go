@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -217,7 +219,27 @@ func Open[S SubQueue, O any](ctx context.Context, opts Opts[S, O], _ string) (*Q
 			q.activeSeries.Collect()
 		})
 	}
+	q.openExistingShards()
 	return q, nil
+}
+
+// openExistingShards reopens the shards left on disk, so the parts they queued before a restart
+// are synced without waiting for a new write.
+func (q *Queue[S, O]) openExistingShards() {
+	for _, entry := range q.lfs.ReadDir(q.location) {
+		suffix, found := strings.CutPrefix(entry.Name(), shardPathPrefix+"-")
+		if !entry.IsDir() || !found {
+			continue
+		}
+		shardID, err := strconv.ParseUint(suffix, 10, 32)
+		if err != nil {
+			continue
+		}
+		// A shard that fails to open here is retried by its next write, so it does not block the others.
+		if _, err = q.GetOrCreateShard(common.ShardID(shardID)); err != nil {
+			q.logger.Error().Err(err).Uint64("shard_id", shardID).Msg("failed to reopen shard")
+		}
+	}
 }
 
 // GetOrCreateShard gets or creates a shard with the given ShardID.
