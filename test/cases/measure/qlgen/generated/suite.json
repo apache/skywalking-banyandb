@@ -618147,7 +618147,7 @@
     {
       "ticket": "T14",
       "name": "t14_reject_unknown_function",
-      "query": "SELECT host, SUM(v) AS total FROM replicated_group.ql_t14 WHERE time \u003e= ? AND time \u003c ? GROUP BY host HAVING ABS(SUM(v)) \u003e 3\n#!params: [{\"str\":{\"value\":\"{{time:-1}}\"}},{\"str\":{\"value\":\"{{time:8000}}\"}}]",
+      "query": "SELECT host, SUM(v) AS total FROM replicated_group.ql_t14 WHERE time \u003e= ? AND time \u003c ? GROUP BY host HAVING NO_SUCH_FUNC(SUM(v)) \u003e 3\n#!params: [{\"str\":{\"value\":\"{{time:-1}}\"}},{\"str\":{\"value\":\"{{time:8000}}\"}}]",
       "features": [
         "t14.invalid_reference"
       ],

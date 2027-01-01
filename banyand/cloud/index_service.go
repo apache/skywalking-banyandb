@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
@@ -89,16 +91,20 @@ func (s *IndexService) PreRun(ctx context.Context) error {
 	// Watch callbacks must not publish changes until the initial snapshot is seeded.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.l = logger.GetLogger(s.Name())
+	s.l = logger.GetLogger("cloud", "index")
 	s.meta.RegisterHandler(s.Name(), schema.KindGroup, s)
+	opID := uuid.NewString()
+	start := time.Now()
 	idx, err := RebuildIndex(ctx, s.indexPath, s.meta.GroupRegistry())
 	if err != nil {
+		s.l.Error().Str("op_id", opID).Dur("duration", time.Since(start)).Err(err).Msg("failed to rebuild cloud groups index")
 		return err
 	}
 	s.groups = make(map[string][]GroupEntry)
 	for _, entry := range idx.Groups {
 		s.groups[entry.Name] = append(s.groups[entry.Name], entry)
 	}
+	s.l.Info().Str("op_id", opID).Int("entries", len(idx.Groups)).Dur("duration", time.Since(start)).Msg("rebuilt cloud groups index")
 	return nil
 }
 
@@ -146,8 +152,10 @@ func (s *IndexService) applyGroupChange(name string, entries []GroupEntry) {
 	if len(entries) > 0 {
 		s.groups[name] = entries
 	}
+	opID := uuid.NewString()
+	start := time.Now()
 	if err := s.flushLocked(); err != nil && s.l != nil {
-		s.l.Error().Err(err).Str("group", name).Str("path", s.indexPath).Msg("failed to update cloud groups index")
+		s.l.Error().Str("op_id", opID).Str("group", name).Dur("duration", time.Since(start)).Err(err).Msg("failed to sync cloud groups index")
 	}
 }
 

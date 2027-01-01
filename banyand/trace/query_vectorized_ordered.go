@@ -52,12 +52,10 @@ const (
 //
 // For a consumer that collects the whole result, one window selects all the traces.
 type orderedTraceSource struct {
-	t         *trace
-	cursor    *sidx.QueryCursor
-	seen      *seenTraces
+	t *trace
+	// traceCandidates select the traces. Its pending traces are not looked up yet.
+	*traceCandidates
 	snapshots []*snapshot
-	// pending are the traces that were selected and not looked up yet.
-	pending []selectedTrace
 	// completion are the segments that only complete traces. The query owns the others.
 	completion []storage.Segment[*tsTable, option]
 	qo         queryOptions
@@ -68,15 +66,7 @@ type orderedTraceSource struct {
 	// traceBytes is what the metadata of a trace needed in the last window.
 	traceBytes uint64
 	scattered  bool
-	exhausted  bool
 	done       bool
-}
-
-// selectedTrace is the index row that selected a trace.
-type selectedTrace struct {
-	id     string
-	key    int64
-	partID uint64
 }
 
 // newOrderedTraceSource pins the view the query reads. maxTraces limits the selected traces; 0 means no limit. The caller
@@ -101,7 +91,6 @@ func (t *trace) newOrderedTraceSource(
 	}
 	s := &orderedTraceSource{
 		t: t, qo: qo, completion: completion,
-		seen:      newSeenTraces(sidxRequestDesc(req), t.orderedByTimestamp(qo)),
 		remaining: math.MaxInt, window: math.MaxInt, traceBytes: firstTraceBytes,
 	}
 	if maxTraces > 0 {
@@ -112,7 +101,7 @@ func (t *trace) newOrderedTraceSource(
 	}
 	var indexes []*sidx.Snapshot
 	indexes, s.snapshots = pinTraceView(sidxInstances, tables)
-	s.cursor = sidx.NewQueryCursor(ctx, req, indexes, t.pm, t.l)
+	s.traceCandidates = newTraceCandidates(ctx, req, indexes, t.orderedByTimestamp(qo), t.pm, t.l)
 	return s, nil
 }
 
@@ -182,9 +171,10 @@ func (s *orderedTraceSource) next(ctx context.Context) (*scanBatch, error) {
 			charge = query.HoldCharge(ctx, held)
 			s.measure(size, held, primaryBlocks)
 		}
-		s.pending = s.pending[size:]
-		s.done = s.exhausted && len(s.pending) == 0
-		s.seen.settle(cursors)
+		s.consume(ctx, size)
+		s.remaining -= size
+		s.done = s.drained()
+		s.settle(cursors)
 		return &scanBatch{traceBatch: window, cursors: cursors, charge: charge}, nil
 	}
 }
@@ -232,41 +222,15 @@ func newTraceWindow(selected []selectedTrace) traceBatch {
 	return window
 }
 
-// selectTraces reads the index until size traces are pending or no trace is left.
+// selectTraces reads the index until size traces are pending or no trace is left, and no further than the limit of the
+// query.
 func (s *orderedTraceSource) selectTraces(ctx context.Context, size int) error {
-	for len(s.pending) < size && !s.exhausted {
-		if s.remaining == 0 {
-			s.exhausted = true
-			break
-		}
-		row, ok, err := s.cursor.Next(ctx)
-		if err != nil {
-			return fmt.Errorf("query trace index: %w", err)
-		}
-		if !ok {
-			s.exhausted = true
-			break
-		}
-		if len(row.Data) < 2 || idFormat(row.Data[0]) != idFormatV1 {
-			return fmt.Errorf("query trace index: invalid trace ID %x", row.Data)
-		}
-		s.seen.advance(ctx, row.Key)
-		traceID := string(row.Data[1:])
-		added, err := s.seen.add(ctx, traceID)
-		if err != nil {
-			return err
-		}
-		if added {
-			s.pending = append(s.pending, selectedTrace{id: traceID, key: row.Key, partID: row.PartID})
-			s.remaining--
-		}
+	if _, err := s.peek(ctx, min(size, s.remaining)); err != nil {
+		return err
 	}
-	if s.remaining == 0 {
-		s.exhausted = true
-	}
-	if s.exhausted {
+	if len(s.pending) >= s.remaining {
 		// The rest of the query reads core data only.
-		s.cursor.Close() //nolint:contextcheck // reference counting cleanup does not require context.
+		s.finish() //nolint:contextcheck // reference counting cleanup does not require context.
 	}
 	return nil
 }
@@ -274,8 +238,7 @@ func (s *orderedTraceSource) selectTraces(ctx context.Context, size int) error {
 // release gives up everything the source holds.
 func (s *orderedTraceSource) release(ctx context.Context) {
 	s.done = true
-	s.cursor.Close() //nolint:contextcheck // reference counting cleanup does not require context.
-	s.seen.release(ctx)
+	s.close(ctx)
 	for _, snapshot := range s.snapshots {
 		snapshot.decRef()
 	}

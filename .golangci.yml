@@ -184,6 +184,12 @@ linters:
       - linters:
           - staticcheck
         text: 'SA1019: package github.com/golang/protobuf'
+      # Existing schema fixtures deliberately retain the deprecated encoding field
+      # to exercise old-client and persisted-schema compatibility.
+      - linters:
+          - staticcheck
+        path: _test\.go$|^test/
+        text: 'SA1019: .*EncodingMethod'
       # S2 is the persisted block codec of the native index. Its successor
       # minlz is a different wire format, so the deprecation is accepted until
       # a versioned format migration exists.

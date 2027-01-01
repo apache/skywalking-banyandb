@@ -66,6 +66,7 @@ func (o *Owner) EnableExternalSegments() (ExternalSegmentStreamer, error) {
 		return nil, ErrPersistenceConfiguration
 	}
 	if err := o.validateLease(); err != nil {
+		o.recordRefusal(err)
 		return nil, fmt.Errorf("validate native root lease: %w", err)
 	}
 	o.mu.Lock()
@@ -80,7 +81,23 @@ func (o *Owner) EnableExternalSegments() (ExternalSegmentStreamer, error) {
 	return streamer, nil
 }
 
+// recordRefusal reports a segment the owner did not take, once per segment: a
+// failed chunk leaves the segment unusable, so the steps after it return
+// ErrExternalSegmentState, which is also what a wrong call order returns.
+func (s *externalSegmentStreamer) recordRefusal(err error) {
+	if errors.Is(err, ErrExternalSegmentState) {
+		return
+	}
+	s.owner.recordRefusal(err)
+}
+
 func (s *externalSegmentStreamer) StartSegment() error {
+	err := s.startSegment()
+	s.recordRefusal(err)
+	return err
+}
+
+func (s *externalSegmentStreamer) startSegment() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.started || s.completing {
@@ -116,6 +133,12 @@ func (s *externalSegmentStreamer) StartSegment() error {
 }
 
 func (s *externalSegmentStreamer) WriteChunk(chunk []byte) error {
+	err := s.writeChunk(chunk)
+	s.recordRefusal(err)
+	return err
+}
+
+func (s *externalSegmentStreamer) writeChunk(chunk []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.started || s.completing || s.status != "receiving" || s.file == nil {
@@ -159,6 +182,7 @@ func (s *externalSegmentStreamer) CompleteSegment() error {
 	}
 	s.mu.Unlock()
 	if closeErr != nil {
+		s.recordRefusal(closeErr)
 		_ = fileSystem.DeleteFile(stagedPath)
 		s.owner.removeExternalStreamer(s)
 		return closeErr
@@ -294,7 +318,8 @@ func (o *Owner) introduceExternalSegment(ctx context.Context, stagedPath string)
 		external.release()
 		return fmt.Errorf("external native segment identifiers exhausted: %w", ErrInvalidDocument)
 	}
-	external.(*memorySegment).handle.id = o.nextSegmentID
+	handle := external.(*memorySegment).handle
+	handle.id, handle.publishedIn = o.nextSegmentID, o.root.generation+1
 	next := &publishedRoot{generation: o.root.generation + 1, segments: append([]rootSegment(nil), o.root.segments...), nextNumber: o.root.nextNumber}
 	next.refs.Store(1)
 	for _, current := range next.segments {
@@ -313,6 +338,7 @@ func (o *Owner) introduceExternalSegment(ctx context.Context, stagedPath string)
 	o.root = next
 	o.roots[next] = struct{}{}
 	o.nextSegmentID++
+	o.syncStateLocked()
 	old.release()
 	o.pruneRootsLocked()
 	o.schedulePersistLocked(queue, nil, false)
@@ -338,15 +364,14 @@ func (o *Owner) maskExternalDuplicates(existing []rootSegment, external rootSegm
 	case ExternalDedupNone:
 		return external, nil
 	case ExternalDedupPreferIncoming:
+		masks := make(deletionMasks)
 		for _, identifier := range identifiers {
-			for index, current := range existing {
-				updated, changed, err := current.Delete(identifier)
+			for index := range existing {
+				changed, err := masks.delete(existing, index, identifier)
 				if err != nil {
 					return external, err
 				}
 				if changed {
-					current.release()
-					existing[index] = updated
 					// The existing copy just stopped being live: a cached
 					// positive InsertIfAbsent decision for it is now stale.
 					o.presenceCache.invalidate(identifier)
@@ -355,24 +380,20 @@ func (o *Owner) maskExternalDuplicates(existing []rootSegment, external rootSegm
 		}
 		return external, nil
 	case ExternalDedupKeepExisting:
+		incoming, masks := []rootSegment{external}, make(deletionMasks)
 		for _, identifier := range identifiers {
 			live, err := o.identifierLiveLocked(existing, identifier)
 			if err != nil {
-				return external, err
+				return incoming[0], err
 			}
 			if !live {
 				continue
 			}
-			updated, changed, err := external.Delete(identifier)
-			if err != nil {
-				return external, err
-			}
-			if changed {
-				external.release()
-				external = updated
+			if _, err = masks.delete(incoming, 0, identifier); err != nil {
+				return incoming[0], err
 			}
 		}
-		return external, nil
+		return incoming[0], nil
 	default:
 		return external, fmt.Errorf("external dedup mode %d: %w", o.options.ExternalDedup, ErrInvalidDocument)
 	}

@@ -25,7 +25,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
 
-func (m *MeasureTemplate) bindHaving(bound *BoundQuery, aggregate *ql.AggregatePlan) (*ql.HavingPlan, error) {
+func (m *MeasureTemplate) bindHaving(bound *BoundQuery, aggregate *ql.AggregatePlan, functions *ql.FunctionRegistry) (*ql.HavingPlan, error) {
 	if m.having == nil {
 		return nil, nil
 	}
@@ -33,7 +33,7 @@ func (m *MeasureTemplate) bindHaving(bound *BoundQuery, aggregate *ql.AggregateP
 	if err != nil {
 		return nil, err
 	}
-	predicate, err = ql.ResolvePredicate(predicate)
+	predicate, err = ql.ResolvePredicateWithRegistry(predicate, functions)
 	if err != nil {
 		return nil, err
 	}

@@ -52,11 +52,14 @@ type Producer struct {
 	meta      metadata.Repo
 	indexMode IndexModeReader
 	settings  *streamSettings
+	// result is what the selection and the limits did to the last unit.
+	result *transferv1.SelectionResult
 }
 
 // NewProducer creates the CSV producer of one Export stream. init carries the stream
-// settings (compression, file size, annotations and rate limit); send writes a frame to
-// the stream. indexMode reads index-mode measure rows and may be nil.
+// settings (compression, file size, annotations, rate limit, selection and hard limits), the last
+// two checked with CheckSelection; send writes a frame to the stream. indexMode reads index-mode
+// measure rows and may be nil.
 func NewProducer(ctx context.Context, meta metadata.Repo, indexMode IndexModeReader, init *transferv1.ExportRequest_Init,
 	send func(*transferv1.ExportResponse) error,
 ) *Producer {
@@ -72,6 +75,9 @@ func NewProducer(ctx context.Context, meta metadata.Repo, indexMode IndexModeRea
 			maxFileSize: init.GetMaxFileSize(),
 			gzip:        init.GetCompress() == transferv1.Compress_COMPRESS_GZIP,
 			annotations: init.GetCsvAnnotations(),
+			selection:   init.GetSelection(),
+			budget:      newBudget(init),
+			selective:   selective(init),
 		},
 	}
 }
@@ -79,8 +85,12 @@ func NewProducer(ctx context.Context, meta metadata.Repo, indexMode IndexModeRea
 // Segment produces a stream, measure or trace unit and returns its warnings and row count.
 // segDir is <root>/<group>/seg-<suffix>, and every requested shard directory under it exists.
 func (p *Producer) Segment(unit *transferv1.SegmentUnit, segDir string) ([]string, uint64, error) {
+	p.result = nil
+	err := p.settings.checkUnit(unit.GetCatalog(), unit.GetGroup())
+	if err != nil {
+		return nil, 0, err
+	}
 	run := newUnitRun(p.ctx, p.meta, p.settings)
-	var err error
 	switch unit.GetCatalog() {
 	case commonv1.Catalog_CATALOG_STREAM:
 		err = produceStreamCSV(run, unit, segDir)
@@ -94,12 +104,21 @@ func (p *Producer) Segment(unit *transferv1.SegmentUnit, segDir string) ([]strin
 	if err != nil {
 		return nil, 0, err
 	}
+	p.result = run.selectionResult()
 	return run.finish(len(unit.GetShardIds()) > 0), run.rows, nil
 }
+
+// SelectionResult returns what the selection and the limits did to the unit Segment produced
+// last, nil when the stream has neither.
+func (p *Producer) SelectionResult() *transferv1.SelectionResult { return p.result }
 
 // Property produces a property unit and returns its warnings and row count. groupDir is
 // <root>/<group>, and every requested shard directory under it exists.
 func (p *Producer) Property(unit *transferv1.PropertyUnit, groupDir string) ([]string, uint64, error) {
+	p.result = nil
+	if err := p.settings.checkUnit(commonv1.Catalog_CATALOG_PROPERTY, unit.GetGroup()); err != nil {
+		return nil, 0, err
+	}
 	run := newUnitRun(p.ctx, p.meta, p.settings)
 	if err := producePropertyCSV(run, unit, groupDir); err != nil {
 		return nil, 0, err
@@ -112,9 +131,13 @@ type streamSettings struct {
 	bytes       *rate.Limiter
 	rows        *rate.Limiter
 	send        func(*transferv1.ExportResponse) error
+	selection   *transferv1.Selection
+	budget      *budget // used only when selective is set
 	maxFileSize uint64
 	gzip        bool
 	annotations bool
+	// selective is set when the stream has a selection or a limit.
+	selective bool
 }
 
 // unitRun is the state of the unit being produced: the stream it writes to and the
@@ -128,7 +151,16 @@ type unitRun struct {
 	dropped  map[string]map[string]uint64
 	unknown  map[string]uint64
 	warnings []string
-	rows     uint64
+	// tupleRows holds the rows written per tuple of the selection.
+	tupleRows []uint64
+	rows      uint64
+	// bytes is the size of the files of the unit.
+	bytes uint64
+	// undecidable counts the rows left out because their stream or entity could not be read or
+	// does not fit the schema.
+	undecidable uint64
+	// stoppedBy is the limit that refused a row of the unit.
+	stoppedBy transferv1.Limit
 	// oversized and largest count the rows larger than max_file_size, each in a file of its
 	// own, and the encoded length of the largest.
 	oversized uint64
@@ -143,6 +175,27 @@ func newUnitRun(ctx context.Context, meta metadata.Repo, settings *streamSetting
 		wrote:    map[string]struct{}{},
 		dropped:  map[string]map[string]uint64{},
 		unknown:  map[string]uint64{},
+		// One counter per tuple, zeros included; none without a selection.
+		tupleRows: make([]uint64, len(settings.selection.GetTuples())),
+	}
+}
+
+// admit takes one row that adds size bytes from the budget of the stream.
+func (r *unitRun) admit(size uint64) bool {
+	r.stoppedBy = r.settings.budget.take(size)
+	return r.stoppedBy == transferv1.Limit_LIMIT_UNSPECIFIED
+}
+
+// stopped reports whether a limit ended the unit.
+func (r *unitRun) stopped() bool { return r.stoppedBy != transferv1.Limit_LIMIT_UNSPECIFIED }
+
+// selectionResult is what the selection and the limits did to the unit, nil without them.
+func (r *unitRun) selectionResult() *transferv1.SelectionResult {
+	if !r.settings.selective {
+		return nil
+	}
+	return &transferv1.SelectionResult{
+		TupleRows: r.tupleRows, Rows: r.rows, Bytes: r.bytes, StoppedBy: r.stoppedBy, UndecidableRows: r.undecidable,
 	}
 }
 
@@ -179,20 +232,24 @@ func (r *unitRun) newWriter(layout *csvfmt.Layout, pathPrefix string, shardID, s
 		Ctx: r.ctx, Bytes: r.settings.bytes, Send: r.settings.send, OnChunk: sink.chunkSent,
 		ShardID: shardID, ShardIndex: shardIndex, SegmentLevel: segmentLevel,
 	}
-	w := csvfmt.NewWriter(sink, csvfmt.WriterOptions{
+	opts := csvfmt.WriterOptions{
 		Layout:      layout,
 		PathPrefix:  pathPrefix,
 		MaxFileSize: r.settings.maxFileSize,
 		Gzip:        r.settings.gzip,
 		Annotations: r.settings.annotations,
-	})
-	return &fileWriter{run: r, w: w, sink: sink}
+	}
+	if r.settings.selective {
+		opts.Admit = r.admit
+	}
+	return &fileWriter{run: r, w: csvfmt.NewWriter(sink, opts), sink: sink}
 }
 
 // writeRow waits for the row bucket and appends one row. Before a wait it sends the rows the
 // file holds that were not sent yet: right away when the wait is earlyFlushWait or longer, so
 // a low row rate shows each row as it is written, and otherwise once they are earlyFlush old.
-// Either way a throttled stream keeps sending.
+// Either way a throttled stream keeps sending. A row that a limit of the stream refuses returns
+// csvfmt.ErrRowRefused, and the unit is stopped.
 func (fw *fileWriter) writeRow(resource string, cells []string) error {
 	if l := fw.run.settings.rows; l != nil && fw.sink.rows > fw.sink.sentRows {
 		if wait := rowWait(l); wait >= earlyFlushWait || wait > 0 && time.Since(fw.sink.sent) >= earlyFlush {
@@ -221,6 +278,7 @@ func (fw *fileWriter) close() error {
 		return err
 	}
 	fw.run.rows += fw.w.Rows()
+	fw.run.bytes += fw.sink.finished
 	rows, largest := fw.w.Oversized()
 	fw.run.oversized += rows
 	fw.run.largest = max(fw.run.largest, largest)
@@ -229,7 +287,8 @@ func (fw *fileWriter) close() error {
 
 // finish returns the warnings of the unit: dropped rows and values, rows larger than
 // max_file_size, and a unit whose shards held parts but yielded no row. A unit without shards
-// (a segment created ahead of time, or an index-mode one with nothing indexed) is silent.
+// (a segment created ahead of time, or an index-mode one with nothing indexed) is silent, and so
+// is one that yielded no row to a selection or a limit, whose result says it.
 func (r *unitRun) finish(listedShards bool) []string {
 	out := r.warnings
 	for _, reason := range slices.Sorted(maps.Keys(r.unknown)) {
@@ -248,7 +307,7 @@ func (r *unitRun) finish(listedShards bool) []string {
 		out = append(out, fmt.Sprintf("%d row(s) larger than max_file_size %d got a file of their own; the largest is %d bytes before compression",
 			r.oversized, r.settings.maxFileSize, r.largest))
 	}
-	if listedShards && r.rows == 0 {
+	if listedShards && r.rows == 0 && !r.settings.selective {
 		out = append(out, "unit has no rows")
 	}
 	return out
@@ -262,6 +321,7 @@ type frameSink struct {
 	snapshot.Framer
 	rows     uint64 // rows written into the open file
 	sentRows uint64 // rows of the open file the last chunk carried
+	finished uint64 // size of the finished files
 }
 
 func (s *frameSink) StartFile(relativePath string, seq uint32) error {
@@ -275,6 +335,7 @@ func (s *frameSink) chunkSent(chunk *transferv1.DataChunk) {
 }
 
 func (s *frameSink) FinishFile(size uint64, crc uint32, rowCounts map[string]uint64) error {
+	s.finished += size
 	// Every resource the layout was built from, rows or not: the client checks the whole
 	// layout against the schema it saved.
 	return s.Finish(&transferv1.FileFinished{

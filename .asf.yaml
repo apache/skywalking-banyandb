@@ -31,13 +31,16 @@ github:
     - metrics
   enabled_merge_buttons:
     squash:  true
+    # The merge queue writes the commit message itself, from this setting.
+    squash_commit_message: PR_TITLE_AND_DESC
     merge:   false
     rebase:  false
   dependabot_updates: false
   protected_branches:
     main:
       required_status_checks:
-        strict: true
+        # The merge queue below tests each change on the latest main.
+        strict: false
         contexts:
           - Continuous Integration
       required_pull_request_reviews:
@@ -47,3 +50,37 @@ github:
     v0.7.x: {}
     v0.10.x: {}
     v0.11.x: {}
+  # An approved pull request with green checks is added to the merge queue, which runs the
+  # required checks again on the main it will land on, and then merges it.
+  # To turn the queue off, set `rulesets: ~`.
+  rulesets:
+    - name: Merge Queue
+      target: branch
+      enforcement: active
+      bypass_actors:
+        # apache/skywalking-committers and apache/root (ASF Infra) can merge past a blocked queue.
+        # The approval and the required check still apply.
+        - actor_id: 2584607
+          actor_type: Team
+          bypass_mode: always
+        - actor_id: 118420
+          actor_type: Team
+          bypass_mode: always
+      conditions:
+        ref_name:
+          include:
+            - "~DEFAULT_BRANCH"
+          exclude: []
+      rules:
+        - type: merge_queue
+          parameters:
+            merge_method: SQUASH
+            # Every pull request's own run must pass, not only the last one's.
+            grouping_strategy: ALLGREEN
+            # Pull requests tested at the same time. A low number keeps runners free for pull requests.
+            max_entries_to_build: 2
+            min_entries_to_merge: 1
+            max_entries_to_merge: 5
+            min_entries_to_merge_wait_minutes: 0
+            # Includes the time a run waits for free runners.
+            check_response_timeout_minutes: 360

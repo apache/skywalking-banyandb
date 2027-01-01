@@ -1,0 +1,105 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Test Images
+
+# Builds the images that a change can break, without publishing them.
+# publish-docker.yml publishes every image from main and from a release tag.
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: 'The images to build, separated by spaces, as in IMAGES of scripts/ci/ci_changes.py'
+        required: true
+        type: string
+
+env:
+  HUB: ghcr.io/apache
+  TAG: ${{ github.sha }}
+
+jobs:
+  images:
+    name: Images
+    if: inputs.images != 'plugins'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      IMAGES: ${{ inputs.images }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-tags: true
+      - name: Setup build environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          setup-docker: 'true'
+      - name: Build Linux binaries
+        run: |
+          export TARGET_OS=linux PLATFORMS=linux/amd64,linux/arm64
+          if [[ " $IMAGES " == *" banyand "* ]]; then
+            make release
+          else
+            for image in $IMAGES; do
+              case "$image" in bydbctl | fodc/*) make -C "$image" release ;; esac
+            done
+          fi
+      - name: Assert default banyand-server binaries are static (no CGO)
+        if: contains(inputs.images, 'banyand')
+        # publish-docker.yml explains why, and checks the same.
+        run: |
+          for bin in banyand/build/bin/linux/{amd64,arm64}/banyand-server-{static,slim}; do
+            file "$bin" | tee /dev/stderr | grep -q 'statically linked'
+          done
+      - name: Build docker image
+        run: |
+          retry() { "$@" || "$@"; }
+          for image in $IMAGES; do
+            case "$image" in
+              plugins) ;; # plugin-images builds these.
+              canopy) retry env PLATFORMS=linux/amd64 make -C canopy docker ;;
+              banyand)
+                retry make -C banyand docker
+                retry env BINARYTYPE=slim make -C banyand docker
+                retry make -C test/docker build
+                ;;
+              *) retry make -C "$image" docker ;;
+            esac
+          done
+          docker image ls
+
+  # Apart from the other images because its CGO build is slow.
+  plugin-images:
+    name: Plugin images
+    if: contains(inputs.images, 'plugins')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-tags: true
+      - name: Setup build environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          setup-docker: 'true'
+      - name: Build companion binaries (backup/restore/lifecycle/migration)
+        run: TARGET_OS=linux PLATFORMS=linux/amd64,linux/arm64 make release
+      - name: Build plugin images (host + carrier)
+        run: |
+          BINARYTYPE=plugins make -C banyand docker || BINARYTYPE=plugins make -C banyand docker
+          make -C banyand docker.plugins-carrier || make -C banyand docker.plugins-carrier
+          docker image ls

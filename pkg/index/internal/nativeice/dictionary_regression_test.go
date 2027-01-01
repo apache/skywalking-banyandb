@@ -76,6 +76,7 @@ func buildLargeDictionarySegment() ([]byte, []byte, error) {
 }
 
 func TestReaderAcceptsDictionaryBetweenGenericReadLimitAndSelectionLimit(t *testing.T) {
+	t.Parallel()
 	payload, selectedTerm := largeDictionarySegment(t)
 	reader, openErr := OpenSegment(payload)
 	requireNativeNoError(t, openErr)
@@ -90,7 +91,7 @@ func TestReaderAcceptsDictionaryBetweenGenericReadLimitAndSelectionLimit(t *test
 	dictionaryLength, lengthErr := storedReader.readUvarint(&cursor, storedReader.footer.docValueOffset)
 	requireNativeNoError(t, lengthErr)
 	requireNativef(t, dictionaryLength > uint64(genericReadLimit), "dictionary length %d is not above generic read limit", dictionaryLength)
-	requireNativef(t, dictionaryLength <= uint64(maxSelectionDictionarySize), "dictionary length %d exceeds selection limit", dictionaryLength)
+	requireNativef(t, dictionaryLength <= maxSelectionDictionarySize, "dictionary length %d exceeds selection limit", dictionaryLength)
 
 	terms, termsErr := reader.Terms("large")
 	requireNativeNoError(t, termsErr)
@@ -104,37 +105,55 @@ func TestReaderAcceptsDictionaryBetweenGenericReadLimitAndSelectionLimit(t *test
 }
 
 // TestPersistedSegmentServesDictionaryAboveSelectionLimit covers a segment
-// whose single field holds long, almost-all-distinct terms (an unanalyzed log
-// body), so its dictionary outgrows the old fixed 64 MiB read bound. The
-// writer and merger emit such a segment, so the file-backed reader must open
-// and serve it instead of reporting corruption.
+// whose single field holds almost-all-distinct terms, so its dictionary
+// outgrows the bound on heap dictionary reads. The writer and merger emit such
+// a segment, so the file-backed reader must open and serve it instead of
+// reporting corruption. The bound is lowered so that a small dictionary
+// crosses it; the test is not parallel because the bound is process-wide.
 func TestPersistedSegmentServesDictionaryAboveSelectionLimit(t *testing.T) {
-	const (
-		termCount  = 31_000
-		termLength = 2_300
-	)
-	terms := make([]EncodeTerm, termCount)
-	var state uint64 = 0x9e3779b97f4a7c15
-	var selected []byte
-	for termIndex := range terms {
-		term := make([]byte, termLength)
-		for byteIndex := range term {
-			state ^= state << 7
-			state ^= state >> 9
-			state ^= state << 8
-			term[byteIndex] = byte(state)
+	t.Run("long terms", func(t *testing.T) {
+		// An unanalyzed log body: long, almost-all-distinct terms.
+		const (
+			termCount  = 600
+			termLength = 2_300
+		)
+		terms := make([]EncodeTerm, termCount)
+		var state uint64 = 0x9e3779b97f4a7c15
+		var selected []byte
+		for termIndex := range terms {
+			term := make([]byte, termLength)
+			for byteIndex := range term {
+				state ^= state << 7
+				state ^= state >> 9
+				state ^= state << 8
+				term[byteIndex] = byte(state)
+			}
+			terms[termIndex] = EncodeTerm{Value: term, Frequency: 1}
+			if termIndex == termCount/2 {
+				selected = append([]byte(nil), term...)
+			}
 		}
-		terms[termIndex] = EncodeTerm{Value: term, Frequency: 1}
-		if termIndex == termCount/2 {
-			selected = append([]byte(nil), term...)
-		}
-	}
-	payload, encodeErr := EncodeSegment(Generation{Documents: []EncodeDocument{{
-		Identifier: []byte("long-term-document"),
-		Fields:     []EncodeField{{Name: "content", Value: []byte("content"), Index: true, Terms: terms}},
-	}}})
-	requireNativeNoError(t, encodeErr)
+		payload, encodeErr := EncodeSegment(Generation{Documents: []EncodeDocument{{
+			Identifier: []byte("long-term-document"),
+			Fields:     []EncodeField{{Name: "content", Value: []byte("content"), Index: true, Terms: terms}},
+		}}})
+		requireNativeNoError(t, encodeErr)
+		requirePersistedDictionaryAboveLimit(t, payload, "content", selected, 1<<20)
+	})
+	// A dictionary that is also larger than the bound other section reads had.
+	t.Run("above the generic read limit", func(t *testing.T) {
+		payload, selected := largeDictionarySegment(t)
+		requirePersistedDictionaryAboveLimit(t, payload, "large", selected, genericReadLimit)
+	})
+}
 
+// requirePersistedDictionaryAboveLimit lowers the selection limit to limit, then checks that a file-backed reader serves
+// the field's dictionary although it is larger.
+func requirePersistedDictionaryAboveLimit(t *testing.T, payload []byte, field string, selected []byte, limit uint64) {
+	t.Helper()
+	previousLimit := maxSelectionDictionarySize
+	maxSelectionDictionarySize = limit
+	t.Cleanup(func() { maxSelectionDictionarySize = previousLimit })
 	path := filepath.Join(t.TempDir(), "0000000000000001.seg")
 	requireNativeNoError(t, os.WriteFile(path, payload, 0o600))
 	reader, openErr := OpenSegmentFile(path)
@@ -143,18 +162,18 @@ func TestPersistedSegmentServesDictionaryAboveSelectionLimit(t *testing.T) {
 
 	storedReader, readerErr := newStoredSegmentReader(reader.segments[0].file, reader.segments[0].size, reader.segments[0].record)
 	requireNativeNoError(t, readerErr)
-	dictionaryOffset, found, offsetErr := storedReader.dictionaryOffset("content")
+	dictionaryOffset, found, offsetErr := storedReader.dictionaryOffset(field)
 	requireNativeNoError(t, offsetErr)
-	requireNativef(t, found, "content dictionary field was not found")
+	requireNativef(t, found, "%s dictionary field was not found", field)
 	cursor := dictionaryOffset
 	dictionaryLength, lengthErr := storedReader.readUvarint(&cursor, storedReader.footer.docValueOffset)
 	requireNativeNoError(t, lengthErr)
-	requireNativef(t, dictionaryLength > uint64(maxSelectionDictionarySize), "dictionary length %d is not above the old selection limit", dictionaryLength)
+	requireNativef(t, dictionaryLength > maxSelectionDictionarySize, "dictionary length %d is not above the selection limit", dictionaryLength)
 
-	documents, documentsErr := reader.TermDocuments("content", selected)
+	documents, documentsErr := reader.TermDocuments(field, selected)
 	requireNativeNoError(t, documentsErr)
 	requireNativef(t, len(documents) == 1 && reflect.DeepEqual([]uint64{0}, documents[0].DocumentNumber), "documents = %#v", documents)
-	missing, missingErr := reader.TermDocuments("content", []byte("missing"))
+	missing, missingErr := reader.TermDocuments(field, []byte("missing"))
 	requireNativeNoError(t, missingErr)
 	requireNativef(t, len(missing) == 0, "missing term matched %#v", missing)
 }

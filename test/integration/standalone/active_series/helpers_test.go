@@ -53,7 +53,7 @@ const (
 	streamGroup    = "default"
 	streamName     = "sw"
 
-	roundInterval = 2 * time.Second
+	roundInterval = 4 * time.Second
 	batchRows     = 250
 	// shardCount is the number of shards of every group the suite writes to.
 	shardCount = 2

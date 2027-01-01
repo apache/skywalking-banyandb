@@ -470,6 +470,13 @@ func (bp *batchPublisher) Close() (cee map[string]*common.Error, err error) {
 	for nodeName := range bp.streams {
 		stream := bp.streams[nodeName]
 		bp.sealBatchStream(nodeName, stream, time.Now())
+		select {
+		case <-stream.ctxDoneCh:
+			// The stream is already over. Half-closing it after a caller cancellation can reach the
+			// destination before gRPC resets the stream, and the destination then acknowledges the batch.
+			continue
+		default:
+		}
 		err = multierr.Append(err, stream.client.CloseSend())
 	}
 	if len(bp.streams) > 0 {

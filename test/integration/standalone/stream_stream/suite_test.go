@@ -23,18 +23,22 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
@@ -63,34 +67,55 @@ var _ = ginkgo.BeforeSuite(func() {
 
 var _ = casesstream.RegisterStreamTable("Streaming Streams (standalone)")
 
+type gatewayHeader struct {
+	EffectiveOptions *struct {
+		StreamDeduplicationWindow *struct {
+			MaxTimestampDistanceNs string `json:"maxTimestampDistanceNs"`
+		} `json:"streamDeduplicationWindow"`
+	} `json:"effectiveOptions"`
+	ResultSemantics string `json:"resultSemantics"`
+	ShortCircuit    bool   `json:"shortCircuit"`
+}
+
+type gatewayChunk struct {
+	Elements []struct {
+		ElementID string `json:"elementId"`
+		Timestamp string `json:"timestamp"`
+	} `json:"elements"`
+}
+
 type streamGatewayEvent struct {
 	Error *struct {
 		Message string `json:"message"`
 		Code    int    `json:"code"`
 	} `json:"error"`
 	Result struct {
-		Header *struct {
-			EffectiveOptions *struct {
-				StreamDeduplicationWindow *struct {
-					MaxTimestampDistanceNs string `json:"maxTimestampDistanceNs"`
-				} `json:"streamDeduplicationWindow"`
-			} `json:"effectiveOptions"`
-			ResultSemantics string `json:"resultSemantics"`
-			ShortCircuit    bool   `json:"shortCircuit"`
-		} `json:"header"`
-		Chunk *struct {
-			Elements []struct {
-				ElementID string `json:"elementId"`
-				Timestamp string `json:"timestamp"`
-			} `json:"elements"`
-		} `json:"chunk"`
+		Header  *gatewayHeader `json:"header"`
+		Chunk   *gatewayChunk  `json:"chunk"`
 		Trailer *struct {
 			Completion string `json:"completion"`
 		} `json:"trailer"`
 	} `json:"result"`
 }
 
-func postJSONStream(path string, payload any) (int, []streamGatewayEvent) {
+type bydbQLGatewayEvent struct {
+	Error *struct {
+		Message string `json:"message"`
+		Code    int    `json:"code"`
+	} `json:"error"`
+	Result struct {
+		Header *struct {
+			Header     *gatewayHeader `json:"header"`
+			ResultType string         `json:"resultType"`
+		} `json:"header"`
+		StreamChunk *gatewayChunk `json:"streamChunk"`
+		Trailer     *struct {
+			Completion string `json:"completion"`
+		} `json:"trailer"`
+	} `json:"result"`
+}
+
+func postJSONStream[E any](path string, payload any) (int, []E) {
 	body, err := json.Marshal(payload)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	target := url.URL{Scheme: "http", Host: gatewayAddr, Path: path}
@@ -102,9 +127,9 @@ func postJSONStream(path string, payload any) (int, []streamGatewayEvent) {
 	response, err := client.Do(request)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	defer response.Body.Close()
-	var events []streamGatewayEvent
+	var events []E
 	for lines := json.NewDecoder(response.Body); ; {
-		var event streamGatewayEvent
+		var event E
 		err = lines.Decode(&event)
 		if errors.Is(err, io.EOF) {
 			return response.StatusCode, events
@@ -294,7 +319,7 @@ var _ = ginkgo.Describe("Streamed stream queries and gateway in standalone", gin
 		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
 	})
 
-	ginkgo.It("streams NDJSON over POST /api/v1/stream/data/stream and keeps BydbQL stream queries unimplemented", func() {
+	ginkgo.It("streams NDJSON over POST /api/v1/stream/data/stream and POST /api/v1/bydbql/query/stream", func() {
 		begin := windowBase.Add(-time.Minute).Format(time.RFC3339Nano)
 		end := windowBase.Add(time.Minute).Format(time.RFC3339Nano)
 		baseQuery := map[string]any{
@@ -316,7 +341,7 @@ var _ = ginkgo.Describe("Streamed stream queries and gateway in standalone", gin
 		// LIMIT_REACHED (limit=1 < 2 unique elements).
 		limQuery := mapsClone(baseQuery)
 		limQuery["limit"] = 1
-		code, events := postJSONStream("/api/v1/stream/data/stream", map[string]any{
+		code, events := postJSONStream[streamGatewayEvent]("/api/v1/stream/data/stream", map[string]any{
 			"query":   limQuery,
 			"options": map[string]any{"maxChunkRows": 1},
 		})
@@ -330,7 +355,7 @@ var _ = ginkgo.Describe("Streamed stream queries and gateway in standalone", gin
 		winQuery := mapsClone(baseQuery)
 		winQuery["limit"] = 10
 		w10Str := "10000000"
-		code, events = postJSONStream("/api/v1/stream/data/stream", map[string]any{
+		code, events = postJSONStream[streamGatewayEvent]("/api/v1/stream/data/stream", map[string]any{
 			"query": winQuery,
 			"options": map[string]any{
 				"maxChunkRows":              1,
@@ -346,25 +371,106 @@ var _ = ginkgo.Describe("Streamed stream queries and gateway in standalone", gin
 		// Invalid index order + stream_deduplication_window -> HTTP 400.
 		badQuery := mapsClone(baseQuery)
 		badQuery["orderBy"] = map[string]any{"indexRuleName": "duration"}
-		code, _ = postJSONStream("/api/v1/stream/data/stream", map[string]any{
+		code, _ = postJSONStream[streamGatewayEvent]("/api/v1/stream/data/stream", map[string]any{
 			"query":   badQuery,
 			"options": map[string]any{"streamDeduplicationWindow": map[string]any{"maxTimestampDistanceNs": w10Str}},
 		})
 		gomega.Expect(code).To(gomega.Equal(http.StatusBadRequest))
 
-		// BydbQL stream query on STREAM model still returns 501 Not Implemented until PR 3.
-		code, events = postJSONStream("/api/v1/bydbql/query/stream", map[string]any{
+		// BydbQL stream query on STREAM model: LIMIT 1 (maxChunkRows=1).
+		bydbQLParams := []any{
+			map[string]any{"timestamp": begin},
+			map[string]any{"timestamp": end},
+			map[string]any{"str": map[string]any{"value": serviceID}},
+		}
+		code, qlEvents := postJSONStream[bydbQLGatewayEvent]("/api/v1/bydbql/query/stream", map[string]any{
 			"query": map[string]any{
-				"query": "SELECT * FROM STREAM sw IN default TIME BETWEEN ? AND ?",
-				"params": []any{
-					map[string]any{"timestamp": begin},
-					map[string]any{"timestamp": end},
-				},
+				"query":  fmt.Sprintf("SELECT trace_id FROM STREAM %s IN default TIME BETWEEN ? AND ? WHERE service_id = ? LIMIT 1", windowStreamName),
+				"params": bydbQLParams,
+			},
+			"options": map[string]any{"maxChunkRows": 1},
+		})
+		gomega.Expect(code).To(gomega.Equal(http.StatusOK))
+		gomega.Expect(qlEvents).To(gomega.HaveLen(3))
+		gomega.Expect(qlEvents[0].Result.Header.ResultType).To(gomega.Equal("STREAM_QUERY_RESULT_TYPE_STREAM"))
+		gomega.Expect(qlEvents[0].Result.Header.Header.ResultSemantics).To(gomega.Equal("STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT"))
+		gomega.Expect(qlEvents[1].Result.StreamChunk.Elements).To(gomega.HaveLen(1))
+		gomega.Expect(qlEvents[2].Result.Trailer.Completion).To(gomega.Equal("STREAM_COMPLETION_LIMIT_REACHED"))
+
+		// BydbQL stream query: LIMIT 0 short-circuits with zero chunks.
+		code, qlEvents = postJSONStream[bydbQLGatewayEvent]("/api/v1/bydbql/query/stream", map[string]any{
+			"query": map[string]any{
+				"query":  fmt.Sprintf("SELECT trace_id FROM STREAM %s IN default TIME BETWEEN ? AND ? WHERE service_id = ? LIMIT 0", windowStreamName),
+				"params": bydbQLParams,
 			},
 		})
-		gomega.Expect(code).To(gomega.Equal(http.StatusNotImplemented))
-		gomega.Expect(events).To(gomega.HaveLen(1))
-		gomega.Expect(events[0].Error.Message).To(gomega.ContainSubstring("BydbQLService.Query"))
+		gomega.Expect(code).To(gomega.Equal(http.StatusOK))
+		gomega.Expect(qlEvents).To(gomega.HaveLen(2))
+		gomega.Expect(qlEvents[0].Result.Header.ResultType).To(gomega.Equal("STREAM_QUERY_RESULT_TYPE_STREAM"))
+		gomega.Expect(qlEvents[0].Result.Header.Header.ShortCircuit).To(gomega.BeTrue())
+		gomega.Expect(qlEvents[1].Result.Trailer.Completion).To(gomega.Equal("STREAM_COMPLETION_SHORT_CIRCUITED"))
+
+		// BydbQL stream query: streamDeduplicationWindow.
+		code, qlEvents = postJSONStream[bydbQLGatewayEvent]("/api/v1/bydbql/query/stream", map[string]any{
+			"query": map[string]any{
+				"query":  fmt.Sprintf("SELECT trace_id FROM STREAM %s IN default TIME BETWEEN ? AND ? WHERE service_id = ? ORDER BY ASC LIMIT 10", windowStreamName),
+				"params": bydbQLParams,
+			},
+			"options": map[string]any{
+				"maxChunkRows":              1,
+				"streamDeduplicationWindow": map[string]any{"maxTimestampDistanceNs": w10Str},
+			},
+		})
+		gomega.Expect(code).To(gomega.Equal(http.StatusOK))
+		gomega.Expect(qlEvents).To(gomega.HaveLen(5))
+		gomega.Expect(qlEvents[0].Result.Header.ResultType).To(gomega.Equal("STREAM_QUERY_RESULT_TYPE_STREAM"))
+		gomega.Expect(qlEvents[0].Result.Header.Header.ResultSemantics).To(gomega.Equal("STREAM_RESULT_SEMANTICS_STREAM_TIMESTAMP_WINDOW"))
+		gomega.Expect(qlEvents[0].Result.Header.Header.EffectiveOptions.StreamDeduplicationWindow.MaxTimestampDistanceNs).To(gomega.Equal(w10Str))
+		gomega.Expect(qlEvents[4].Result.Trailer.Completion).To(gomega.Equal("STREAM_COMPLETION_EXHAUSTED"))
+
+		// BydbQL stream query: ORDER BY duration ASC + streamDeduplicationWindow -> HTTP 400.
+		code, _ = postJSONStream[bydbQLGatewayEvent]("/api/v1/bydbql/query/stream", map[string]any{
+			"query": map[string]any{
+				"query":  fmt.Sprintf("SELECT trace_id FROM STREAM %s IN default TIME BETWEEN ? AND ? WHERE service_id = ? ORDER BY duration ASC LIMIT 10", windowStreamName),
+				"params": bydbQLParams,
+			},
+			"options": map[string]any{"streamDeduplicationWindow": map[string]any{"maxTimestampDistanceNs": w10Str}},
+		})
+		gomega.Expect(code).To(gomega.Equal(http.StatusBadRequest))
+	})
+
+	ginkgo.It("matches unary BydbQL for OAP log-query shape in ASC and DESC", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		begin := timestamppb.New(windowBase.Add(-time.Minute))
+		end := timestamppb.New(windowBase.Add(time.Minute))
+		qlClient := bydbqlv1.NewBydbQLServiceClient(casesstream.SharedContext.Connection)
+		for _, dir := range []string{"ASC", "DESC"} {
+			req := &bydbqlv1.QueryRequest{
+				Query: fmt.Sprintf(
+					"SELECT trace_id, service_id, extended_tags FROM STREAM sw IN default TIME BETWEEN ? AND ? "+
+						"WHERE service_id = ? AND extended_tags HAVING (?) ORDER BY %s LIMIT ? OFFSET ?",
+					dir),
+				Params: []*modelv1.TagValue{
+					{Value: &modelv1.TagValue_Timestamp{Timestamp: begin}},
+					{Value: &modelv1.TagValue_Timestamp{Timestamp: end}},
+					{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "webapp_id"}}},
+					{Value: &modelv1.TagValue_StrArray{StrArray: &modelv1.StrArray{Value: []string{"c"}}}},
+					{Value: &modelv1.TagValue_Int{Int: &modelv1.Int{Value: 2}}},
+					{Value: &modelv1.TagValue_Int{Int: &modelv1.Int{Value: 1}}},
+				},
+			}
+			unary, err := qlClient.Query(ctx, req)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			unaryRows := unary.GetStreamResult().GetElements()
+			gomega.Expect(unaryRows).To(gomega.HaveLen(2))
+
+			streamed, err := stream_test_data.CollectQLStream(ctx, gomega.Default, casesstream.SharedContext.Connection,
+				&bydbqlv1.StreamQueryRequest{Query: req, Options: &modelv1.StreamOptions{MaxChunkRows: 1}}, 2)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(streamed.Header.GetResultSemantics()).To(gomega.Equal(modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT))
+			gomega.Expect(cmp.Diff(unaryRows, streamed.Rows, protocmp.Transform())).To(gomega.BeEmpty(), "direction %s", dir)
+		}
 	})
 })
 

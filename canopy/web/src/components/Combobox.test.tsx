@@ -65,6 +65,18 @@ describe('fuzzyFilter', () => {
     expect(out).not.toContain('by_path');
   });
 
+  it('keeps suffix matches up to the resource name limit', () => {
+    for (const offset of [249, 250, 253]) {
+      const name = 'x'.repeat(offset) + 'az';
+      expect(fuzzyFilter('AZ', ['ax', name])).toEqual([name]);
+    }
+  });
+
+  it('keeps sparse matches below closer matches without including misses', () => {
+    const sparse = 'a' + 'x'.repeat(100) + 'z';
+    expect(fuzzyFilter('az', [sparse, 'a', 'a_z', 'az'])).toEqual(['az', 'a_z', sparse]);
+  });
+
   it('ranks exact match first', () => {
     const out = fuzzyFilter('host', ['by_hostname', 'by_host', 'by_other_host']);
     expect(out[0]).toBe('by_host');

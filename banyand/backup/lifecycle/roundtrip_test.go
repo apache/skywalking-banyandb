@@ -662,6 +662,26 @@ func findRoundtripPartDirs(root string) []string {
 	return dirs
 }
 
+// roundtripPartsRowCount sums the rows the parts' metadata.json files record. A flush writes
+// that file last, so the parts it counts are complete.
+func roundtripPartsRowCount(partDirs []string) int {
+	total := 0
+	for _, dir := range partDirs {
+		raw, err := os.ReadFile(filepath.Join(dir, "metadata.json"))
+		if err != nil {
+			return -1
+		}
+		var meta struct {
+			TotalCount int `json:"totalCount"`
+		}
+		if json.Unmarshal(raw, &meta) != nil {
+			return -1
+		}
+		total += meta.TotalCount
+	}
+	return total
+}
+
 const (
 	roundtripE2EGroup       = "e2e_roundtrip_indexed"
 	roundtripE2EMeasure     = "e2e_roundtrip_metric"
@@ -770,9 +790,13 @@ func TestRoundtrip_MeasureIndexed(t *testing.T) {
 	req.NoError(err)
 	defer r.Close()
 
-	// Locate the on-disk part dir (parent is a 16-hex partID).
-	partDirs := findRoundtripPartDirs(groupRoot)
-	req.NotEmpty(partDirs, "expected at least one part dir under %s", groupRoot)
+	// Locate the on-disk part dirs (parent is a 16-hex partID).
+	// The series index can be saved before the rows are flushed, so wait for the rows too.
+	var partDirs []string
+	require.Eventually(t, func() bool {
+		partDirs = findRoundtripPartDirs(groupRoot)
+		return roundtripPartsRowCount(partDirs) == roundtripE2EPointCount
+	}, roundtripE2EFlushWait, 100*time.Millisecond, "the parts under %s should hold all %d rows", groupRoot, roundtripE2EPointCount)
 
 	// Stop the services so the native sidx writer commits and releases its
 	// exclusive lock before the resolver opens it read-only. Metadata is no

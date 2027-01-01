@@ -30,28 +30,44 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 
+	"github.com/apache/skywalking-banyandb/api/data"
 	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
+	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bydbql"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
 
-const traceStatement = "SELECT () FROM TRACE t IN g TIME > '-15m'"
+const (
+	traceStatement  = "SELECT () FROM TRACE t IN g TIME > '-15m'"
+	streamStatement = "SELECT trace_id, duration FROM STREAM s IN g TIME > '-15m'"
+)
 
-// newBydbQLStreamHarness serves BydbQL over scripted trace and measure queries. step is nil when no test reads it.
+// newBydbQLStreamHarness serves BydbQL over scripted trace, measure and stream queries.
 func newBydbQLStreamHarness(t *testing.T, step pointStep, script func(context.Context, func(any) error) error,
 	opts ...grpclib.ServerOption,
 ) *streamQueryHarness {
 	t.Helper()
+	return newBydbQLStreamHarnessWith(t, nil, step, script, numberedElements(1, 10), opts...)
+}
+
+func newBydbQLStreamHarnessWith(t *testing.T, m *metrics, step pointStep,
+	traceScript, streamScript func(context.Context, func(any) error) error, opts ...grpclib.ServerOption,
+) *streamQueryHarness {
+	t.Helper()
+	if m == nil {
+		m = newBypassMetrics()
+	}
 	repo := newEmptyEntityRepo()
 	for _, group := range []string{"g", "h"} {
 		measure := minimalMeasure(group, "m", 1)
@@ -61,7 +77,17 @@ func newBydbQLStreamHarness(t *testing.T, step pointStep, script func(context.Co
 			Metadata: &commonv1.Metadata{Group: group, Name: "t"}, TraceIdTagName: "trace_id",
 			Tags: []*databasev1.TraceTagSpec{{Name: "trace_id", Type: databasev1.TagType_TAG_TYPE_STRING}},
 		}
-		repo.streamMap[identity{group: group, name: "s"}] = &databasev1.Stream{Metadata: &commonv1.Metadata{Group: group, Name: "s"}}
+		repo.streamMap[identity{group: group, name: "s"}] = &databasev1.Stream{
+			Metadata: &commonv1.Metadata{Group: group, Name: "s"},
+			TagFamilies: []*databasev1.TagFamilySpec{{
+				Name: "searchable",
+				Tags: []*databasev1.TagSpec{
+					{Name: "trace_id", Type: databasev1.TagType_TAG_TYPE_STRING},
+					{Name: "service_id", Type: databasev1.TagType_TAG_TYPE_STRING},
+					{Name: "duration", Type: databasev1.TagType_TAG_TYPE_INT},
+				},
+			}},
+		}
 	}
 	ctrl := gomock.NewController(t)
 	property := schema.NewMockProperty(ctrl)
@@ -74,15 +100,27 @@ func newBydbQLStreamHarness(t *testing.T, step pointStep, script func(context.Co
 	registry.EXPECT().PropertyRegistry().Return(property).AnyTimes()
 	registry.EXPECT().TopNAggregationRegistry().Return(topN).AnyTimes()
 	var measures *measureStreamHarness
-	h := newStreamQueryHarnessWith(t, script, func(server *grpclib.Server, traces *traceService) {
-		m := newBypassMetrics()
+	streamScan := &scriptedStreamScan{script: streamScript}
+	h := newStreamQueryHarnessWith(t, traceScript, func(server *grpclib.Server, traces *traceService) {
+		log := logger.GetLogger("bydbql-stream-test")
 		measures = newScriptedMeasureService(t, repo, step, traces.queryBudget)
+		streamPipeline := queue.Local()
+		require.NoError(t, streamPipeline.SubscribeStream(data.TopicStreamQuery, streamScan))
+		streams := &streamService{
+			discoveryService: &discoveryService{groupRepo: traces.groupRepo, entityRepo: repo},
+			metrics:          m,
+			broadcaster:      streamPipeline,
+			queryBudget:      traces.queryBudget,
+			l:                log,
+		}
 		bydbqlv1.RegisterBydbQLServiceServer(server, &bydbQLService{
-			metrics: m, l: logger.GetLogger("bydbql-stream-test"), cache: newPreparedCache(16, 1<<20, m), traceSvc: traces, measureSvc: measures.svc,
+			metrics: m, l: log, cache: newPreparedCache(16, 1<<20, m),
+			streamSvc: streams, traceSvc: traces, measureSvc: measures.svc,
 			transformer: bydbql.NewTransformerWithSource(registry, &entityRepoSchemaSource{measures: repo, streams: repo, traces: repo}),
 		})
 	}, opts...)
 	h.measures = measures
+	h.streamScan = streamScan
 	return h
 }
 
@@ -92,6 +130,7 @@ type bydbQLStreamed struct {
 	// header is the BydbQL header around the one of streamEnds.
 	header     *bydbqlv1.StreamQueryHeader
 	traces     []*tracev1.Trace
+	elements   []*streamv1.Element
 	dataPoints []*measurev1.DataPoint
 	versions   []int64
 	chunks     []*bydbqlv1.StreamQueryResponse
@@ -102,6 +141,14 @@ func (r *bydbQLStreamed) traceIDs() []string {
 	ids := []string{}
 	for _, tr := range r.traces {
 		ids = append(ids, tr.GetTraceId())
+	}
+	return ids
+}
+
+func (r *bydbQLStreamed) elementIDs() []string {
+	ids := []string{}
+	for _, el := range r.elements {
+		ids = append(ids, el.GetElementId())
 	}
 	return ids
 }
@@ -123,7 +170,7 @@ func streamBydbQL(ctx context.Context, t *testing.T, h *streamQueryHarness, req 
 		return bydbQLEvent{event}, recvErr
 	}
 	rows := func(e bydbQLEvent) int {
-		return len(e.GetTraceChunk().GetTraces()) + len(e.GetMeasureChunk().GetDataPoints())
+		return len(e.GetTraceChunk().GetTraces()) + len(e.GetStreamChunk().GetElements()) + len(e.GetMeasureChunk().GetDataPoints())
 	}
 	walkStream(t, &out.streamEnds, recv, rows, func(e bydbQLEvent) {
 		if header := e.StreamQueryResponse.GetHeader(); header != nil {
@@ -137,6 +184,7 @@ func streamBydbQL(ctx context.Context, t *testing.T, h *streamQueryHarness, req 
 		}
 		out.chunks = append(out.chunks, e.StreamQueryResponse)
 		out.traces = append(out.traces, e.GetTraceChunk().GetTraces()...)
+		out.elements = append(out.elements, e.GetStreamChunk().GetElements()...)
 		out.dataPoints = append(out.dataPoints, e.GetMeasureChunk().GetDataPoints()...)
 		for _, point := range e.GetMeasureChunk().GetDataPoints() {
 			out.versions = append(out.versions, point.GetVersion())
@@ -271,6 +319,10 @@ func TestBydbQLStreamQueryLimitZero(t *testing.T) {
 func TestBydbQLStreamQueryRejectsBeforeTheHeader(t *testing.T) {
 	window := bydbQLStreamRequest(traceStatement)
 	window.Options = &modelv1.StreamOptions{StreamDeduplicationWindow: &modelv1.StreamDeduplicationWindow{}}
+	streamIndexWindow := bydbQLStreamRequest(streamStatement + " ORDER BY duration ASC")
+	streamIndexWindow.Options = &modelv1.StreamOptions{StreamDeduplicationWindow: &modelv1.StreamDeduplicationWindow{MaxTimestampDistanceNs: 100}}
+	streamIndexWindowEmpty := bydbQLStreamRequest(streamStatement + " ORDER BY duration ASC LIMIT 0")
+	streamIndexWindowEmpty.Options = &modelv1.StreamOptions{StreamDeduplicationWindow: &modelv1.StreamDeduplicationWindow{MaxTimestampDistanceNs: 100}}
 	for _, tc := range []struct {
 		request *bydbqlv1.StreamQueryRequest
 		name    string
@@ -281,13 +333,14 @@ func TestBydbQLStreamQueryRejectsBeforeTheHeader(t *testing.T) {
 		{name: "syntax", request: bydbQLStreamRequest("NOT A QUERY"), code: codes.InvalidArgument, message: "failed to parse query"},
 		{name: "missing parameter", request: bydbQLStreamRequest(traceStatement + " LIMIT ?"), code: codes.InvalidArgument, message: "failed to bind parameters"},
 		{name: "deduplication window", request: window, code: codes.InvalidArgument, message: "stream_deduplication_window"},
+		{name: "stream index order with deduplication window", request: streamIndexWindow, code: codes.InvalidArgument, message: "stream_deduplication_window"},
+		{name: "stream index order LIMIT 0 with deduplication window", request: streamIndexWindowEmpty, code: codes.InvalidArgument, message: "stream_deduplication_window"},
 		{name: "limit window", request: bydbQLStreamRequest(traceStatement + " LIMIT 100000 OFFSET 1"), code: codes.InvalidArgument, message: "maximum window"},
+		{name: "stream limit window", request: bydbQLStreamRequest(streamStatement + " LIMIT 100000 OFFSET 1"), code: codes.InvalidArgument, message: "maximum window"},
 		{
 			name: "limit window of a plan", request: bydbQLStreamRequest("SELECT svc AS s FROM MEASURE m IN g TIME > '-15m' LIMIT 100000 OFFSET 1"),
 			code: codes.InvalidArgument, message: "maximum window",
 		},
-		{name: "stream", request: bydbQLStreamRequest("SELECT * FROM STREAM s IN g TIME > '-15m'"), code: codes.Unimplemented, message: "stream"},
-		{name: "stream LIMIT 0", request: bydbQLStreamRequest("SELECT * FROM STREAM s IN g TIME > '-15m' LIMIT 0"), code: codes.Unimplemented, message: "stream"},
 		{name: "property", request: bydbQLStreamRequest("SELECT * FROM PROPERTY p IN g"), code: codes.Unimplemented, message: "property"},
 		{
 			name: "topn", request: bydbQLStreamRequest("SHOW TOP 3 FROM MEASURE ranked IN g TIME > '-15m' AGGREGATE BY SUM ORDER BY DESC"),
@@ -301,6 +354,7 @@ func TestBydbQLStreamQueryRejectsBeforeTheHeader(t *testing.T) {
 			require.Contains(t, status.Convert(got.err).Message(), tc.message)
 			require.Nil(t, got.header)
 			require.Zero(t, h.scan.calls.Load())
+			require.Zero(t, h.streamScan.calls.Load())
 		})
 	}
 }
@@ -469,6 +523,7 @@ func TestBydbQLStreamQueryNoRowIsNotAdmitted(t *testing.T) {
 	spendBudget(t, h.budget)
 	for _, statement := range []string{
 		traceStatement + " LIMIT 0",
+		streamStatement + " LIMIT 0 OFFSET 200000",
 		"SELECT svc AS s FROM MEASURE m IN g TIME > '-15m' LIMIT 0 OFFSET 200000",
 	} {
 		got := streamBydbQL(t.Context(), t, h, bydbQLStreamRequest(statement))
@@ -492,13 +547,115 @@ func spendBudget(t *testing.T, budget *protector.QueryBudget) {
 	require.ErrorIs(t, err, protector.ErrQueryResourceExhausted)
 }
 
-// Query answers a trace statement as before: one response, with the result of the unary trace query.
-func TestBydbQLQueryStillAnswersTraces(t *testing.T) {
+// Query still answers trace and stream statements as before without invoking the streamed path.
+func TestBydbQLQueryStillAnswersUnary(t *testing.T) {
 	h := newBydbQLStreamHarness(t, numberedPoints(3), numberedTraces(1, 10))
-	resp, err := bydbqlv1.NewBydbQLServiceClient(h.conn).Query(t.Context(), &bydbqlv1.QueryRequest{Query: traceStatement + " LIMIT 0"})
+	client := bydbqlv1.NewBydbQLServiceClient(h.conn)
+	traceResp, err := client.Query(t.Context(), &bydbqlv1.QueryRequest{Query: traceStatement + " LIMIT 0"})
 	require.NoError(t, err)
-	require.NotNil(t, resp.GetTraceResult())
+	require.NotNil(t, traceResp.GetTraceResult())
 	require.Zero(t, h.scan.calls.Load(), "the unary query must not run the streamed one")
+	streamResp, err := client.Query(t.Context(), &bydbqlv1.QueryRequest{Query: streamStatement + " LIMIT 0"})
+	require.NoError(t, err)
+	require.NotNil(t, streamResp.GetStreamResult())
+	require.Zero(t, h.streamScan.calls.Load(), "the unary query must not run the streamed one")
+}
+
+// Stream statements dispatch to streamSvc, keep BydbQL chunk byte accounting, and forward options, order, offset and trace.
+func TestBydbQLStreamQueryStreamRows(t *testing.T) {
+	t.Run("default limit", func(t *testing.T) {
+		h := newBydbQLStreamHarnessWith(t, nil, nil, nil, numberedElements(25, 10))
+		got := streamBydbQL(t.Context(), t, h, bydbQLStreamRequest(streamStatement))
+		require.NoError(t, got.err)
+		require.Equal(t, numberedElementIDs(20), got.elementIDs())
+		require.Equal(t, bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_STREAM, got.header.GetResultType())
+		require.Equal(t, queryEquivalent, got.header.GetHeader().GetResultSemantics())
+		require.EqualValues(t, 20, got.header.GetHeader().GetEffectiveLimit())
+		require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_LIMIT_REACHED, got.trailer.GetCompletion())
+	})
+
+	t.Run("bound limit offset order trace and chunk bytes", func(t *testing.T) {
+		h := newBydbQLStreamHarnessWith(t, nil, nil, nil, func(ctx context.Context, send func(any) error) error {
+			if err := numberedElements(9, 300)(ctx, send); err != nil {
+				return err
+			}
+			return send(&streamv1.QueryResponse{Trace: &commonv1.Trace{Spans: []*commonv1.Span{{Message: "node-span"}}}})
+		})
+		req := bydbQLStreamRequest(streamStatement+" ORDER BY DESC WITH QUERY_TRACE LIMIT ? OFFSET ?", bydbqlIntParam(5), bydbqlIntParam(2))
+		req.Options = &modelv1.StreamOptions{MaxChunkBytes: 1 << 10}
+		got := streamBydbQL(t.Context(), t, h, req)
+		require.NoError(t, got.err)
+		require.Equal(t, numberedElementIDs(5), got.elementIDs())
+		effective := got.header.GetHeader().GetEffectiveOptions()
+		var bytes uint64
+		for _, chunk := range got.chunks {
+			size := uint64(proto.Size(chunk))
+			bytes += size
+			require.LessOrEqual(t, size, effective.GetMaxChunkBytes())
+		}
+		require.Equal(t, bytes, got.trailer.GetStats().GetBytes())
+		require.Equal(t, uint64(len(got.chunks)), got.trailer.GetStats().GetChunks())
+		sent := h.streamScan.request.Load().GetQuery()
+		require.Equal(t, uint32(2), sent.GetOffset())
+		require.Equal(t, modelv1.Sort_SORT_DESC, sent.GetOrderBy().GetSort())
+		require.NotNil(t, got.trailer.GetTraceQueryResult())
+	})
+
+	t.Run("stream_deduplication_window", func(t *testing.T) {
+		h := newBydbQLStreamHarnessWith(t, nil, nil, nil, func(_ context.Context, send func(any) error) error {
+			if err := send(&executor.StreamPlan{Semantics: streamTimestampWindow}); err != nil {
+				return err
+			}
+			return send(streamedElement("e000", 10))
+		})
+		req := bydbQLStreamRequest(streamStatement + " ORDER BY ASC")
+		req.Options = &modelv1.StreamOptions{StreamDeduplicationWindow: &modelv1.StreamDeduplicationWindow{MaxTimestampDistanceNs: 123}}
+		got := streamBydbQL(t.Context(), t, h, req)
+		require.NoError(t, got.err)
+		require.Equal(t, []string{"e000"}, got.elementIDs())
+		require.Equal(t, streamTimestampWindow, got.header.GetHeader().GetResultSemantics())
+		require.Equal(t, uint64(123), got.header.GetHeader().GetEffectiveOptions().GetStreamDeduplicationWindow().GetMaxTimestampDistanceNs())
+		require.Equal(t, uint64(123), h.streamScan.request.Load().GetOptions().GetStreamDeduplicationWindow().GetMaxTimestampDistanceNs())
+	})
+}
+
+// Stream LIMIT 0 short-circuits without scanning while preserving result type, trace and deduplication semantics.
+func TestBydbQLStreamQueryStreamLimitZero(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		statement string
+		params    []*modelv1.TagValue
+		traced    bool
+		dedup     bool
+	}{
+		{name: "literal", statement: streamStatement + " LIMIT 0"},
+		{
+			name: "bound traced with dedup window", statement: streamStatement + " ORDER BY ASC WITH QUERY_TRACE LIMIT ?",
+			params: []*modelv1.TagValue{bydbqlIntParam(0)}, traced: true, dedup: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newBydbQLStreamHarnessWith(t, nil, nil, nil, numberedElements(5, 10))
+			req := bydbQLStreamRequest(tc.statement, tc.params...)
+			if tc.dedup {
+				req.Options = &modelv1.StreamOptions{StreamDeduplicationWindow: &modelv1.StreamDeduplicationWindow{MaxTimestampDistanceNs: 100}}
+			}
+			got := streamBydbQL(t.Context(), t, h, req)
+			require.NoError(t, got.err)
+			require.Zero(t, h.streamScan.calls.Load(), "nothing may be scanned")
+			require.Equal(t, bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_STREAM, got.header.GetResultType())
+			require.True(t, got.header.GetHeader().GetShortCircuit())
+			require.Zero(t, got.header.GetHeader().GetEffectiveLimit())
+			require.Empty(t, got.chunks)
+			require.Equal(t, modelv1.StreamCompletion_STREAM_COMPLETION_SHORT_CIRCUITED, got.trailer.GetCompletion())
+			require.Equal(t, tc.traced, got.trailer.GetTraceQueryResult() != nil)
+			if tc.dedup {
+				require.Equal(t, streamTimestampWindow, got.header.GetHeader().GetResultSemantics())
+			} else {
+				require.Equal(t, queryEquivalent, got.header.GetHeader().GetResultSemantics())
+			}
+		})
+	}
 }
 
 func TestBydbQLStreamQueryFailures(t *testing.T) {
@@ -542,10 +699,40 @@ func TestBydbQLStreamQueryFailures(t *testing.T) {
 		require.Equal(t, codes.Canceled, status.Code(err))
 		h.requireReleased(t)
 	})
+	t.Run("stream client cancels", func(t *testing.T) {
+		h := newBydbQLStreamHarnessWith(t, nil, nil, nil, func(ctx context.Context, send func(any) error) error {
+			if err := numberedElements(1, 10)(ctx, send); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		req := bydbQLStreamRequest(streamStatement)
+		req.Options = &modelv1.StreamOptions{MaxChunkRows: 1}
+		stream, err := bydbqlv1.NewBydbQLServiceClient(h.conn).StreamQuery(ctx, req)
+		require.NoError(t, err)
+		event, err := stream.Recv()
+		require.NoError(t, err)
+		require.NotNil(t, event.GetHeader())
+		event, err = stream.Recv()
+		require.NoError(t, err, "the first element must arrive while the scan is running")
+		require.Equal(t, "e000", event.GetStreamChunk().GetElements()[0].GetElementId())
+		cancel()
+		for err == nil {
+			_, err = stream.Recv()
+		}
+		require.Equal(t, codes.Canceled, status.Code(err))
+		h.requireReleased(t)
+	})
 }
 
 func TestBydbQLStreamQueryAuthorization(t *testing.T) {
-	const bothGroups = "SELECT () FROM TRACE t IN g, h TIME > '-15m'"
+	const (
+		bothGroups       = "SELECT () FROM TRACE t IN g, h TIME > '-15m'"
+		bothStreamGroups = "SELECT trace_id FROM STREAM s IN g, h TIME > '-15m'"
+	)
 	for _, tc := range []struct {
 		name      string
 		policy    string
@@ -555,12 +742,14 @@ func TestBydbQLStreamQueryAuthorization(t *testing.T) {
 	}{
 		{name: "RBAC off", policy: streamQueryUsers, user: "writer", statement: bothGroups, code: codes.OK},
 		{name: "both groups", policy: streamQueryRBAC, user: "reader", statement: bothGroups, code: codes.OK},
+		{name: "stream both groups", policy: streamQueryRBAC, user: "reader", statement: bothStreamGroups, code: codes.OK},
 		{name: "no read permission", policy: streamQueryRBAC, user: "writer", statement: traceStatement, code: codes.PermissionDenied},
 		{name: "one of two groups", policy: streamQueryRBAC, user: "partial", statement: bothGroups, code: codes.PermissionDenied},
+		{name: "stream one of two groups", policy: streamQueryRBAC, user: "partial", statement: bothStreamGroups, code: codes.PermissionDenied},
 		{name: "denied LIMIT 0", policy: streamQueryRBAC, user: "partial", statement: bothGroups + " LIMIT 0", code: codes.PermissionDenied},
 		{
 			name: "denied before unimplemented", policy: streamQueryRBAC, user: "partial",
-			statement: "SELECT * FROM STREAM s IN g, h TIME > '-15m'", code: codes.PermissionDenied,
+			statement: "SELECT * FROM PROPERTY p IN g, h", code: codes.PermissionDenied,
 		},
 		{name: "unknown user", policy: streamQueryRBAC, user: "nobody", statement: traceStatement, code: codes.Unauthenticated},
 	} {
@@ -574,6 +763,7 @@ func TestBydbQLStreamQueryAuthorization(t *testing.T) {
 			if tc.code != codes.OK {
 				require.Nil(t, got.header, "a denied query must not disclose a header")
 				require.Zero(t, h.scan.calls.Load(), "a denied query must not scan")
+				require.Zero(t, h.streamScan.calls.Load(), "a denied query must not scan")
 			}
 		})
 	}
@@ -587,6 +777,7 @@ func TestBydbQLStreamQueryAuthorization(t *testing.T) {
 		got := streamBydbQL(ctx, t, h, bydbQLStreamRequest(traceStatement))
 		require.Equal(t, codes.PermissionDenied, status.Code(got.err), "%v", got.err)
 		require.Zero(t, h.scan.calls.Load())
+		require.Zero(t, h.streamScan.calls.Load())
 	})
 }
 
@@ -599,6 +790,7 @@ func TestBydbQLStreamQueryRecordsItsDecision(t *testing.T) {
 		labels    string
 	}{
 		{name: "allowed", user: "partial", statement: traceStatement, labels: "allow,data:read,%,granted"},
+		{name: "stream allowed", user: "partial", statement: streamStatement, labels: "allow,data:read,%,granted"},
 		{name: "denied", user: "partial", statement: "SELECT () FROM TRACE t IN h TIME > '-15m'", labels: "deny,data:read,%,permission_missing"},
 		{name: "parse error", user: "partial", statement: "NOT A QUERY", labels: "allow,data:read,%,granted"},
 		{name: "no read permission", user: "writer", statement: traceStatement, labels: "deny,data:read,%,permission_missing"},
@@ -606,17 +798,8 @@ func TestBydbQLStreamQueryRecordsItsDecision(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			factory, m := newRecordingMetrics(t)
 			reloader, _ := newStreamQueryReloader(t, streamQueryRBAC)
-			repo := newEmptyEntityRepo()
-			repo.traceMap = map[identity]*databasev1.Trace{}
-			for _, group := range []string{"g", "h"} {
-				repo.traceMap[identity{group: group, name: "t"}] = &databasev1.Trace{Metadata: &commonv1.Metadata{Group: group, Name: "t"}}
-			}
-			h := newStreamQueryHarnessWith(t, numberedTraces(1, 10), func(server *grpclib.Server, traces *traceService) {
-				bydbqlv1.RegisterBydbQLServiceServer(server, &bydbQLService{
-					metrics: m, l: logger.GetLogger("bydbql-stream-test"), cache: newPreparedCache(16, 1<<20, m), traceSvc: traces,
-					transformer: bydbql.NewTransformerWithSource(nil, &entityRepoSchemaSource{traces: repo}),
-				})
-			}, grpclib.ChainStreamInterceptor(NewAuthorizationStreamInterceptor(reloader, GlobalMethodPolicies(), m)))
+			h := newBydbQLStreamHarnessWith(t, m, nil, numberedTraces(1, 10), numberedElements(1, 10),
+				grpclib.ChainStreamInterceptor(NewAuthorizationStreamInterceptor(reloader, GlobalMethodPolicies(), m)))
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			ctx = grpcmetadata.AppendToOutgoingContext(ctx, "username", tc.user, "password", "secret")

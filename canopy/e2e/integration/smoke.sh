@@ -31,21 +31,28 @@ trap 'rm -f "$JAR" "$RESP"' EXIT
 fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
 ok() { echo "ok - $*"; }
 
-# curl helpers: assert HTTP 200, body left in $RESP. Every request carries a
-# max-time so a stalled container hangs the job for seconds, not forever.
-post() { # path body
-  local code
-  code=$(curl -sS --max-time 30 -o "$RESP" -w "%{http_code}" -b "$JAR" -X POST "$BASE$1" \
-    -H 'Content-Type: application/json' -d "$2") || fail "POST $1 transport error"
-  [ "$code" = 200 ] || fail "POST $1 -> HTTP $code: $(head -c 300 "$RESP")"
-}
-# seed(): like post but tolerates 409 (resource already exists) so the smoke
+# Every request carries a max-time so a stalled container hangs the job for seconds,
+# not forever. The body is left in $RESP.
+# seed(): assert HTTP 200, or 409 (resource already exists) so the smoke
 # is idempotent across reruns against a reused topology.
 seed() { # path body
   local code
   code=$(curl -sS --max-time 30 -o "$RESP" -w "%{http_code}" -b "$JAR" -X POST "$BASE$1" \
     -H 'Content-Type: application/json' -d "$2") || fail "POST $1 transport error"
   [ "$code" = 200 ] || [ "$code" = 409 ] || fail "POST $1 -> HTTP $code: $(head -c 300 "$RESP")"
+}
+# probe(): post a query until it answers 200 without the text of the regression.
+# The server loads a new schema in the background, so a query right after the
+# schema was created can fail. A real regression still fails after 30 seconds.
+probe() { # path body regression-text
+  local code deadline=$((SECONDS + 30))
+  while :; do
+    code=$(curl -sS --max-time 30 -o "$RESP" -w "%{http_code}" -b "$JAR" -X POST "$BASE$1" \
+      -H 'Content-Type: application/json' -d "$2") || fail "POST $1 transport error"
+    [ "$code" = 200 ] && ! grep -q "$3" "$RESP" && return
+    [ "$SECONDS" -lt "$deadline" ] || fail "POST $1 -> HTTP $code: $(head -c 300 "$RESP")"
+    sleep 1
+  done
 }
 get() { # path
   local code
@@ -100,13 +107,12 @@ ok "topn aggregation created"
 
 NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 BEGIN=$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-1H +%Y-%m-%dT%H:%M:%SZ)
-post /api/v1/measure/topn "{\"groups\":[\"it_metrics\"],\"name\":\"cpu-topn\",\"topN\":5,\"agg\":\"AGGREGATION_FUNCTION_MEAN\",\"fieldValueSort\":\"SORT_DESC\",\"timeRange\":{\"begin\":\"$BEGIN\",\"end\":\"$NOW\"}}"
-grep -q 'unspecified requested aggregation function' "$RESP" && fail "topn agg validation regressed: $(head -c 300 "$RESP")"
+probe /api/v1/measure/topn "{\"groups\":[\"it_metrics\"],\"name\":\"cpu-topn\",\"topN\":5,\"agg\":\"AGGREGATION_FUNCTION_MEAN\",\"fieldValueSort\":\"SORT_DESC\",\"timeRange\":{\"begin\":\"$BEGIN\",\"end\":\"$NOW\"}}" \
+  'unspecified requested aggregation function'
 ok "topn query (bare-enum agg) passes validation"
 
 # ── 7. regression probe: trace ORDER BY resolves an index-rule name ────────
-post /api/v1/bydbql/query '{"query":"SELECT trace_id, start_time FROM TRACE segment IN it_traces TIME > '"'"'-1h'"'"' ORDER BY start_time DESC LIMIT 5"}'
-grep -q 'index rule' "$RESP" && fail "trace ORDER BY start_time errored: $(head -c 300 "$RESP")"
+probe /api/v1/bydbql/query '{"query":"SELECT trace_id, start_time FROM TRACE segment IN it_traces TIME > '"'"'-1h'"'"' ORDER BY start_time DESC LIMIT 5"}' 'index rule'
 ok "trace ORDER BY start_time (bound rule) accepted"
 
 # Negative control: a rule that does NOT exist must fail with the analyzer's
