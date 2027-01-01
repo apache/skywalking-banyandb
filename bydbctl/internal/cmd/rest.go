@@ -85,32 +85,44 @@ func readYAMLDocuments(reader io.Reader) (documents [][]byte, err error) {
 		return nil, err
 	}
 	for _, c := range contents {
-		before := len(documents)
-		for decoder := yamlv2.NewDecoder(bytes.NewReader(c)); ; {
-			var document interface{}
-			decodeErr := decoder.Decode(&document)
-			if errors.Is(decodeErr, io.EOF) {
-				break
-			}
-			if decodeErr != nil {
-				return nil, decodeErr
-			}
-			if document == nil {
-				continue
-			}
-			y, marshalErr := yamlv2.Marshal(document)
-			if marshalErr != nil {
-				return nil, marshalErr
-			}
-			j, convertErr := yaml.YAMLToJSON(y)
-			if convertErr != nil {
-				return nil, convertErr
-			}
-			documents = append(documents, j)
+		docs, decodeErr := decodeYAMLFile(c)
+		if decodeErr != nil {
+			return nil, decodeErr
 		}
-		if len(documents) == before {
-			documents = append(documents, []byte("null"))
+		if len(docs) == 0 {
+			docs = [][]byte{[]byte("null")}
 		}
+		documents = append(documents, docs...)
+	}
+	return documents, nil
+}
+
+// decodeYAMLFile returns every non-null document in one file as JSON.
+func decodeYAMLFile(content []byte) (documents [][]byte, err error) {
+	decoder := yamlv2.NewDecoder(bytes.NewReader(content))
+	for {
+		var document interface{}
+		decodeErr := decoder.Decode(&document)
+		if errors.Is(decodeErr, io.EOF) {
+			break
+		}
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if document == nil {
+			continue
+		}
+		// yaml.YAMLToJSON converts YAML bytes, so marshal the decoded document
+		// back to YAML before converting it to JSON.
+		y, marshalErr := yamlv2.Marshal(document)
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		j, convertErr := yaml.YAMLToJSON(y)
+		if convertErr != nil {
+			return nil, convertErr
+		}
+		documents = append(documents, j)
 	}
 	return documents, nil
 }
