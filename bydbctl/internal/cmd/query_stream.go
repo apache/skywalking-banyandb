@@ -70,6 +70,9 @@ type streamEvent struct {
 	TraceChunk *struct {
 		Traces []json.RawMessage `json:"traces"`
 	} `json:"traceChunk"`
+	MeasureChunk *struct {
+		DataPoints []json.RawMessage `json:"dataPoints"`
+	} `json:"measureChunk"`
 	Progress *json.RawMessage `json:"progress"`
 	Trailer  *streamTrailer   `json:"trailer"`
 }
@@ -78,6 +81,8 @@ func (e *streamEvent) rows(result streamedResult) ([]json.RawMessage, bool) {
 	switch {
 	case e.TraceChunk != nil && result == traceResult:
 		return e.TraceChunk.Traces, true
+	case e.MeasureChunk != nil && result == measureResult:
+		return e.MeasureChunk.DataPoints, true
 	case e.StreamChunk != nil && result == streamResult:
 		return e.StreamChunk.Elements, true
 	default:
@@ -94,10 +99,12 @@ type streamedResult struct {
 
 var (
 	traceResult     = streamedResult{name: "traceResult", rows: "traces", executionTrace: "traceQueryResult"}
+	measureResult   = streamedResult{name: "measureResult", rows: "dataPoints", executionTrace: "trace"}
 	streamResult    = streamedResult{name: "streamResult", rows: "elements", executionTrace: "trace"}
 	streamedResults = map[string]streamedResult{
-		bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_TRACE.String():  traceResult,
-		bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_STREAM.String(): streamResult,
+		bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_TRACE.String():   traceResult,
+		bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_MEASURE.String(): measureResult,
+		bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_STREAM.String():  streamResult,
 	}
 )
 
