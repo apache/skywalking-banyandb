@@ -20,6 +20,7 @@ package bydbql
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/apache/skywalking-banyandb/pkg/query/ql"
@@ -140,7 +141,7 @@ func (m *MeasureTemplate) compileAggregateGroups(
 	return nil
 }
 
-func (m *MeasureTemplate) bindAggregate(bound *BoundQuery) (*ql.AggregatePlan, error) {
+func (m *MeasureTemplate) bindAggregate(bound *BoundQuery, functions *ql.FunctionRegistry) (*ql.AggregatePlan, error) {
 	if m.aggregate == nil {
 		return nil, nil
 	}
@@ -151,25 +152,39 @@ func (m *MeasureTemplate) bindAggregate(bound *BoundQuery) (*ql.AggregatePlan, e
 		TimeBucketIndex: m.aggregate.TimeBucketIndex,
 	}
 	types := make([]ql.ExpressionType, len(m.groups))
+	if err := m.bindGroupKeys(bound, functions, plan, types); err != nil {
+		return nil, err
+	}
+	if err := m.bindAggregateInputs(bound, plan, functions); err != nil {
+		return nil, err
+	}
+	if err := m.bindGroupOutputs(plan, types); err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+func (m *MeasureTemplate) bindGroupKeys(bound *BoundQuery, functions *ql.FunctionRegistry, plan *ql.AggregatePlan, types []ql.ExpressionType) error {
 	for index, group := range m.groups {
 		expression, err := group.expression.bind(bound)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		resolved, err := ql.ResolveExpression(expression)
+		resolved, err := ql.ResolveExpressionWithRegistry(expression, functions)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		types[index] = resolved.Type
 		if !group.computed {
 			continue
 		}
+		resolved = lowerDateTruncGroup(plan, index, resolved, functions)
 		definition, err := groupExpressionOutputColumn(group.column.Name, resolved.Type)
 		if err != nil {
-			return nil, fmt.Errorf("GROUP BY expression: %w", err)
+			return fmt.Errorf("GROUP BY expression: %w", err)
 		}
 		if !scalarAggregateType(definition.Type) {
-			return nil, fmt.Errorf("GROUP BY expression requires a scalar type")
+			return fmt.Errorf("GROUP BY expression requires a scalar type")
 		}
 		// Synthetic keys are internal fields even when their values are timestamps.
 		definition.Role, definition.TagFamily = vectorized.RoleField, ""
@@ -179,16 +194,65 @@ func (m *MeasureTemplate) bindAggregate(bound *BoundQuery) (*ql.AggregatePlan, e
 		}
 		plan.GroupExpressions.Outputs = append(plan.GroupExpressions.Outputs, ql.ExpressionOutput{Expr: resolved, Column: definition})
 	}
-	if err := m.bindAggregateInputs(bound, plan); err != nil {
-		return nil, err
+	return nil
+}
+
+// Only fixed UTC periods of the built-in time column have the same epoch
+// boundaries as a native bucket. Explicit buckets already own the single slot.
+func lowerDateTruncGroup(plan *ql.AggregatePlan, index int, expr *ql.Expression, functions *ql.FunctionRegistry) *ql.Expression {
+	if plan.TimeBucketWidth != "" || expr.Op != "call" || expr.Function != "DATE_TRUNC" {
+		return expr
 	}
+	// A custom registry can assign different semantics to the same function ID.
+	if functions != nil && *functions != *ql.DefaultFunctionRegistry() {
+		return expr
+	}
+	if !isUTCDateTruncOnTime(expr.Args) {
+		return expr
+	}
+	width, duration := dateTruncBucketWidth(expr.Args[0].Literal.String)
+	if width == "" {
+		return expr
+	}
+	plan.TimeBucketWidth, plan.TimeBucketIndex = width, index
+	plan.SuppressBucketTimestamp = true
+	return &ql.Expression{
+		Op: "time_bucket", Type: ql.ExpressionTimestamp, Args: []*ql.Expression{expr.Args[1]},
+		Literal: ql.ExpressionScalar{Int64: int64(duration)},
+	}
+}
+
+func isUTCDateTruncOnTime(args []*ql.Expression) bool {
+	ts := args[1]
+	if ts.Op != "column" || ts.Source.Role != vectorized.RoleTimestamp || args[0].Literal.Null {
+		return false
+	}
+	return len(args) == 2 || !args[2].Literal.Null && args[2].Literal.String == "UTC"
+}
+
+func dateTruncBucketWidth(unit string) (string, time.Duration) {
+	switch strings.ToLower(unit) {
+	case "second":
+		return "1s", time.Second
+	case "minute":
+		return "1m", time.Minute
+	case "hour":
+		return "1h", time.Hour
+	case "day":
+		return "1d", 24 * time.Hour
+	default:
+		return "", 0
+	}
+}
+
+func (m *MeasureTemplate) bindGroupOutputs(plan *ql.AggregatePlan, types []ql.ExpressionType) error {
 	seen := make(map[measureColumnKey]bool, len(plan.Outputs))
 	for index, output := range plan.Outputs {
 		if output.IsGroup {
 			if m.groups[output.Index].computed {
 				definition, err := expressionOutputColumn(output.Column.Name, types[output.Index])
 				if err != nil {
-					return nil, err
+					return err
 				}
 				output.Column = definition
 			}
@@ -197,11 +261,11 @@ func (m *MeasureTemplate) bindAggregate(bound *BoundQuery) (*ql.AggregatePlan, e
 		}
 		key := columnIdentity(output.Column)
 		if seen[key] {
-			return nil, fmt.Errorf("duplicate output name %q in container %q", key.name, key.family)
+			return fmt.Errorf("duplicate output name %q in container %q", key.name, key.family)
 		}
 		seen[key] = true
 	}
-	return plan, nil
+	return nil
 }
 
 func aggregateGroupOutput(group measureExpressionOutput, name string) (vectorized.ColumnDef, bool, error) {
@@ -212,7 +276,7 @@ func aggregateGroupOutput(group measureExpressionOutput, name string) (vectorize
 		}
 		return group.column, true, nil
 	}
-	if expressionHasParameters(group.expression) {
+	if requiresGroupBinding(group.expression) {
 		return vectorized.ColumnDef{Name: name, Role: vectorized.RoleField}, false, nil
 	}
 	expression, err := group.expression.bind(nil)
@@ -227,12 +291,12 @@ func aggregateGroupOutput(group measureExpressionOutput, name string) (vectorize
 	return definition, true, err
 }
 
-func expressionHasParameters(expression *measureExpression) bool {
-	if expression.parameter {
+func requiresGroupBinding(expression *measureExpression) bool {
+	if expression.parameter || expression.value.Op == "call" {
 		return true
 	}
 	for _, child := range expression.args {
-		if expressionHasParameters(child) {
+		if requiresGroupBinding(child) {
 			return true
 		}
 	}

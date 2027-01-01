@@ -37,6 +37,30 @@ Once we've discussed your changes and you've got your code ready, make sure that
 * References the original issue in the description, e.g., "Resolves #123".
 * Has a [good commit message](http://tbaggery.com/2008/04/19/a-note-about-git-commit-messages.html).
 
+## Release notes
+
+**Do not edit `CHANGES.md` in a pull request.** The release manager generates it from the
+pull request descriptions when preparing a release. An entry in every pull request makes the
+others conflict each time one is merged.
+
+Fill in the "Release note" section of the pull request description instead:
+
+* Write one line, or a short list, for the people who run BanyanDB: what changed for them, not how the code changed.
+* Name the flag, API or metric concerned, and link the issue if there is one.
+* Start with `[Breaking Change]` if users have to act.
+* Write `NONE` if users notice nothing, for example for a refactoring, a test or a design document.
+
+For example:
+
+```markdown
+### Release note
+
+Fix `bydbctl` dropping the milliseconds of query start and end times, so a search within one second returned nothing. Fixes [apache/skywalking#14376](https://github.com/apache/skywalking/issues/14376).
+```
+
+You can correct the note at any time before the release, also after the merge. Without the section, the
+pull request title becomes the note.
+
 ## Requirements
 
 Users who want to build a binary from sources have to set up:
@@ -123,6 +147,16 @@ make lint
 ```
 
 If you found some errors in the output of the above command, try to `make format` to fix some obvious style issues. As for the complicated errors, please correct them manually.
+
+## Tests in CI
+
+A push to a pull request runs the light checks only: build, lint, licenses, consistency and vulnerability checks. The merge queue runs the tests
+on the change before it lands, leaving out the tests that the change cannot affect. A change confined to a tool or component, such as bydbctl, FODC,
+backup or lifecycle, runs the test packages and end-to-end cases that import or run it, as selected by `scripts/ci/ci_changes.py`. The nightly and
+scheduled runs cover all of the integration suites.
+
+To run the tests on a pull request before it is queued, for example for a large storage change, add the `ci:full` label and then re-run the
+"Continuous Integration" workflow.
 
 ## AI-Assisted Development
 

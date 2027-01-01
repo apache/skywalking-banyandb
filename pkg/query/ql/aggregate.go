@@ -57,12 +57,21 @@ type AggregateOutput struct {
 
 // AggregatePlan is an immutable recipe for complete local aggregation.
 type AggregatePlan struct {
-	GroupExpressions *ExpressionPlan
-	TimeBucketWidth  string // Resolved existing native width; empty means no bucket.
-	GroupBy          []vectorized.ColumnDef
-	Calls            []AggregateCall
-	Outputs          []AggregateOutput
-	TimeBucketIndex  int // GroupBy index of the bucket key when TimeBucketWidth is nonempty.
+	GroupExpressions        *ExpressionPlan
+	TimeBucketWidth         string // Resolved existing native width; empty means no bucket.
+	GroupBy                 []vectorized.ColumnDef
+	Calls                   []AggregateCall
+	Outputs                 []AggregateOutput
+	TimeBucketIndex         int  // GroupBy index of the bucket key when TimeBucketWidth is nonempty.
+	SuppressBucketTimestamp bool // A lowered DATE_TRUNC key must not synthesize a response timestamp.
+}
+
+// outputBucket also controls which bucket metadata downstream DISTINCT can inherit.
+func (p *AggregatePlan) outputBucket() (index int, width string) {
+	if p.SuppressBucketTimestamp || p.TimeBucketWidth == "" || p.TimeBucketIndex < 0 || p.TimeBucketIndex >= len(p.GroupBy) {
+		return -1, ""
+	}
+	return p.TimeBucketIndex, p.TimeBucketWidth
 }
 
 // AggregateStats separates retained group keys and fixed-width state from native input residency.
@@ -114,9 +123,16 @@ type aggregateOperator struct {
 
 // WrapAggregate takes source ownership, including on construction failure.
 // It consumes every active input row before emitting synthesized groups, without native identity metadata.
-func WrapAggregate(ctx context.Context, source vectorized.PullOperator, plan *AggregatePlan) (_ vectorized.PullOperator, err error) {
+func WrapAggregate(ctx context.Context, source vectorized.PullOperator, plan *AggregatePlan) (vectorized.PullOperator, error) {
+	return WrapAggregateWithRegistry(ctx, source, plan, nil)
+}
+
+// WrapAggregateWithRegistry is like WrapAggregate but resolves group keys and aggregate inputs with functions.
+func WrapAggregateWithRegistry(
+	ctx context.Context, source vectorized.PullOperator, plan *AggregatePlan, functions *FunctionRegistry,
+) (_ vectorized.PullOperator, err error) {
 	if plan != nil && plan.GroupExpressions != nil {
-		source, err = wrapGroupExpressions(ctx, source, plan)
+		source, err = wrapGroupExpressions(ctx, source, plan, functions)
 		if err != nil {
 			return nil, err
 		}
@@ -129,7 +145,7 @@ func wrapAggregate(ctx context.Context, source vectorized.PullOperator, plan *Ag
 	if distinct {
 		metrics = &distinctGroupMetrics
 	}
-	op := &aggregateOperator{source: source, distinct: distinct, metrics: metrics, bucketIndex: -1}
+	op := &aggregateOperator{source: source, distinct: distinct, metrics: metrics}
 	defer func() {
 		if err != nil {
 			_ = op.Close()
@@ -141,66 +157,87 @@ func wrapAggregate(ctx context.Context, source vectorized.PullOperator, plan *Ag
 	if source == nil || source.OutputSchema() == nil || plan == nil || len(plan.Outputs) == 0 {
 		return nil, fmt.Errorf("aggregate requires a source schema, plan and output columns")
 	}
+	if err = op.prepare(ctx, plan); err != nil {
+		return nil, err
+	}
+	return op, nil
+}
+
+func (o *aggregateOperator) prepare(ctx context.Context, plan *AggregatePlan) error {
 	bytes, boundErr := rawDescriptorBound(len(plan.GroupBy)+len(plan.Calls)+len(plan.Outputs), 0, 0)
 	if boundErr != nil {
-		return nil, boundErr
+		return boundErr
 	}
-	op.tracker = vectorized.QueryMemoryTracker(ctx, 256<<20)
-	if err = op.reserve(bytes); err != nil {
-		return nil, err
+	o.tracker = vectorized.QueryMemoryTracker(ctx, 256<<20)
+	if err := o.reserve(bytes); err != nil {
+		return err
 	}
-	op.metadataBytes = bytes
-	op.groups = aggregateGroups{tracker: op.tracker, metrics: metrics}
-	op.groupValues = make([]aggregateValue, len(plan.GroupBy))
-	op.groupReaders = make([]aggregateReader, len(plan.GroupBy))
-	for index, def := range plan.GroupBy {
+	o.metadataBytes = bytes
+	o.groups = aggregateGroups{tracker: o.tracker, metrics: o.metrics}
+	o.bucketIndex, o.bucketWidth = plan.outputBucket()
+	if err := o.compileGroups(plan.GroupBy); err != nil {
+		return err
+	}
+	if err := o.compileCalls(o.source.OutputSchema(), plan.Calls); err != nil {
+		return err
+	}
+	return o.compileOutputs(plan)
+}
+
+func (o *aggregateOperator) compileGroups(keys []vectorized.ColumnDef) error {
+	o.groupValues = make([]aggregateValue, len(keys))
+	o.groupReaders = make([]aggregateReader, len(keys))
+	for index, def := range keys {
 		if !aggregateScalarType(def.Type) {
-			return nil, fmt.Errorf("aggregate grouping column %q has unsupported type %s", def.Name, def.Type)
+			return fmt.Errorf("aggregate grouping column %q has unsupported type %s", def.Name, def.Type)
 		}
-		reader, readerErr := newAggregateReader(source.OutputSchema(), def)
+		reader, readerErr := newAggregateReader(o.source.OutputSchema(), def)
 		if readerErr != nil {
-			return nil, readerErr
+			return readerErr
 		}
-		op.groupReaders[index] = reader
-		if index == plan.TimeBucketIndex && plan.TimeBucketWidth != "" {
-			op.bucketIndex, op.bucketWidth = index, plan.TimeBucketWidth
-		}
+		o.groupReaders[index] = reader
 	}
-	if err = op.compileCalls(source.OutputSchema(), plan.Calls); err != nil {
-		return nil, err
-	}
+	return nil
+}
+
+func (o *aggregateOperator) compileOutputs(plan *AggregatePlan) error {
 	defs := make([]vectorized.ColumnDef, len(plan.Outputs))
-	op.outputs = append([]AggregateOutput(nil), plan.Outputs...)
-	for index, output := range op.outputs {
-		if output.Column.Role != vectorized.RoleTag && output.Column.Role != vectorized.RoleField {
-			return nil, fmt.Errorf("aggregate output %q must be a tag or field", output.Column.Name)
-		}
-		var expected vectorized.ColumnType
-		if output.IsGroup {
-			if output.Index < 0 || output.Index >= len(plan.GroupBy) {
-				return nil, fmt.Errorf("aggregate group output index %d is absent", output.Index)
-			}
-			expected = plan.GroupBy[output.Index].Type
-		} else {
-			if output.Index < 0 || output.Index >= len(plan.Calls) {
-				return nil, fmt.Errorf("aggregate call output index %d is absent", output.Index)
-			}
-			expected = aggregateOutputType(plan.Calls[output.Index])
+	o.outputs = append([]AggregateOutput(nil), plan.Outputs...)
+	for index, output := range o.outputs {
+		expected, err := plan.outputType(output)
+		if err != nil {
+			return err
 		}
 		if output.Column.Type != expected {
-			return nil, fmt.Errorf("aggregate output %q has type %s; expected %s", output.Column.Name, output.Column.Type, expected)
+			return fmt.Errorf("aggregate output %q has type %s; expected %s", output.Column.Name, output.Column.Type, expected)
 		}
 		if !output.IsGroup && plan.Calls[output.Index].Decimal && output.Column.Scale != plan.Calls[output.Index].DecimalScale {
-			return nil, fmt.Errorf("aggregate output %q has inconsistent decimal scale", output.Column.Name)
+			return fmt.Errorf("aggregate output %q has inconsistent decimal scale", output.Column.Name)
 		}
 		defs[index] = output.Column
 		defs[index].Entity = false
 	}
-	if op.bucketIndex >= 0 {
+	if o.bucketIndex >= 0 {
 		defs = append(defs, vectorized.ColumnDef{Name: "time", Role: vectorized.RoleTimestamp, Type: vectorized.ColumnTypeInt64})
 	}
-	op.schema = vectorized.NewBatchSchema(defs)
-	return op, nil
+	o.schema = vectorized.NewBatchSchema(defs)
+	return nil
+}
+
+func (p *AggregatePlan) outputType(output AggregateOutput) (vectorized.ColumnType, error) {
+	if output.Column.Role != vectorized.RoleTag && output.Column.Role != vectorized.RoleField {
+		return 0, fmt.Errorf("aggregate output %q must be a tag or field", output.Column.Name)
+	}
+	if output.IsGroup {
+		if output.Index < 0 || output.Index >= len(p.GroupBy) {
+			return 0, fmt.Errorf("aggregate group output index %d is absent", output.Index)
+		}
+		return p.GroupBy[output.Index].Type, nil
+	}
+	if output.Index < 0 || output.Index >= len(p.Calls) {
+		return 0, fmt.Errorf("aggregate call output index %d is absent", output.Index)
+	}
+	return aggregateOutputType(p.Calls[output.Index]), nil
 }
 
 func (o *aggregateOperator) compileCalls(schema *vectorized.BatchSchema, calls []AggregateCall) error {

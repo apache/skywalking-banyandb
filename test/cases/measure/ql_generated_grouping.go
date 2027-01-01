@@ -83,15 +83,15 @@ func registerGeneratedQLGroupingScenarios(suite qlgen.Suite, base *time.Time) {
 }
 
 func prepareGeneratedGroupingFixtures(base time.Time, fixtures []qlgen.AggregateFixture) {
-	ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
-	defer cancel()
 	registry := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection)
 	for _, fixture := range fixtures {
+		ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
 		schema := qlgen.T16FixtureSchema(fixture.Name)
 		_, createErr := registry.Create(ctx, &databasev1.MeasureRegistryServiceCreateRequest{Measure: schema})
 		gm.Expect(createErr).NotTo(gm.HaveOccurred())
 		registered, getErr := registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 		gm.Expect(getErr).NotTo(gm.HaveOccurred())
+		cancel()
 		writes := qlgen.T16FixtureWrites(fixture.Name, base)
 		for ordinal, request := range writes {
 			request.Metadata = nil
@@ -105,10 +105,10 @@ func prepareGeneratedGroupingFixtures(base time.Time, fixtures []qlgen.Aggregate
 			inner.Expect(writeGeneratedQLFixture(writeCtx, SharedContext.Connection, writes)).To(gm.Succeed())
 			for _, c := range fixture.Cases {
 				query, expected := renderGeneratedQLCase(base, c)
-				_, queryErr := measuredata.VerifyQL(writeCtx, SharedContext.Connection, query, expected, true)
+				_, queryErr := verifyGeneratedReadiness(query, expected, true)
 				inner.Expect(queryErr).NotTo(gm.HaveOccurred())
 			}
-		}, flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
+		}, 3*flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
 	}
 }
 

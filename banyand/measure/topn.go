@@ -39,6 +39,7 @@ import (
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/api/validate"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/convert"
@@ -109,6 +110,7 @@ func (sr *schemaRepo) getSteamingManager(ctx context.Context, source *commonv1.M
 			pipeline: pipeline,
 			nodeID:   sr.nodeID,
 			shardNum: sr.groupShardNum,
+			liaison:  sr.role == databasev1.Role_ROLE_LIAISON,
 		})
 		manager = m.(*topNProcessorManager)
 		return manager
@@ -130,6 +132,7 @@ func (sr *schemaRepo) getSteamingManager(ctx context.Context, source *commonv1.M
 				pipeline: pipeline,
 				nodeID:   sr.nodeID,
 				shardNum: sr.groupShardNum,
+				liaison:  sr.role == databasev1.Role_ROLE_LIAISON,
 			}
 			manager.registeredTasks = append(manager.registeredTasks, pre.registeredTasks...)
 		} else {
@@ -142,6 +145,7 @@ func (sr *schemaRepo) getSteamingManager(ctx context.Context, source *commonv1.M
 			pipeline: pipeline,
 			nodeID:   sr.nodeID,
 			shardNum: sr.groupShardNum,
+			liaison:  sr.role == databasev1.Role_ROLE_LIAISON,
 		}
 	}
 	manager.init(ctx, sourceMeasure.GetSchema())
@@ -388,6 +392,8 @@ type topNStreamingProcessor[K streaming.TopSortKey] struct {
 	writeMu       sync.Mutex
 	sortDirection modelv1.Sort
 	closed        bool
+	// splitGroups tells that a group can span shards which other liaisons rank.
+	splitGroups bool
 }
 
 func newTopNStreamingProcessor[K streaming.TopSortKey](
@@ -580,6 +586,12 @@ func (t *topNStreamingProcessor[K]) writeStreamRecord(record flow.StreamRecord, 
 		if shardErr != nil {
 			return fmt.Errorf("locate the shard of top-n result %s/%s: %w", t.topNSchema.GetMetadata().GetName(), group, shardErr)
 		}
+		// The tags in the block make a merge join the rows of this window instead of keeping the newest one. Only a group
+		// which several liaisons can rank needs that. The others leave them out and don't pay for it.
+		resultTags := &modelv1.TagFamilyForWrite{}
+		if t.splitGroups && shardNum > 1 {
+			resultTags.Tags = entityValues
+		}
 		buf = buf[:0]
 		if buf, err = topNValue.marshal(buf); err != nil {
 			return err
@@ -589,10 +601,8 @@ func (t *topNStreamingProcessor[K]) writeStreamRecord(record flow.StreamRecord, 
 				MessageId: uint64(time.Now().UnixNano()),
 				Metadata:  &commonv1.Metadata{Name: TopNSchemaName, Group: t.topNSchema.GetMetadata().Group},
 				DataPoint: &measurev1.DataPointValue{
-					Timestamp: timestamppb.New(eventTime),
-					TagFamilies: []*modelv1.TagFamilyForWrite{
-						{Tags: entityValues},
-					},
+					Timestamp:   timestamppb.New(eventTime),
+					TagFamilies: []*modelv1.TagFamilyForWrite{resultTags},
 					Fields: []*modelv1.FieldValue{
 						{
 							Value: &modelv1.FieldValue_BinaryData{
@@ -683,6 +693,8 @@ type topNProcessorManager struct {
 	sync.RWMutex
 	enqueueMu sync.Mutex
 	closed    bool
+	// liaison tells that other liaisons may rank the other shards of the source measure.
+	liaison bool
 }
 
 func (manager *topNProcessorManager) init(ctx context.Context, m *databasev1.Measure) {
@@ -863,6 +875,8 @@ func (manager *topNProcessorManager) start(ctx context.Context, topNSchema *data
 		sortDirections = append(sortDirections, topNSchema.GetFieldValueSort())
 	}
 
+	// Without all the sharding key tags, the data points of a group are on several shards, which several liaisons can rank.
+	splitGroups := manager.liaison && len(validate.MissingShardingKeyTags(manager.m, topNSchema)) > 0
 	processorList := make([]topNProcessor, len(sortDirections))
 	for i, sortDirection := range sortDirections {
 		srcCh := make(chan interface{})
@@ -883,13 +897,17 @@ func (manager *topNProcessorManager) start(ctx context.Context, topNSchema *data
 		streamingFlow = streamingFlow.Map(mapper)
 
 		if fieldType == databasev1.FieldType_FIELD_TYPE_FLOAT {
-			processorList[i] = newTopNStreamingProcessor[float64](
+			processor := newTopNStreamingProcessor[float64](
 				manager.m, manager.l, interval, topNSchema, sortDirection, srcCh, streamingFlow, manager.pipeline, manager.nodeID, manager.shardNum,
-			).start(ctx)
+			)
+			processor.splitGroups = splitGroups
+			processorList[i] = processor.start(ctx)
 		} else {
-			processorList[i] = newTopNStreamingProcessor[int64](
+			processor := newTopNStreamingProcessor[int64](
 				manager.m, manager.l, interval, topNSchema, sortDirection, srcCh, streamingFlow, manager.pipeline, manager.nodeID, manager.shardNum,
-			).start(ctx)
+			)
+			processor.splitGroups = splitGroups
+			processorList[i] = processor.start(ctx)
 		}
 	}
 	manager.processorList = append(manager.processorList, processorList...)
@@ -1128,6 +1146,8 @@ type TopNValue[K streaming.TopSortKey] struct {
 	firstValue      int64
 	exponent        int16
 	encodeType      encoding.EncodeType
+	// encodedEntities tells that entityValuesBuf holds the entities in their stored form, and entities is not used.
+	encodedEntities bool
 }
 
 func (t *TopNValue[K]) setMetadata(valueName string, entityTagNames []string) {
@@ -1164,6 +1184,10 @@ func (t *TopNValue[K]) Reset() {
 	t.encodeType = encoding.EncodeTypeUnknown
 	t.firstValue = 0
 	t.exponent = 0
+	if t.encodedEntities {
+		clear(t.entityValuesBuf) // they view a decoder's buffer
+		t.encodedEntities = false
+	}
 	t.entityValuesBuf = t.entityValuesBuf[:0]
 	t.entityValues = t.entityValues[:0]
 }
@@ -1207,6 +1231,9 @@ func (t *TopNValue[K]) marshal(dst []byte) ([]byte, error) {
 }
 
 func (t *TopNValue[K]) appendEntityValues(dst []byte) ([]byte, error) {
+	if t.encodedEntities {
+		return encoding.EncodeBytesBlock(dst, t.entityValuesBuf), nil
+	}
 	evv := t.resizeEntityValues(len(t.entities))
 	for i, tvv := range t.entities {
 		ev := evv[i]
@@ -1291,6 +1318,13 @@ func mergeTopNBinaryValues[K streaming.TopSortKey](
 
 	topNPostAggregator.Reset()
 
+	// The older value goes first, so that the newer one corrects its items before it adds others. Otherwise an item
+	// whose newer value is trimmed would come back with the older one.
+	if leftVersion > rightVersion {
+		left, right = right, left
+		leftVersion, rightVersion = rightVersion, leftVersion
+	}
+
 	var valueName string
 	var entityTagNames []string
 	hasValidData := false
@@ -1336,11 +1370,21 @@ func mergeTopNBinaryValues[K streaming.TopSortKey](
 }
 
 func putEntitiesToAggregator[K streaming.TopSortKey](topNValue *TopNValue[K], aggregator PostProcessor[K], timestamp uint64, version int64) {
-	for i, entityList := range topNValue.entities {
+	// A stored ranking begins with its best item. The last one goes first, so that an item whose value got worse is
+	// corrected before a better one needs its place.
+	for i := len(topNValue.entities) - 1; i >= 0; i-- {
+		entityList := topNValue.entities[i]
 		entityValues := make(pbv1.EntityValues, len(entityList))
 		copy(entityValues, entityList)
 		aggregator.Put(entityValues, topNValue.values[i], timestamp, version)
 	}
+}
+
+// unmarshalEncodedEntities unmarshals the TopNValue but leaves its entities in their stored form, in entityValuesBuf.
+// It adds them to the decoder's buffer without resetting it, so they are valid as long as the decoder is not reset.
+func (t *TopNValue[K]) unmarshalEncodedEntities(src []byte, decoder *encoding.BytesBlockDecoder) error {
+	t.encodedEntities = true
+	return t.Unmarshal(src, decoder)
 }
 
 // Unmarshal unmarshals the TopNValue from the src.
@@ -1384,6 +1428,13 @@ func (t *TopNValue[K]) Unmarshal(src []byte, decoder *encoding.BytesBlockDecoder
 }
 
 func (t *TopNValue[K]) unmarshalEntities(decoder *encoding.BytesBlockDecoder, src []byte, valuesCount uint64, entityTagNamesCount int) error {
+	if t.encodedEntities {
+		var err error
+		if t.entityValuesBuf, err = decoder.Decode(t.entityValuesBuf[:0], src, valuesCount); err != nil {
+			return fmt.Errorf("cannot unmarshal topNValue.entityValues: %w", err)
+		}
+		return nil
+	}
 	decoder.Reset()
 	evv := t.entityValuesBuf
 	evv, decodeErr := decoder.Decode(evv[:0], src, valuesCount)

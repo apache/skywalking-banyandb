@@ -68,7 +68,7 @@ func TestCoverageContractRequiresIndependentInventory(t *testing.T) {
 // production parser. A grammar change must update both the capability inventory
 // and this fingerprint after checking which generated witnesses/gaps it affects.
 func TestMeasureGrammarCoverageAudit(t *testing.T) {
-	const audited = "9dbe1b5735258d41c312d4a4ac85088c9b2162f51ca9d147ea80a3fdc536c15f"
+	const audited = "40dc4dd067fd5ced777a7f377cb1f3486ac1bae1d5cd9dfdc7c5e9639e0104a9"
 	var contract bytes.Buffer
 	writeGrammarShape(&contract, reflect.TypeFor[bydbql.Grammar](), make(map[reflect.Type]bool))
 	writeLexerAndSyntaxGuards(t, &contract)
@@ -85,7 +85,7 @@ func writeExpressionGrammar(t *testing.T, output *bytes.Buffer) {
 	// Expression syntax has a custom lexer and Pratt parser, so parser tags in
 	// Grammar do not expose its operators, precedence or conditional productions.
 	for _, name := range []string{
-		"grammar_expression.go", "grammar_expression_lexer.go", "grammar_expression_conditional.go",
+		"grammar_expression.go", "grammar_expression_call.go", "grammar_expression_lexer.go", "grammar_expression_conditional.go",
 		"grammar_expression_where.go", "grammar_expression_having.go", "grammar_expression_pattern.go",
 		"grammar_expression_group.go", "grammar_expression_order.go",
 	} {
@@ -193,4 +193,39 @@ func TestMeasureWithOptionCoverage(t *testing.T) {
 		})
 	}
 	require.Equal(t, 11, found)
+}
+
+func TestMeasureFunctionCallCoverage(t *testing.T) {
+	suite, err := qlgen.Generate()
+	require.NoError(t, err)
+	messages := map[string]string{
+		"generated_call_hyphenated_name": "invalid function name",
+		"generated_call_reserved_name":   "is not a scalar function",
+		"generated_call_trailing_comma":  "",
+		"generated_call_unclosed":        "",
+	}
+	found := 0
+	for _, generated := range suite.Cases {
+		message, exists := messages[generated.Name]
+		if !exists {
+			continue
+		}
+		found++
+		t.Run(generated.Name, func(t *testing.T) {
+			query, renderErr := qlgen.Render(generated.Query, time.Unix(1700000000, 0))
+			require.NoError(t, renderErr)
+			_, prepareErr := bydbql.Prepare(query)
+			require.ErrorContains(t, prepareErr, message)
+			require.Equal(t, codes.InvalidArgument, generated.WantCode)
+			// The same call in its valid form is accepted, so the malformed part is what fails.
+			_, validErr := bydbql.Prepare(validFunctionCall(query))
+			require.NoError(t, validErr)
+		})
+	}
+	require.Len(t, messages, found)
+}
+
+func validFunctionCall(query string) string {
+	_, rest, _ := strings.Cut(query, " AS result")
+	return "SELECT ABS(v) AS result" + rest
 }

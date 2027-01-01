@@ -185,7 +185,7 @@ func generateT14Rejections(b *suiteBuilder) ([]Case, error) {
 		{"unknown_source", "missing = 1"},
 		{"nested_aggregate", "SUM(SUM(v)) > 3"},
 		{"non_boolean", "SUM(v)"},
-		{"unknown_function", "ABS(SUM(v)) > 3"},
+		{"unknown_function", "NO_SUCH_FUNC(SUM(v)) > 3"},
 	} {
 		q := t14Query{
 			Fixture: T14FixtureName, Columns: []t07Column{{Target: "host"}, {Function: "SUM", Target: "v", Alias: "total"}}, GroupBy: []string{"host"},

@@ -1038,51 +1038,61 @@ func (tst *tsTable) mergePartsThenIntroduceAttempt(creator snapshotCreator, part
 		tst.removeTracePartOnFailure(newPart)
 	}
 
-	var revalidation traceFragmentGuardRevalidation
-	hasRevalidation := false
-	if dropped.len() > 0 && filter != nil && filter.guard != nil {
-		revalidation = filter.guard.revalidate(tst)
-		hasRevalidation = true
-		tst.incPipelineGuardBloomProbes(revalidation.BloomProbes)
-		if !revalidation.Publish {
-			cleanupOutput()
-			return mergeAttemptResult{revalidation: revalidation, rejected: true}, nil
-		}
-	}
-
 	mi := generateMergerIntroduction()
 	defer releaseMergerIntroduction(mi)
 	mi.creator = creator
 	mi.newPart = newPart
 	mi.merged = merged
 	mi.sidxMergerIntroduced = mergerIntroductionMap
-	if hasRevalidation {
+	if dropped.len() > 0 && filter != nil {
 		mi.guard = filter.guard
-		mi.guardRevalidation = revalidation
-		mi.guardRevalidated = true
 	}
-	mi.applied = make(chan struct{})
-	select {
-	case merges <- mi:
-	case <-tst.loopCloser.CloseNotify():
-		cleanupOutput()
-		return mergeAttemptResult{}, errClosed
-	}
-	<-mi.applied
-	if mi.resultErr != nil {
+	if publishErr := tst.publishMerged(mi, merges); publishErr != nil {
 		cleanupOutput()
 		if mi.guardRejected {
-			return mergeAttemptResult{
-				revalidation: mi.guardRevalidation,
-				rejected:     true,
-			}, nil
+			return mergeAttemptResult{revalidation: mi.guardRevalidation, rejected: true}, nil
 		}
-		return mergeAttemptResult{}, mi.resultErr
+		return mergeAttemptResult{}, publishErr
 	}
 	// The introducer can still reject the output at publication, so rows are counted only once it is published.
 	tst.incPipelineSidxPruned(prunedSidxRows(mergerIntroductionMap))
 	operation.publishAttempt(attempt)
 	return mergeAttemptResult{part: newPart}, nil
+}
+
+// maxGuardedPublications bounds how often one filtered output is offered to the introducer when the snapshot keeps
+// changing between the guard's check and the publication. After that the merge is repeated without the filter.
+const maxGuardedPublications = 3
+
+// publishMerged hands a merge output to the introducer and waits for the result. mi.guardRejected tells that the
+// guard refused the output, here or in the introducer.
+func (tst *tsTable) publishMerged(mi *mergerIntroduction, merges chan *mergerIntroduction) error {
+	for publication := 1; ; publication++ {
+		if mi.guard != nil {
+			mi.guardRevalidation = mi.guard.revalidate(tst)
+			mi.guardRevalidated = true
+			tst.incPipelineGuardBloomProbes(mi.guardRevalidation.BloomProbes)
+			if !mi.guardRevalidation.Publish {
+				mi.guardRejected = true
+				return fmt.Errorf("trace fragment guard refused the merge output: %s", mi.guardRevalidation.Reason)
+			}
+		}
+		mi.applied = make(chan struct{})
+		select {
+		case merges <- mi:
+		case <-tst.loopCloser.CloseNotify():
+			return errClosed
+		}
+		<-mi.applied
+		// The introducer rejects before it changes anything, so the same output can be offered again once the
+		// drops are checked against the parts that arrived in between.
+		if !mi.guardRejected || mi.guardRevalidation.Reason != traceFragmentGuardReasonSnapshotChanged ||
+			publication == maxGuardedPublications {
+			return mi.resultErr
+		}
+		mi.guardRejected = false
+		mi.resultErr = nil
+	}
 }
 
 // prunedSidxRows sums the rows the drop set removed across all sidx merges.

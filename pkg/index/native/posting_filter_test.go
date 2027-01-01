@@ -181,6 +181,7 @@ func postingFilterBatches(rng *rand.Rand) [][]Document {
 // A posting-level filter must select exactly the documents a plain predicate over their stored value does, in the bounded
 // listing and in the time-ordered top search.
 func TestPostingFiltersMatchAPlainPredicate(t *testing.T) {
+	t.Parallel()
 	const span = int64(24 * 60 * 60 * 1e9)
 	rng := rand.New(rand.NewSource(11)) //nolint:gosec // deterministic test data
 	for _, persisted := range []bool{false, true} {
@@ -264,6 +265,7 @@ func TestPostingFiltersDecodeOnlyTheDocumentsTheyKeep(t *testing.T) {
 // MatchTermsSetPrefixFiltered without a filter lists at most the limit, takes a subset of what MatchTermsSet lists, reports
 // whether it left candidates out, and lists everything for a non-positive limit.
 func TestMatchTermsSetPrefixLimitsTheListing(t *testing.T) {
+	t.Parallel()
 	const span = int64(24 * 60 * 60 * 1e9)
 	rng := rand.New(rand.NewSource(9)) //nolint:gosec // deterministic test data
 	batches := randomTopTimeBatches(rng, 3, 1000, span, true)
@@ -409,6 +411,7 @@ func TestPostingFilterEvaluatesALeafOncePerSegment(t *testing.T) {
 
 // A TopFieldPlan with a filter must rank exactly the candidates a plain predicate leaves, with or without a ladder.
 func TestTopFieldPlanFiltersMatchAPlainPredicate(t *testing.T) {
+	t.Parallel()
 	const span = int64(1) << 40
 	shape := topFieldShape{span: span, batches: 3, perBatch: 1200, missing: 9, upserts: 11, negatives: true}
 	for _, mode := range []ladderMode{ladderNone, ladderAll, ladderMixed} {

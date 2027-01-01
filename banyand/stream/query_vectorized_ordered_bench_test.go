@@ -278,10 +278,10 @@ func isBenchResourceExhausted(err error) bool {
 	return false
 }
 
-// openOrderedBenchDB opens a real TSDB whose flusher waits for flushTimeout and
-// whose mergePolicy never merges benchmark parts, keeping overlapping multi-PBM
-// parts deterministic and race-free while wrapping part readers across runs.
-func openOrderedBenchDB(t *testing.T, path string, ttlDays int) storage.TSDB[*tsTable, option] {
+// openOrderedBenchDB opens a real TSDB whose mergePolicy never merges benchmark
+// parts, keeping overlapping multi-PBM parts deterministic. A zero flushTimeout
+// flushes each memory part on its own without merging it in memory.
+func openOrderedBenchDB(t *testing.T, path string, ttlDays int, flushTimeout time.Duration) storage.TSDB[*tsTable, option] {
 	t.Helper()
 	opts := storage.TSDBOpts[*tsTable, option]{
 		ShardNum:                1,
@@ -294,7 +294,7 @@ func openOrderedBenchDB(t *testing.T, path string, ttlDays int) storage.TSDB[*ts
 		SegmentInterval: storage.IntervalRule{Unit: storage.DAY, Num: 1},
 		TTL:             storage.IntervalRule{Unit: storage.DAY, Num: ttlDays},
 		Option: option{
-			flushTimeout: time.Hour,
+			flushTimeout: flushTimeout,
 			mergePolicy:  newMergePolicy(64, 100, run.Bytes(math.MaxInt64)),
 			protector:    protector.Nop{},
 		},
@@ -338,7 +338,13 @@ func buildOrderedBenchFixture(t *testing.T, spec orderedBenchFixtureSpec) ordere
 	t.Helper()
 	require.NoError(t, logger.Init(logger.Logging{Env: "dev", Level: flags.LogLevel}))
 	baseTime := time.Now().Add(-time.Duration(spec.segments+1) * 24 * time.Hour).Truncate(time.Hour)
-	db := openOrderedBenchDB(t, t.TempDir(), 2*spec.segments+2)
+	// Readers are counted by wrapping the parts of the current snapshot, so a
+	// flush during a measured run would swap in an uncounted part.
+	var flushTimeout time.Duration
+	if spec.isolatedMemParts {
+		flushTimeout = time.Hour
+	}
+	db := openOrderedBenchDB(t, t.TempDir(), 2*spec.segments+2, flushTimeout)
 	t.Cleanup(func() { _ = db.Close() })
 
 	type seriesEntry struct {
@@ -459,6 +465,9 @@ func buildOrderedBenchFixture(t *testing.T, spec orderedBenchFixtureSpec) ordere
 		if spec.populateIndex && len(sortDocs) > 0 {
 			require.NoError(t, tst.Index().Write(sortDocs))
 		}
+		if !spec.isolatedMemParts {
+			requireFlushedParts(t, tst)
+		}
 		seg.DecRef()
 	}
 
@@ -515,6 +524,24 @@ func buildOrderedBenchFixture(t *testing.T, spec orderedBenchFixtureSpec) ordere
 		totalPBMs:   totalPBMs,
 		totalBlocks: totalBlocks,
 	}
+}
+
+// requireFlushedParts waits until no memory part remains in the current snapshot.
+func requireFlushedParts(t *testing.T, tst *tsTable) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		snp := tst.currentSnapshot()
+		if snp == nil {
+			return false
+		}
+		defer snp.decRef()
+		for _, pw := range snp.parts {
+			if pw.mp != nil {
+				return false
+			}
+		}
+		return true
+	}, 30*time.Second, 10*time.Millisecond, "fixture parts must be flushed before readers are wrapped")
 }
 
 func gcd(a, b int) int {

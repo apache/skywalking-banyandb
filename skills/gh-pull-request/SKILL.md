@@ -36,7 +36,7 @@ make check
 
 **Why this order:** `build` must succeed before `lint` so generated code exists. `check` validates consistency after linting.
 
-**After `make lint` passes:** If lint introduced any fixes (e.g. auto-formatting, field alignment corrections), commit those changes before running `make check`. Do NOT update CHANGES.md for these fixup commits — just stage all modified tracked files and commit with a message like `chore: fix lint issues`. Then run `make check` on the clean tree.
+**After `make lint` passes:** If lint introduced any fixes (e.g. auto-formatting, field alignment corrections), commit those changes before running `make check`. Just stage all modified tracked files and commit with a message like `chore: fix lint issues`. Then run `make check` on the clean tree.
 
 ### Required: License Headers
 
@@ -45,10 +45,6 @@ make license-check
 ```
 
 All source files must have Apache 2.0 license headers.
-
-### Required: Update CHANGES.md
-
-Add a one-line entry under the current development version section in `CHANGES.md` (at the repo root). Place it under the appropriate subsection (`### Features`, `### Bug Fixes`, etc.).
 
 ### Unit Tests
 
@@ -106,6 +102,23 @@ gh pr create --title "<title>" --body "<body>"
 ```
 
 Follow the standard PR format with a summary and test plan.
+
+### Required: Release note section
+
+End the body with a `### Release note` section: one or a few lines for users, or `NONE` when users notice nothing (refactoring, tests, CI, design documents). See [Release notes](../../CONTRIBUTING.md#release-notes) for what makes a good note.
+
+```markdown
+### Release note
+
+Fix <what users saw>. Fixes [apache/skywalking#<number>](https://github.com/apache/skywalking/issues/<number>).
+```
+
+**Never edit `CHANGES.md` in a PR.** The release manager generates it from these sections; only the PR that prepares a release (`docs/release.md`) contains it. If any other branch changes the file, restore it before opening the PR. `<base>` is the branch the PR targets, usually `main`:
+
+```bash
+git fetch origin <base>
+git checkout "$(git merge-base origin/<base> HEAD)" -- CHANGES.md
+```
 
 ## After the PR Is Merged
 

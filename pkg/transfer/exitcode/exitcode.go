@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Package exitcode defines the process exit codes of data export and import and maps errors to them.
+// Package exitcode defines command process exit codes and maps errors to them.
 package exitcode
 
 import (
@@ -27,7 +27,7 @@ import (
 )
 
 // Exit codes of data export and import; codes 1 to 3 and 6 are shared, 4, 5 and 7 are import only,
-// 8 is of rca collect, which also uses 1 to 3.
+// 8 is of rca collect, which also uses 1 to 3; schema diff adds 9 and 10.
 const (
 	// ExitUsage is a parameter or usage error.
 	ExitUsage = 1
@@ -51,6 +51,10 @@ const (
 	ExitHalted = 7
 	// ExitIncomplete is an rca collect that saved its evidence, which has or may have gaps.
 	ExitIncomplete = 8
+	// ExitCompatible denotes schema differences that are all compatible.
+	ExitCompatible = 9
+	// ExitBreaking denotes a known or unproven schema incompatibility.
+	ExitBreaking = 10
 )
 
 // ExitError carries a process exit code alongside the error.

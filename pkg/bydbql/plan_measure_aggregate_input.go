@@ -102,56 +102,75 @@ func (m *MeasureTemplate) resolveAggregateInput(aggregate *GrammarAggregateFunct
 	return call, output, nil
 }
 
-func (m *MeasureTemplate) bindAggregateInputs(bound *BoundQuery, plan *ql.AggregatePlan) error {
+func (m *MeasureTemplate) bindAggregateInputs(bound *BoundQuery, plan *ql.AggregatePlan, functions *ql.FunctionRegistry) error {
 	for _, input := range m.aggregateInputs {
 		expression, err := input.expression.bind(bound)
 		if err != nil {
 			return err
 		}
-		resolved, err := ql.ResolveExpression(expression)
+		resolved, err := ql.ResolveExpressionWithRegistry(expression, functions)
 		if err != nil {
 			return err
+		}
+		function := plan.Calls[input.call].Function
+		// Check logical types before timestamps become int64 storage columns.
+		if !acceptsAggregateTimestamp(function) && resolved.Type == ql.ExpressionTimestamp {
+			return fmt.Errorf("%w: numeric aggregate argument requires an explicit cast from TIMESTAMP", ql.ErrInvalidExpression)
 		}
 		source, err := expressionOutputColumn(plan.Calls[input.call].Source.Name, resolved.Type)
 		if err != nil {
 			return fmt.Errorf("aggregate argument: %w", err)
 		}
 		source.Role, source.TagFamily = vectorized.RoleField, ""
-		function := plan.Calls[input.call].Function
-		if !scalarAggregateType(source.Type) || function != ql.AggregateCount && function != ql.AggregateCountDistinct &&
-			source.Type != vectorized.ColumnTypeInt64 && source.Type != vectorized.ColumnTypeFloat64 {
-			return fmt.Errorf("aggregate does not support argument type %s", source.Type)
-		}
-		plan.Calls[input.call].Source = source
-		if input.decimal {
-			if source.Type != vectorized.ColumnTypeInt64 {
-				return fmt.Errorf("DECIMAL_FROM_SCALED requires an int64 input")
-			}
-			plan.Calls[input.call].Decimal = true
-			plan.Calls[input.call].DecimalScale = input.scale
+		if err = input.bindSource(&plan.Calls[input.call], source); err != nil {
+			return err
 		}
 		if plan.GroupExpressions == nil {
 			plan.GroupExpressions = &ql.ExpressionPlan{}
 		}
 		plan.GroupExpressions.Outputs = append(plan.GroupExpressions.Outputs, ql.ExpressionOutput{Expr: resolved, Column: source})
-		resultType := source.Type
-		if input.decimal {
-			resultType = vectorized.ColumnTypeDecimal
+		input.bindOutputs(plan.Outputs, function, source.Type)
+	}
+	return nil
+}
+
+func acceptsAggregateTimestamp(function ql.AggregateFunction) bool {
+	return function == ql.AggregateCount || function == ql.AggregateCountDistinct
+}
+
+func (input measureAggregateInput) bindSource(call *ql.AggregateCall, source vectorized.ColumnDef) error {
+	function := call.Function
+	if !scalarAggregateType(source.Type) || function != ql.AggregateCount && function != ql.AggregateCountDistinct &&
+		source.Type != vectorized.ColumnTypeInt64 && source.Type != vectorized.ColumnTypeFloat64 {
+		return fmt.Errorf("aggregate does not support argument type %s", source.Type)
+	}
+	call.Source = source
+	if input.decimal {
+		if source.Type != vectorized.ColumnTypeInt64 {
+			return fmt.Errorf("DECIMAL_FROM_SCALED requires an int64 input")
 		}
-		if function == ql.AggregateCount || function == ql.AggregateCountDistinct {
-			resultType = vectorized.ColumnTypeInt64
-		}
-		if function == ql.AggregateAvg {
-			resultType = vectorized.ColumnTypeFloat64
-		}
-		for index := range plan.Outputs {
-			if !plan.Outputs[index].IsGroup && plan.Outputs[index].Index == input.call {
-				plan.Outputs[index].Column.Type = resultType
-				if input.decimal {
-					plan.Outputs[index].Column.Scale = input.scale
-				}
+		call.Decimal = true
+		call.DecimalScale = input.scale
+	}
+	return nil
+}
+
+func (input measureAggregateInput) bindOutputs(outputs []ql.AggregateOutput, function ql.AggregateFunction, resultType vectorized.ColumnType) {
+	if input.decimal {
+		resultType = vectorized.ColumnTypeDecimal
+	}
+	if function == ql.AggregateCount || function == ql.AggregateCountDistinct {
+		resultType = vectorized.ColumnTypeInt64
+	}
+	if function == ql.AggregateAvg {
+		resultType = vectorized.ColumnTypeFloat64
+	}
+	for index := range outputs {
+		if !outputs[index].IsGroup && outputs[index].Index == input.call {
+			outputs[index].Column.Type = resultType
+			if input.decimal {
+				outputs[index].Column.Scale = input.scale
 			}
 		}
 	}
-	return nil
 }

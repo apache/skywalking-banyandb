@@ -80,6 +80,9 @@ func (m Message) Group() string {
 	return m.group
 }
 
+// NodeSelectorOr joins alternatives in one node selector. A node matches when it matches any of them.
+const NodeSelectorOr = " || "
+
 // NodeSelectors returns the node selectors of the Message.
 func (m Message) NodeSelectors() map[string][]string {
 	return m.nodeSelectors
@@ -201,6 +204,9 @@ type ScatterOptions struct {
 // the node's scan and is safe to call more than once.
 type NodeStream interface {
 	Node() string
+	// Stage is the index of the first of the group's node selectors that matches the node. Nodes of
+	// different stages hold different data under the same shard ID.
+	Stage() int
 	Next(ctx context.Context) (Message, error)
 	Close()
 }

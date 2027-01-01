@@ -314,6 +314,9 @@ func handleTagFamily(schema *databasev1.Measure, req *measurev1.WriteRequest,
 	tagFamilies := make([]nameValues, 0, len(schema.TagFamilies))
 	specFamilyMap, specTagMaps := buildSpecMaps(spec)
 
+	// A merge must recognize a TopN result to join, and rank it, from the block alone, so its entity is stored there as
+	// well. The tags are only present if several liaisons can rank the group, see topNStreamingProcessor.
+	storeEntity := schema.GetMetadata().GetName() == TopNSchemaName && len(req.GetDataPoint().GetTagFamilies()[0].GetTags()) > 0
 	var fields []index.Field
 	for i := range schema.GetTagFamilies() {
 		tagFamilySpec := schema.GetTagFamilies()[i]
@@ -370,7 +373,7 @@ func handleTagFamily(schema *databasev1.Measure, req *measurev1.WriteRequest,
 				continue
 			}
 			_, isEntity := locator.EntitySet[t.Name]
-			if isEntity {
+			if isEntity && !storeEntity {
 				releaseNameValue(encodeTagValue)
 				continue
 			}

@@ -97,7 +97,7 @@ A user registers a `Measure` schema (`api/proto/banyandb/database/v1/schema.prot
 | Field | Meaning |
 | --- | --- |
 | `tag_families` | named groups of tags (the dimensions); each tag has a type (STRING/INT/STRING_ARRAY/INT_ARRAY/DATA_BINARY) |
-| `fields` | the numeric measure values; each has `field_type`, `encoding_method`, `compression_method` |
+| `fields` | the numeric measure values; each has `field_type`, `compression_method`, and a deprecated, ignored `encoding_method` retained for schema compatibility |
 | `entity` | the subset of tags forming the **series key** (and default shard key) |
 | `sharding_key` | optional explicit shard key (defaults to `entity`) |
 | `interval` | nominal data-point cadence (e.g. `1m`) |
@@ -203,6 +203,7 @@ flowchart LR
 - Pre-aggregated **at ingest**: each source write is fed through a streaming flow (tumbling time window + TopN operator). On window flush, the rankings are published as a normal data point into a single shared result measure named **`_top_n_result`** (auto-created once per group). Multiple `TopNAggregation` definitions in a group share this measure, distinguished by a `name` entity tag.
 - Re-ranked **at query** (TopN post-processor merges per-timestamp heaps across blocks/segments) **and at merge** (to keep stored top-N blocks bounded). So the stored data is a *candidate set*; the final top-N is computed at read time.
 - If `field_value_sort` is unspecified, two processors run (ASC and DESC), distinguished by a `direction` entity tag.
+- **Bounded and approximate**: a stored ranking never holds more than `counters_number` entities. Entities that have left the ranking are not stored, so an earlier ranking of the same window can still show their old value. Raise `counters_number` for more accuracy, see [TopNAggregation](data-model.md#topnaggregation).
 - The persisted value is a single opaque binary blob (`TopNValue`) holding the top entities and their int64 values — one blob per (group, window), not one row per ranked entity.
 
 ---
@@ -448,7 +449,7 @@ zstd level-1 is applied to: the whole `meta.bin`, each ~128 KiB primary block in
 
 ### 7.5 Two encoding footguns (do not be misled)
 
-- **`ENCODING_METHOD_GORILLA` is a schema hint, not Gorilla XOR.** The `FieldSpec.encoding_method = GORILLA` enum is set in schemas, but the columnar engine encodes fields with the delta/dictionary scheme above. No Gorilla XOR encoder exists in `pkg/encoding`, and the `SeriesEncoder`/`SeriesDecoder` interfaces are **dead code** — no engine wires them in. Do not document them as live primitives.
+- **`FieldSpec.encoding_method` and its enum are deprecated and ignored.** They remain accepted so existing schemas can still be read. Omit the field from new schemas; the columnar engine selects the delta/dictionary scheme above automatically. No Gorilla XOR encoder exists in `pkg/encoding`, and the `SeriesEncoder`/`SeriesDecoder` interfaces are **dead code** — no engine wires them in. Do not document them as live primitives.
 - **Per-field `compression_method = ZSTD` is not a per-field setting.** zstd is applied generically (§7.4), driven by size thresholds, not by the schema enum.
 
 ---

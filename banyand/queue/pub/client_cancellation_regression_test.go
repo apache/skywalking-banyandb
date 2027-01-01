@@ -19,6 +19,7 @@ package pub
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -26,12 +27,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/health"
+	"google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
 	clusterv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/cluster/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
+	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 )
 
@@ -108,6 +112,62 @@ func TestCanceledBatchBeforeResponseListenerStarts(t *testing.T) {
 	failures, closeErr := batch.Close()
 	assert.ErrorIs(t, closeErr, context.Canceled)
 	assert.Empty(t, failures)
+}
+
+// The end-to-end race depends on when gRPC resets a canceled stream, so this checks the decision that
+// causes it: Close must half-close a live stream and must not half-close one whose caller has canceled.
+func TestCloseHalfClosesOnlyLiveStreams(t *testing.T) {
+	const nodeName = "healthy-liaison"
+	for _, tc := range []struct {
+		wantErr        error
+		name           string
+		wantHalfCloses int
+		cancelCaller   bool
+	}{
+		{name: "live_caller", wantHalfCloses: 1},
+		{name: "canceled_caller", cancelCaller: true, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPub()
+			defer p.GracefulStop()
+			batch := p.NewBatchPublisher(time.Second).(*batchPublisher)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			streamCtx, streamCancel := context.WithCancel(ctx)
+			defer streamCancel()
+
+			// Like a server, the stream acknowledges the batch once it is half-closed.
+			halfClosed := make(chan struct{})
+			halfCloses := 0
+			stream := NewMockSendClient(streamCtx)
+			stream.SetCloseSendFunc(func() error {
+				halfCloses++
+				close(halfClosed)
+				return nil
+			})
+			stream.SetRecvFunc(func() (*clusterv1.SendResponse, error) {
+				<-halfClosed
+				return &clusterv1.SendResponse{Status: modelv1.Status_STATUS_SUCCEED}, nil
+			})
+			events := batch.startStream(nodeName, writeStream{
+				client:     stream,
+				ctxDoneCh:  streamCtx.Done(),
+				cancel:     streamCancel,
+				batchStart: time.Now(),
+				timing:     &batchTiming{},
+			})
+			if tc.cancelCaller {
+				cancel()
+			}
+			go batch.listenBatchResponse(ctx, stream, streamCancel, events, nodeName, time.Now(), "", nil)
+
+			failures, closeErr := batch.Close()
+			assert.ErrorIs(t, closeErr, tc.wantErr)
+			assert.Empty(t, failures)
+			assert.Equal(t, tc.wantHalfCloses, halfCloses)
+			assert.Error(t, streamCtx.Err(), "the stream context must be released")
+		})
+	}
 }
 
 func TestCallerDeadlineDoesNotBecomeDestinationFailure(t *testing.T) {
@@ -213,8 +273,18 @@ func TestBatchClosePreservesCancellationAndFailureForSameNode(t *testing.T) {
 
 func TestClosedConnectionStillFailsOverWithLiveCaller(t *testing.T) {
 	address := getAddress()
-	stopServer := setup(address, codes.OK, 0)
-	defer stopServer()
+	received := make(chan struct{}, 1)
+	lis, err := net.Listen("tcp", address)
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	healthServer := health.NewServer()
+	clusterv1.RegisterServiceServer(server, &receiveObservedServer{
+		mockServer: &mockServer{code: codes.OK, statusCode: modelv1.Status_STATUS_SUCCEED, healthServer: healthServer},
+		received:   received,
+	})
+	grpc_health_v1.RegisterHealthServer(server, healthServer)
+	go func() { _ = server.Serve(lis) }()
+	defer server.GracefulStop()
 	p := newPub(databasev1.Role_ROLE_LIAISON)
 	defer p.GracefulStop()
 	node := getDataNode("closed-liaison", address)
@@ -237,6 +307,13 @@ func TestClosedConnectionStillFailsOverWithLiveCaller(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the batch did not start waiting for its acknowledgement")
 	}
+	// The frame must reach the server first. While the stream headers are still queued in the client,
+	// closing the connection fails the stream with Unavailable instead of Canceled.
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server did not receive the batch")
+	}
 	// Closing the actual connection yields gRPC Canceled as well, but here the
 	// caller is still live and the connection must be removed from routing.
 	require.NoError(t, nodeClient.conn.Close())
@@ -247,6 +324,28 @@ func TestClosedConnectionStillFailsOverWithLiveCaller(t *testing.T) {
 	assert.NoError(t, ctx.Err())
 	assert.Eventually(t, func() bool { return p.connMgr.ActiveCount() == 0 },
 		time.Second, time.Millisecond, "a closed connection must still fail over when the caller remains live")
+}
+
+type receiveObservedServer struct {
+	*mockServer
+	received chan<- struct{}
+}
+
+func (s *receiveObservedServer) Send(stream clusterv1.Service_SendServer) error {
+	return s.mockServer.Send(&receiveObservedServerStream{Service_SendServer: stream, received: s.received})
+}
+
+type receiveObservedServerStream struct {
+	clusterv1.Service_SendServer
+	received chan<- struct{}
+}
+
+func (s *receiveObservedServerStream) Recv() (*clusterv1.SendRequest, error) {
+	req, err := s.Service_SendServer.Recv()
+	if err == nil {
+		s.received <- struct{}{}
+	}
+	return req, err
 }
 
 type cancellationObservedClient struct {

@@ -20,6 +20,8 @@ NAME := api
 
 include ../scripts/build/version.mk
 include ../scripts/build/base.mk
+# Set before lint-api.mk, whose lint and format targets name it as a prerequisite: make expands those immediately.
+BUF := $(tool_bin)/buf
 include ../scripts/build/lint-api.mk
 include ../scripts/build/vendor.mk
 include ../scripts/build/help.mk
@@ -27,7 +29,6 @@ include ../scripts/build/help.mk
 proto_dir := $(root_dir)/api/proto
 
 ## Tools
-BUF := $(tool_bin)/buf
 $(BUF):
 	@echo "Install proto plugins..."
 	@rm -f $(tool_bin)/protoc-gen-go

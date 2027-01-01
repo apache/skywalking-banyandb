@@ -205,7 +205,10 @@ func processingRow(spanID string) *tracev1.InternalWriteRequest {
 
 // A refusal, even after building an index request, must preserve an already accepted row.
 func TestProcessTracesKeepsARefusedRowOutOfTheBatch(t *testing.T) {
-	for _, scenario := range []string{"too many tags", "index rule failure", "trace ID out of bounds", "span ID out of bounds", "missing span ID in spec"} {
+	for _, scenario := range []string{
+		"too many tags", "index rule failure", "trace ID out of bounds", "span ID out of bounds", "missing span ID in spec", "empty trace ID",
+		"binary trace ID",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			repo, stm, table, metadata := newProcessingBatch(t)
 			require.NoError(t, processTraces(repo, table, processingRow("span-1"), metadata, nil))
@@ -257,6 +260,12 @@ func TestProcessTracesKeepsARefusedRowOutOfTheBatch(t *testing.T) {
 				spec = &tracev1.TagSpec{TagNames: []string{"ts", "trace_id"}}
 				row.Request.Tags = row.Request.Tags[:2]
 				errorText = "tag span_id not found in spec"
+			case "empty trace ID":
+				row.Request.Tags[1] = &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{}}}
+				errorText = "must be a non-empty string"
+			case "binary trace ID":
+				row.Request.Tags[1] = &modelv1.TagValue{Value: &modelv1.TagValue_BinaryData{BinaryData: []byte("trace-2")}}
+				errorText = "must be a non-empty string"
 			}
 			require.NotPanics(t, func() {
 				err := processTraces(repo, table, row, metadata, spec)

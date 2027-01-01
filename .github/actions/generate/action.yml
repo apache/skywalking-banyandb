@@ -1,0 +1,56 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: 'Generate code'
+description: 'Generate the code that is not in Git, and upload it as the build-artifacts artifact'
+
+runs:
+  using: composite
+  steps:
+    - name: Cache Tools
+      uses: actions/cache@v6
+      id: cache-tool
+      with:
+        path: bin
+        key: ${{ runner.os }}-${{ runner.arch }}-generate-tool-${{ hashFiles('scripts/build/version.mk', 'go.mod') }}
+    - uses: actions/setup-node@v7
+      with:
+        node-version-file: 'canopy/package.json'
+        cache: 'npm'
+        # See the note in .github/actions/setup-build-env: the version comes
+        # from canopy/package.json while both workspaces install, so the cache
+        # key must cover both lockfiles.
+        cache-dependency-path: |
+          canopy/package-lock.json
+          mcp/package-lock.json
+    - name: Install Go
+      uses: actions/setup-go@v7
+      with:
+        go-version-file: 'go.mod'
+        cache: true
+    - name: Generate codes
+      shell: bash
+      run: make generate
+    - name: Upload generated files
+      uses: actions/upload-artifact@v7
+      with:
+        name: build-artifacts
+        path: |
+          **/*.pb.go
+          **/*.pb.gw.go
+          **/*.pb.validate.go
+          **/*_mock.go
+        retention-days: 1

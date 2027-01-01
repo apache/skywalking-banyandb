@@ -98,6 +98,13 @@ type Registry interface {
 	Start(context.Context) error
 }
 
+// Closable is implemented by a registry that waits, when it is closed, for the event handlers that are running. A handler
+// that may block must stop once RunContext is done, or the registry never closes.
+type Closable interface {
+	// RunContext returns a context that is done as soon as the registry starts to close.
+	RunContext() context.Context
+}
+
 // NodeDiscovery provides node discovery and management capabilities.
 type NodeDiscovery interface {
 	io.Closer

@@ -8,7 +8,7 @@ BanyanDB uses a separate version for the server and the file format. The server 
 
 You can use "banyand liaison/data/standalone -v" to check the server version. The file version is stored in "metadata" file laid in each ["segment"](../concept/tsdb.md#segment) folder.
 
-The server will check the file version when it starts. If the file version is not compatible with the supported version list in the server, the server will refuse to start. Please check the [CHANGELOG.md](https://raw.githubusercontent.com/apache/skywalking-banyandb/main/CHANGES.md) to ensure that the new version is compatible with the existing data files.
+The server will check the file version when it starts. If the file version is not compatible with the supported version list in the server, the server will refuse to start. Please check the [CHANGELOG.md](https://raw.githubusercontent.com/apache/skywalking-banyandb/main/CHANGES.md) to ensure that the new version is compatible with the existing data files. The notes of a version are complete only once it is released, so the file does not list every change in a build of `main`.
 
 BanyanDB upgrade procedure is a rolling upgrade, except where a release says otherwise: **0.12 does not support rolling upgrades** (see [Upgrading to 0.12](#upgrading-to-012)). You can upgrade the BanyanDB cluster without downtime. But you need to follow the instructions carefully to avoid any data loss:
 

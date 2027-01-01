@@ -312,7 +312,11 @@ func Test_mergeTwoBlocks(t *testing.T) {
 					},
 				},
 			},
-			want: &blockPointer{block: mergedTopNBlock, bm: blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}}},
+			want: &blockPointer{
+				block:        mergedTopNBlock,
+				bm:           blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}},
+				topNVersions: map[int64][]int64{2: {2, 3, 3, 3, 3, 3, 2}},
+			},
 		},
 		{
 			name: "Merging TopN blocks where the first timestamps are equal",
@@ -408,7 +412,11 @@ func Test_mergeTwoBlocks(t *testing.T) {
 					},
 				},
 			},
-			want: &blockPointer{block: mergedTopNBlock2, bm: blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}}},
+			want: &blockPointer{
+				block:        mergedTopNBlock2,
+				bm:           blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}},
+				topNVersions: map[int64][]int64{1: {1, 2, 2, 2, 2, 2, 1}},
+			},
 		},
 		{
 			name: "Merging TopN blocks where Left is malformed",
@@ -504,7 +512,11 @@ func Test_mergeTwoBlocks(t *testing.T) {
 					},
 				},
 			},
-			want: &blockPointer{block: mergedTopNBlock3, bm: blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}}},
+			want: &blockPointer{
+				block:        mergedTopNBlock3,
+				bm:           blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}},
+				topNVersions: map[int64][]int64{1: {2, 2, 2, 2, 2}},
+			},
 		},
 		{
 			name: "Merging TopN blocks where both side are malformed",

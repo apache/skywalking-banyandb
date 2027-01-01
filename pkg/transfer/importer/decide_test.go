@@ -148,9 +148,9 @@ func decideInputs(t *testing.T, flags Flags) Inputs {
 	art.Groups["sw_metric"] = testGroup("sw_metric", commonv1.Catalog_CATALOG_MEASURE)
 	art.Groups["sw_stream"] = testGroup("sw_stream", commonv1.Catalog_CATALOG_STREAM)
 	art.Groups["sw_prop"] = testGroup("sw_prop", commonv1.Catalog_CATALOG_PROPERTY)
-	art.Measures[ResourceKey{"sw_metric", "cpm"}] = testMeasure("sw_metric", "cpm")
-	art.Streams[ResourceKey{"sw_stream", "log"}] = testStream("sw_stream", "log")
-	art.Properties[ResourceKey{"sw_prop", "ui"}] = testProperty("sw_prop", "ui")
+	art.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}] = testMeasure("sw_metric", "cpm")
+	art.Streams[ResourceKey{Group: "sw_stream", Name: "log"}] = testStream("sw_stream", "log")
+	art.Properties[ResourceKey{Group: "sw_prop", Name: "ui"}] = testProperty("sw_prop", "ui")
 	target := NewTargetState()
 	target.DataNodes = []*databasev1.Node{{Metadata: &commonv1.Metadata{Name: "dst-hot1"}}, {Metadata: &commonv1.Metadata{Name: "dst-warm1"}}}
 	target.Routes[NewRouteKey("sw_metric", "hot")] = testRoute("sw_metric", "hot", 1, "dst-hot1", "dst-hot1")

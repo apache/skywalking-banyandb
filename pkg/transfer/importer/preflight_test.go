@@ -246,7 +246,7 @@ func TestDiffSchemasPredictsTheTopNResultMeasure(t *testing.T) {
 	art := dataSchemas()
 	foreign := testTopNResult("sw_metric")
 	foreign.TagFamilies[0].Tags[1].Type = databasev1.TagType_TAG_TYPE_STRING
-	art.Measures[ResourceKey{"sw_metric", csvfmt.TopNResultMeasure}] = foreign
+	art.Measures[ResourceKey{Group: "sw_metric", Name: csvfmt.TopNResultMeasure}] = foreign
 	d := DiffSchemas(art, NewTargetState(), defaultOpts())
 	topN := actionOf(t, d, "measure/sw_metric/"+csvfmt.TopNResultMeasure)
 	assert.Equal(t, DispositionConflict, topN.Disposition)
@@ -256,14 +256,14 @@ func TestDiffSchemasPredictsTheTopNResultMeasure(t *testing.T) {
 	compatible := DiffSchemas(dataSchemas(), NewTargetState(), defaultOpts())
 	assert.Equal(t, DispositionOK, actionOf(t, compatible, "measure/sw_metric/"+csvfmt.TopNResultMeasure).Disposition, "a compatible _top_n_result is OK")
 	predicted := PredictState(NewTargetState(), compatible.Actions)
-	assert.NotNil(t, predicted.Measures[ResourceKey{"sw_metric", csvfmt.TopNResultMeasure}], "a created measure group gets its _top_n_result")
+	assert.NotNil(t, predicted.Measures[ResourceKey{Group: "sw_metric", Name: csvfmt.TopNResultMeasure}], "a created measure group gets its _top_n_result")
 }
 
 func TestRunImportRefusesAForeignTopNResult(t *testing.T) {
 	f := newFakeLiaison()
 	li := f.serve(t)
 	s := dataSchemas()
-	s.Measures[ResourceKey{"sw_metric", csvfmt.TopNResultMeasure}].TagFamilies[0].Tags[3].Type = databasev1.TagType_TAG_TYPE_INT
+	s.Measures[ResourceKey{Group: "sw_metric", Name: csvfmt.TopNResultMeasure}].TagFamilies[0].Tags[3].Type = databasev1.TagType_TAG_TYPE_INT
 	run := dryRun(t, f, writeDataArtifactSchemas(t, s), li)
 	assertRefusedUnwritten(t, f, run)
 	assert.Contains(t, run.out, "measure/sw_metric/_top_n_result conflicts with the target")
@@ -278,7 +278,7 @@ func checkBuilder(t *testing.T, catalog commonv1.Catalog, group string, target *
 func TestCheckRowAppliesTheLiaisonChecks(t *testing.T) {
 	s := dataSchemas()
 	s.Groups["sw_trace"] = testGroup("sw_trace", commonv1.Catalog_CATALOG_TRACE)
-	s.Traces[ResourceKey{"sw_trace", "span"}] = testTrace("sw_trace", "span")
+	s.Traces[ResourceKey{Group: "sw_trace", Name: "span"}] = testTrace("sw_trace", "span")
 	ok := timestamppb.New(dataTime)
 	subMilli := timestamppb.New(dataTime.Add(time.Nanosecond))
 	str := func(v string) *modelv1.TagValue {
@@ -343,7 +343,7 @@ func TestCheckRowAppliesTheLiaisonChecks(t *testing.T) {
 func TestCheckRowRefusesAnEntityTagWithoutColumn(t *testing.T) {
 	art := dataSchemas()
 	target := dataSchemas()
-	m := target.Measures[ResourceKey{"sw_metric", "cpm"}]
+	m := target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}]
 	m.TagFamilies[0].Tags = append(m.TagFamilies[0].Tags, &databasev1.TagSpec{Name: "region", Type: databasev1.TagType_TAG_TYPE_STRING})
 	m.Entity.TagNames = append(m.Entity.TagNames, "region")
 	b := newRowBuilder(layoutOf(t, art, commonv1.Catalog_CATALOG_MEASURE, "sw_metric"), target, commonv1.Catalog_CATALOG_MEASURE, "sw_metric")

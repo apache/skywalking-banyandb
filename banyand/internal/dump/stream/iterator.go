@@ -19,6 +19,7 @@ package stream
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/banyand/internal/dump"
@@ -26,8 +27,9 @@ import (
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 )
 
-// Iterator returns a new iterator over the part. All block metadata is parsed
-// eagerly (cheap); row data is decoded lazily one block at a time.
+// Iterator returns a new iterator over the part, or over its blocks in the range of
+// SetTimeRange. All block metadata is parsed eagerly (cheap); row data is decoded lazily one
+// block at a time.
 func (p *PartReader) Iterator() *dump.Iterator[Row] {
 	var blocks []*blockMetadata
 	for i := range p.primaryBlockMetadata {
@@ -40,6 +42,12 @@ func (p *PartReader) Iterator() *dump.Iterator[Row] {
 			return dump.NewErrIterator[Row](fmt.Errorf("cannot parse block metadata: %w", err))
 		}
 		blocks = append(blocks, bms...)
+	}
+	if r := p.timeRange; r != nil {
+		// The rows of a block are sorted by time, so its first and last timestamps bound them.
+		blocks = slices.DeleteFunc(blocks, func(bm *blockMetadata) bool {
+			return bm.timestamps.max < r.begin || bm.timestamps.min >= r.end
+		})
 	}
 	// When the part has no part-level series metadata (the standalone write path
 	// writes none), recover EntityValues for just this part's series by scanning

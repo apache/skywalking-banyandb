@@ -18,6 +18,8 @@
 package encoding_test
 
 import (
+	"encoding/binary"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -203,6 +205,33 @@ func TestBytesToVarInt64List(t *testing.T) {
 			require.Len(t, dst, 0, "BytesToVarInt64s should consume all bytes")
 			require.Equal(t, tc.v, decoded, "Decoded int64s should be equal to the original int64s")
 		})
+	}
+}
+
+func TestVarintListTenthByte(t *testing.T) {
+	// Put the ten-byte value between two other values to check that the
+	// length limit starts at each value and the next value is left unread.
+	src := binary.AppendUvarint([]byte{2}, math.MaxUint64)
+	src = append(src, 42)
+	for last := range 256 {
+		src[binary.MaxVarintLen64] = byte(last)
+		want, n := binary.Uvarint(src[1:])
+		var unsigned [2]uint64
+		var signed [2]int64
+		utail, uerr := encoding.BytesToVarUint64s(unsigned[:], src)
+		itail, ierr := encoding.BytesToVarInt64List(signed[:], src)
+		if n < 0 {
+			require.Error(t, uerr, "unsigned, tenth byte %#x", last)
+			require.Error(t, ierr, "signed, tenth byte %#x", last)
+			continue
+		}
+		require.NoError(t, uerr)
+		require.NoError(t, ierr)
+		wantSigned, _ := binary.Varint(src[1:])
+		require.Equal(t, [2]uint64{2, want}, unsigned)
+		require.Equal(t, [2]int64{1, wantSigned}, signed)
+		require.Equal(t, []byte{42}, utail)
+		require.Equal(t, []byte{42}, itail)
 	}
 }
 

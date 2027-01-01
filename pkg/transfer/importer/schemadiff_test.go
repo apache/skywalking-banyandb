@@ -90,7 +90,7 @@ func TestPrepareForWrite(t *testing.T) {
 	assert.Equal(t, uint32(1), out.GetMetadata().GetId(), "the id is kept")
 	assert.NotNil(t, m.GetCreatedAt(), "the input is not changed")
 
-	rule := artifactSchemas().IndexRules[ResourceKey{"sw_metric", "tier"}]
+	rule := artifactSchemas().IndexRules[ResourceKey{Group: "sw_metric", Name: "tier"}]
 	rule.Metadata.Id = 7
 	assert.Zero(t, PrepareForWrite(rule).(*databasev1.IndexRule).GetMetadata().GetId(),
 		"an index rule id is left to the registry, which keeps the target's on an update")
@@ -99,10 +99,10 @@ func TestPrepareForWrite(t *testing.T) {
 
 func TestIndexRuleWithoutIDIsValid(t *testing.T) {
 	art := artifactSchemas()
-	art.IndexRules[ResourceKey{"sw_metric", "tier"}].Metadata.Id = 0
+	art.IndexRules[ResourceKey{Group: "sw_metric", Name: "tier"}].Metadata.Id = 0
 	a := actionOf(t, DiffSchemas(art, NewTargetState(), defaultOpts()), "indexRule/sw_metric/tier")
 	assert.Equal(t, DispositionCreate, a.Disposition, a.Reason)
-	assert.Zero(t, art.IndexRules[ResourceKey{"sw_metric", "tier"}].GetMetadata().GetId(), "the artifact spec is not changed")
+	assert.Zero(t, art.IndexRules[ResourceKey{Group: "sw_metric", Name: "tier"}].GetMetadata().GetId(), "the artifact spec is not changed")
 }
 
 func TestClassify(t *testing.T) {
@@ -211,7 +211,8 @@ func TestPolicies(t *testing.T) {
 		{
 			name: "first matching rule wins", id: "measure/sw_metric/cpm", want: DispositionOverwrite,
 			mutate: func(_ *Schemas, target *TargetState) {
-				target.Measures[ResourceKey{"sw_metric", "cpm"}].TagFamilies[0].Tags = target.Measures[ResourceKey{"sw_metric", "cpm"}].TagFamilies[0].Tags[:1]
+				targetMeasure := target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}]
+				targetMeasure.TagFamilies[0].Tags = targetMeasure.TagFamilies[0].Tags[:1]
 			},
 			opts: func(o *SchemaOptions) {
 				o.Rules = []config.ConflictRule{
@@ -225,7 +226,8 @@ func TestPolicies(t *testing.T) {
 		{
 			name: "a two-segment rule matches every resource of the kind", id: "measure/sw_metric/cpm", want: DispositionIgnore,
 			mutate: func(_ *Schemas, target *TargetState) {
-				target.Measures[ResourceKey{"sw_metric", "cpm"}].TagFamilies[0].Tags = target.Measures[ResourceKey{"sw_metric", "cpm"}].TagFamilies[0].Tags[:1]
+				targetMeasure := target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}]
+				targetMeasure.TagFamilies[0].Tags = targetMeasure.TagFamilies[0].Tags[:1]
 			},
 			opts: func(o *SchemaOptions) {
 				o.Rules = []config.ConflictRule{{Match: "measure/sw_metric", Policy: config.ConflictPolicyIgnore}}
@@ -235,7 +237,7 @@ func TestPolicies(t *testing.T) {
 		{
 			name: "behavior difference", id: "topNAggregation/sw_metric/top", want: DispositionConflict, reason: "policy=error",
 			mutate: func(_ *Schemas, target *TargetState) {
-				target.TopNs[ResourceKey{"sw_metric", "top"}].CountersNumber = 7
+				target.TopNs[ResourceKey{Group: "sw_metric", Name: "top"}].CountersNumber = 7
 			},
 		},
 	})
@@ -247,7 +249,7 @@ func TestGuards(t *testing.T) {
 		{
 			name: "identity", id: "indexRuleBinding/sw_metric/cpm", want: DispositionConflict, reason: "an identity field differs", opts: overwrite,
 			mutate: func(_ *Schemas, target *TargetState) {
-				target.IndexRuleBindings[ResourceKey{"sw_metric", "cpm"}].Subject.Name = "other"
+				target.IndexRuleBindings[ResourceKey{Group: "sw_metric", Name: "cpm"}].Subject.Name = "other"
 			},
 		},
 		{
@@ -288,46 +290,46 @@ func TestGuards(t *testing.T) {
 		{
 			name: "interval", id: "measure/sw_metric/cpm", want: DispositionConflict, reason: "measure index_mode or interval differs", opts: overwrite,
 			mutate: func(_ *Schemas, target *TargetState) {
-				target.Measures[ResourceKey{"sw_metric", "cpm"}].Interval = "5m"
+				target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].Interval = "5m"
 			},
 		},
 		{
 			name: "index mode under ignore", id: "measure/sw_metric/cpm", want: DispositionConflict, reason: "measure index_mode or interval differs",
 			opts: func(o *SchemaOptions) { o.Default = config.ConflictPolicyIgnore },
 			mutate: func(_ *Schemas, target *TargetState) {
-				target.Measures[ResourceKey{"sw_metric", "cpm"}].IndexMode = true
+				target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].IndexMode = true
 			},
 		},
 		{
 			name: "stream entity", id: "stream/sw_stream/log", want: DispositionConflict, opts: overwrite,
 			reason: "the registry would reject the update: entity is different",
 			mutate: func(_ *Schemas, target *TargetState) {
-				target.Streams[ResourceKey{"sw_stream", "log"}].Entity.TagNames = []string{"svc", "latency"}
+				target.Streams[ResourceKey{Group: "sw_stream", Name: "log"}].Entity.TagNames = []string{"svc", "latency"}
 			},
 		},
 		{
 			name: "deleted entity tag", id: "measure/sw_metric/cpm", want: DispositionConflict, reason: "cannot delete entity tag entity_id", opts: overwrite,
 			mutate: func(art *Schemas, _ *TargetState) {
-				m := art.Measures[ResourceKey{"sw_metric", "cpm"}]
+				m := art.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}]
 				m.TagFamilies[0].Tags = m.TagFamilies[0].Tags[1:]
 			},
 		},
 		{
 			name: "deleted entity family", id: "measure/sw_metric/cpm", want: DispositionConflict, reason: "cannot delete tag family default", opts: overwrite,
 			mutate: func(art *Schemas, _ *TargetState) {
-				art.Measures[ResourceKey{"sw_metric", "cpm"}].TagFamilies[0].Name = "renamed"
+				art.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].TagFamilies[0].Name = "renamed"
 			},
 		},
 		{
 			name: "field spec", id: "measure/sw_metric/cpm", want: DispositionConflict, reason: "field value is different", opts: overwrite,
 			mutate: func(_ *Schemas, target *TargetState) {
-				target.Measures[ResourceKey{"sw_metric", "cpm"}].Fields[0].CompressionMethod = databasev1.CompressionMethod_COMPRESSION_METHOD_UNSPECIFIED
+				target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].Fields[0].CompressionMethod = databasev1.CompressionMethod_COMPRESSION_METHOD_UNSPECIFIED
 			},
 		},
 		{
 			name: "trace reserved tag", id: "trace/sw_trace/segment", want: DispositionConflict, reason: "cannot delete reserved tag ts", opts: overwrite,
 			mutate: func(art *Schemas, _ *TargetState) {
-				tr := art.Traces[ResourceKey{"sw_trace", "segment"}]
+				tr := art.Traces[ResourceKey{Group: "sw_trace", Name: "segment"}]
 				tr.Tags = tr.Tags[:2]
 			},
 		},
@@ -336,7 +338,7 @@ func TestGuards(t *testing.T) {
 			reason: "column default.tier is TAG_TYPE_STRING in the artifact and TAG_TYPE_INT",
 			opts:   func(o *SchemaOptions) { o.Default = config.ConflictPolicyIgnore },
 			mutate: func(_ *Schemas, target *TargetState) {
-				target.Measures[ResourceKey{"sw_metric", "cpm"}].TagFamilies[0].Tags[1].Type = databasev1.TagType_TAG_TYPE_INT
+				target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].TagFamilies[0].Tags[1].Type = databasev1.TagType_TAG_TYPE_INT
 			},
 		},
 	})
@@ -345,7 +347,7 @@ func TestGuards(t *testing.T) {
 func TestIgnoreNotesDroppedAndFilledColumns(t *testing.T) {
 	art := artifactSchemas()
 	target := mirrorTarget(art)
-	tm := target.Measures[ResourceKey{"sw_metric", "cpm"}]
+	tm := target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}]
 	tm.TagFamilies[0].Tags[1] = &databasev1.TagSpec{Name: "region", Type: databasev1.TagType_TAG_TYPE_STRING}
 	a := actionOf(t, DiffSchemas(art, target, SchemaOptions{IncludeSchema: true, Default: config.ConflictPolicyIgnore}), "measure/sw_metric/cpm")
 	require.Equal(t, DispositionIgnore, a.Disposition)
@@ -361,9 +363,9 @@ func TestSamplerPipelineUpdateRejection(t *testing.T) {
 	g := proto.Clone(art.Groups["sw_trace"]).(*commonv1.Group)
 	g.Pipeline = samplerPipeline()
 	r := resource{kind: schemasync.KindGroup, group: "sw_trace", artifact: g, target: target.Groups["sw_trace"]}
-	target.Traces[ResourceKey{"sw_other", "other"}] = testTrace("sw_other", "other")
+	target.Traces[ResourceKey{Group: "sw_other", Name: "other"}] = testTrace("sw_other", "other")
 	assert.Empty(t, updateRejection(r, art, &target.Schemas, nil), "one trace is allowed; other groups do not count")
-	target.Traces[ResourceKey{"sw_trace", "other"}] = testTrace("sw_trace", "other")
+	target.Traces[ResourceKey{Group: "sw_trace", Name: "other"}] = testTrace("sw_trace", "other")
 	assert.Contains(t, updateRejection(r, art, &target.Schemas, nil), "has an enabled sampler pipeline but would hold 2 traces (other, segment)")
 }
 
@@ -410,8 +412,8 @@ func samplerPipeline() *commonv1.TracePipelineConfig {
 }
 
 func TestSamplerPipelineTraceWrites(t *testing.T) {
-	other := ResourceKey{"sw_trace", "other"}
-	segment := ResourceKey{"sw_trace", "segment"}
+	other := ResourceKey{Group: "sw_trace", Name: "other"}
+	segment := ResourceKey{Group: "sw_trace", Name: "segment"}
 	for _, tc := range []struct {
 		mutate func(art *Schemas, target *TargetState)
 		opts   func(o *SchemaOptions)
@@ -514,7 +516,7 @@ func TestInvalidSpecUnderIgnoreIsNotChecked(t *testing.T) {
 	const id = "stream/sw_stream/log"
 	art := artifactSchemas()
 	target := mirrorTarget(art)
-	s := art.Streams[ResourceKey{"sw_stream", "log"}]
+	s := art.Streams[ResourceKey{Group: "sw_stream", Name: "log"}]
 	s.TagFamilies[0].Tags = append(s.TagFamilies[0].Tags, s.TagFamilies[0].Tags[0])
 	d := DiffSchemas(art, target, SchemaOptions{IncludeSchema: true, Default: config.ConflictPolicyIgnore})
 	a := actionOf(t, d, id)
@@ -533,7 +535,7 @@ func TestTopologyOnlyConflictSuggestsIgnore(t *testing.T) {
 	assert.Equal(t, DispositionConflict, a.Disposition)
 	assert.Contains(t, a.Reason, "set policy: ignore")
 
-	target.Measures[ResourceKey{"sw_metric", "cpm"}].TagFamilies[0].Tags[1].Type = databasev1.TagType_TAG_TYPE_INT
+	target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].TagFamilies[0].Tags[1].Type = databasev1.TagType_TAG_TYPE_INT
 	a = actionOf(t, DiffSchemas(art, target, defaultOpts()), "measure/sw_metric/cpm")
 	assert.Equal(t, DispositionConflict, a.Disposition)
 	assert.NotContains(t, a.Reason, "ignore", "a shape difference never suggests ignore")
@@ -545,17 +547,17 @@ func TestInvalidForEveryKind(t *testing.T) {
 		id     string
 	}{
 		{id: "group/sw_metric", mutate: func(s *Schemas) { s.Groups["sw_metric"].ResourceOpts.ShardNum = 0 }},
-		{id: "stream/sw_stream/log", mutate: func(s *Schemas) { s.Streams[ResourceKey{"sw_stream", "log"}].Entity = nil }},
-		{id: "measure/sw_metric/cpm", mutate: func(s *Schemas) { s.Measures[ResourceKey{"sw_metric", "cpm"}].Interval = "abc" }},
-		{id: "trace/sw_trace/segment", mutate: func(s *Schemas) { s.Traces[ResourceKey{"sw_trace", "segment"}].TraceIdTagName = "" }},
+		{id: "stream/sw_stream/log", mutate: func(s *Schemas) { s.Streams[ResourceKey{Group: "sw_stream", Name: "log"}].Entity = nil }},
+		{id: "measure/sw_metric/cpm", mutate: func(s *Schemas) { s.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].Interval = "abc" }},
+		{id: "trace/sw_trace/segment", mutate: func(s *Schemas) { s.Traces[ResourceKey{Group: "sw_trace", Name: "segment"}].TraceIdTagName = "" }},
 		{id: "property/sw_prop/ui", mutate: func(s *Schemas) {
-			s.Properties[ResourceKey{"sw_prop", "ui"}].Tags[0].Type = databasev1.TagType_TAG_TYPE_UNSPECIFIED
+			s.Properties[ResourceKey{Group: "sw_prop", Name: "ui"}].Tags[0].Type = databasev1.TagType_TAG_TYPE_UNSPECIFIED
 		}},
-		{id: "indexRule/sw_metric/tier", mutate: func(s *Schemas) { s.IndexRules[ResourceKey{"sw_metric", "tier"}].Tags = nil }},
-		{id: "indexRuleBinding/sw_metric/cpm", mutate: func(s *Schemas) { s.IndexRuleBindings[ResourceKey{"sw_metric", "cpm"}].Rules = nil }},
-		{id: "topNAggregation/sw_metric/top", mutate: func(s *Schemas) { s.TopNs[ResourceKey{"sw_metric", "top"}].CountersNumber = 0 }},
+		{id: "indexRule/sw_metric/tier", mutate: func(s *Schemas) { s.IndexRules[ResourceKey{Group: "sw_metric", Name: "tier"}].Tags = nil }},
+		{id: "indexRuleBinding/sw_metric/cpm", mutate: func(s *Schemas) { s.IndexRuleBindings[ResourceKey{Group: "sw_metric", Name: "cpm"}].Rules = nil }},
+		{id: "topNAggregation/sw_metric/top", mutate: func(s *Schemas) { s.TopNs[ResourceKey{Group: "sw_metric", Name: "top"}].CountersNumber = 0 }},
 		{id: "stream/sw_metric/misplaced", mutate: func(s *Schemas) {
-			s.Streams[ResourceKey{"sw_metric", "misplaced"}] = testStream("sw_metric", "misplaced")
+			s.Streams[ResourceKey{Group: "sw_metric", Name: "misplaced"}] = testStream("sw_metric", "misplaced")
 		}},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
@@ -575,8 +577,8 @@ func TestInvalidForEveryKind(t *testing.T) {
 func TestIncludeSchemaFalse(t *testing.T) {
 	art := artifactSchemas()
 	target := mirrorTarget(art)
-	delete(target.Streams, ResourceKey{"sw_stream", "log"})
-	target.Measures[ResourceKey{"sw_metric", "cpm"}].Interval = "5m"
+	delete(target.Streams, ResourceKey{Group: "sw_stream", Name: "log"})
+	target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].Interval = "5m"
 	d := DiffSchemas(art, target, SchemaOptions{})
 	assert.Equal(t, DispositionMissing, actionOf(t, d, "stream/sw_stream/log").Disposition)
 	cpm := actionOf(t, d, "measure/sw_metric/cpm")
@@ -590,7 +592,7 @@ func TestIncludeSchemaFalse(t *testing.T) {
 func TestIncludeSchemaFalseNotesDroppedAndFilledColumns(t *testing.T) {
 	art := artifactSchemas()
 	target := mirrorTarget(art)
-	target.Measures[ResourceKey{"sw_metric", "cpm"}].TagFamilies[0].Tags[1] = &databasev1.TagSpec{Name: "region", Type: databasev1.TagType_TAG_TYPE_STRING}
+	target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].TagFamilies[0].Tags[1] = &databasev1.TagSpec{Name: "region", Type: databasev1.TagType_TAG_TYPE_STRING}
 	a := actionOf(t, DiffSchemas(art, target, SchemaOptions{}), "measure/sw_metric/cpm")
 	require.Equal(t, DispositionOK, a.Disposition)
 	assert.Equal(t, []string{
@@ -605,20 +607,20 @@ func TestIncludeSchemaFalseNotesDroppedAndFilledColumns(t *testing.T) {
 func TestIncludeSchemaFalseRefusesDifferentRowShape(t *testing.T) {
 	art := artifactSchemas()
 	target := mirrorTarget(art)
-	target.Measures[ResourceKey{"sw_metric", "cpm"}].TagFamilies[0].Tags[1].Type = databasev1.TagType_TAG_TYPE_INT
+	target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].TagFamilies[0].Tags[1].Type = databasev1.TagType_TAG_TYPE_INT
 	a := actionOf(t, DiffSchemas(art, target, SchemaOptions{}), "measure/sw_metric/cpm")
 	assert.Equal(t, DispositionConflict, a.Disposition)
 	assert.Contains(t, a.Reason, "--include-schema=false, but column")
 
 	target = mirrorTarget(art)
-	target.Measures[ResourceKey{"sw_metric", "cpm"}].IndexMode = !art.Measures[ResourceKey{"sw_metric", "cpm"}].GetIndexMode()
+	target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].IndexMode = !art.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].GetIndexMode()
 	a = actionOf(t, DiffSchemas(art, target, SchemaOptions{}), "measure/sw_metric/cpm")
 	assert.Equal(t, DispositionConflict, a.Disposition)
 	assert.Contains(t, a.Reason, "index_mode")
 }
 
 func TestTopNResultIsOKOrConflicts(t *testing.T) {
-	key := ResourceKey{"sw_metric", csvfmt.TopNResultMeasure}
+	key := ResourceKey{Group: "sw_metric", Name: csvfmt.TopNResultMeasure}
 	art := artifactSchemas()
 	art.Measures[key] = testTopNResult("sw_metric")
 
@@ -651,8 +653,8 @@ func TestPredictState(t *testing.T) {
 	assert.Same(t, target.Groups["sw_stream"], pred.Groups["sw_stream"])
 	assert.Equal(t, NonEmptyState{Known: true}, pred.NonEmptyGroups["sw_metric"])
 	assert.True(t, pred.NonEmptyGroups["sw_stream"].NonEmpty)
-	assert.Contains(t, pred.Measures, ResourceKey{"sw_metric", "cpm"})
-	assert.NotContains(t, target.Measures, ResourceKey{"sw_metric", "cpm"}, "the input target is not changed")
+	assert.Contains(t, pred.Measures, ResourceKey{Group: "sw_metric", Name: "cpm"})
+	assert.NotContains(t, target.Measures, ResourceKey{Group: "sw_metric", Name: "cpm"}, "the input target is not changed")
 }
 
 func TestActionIDs(t *testing.T) {
