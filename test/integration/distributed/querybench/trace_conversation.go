@@ -55,6 +55,7 @@ const (
 	envConversationSeed    = "DQB_CONV_SEED"
 	envConversationVariant = "DQB_CONV_VARIANT"
 	envConversationReceive = "DQB_CONV_RECEIVE_BYTES"
+	envStreamRepeats       = "DQB_STREAM_REPEATS"
 
 	// conversationManifestVersion changes with everything that changes the generated data or the manifest.
 	conversationManifestVersion = 1

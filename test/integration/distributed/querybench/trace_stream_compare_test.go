@@ -61,7 +61,6 @@ import (
 const (
 	envStreamCompare     = "DQB_STREAM_COMPARE"
 	envStreamCompareNode = "DQB_STREAM_COMPARE_NODE"
-	envStreamRepeats     = "DQB_STREAM_REPEATS"
 	envStreamSeconds     = "DQB_STREAM_CASE_SECONDS"
 	envStreamSizes       = "DQB_CARDINALITIES"
 	envStreamModes       = "DQB_STREAM_MODES"
