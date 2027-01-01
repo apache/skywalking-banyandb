@@ -25,11 +25,13 @@ import (
 
 	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
+	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 )
 
-// candidateBytes is what a buffered candidate needs besides its ID: its entry, and the room a growing buffer has spare.
+// candidateBytes is what a buffered candidate needs: its entry, and the room a growing buffer has spare. Its ID is the copy
+// that seenTraces owns and is charged for. That copy stays until the candidate is consumed and settled.
 const candidateBytes = 64
 
 var errTraceCandidatesClosed = errors.New("query trace index: the candidates are closed")
@@ -104,27 +106,25 @@ func (c *traceCandidates) read(ctx context.Context) error {
 		return fmt.Errorf("query trace index: invalid trace ID %x", row.Data)
 	}
 	c.seen.advance(ctx, row.Key)
-	traceID := string(row.Data[1:])
-	added, err := c.seen.add(ctx, traceID)
+	// The row's buffer is reused, so only the copy that seen owns may be kept.
+	borrowed := convert.BytesToString(row.Data[1:])
+	added, err := c.seen.add(ctx, borrowed)
 	if err != nil || !added {
 		return err
 	}
-	size := candidateBytes + uint64(len(traceID))
-	if err = query.Charge(ctx, size); err != nil {
+	if err = query.Charge(ctx, candidateBytes); err != nil {
 		return err
 	}
-	c.charged += size
-	c.pending = append(c.pending, selectedTrace{id: traceID, key: row.Key, partID: row.PartID})
+	c.charged += candidateBytes
+	c.pending = append(c.pending, selectedTrace{id: c.seen.id(borrowed), key: row.Key, partID: row.PartID})
 	return nil
 }
 
 // consume drops the first n buffered candidates and gives their charge back.
 func (c *traceCandidates) consume(ctx context.Context, n int) {
-	var freed uint64
-	for _, candidate := range c.pending[:n] {
-		freed += candidateBytes + uint64(len(candidate.id))
-	}
-	// What is left moves to an array of its own size. The old one holds more slots than the charge that stays pays for.
+	freed := candidateBytes * uint64(n)
+	// What is left moves to an array of its own size. The old one holds more slots than the charge that stays pays for, and
+	// the IDs that seen may forget.
 	if n == len(c.pending) {
 		c.pending = nil
 	} else {

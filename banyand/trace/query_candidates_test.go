@@ -494,8 +494,9 @@ func TestTraceCandidatesHoldOnlyOneWindow(t *testing.T) {
 			}
 			require.Equal(t, len(written), traces)
 			// Payload blocks tell the source when a trace ends, so the duplicate state does not grow with the matches either.
-			require.LessOrEqual(t, len(source.seen.traces), 2*candidatesPerDay)
-			require.Equal(t, uint64(len(source.seen.traces)*seenTraceBytes), source.seen.charged)
+			require.LessOrEqual(t, source.seen.slots, 2*candidatesPerDay)
+			require.LessOrEqual(t, cap(source.seen.ends), 4*candidatesPerDay)
+			require.Equal(t, seenTracesCharge(source.seen), source.seen.charged)
 			require.Equal(t, source.seen.charged, lease.Used(), "no consumed candidate stays charged")
 			release()
 			require.Zero(t, lease.Used())
@@ -526,8 +527,8 @@ func TestTraceCandidatesFailWithoutBudget(t *testing.T) {
 	_, timeRange := writeCandidateDays(t, fixture, candidatesPerDay)
 	requireReleased := fixture.settle(t, timeRange)
 	for name, refused := range map[string]func(uint64) bool{
-		"candidate": func(bytes uint64) bool { return bytes >= candidateIDLength && bytes < 2*candidateIDLength },
-		"duplicate": func(bytes uint64) bool { return bytes == seenTraceBytes },
+		"candidate": func(bytes uint64) bool { return bytes == candidateBytes },
+		"duplicate": func(bytes uint64) bool { return bytes >= candidateIDLength && bytes < 2*candidateIDLength },
 	} {
 		t.Run(name, func(t *testing.T) {
 			matched := 0

@@ -27,8 +27,8 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/query"
 )
 
-// What the buffer of candidates retains, its backing array and the buffered IDs, stays charged to the query after a part of
-// the buffer is consumed.
+// What the buffer of candidates retains stays charged to the query after a part of the buffer is consumed: its backing array
+// by the candidates, and the buffered IDs by the duplicate state, which owns them.
 func TestTraceCandidatesChargeTheRetainedBuffer(t *testing.T) {
 	fixture := newOrderedFixture(t)
 	defer fixture.cleanup()
@@ -45,10 +45,22 @@ func TestTraceCandidatesChargeTheRetainedBuffer(t *testing.T) {
 
 	source.consume(ctx, len(written)-1)
 	require.Len(t, source.pending, 1)
-	retained := uint64(cap(source.pending))*uint64(unsafe.Sizeof(selectedTrace{})) + uint64(len(source.pending[0].id))
+	retained := uint64(cap(source.pending)) * uint64(unsafe.Sizeof(selectedTrace{}))
 	require.GreaterOrEqual(t, lease.Used()-source.seen.charged, retained, "the retained buffer stays charged")
+	id := source.pending[0].id
+	require.Same(t, unsafe.StringData(source.seen.id(id)), unsafe.StringData(id), "the buffered ID is the owned copy")
+	require.Equal(t, seenTracesCharge(source.seen), source.seen.charged, "the owned IDs stay charged")
 
 	release()
 	require.Zero(t, lease.Used())
 	requireReleased(t)
+}
+
+// seenTracesCharge is what the duplicate state has to be charged for: its slots, and the IDs it owns.
+func seenTracesCharge(seen *seenTraces) uint64 {
+	size := uint64(seen.slots)*seenTraceBytes + uint64(cap(seen.ends))*traceEndBytes
+	for id := range seen.traces {
+		size += uint64(len(id))
+	}
+	return size
 }
