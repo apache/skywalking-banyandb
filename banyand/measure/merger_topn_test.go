@@ -19,6 +19,9 @@ package measure
 
 import (
 	"fmt"
+	"math"
+	"math/rand"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -329,4 +332,95 @@ func Test_mergeParts_topN_newestValueWins(t *testing.T) {
 		}
 	}
 	mergeInEveryOrder(nil, parts)
+}
+
+// topNBlocks returns the size of each block of a part, and checks that the windows of the blocks don't overlap.
+func topNBlocks(t *testing.T, pw *partWrapper) (rows, sizes []uint64) {
+	pmi := generatePartMergeIter()
+	defer releasePartMergeIter(pmi)
+	pmi.mustInitFromPart(pw.p)
+	last := int64(math.MinInt64)
+	for pmi.nextBlockMetadata() {
+		bm := &pmi.block.bm
+		require.Greater(t, bm.timestamps.min, last, "the blocks must not overlap")
+		last = bm.timestamps.max
+		rows = append(rows, bm.count)
+		sizes = append(sizes, bm.uncompressedSizeBytes)
+	}
+	require.NoError(t, pmi.error())
+	return rows, sizes
+}
+
+// Test_mergeParts_topN_fullBlock merges results of more windows or bytes than a block takes. The results of a window must
+// be joined even if the merge has a full block before it reads all of them.
+func Test_mergeParts_topN_fullBlock(t *testing.T) {
+	windows := func(from, to, version int64, entities map[string]int64) []topNRow {
+		rows := make([]topNRow, 0, to-from+1)
+		for ts := from; ts <= to; ts++ {
+			rows = append(rows, topNRow{timestamp: ts, version: version, entities: entities})
+		}
+		return rows
+	}
+	// 400 entities of 4 KB which can't be compressed, so that the results of two liaisons don't fit into a block.
+	large := func(prefix string, value int64) map[string]int64 {
+		entities := make(map[string]int64, 400)
+		rnd := rand.New(rand.NewSource(int64(prefix[0]))) //nolint:gosec // test data
+		for i := range 400 {
+			name := make([]byte, 4000)
+			rnd.Read(name)
+			entities[fmt.Sprintf("%s-%03d-%s", prefix, i, name)] = value + int64(i)
+		}
+		return entities
+	}
+	tests := []struct {
+		name  string
+		parts [][]topNRow
+	}{
+		{name: "bytes, one window", parts: [][]topNRow{
+			windows(1, 1, 10, large("a", 1000)), windows(1, 1, 20, large("a", 5000)), windows(1, 1, 30, large("b", 2000)),
+		}},
+		{name: "bytes, several windows", parts: [][]topNRow{
+			windows(1, 3, 10, large("a", 1000)), windows(1, 4, 30, large("b", 2000)), windows(2, 5, 20, large("a", 5000)),
+		}},
+		{name: "rows", parts: [][]topNRow{
+			windows(1, 6000, 10, map[string]int64{"a": 1, "b": 2}), windows(6000, 12000, 30, map[string]int64{"c": 3}),
+			windows(6000, 12000, 20, map[string]int64{"a": 10, "d": 40}),
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root, cleanUp := test.Space(require.New(t))
+			defer cleanUp()
+			fileSystem := fs.NewLocalFileSystem()
+			want, versions := make(map[int64]map[string]int64), make(map[int64]map[string]int64)
+			var parts []*partWrapper
+			for i, rows := range tt.parts {
+				pw := writeTopNPart(t, fileSystem, root, uint64(i+1), 1000, true, rows)
+				defer pw.decRef()
+				parts = append(parts, pw)
+				for _, row := range rows {
+					if want[row.timestamp] == nil {
+						want[row.timestamp], versions[row.timestamp] = make(map[string]int64), make(map[string]int64)
+					}
+					for entity, value := range row.entities {
+						if row.version > versions[row.timestamp][entity] {
+							want[row.timestamp][entity], versions[row.timestamp][entity] = value, row.version
+						}
+					}
+				}
+			}
+			merged, err := (&tsTable{pm: protector.Nop{}}).mergeParts(fileSystem, make(chan struct{}), parts, uint64(len(parts)+1), root)
+			require.NoError(t, err)
+			defer merged.decRef()
+			rows, sizes := topNBlocks(t, merged)
+			for i := range rows {
+				require.LessOrEqual(t, rows[i], uint64(maxBlockLength))
+				if rows[i] > 1 {
+					require.LessOrEqual(t, sizes[i], uint64(maxUncompressedBlockSize))
+				}
+			}
+			// Compare without printing the large names.
+			require.True(t, reflect.DeepEqual(want, readTopNPart(t, merged)), "an entity is missing or outdated")
+		})
+	}
 }

@@ -1483,6 +1483,27 @@ func (bi *blockPointer) isFull() bool {
 	return bi.bm.count >= maxBlockLength || bi.bm.uncompressedSizeBytes >= maxUncompressedBlockSize
 }
 
+// exceedsBlockLimits tells whether the rows are too many, or too large, for one block. Unlike isFull, it counts the rows
+// in memory instead of reading the metadata, which a merge doesn't update.
+func (bi *blockPointer) exceedsBlockLimits() bool {
+	return len(bi.timestamps) > maxBlockLength || bi.uncompressedSizeBytes() > maxUncompressedBlockSize
+}
+
+// topNRowSizeBytes returns the part of uncompressedSizeBytes that a row of a TopN block takes, names of tags included.
+func (bi *blockPointer) topNRowSizeBytes(row int) uint64 {
+	n := uint64(8 + 8) // timestamp and version
+	for _, family := range bi.tagFamilies {
+		n += uint64(len(family.name))
+		for _, c := range family.columns {
+			n += uint64(2*len(c.name) + len(c.values[row]))
+		}
+	}
+	for _, c := range bi.field.columns {
+		n += uint64(len(c.name) + len(c.values[row]))
+	}
+	return n
+}
+
 func (bi *blockPointer) reset() {
 	bi.idx = 0
 	bi.topNVersions = nil

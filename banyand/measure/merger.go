@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -338,6 +339,26 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 		}
 		b := br.block
 
+		if !pendingBlockIsEmpty && pendingBlock.bm.seriesID == b.bm.seriesID && isTopNBlock(pendingBlock) && pendingBlock.exceedsBlockLimits() {
+			// The blocks of a series come in the order of their first window, so b and the blocks after it can't have results
+			// of the windows before b. Keep the others until all their results are joined.
+			if settled, _ := slices.BinarySearch(pendingBlock.timestamps, b.bm.timestamps.min); settled > 0 {
+				if tmpBlock == nil {
+					tmpBlock = generateBlockPointer()
+					defer releaseBlockPointer(tmpBlock)
+				}
+				writeTopNRows(bw, pendingBlock, settled, tmpBlock)
+				tmpBlock.reset()
+				tmpBlock.bm.seriesID = pendingBlock.bm.seriesID
+				tmpBlock.appendAll(pendingBlock)
+				tmpBlock.updateMetadata()
+				tmpBlock.detachValues()
+				pendingBlock, tmpBlock = tmpBlock, pendingBlock
+				pendingBlockIsEmpty = len(pendingBlock.timestamps) == 0
+				releaseDecoder()
+			}
+		}
+
 		if pendingBlockIsEmpty {
 			loadAndRename()
 			pendingBlock.copyFrom(b)
@@ -347,7 +368,7 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 
 		if pendingBlock.bm.seriesID != b.bm.seriesID ||
 			(pendingBlock.isFull() && pendingBlock.bm.timestamps.max < b.bm.timestamps.min) {
-			bw.mustWriteBlock(pendingBlock.bm.seriesID, &pendingBlock.block)
+			mustWritePendingBlock(bw, pendingBlock)
 			releaseDecoder()
 			loadAndRename()
 			pendingBlock.copyFrom(b)
@@ -362,7 +383,8 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 		tmpBlock.bm.seriesID = b.bm.seriesID
 		loadAndRename()
 		mergeTwoBlocks(tmpBlock, pendingBlock, b)
-		if len(tmpBlock.timestamps) <= maxBlockLength && tmpBlock.uncompressedSizeBytes() <= maxUncompressedBlockSize {
+		// A TopN block is not written before the next block shows which of its windows are complete.
+		if isTopNBlock(tmpBlock) || !tmpBlock.exceedsBlockLimits() {
 			if len(tmpBlock.timestamps) == 0 {
 				pendingBlockIsEmpty = true
 			}
@@ -397,13 +419,41 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 		return nil, nil, fmt.Errorf("cannot read block to merge: %w", err)
 	}
 	if !pendingBlockIsEmpty {
-		bw.mustWriteBlock(pendingBlock.bm.seriesID, &pendingBlock.block)
+		mustWritePendingBlock(bw, pendingBlock)
 	}
 	releaseDecoder()
 	var result partMetadata
 	mergedTagType := make(tagType)
 	bw.Flush(&result, &mergedTagType)
 	return &result, &mergedTagType, nil
+}
+
+func mustWritePendingBlock(bw *blockWriter, b *blockPointer) {
+	if !isTopNBlock(b) || !b.exceedsBlockLimits() {
+		bw.mustWriteBlock(b.bm.seriesID, &b.block)
+		return
+	}
+	scratch := generateBlockPointer()
+	defer releaseBlockPointer(scratch)
+	writeTopNRows(bw, b, len(b.timestamps), scratch)
+}
+
+// writeTopNRows writes the rows of b before end, in blocks that keep the limits, and moves b.idx behind them.
+func writeTopNRows(bw *blockWriter, b *blockPointer, end int, scratch *blockPointer) {
+	for b.idx < end {
+		size, next := uint64(0), b.idx
+		for next < end && next-b.idx < maxBlockLength {
+			size += b.topNRowSizeBytes(next)
+			if size > maxUncompressedBlockSize && next > b.idx {
+				break
+			}
+			next++
+		}
+		scratch.reset()
+		scratch.append(b, next)
+		bw.mustWriteBlock(b.bm.seriesID, &scratch.block)
+		b.idx = next
+	}
 }
 
 func renameConflictColumns(b *block, conflictColumns map[string]map[string]struct{}) {
