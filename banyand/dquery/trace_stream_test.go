@@ -119,6 +119,8 @@ type scriptedNode struct {
 
 func (n *scriptedNode) Node() string { return n.name }
 
+func (*scriptedNode) Stage() int { return 0 }
+
 func (n *scriptedNode) Next(context.Context) (bus.Message, error) {
 	if len(n.tids) == 0 {
 		return bus.Message{}, n.err

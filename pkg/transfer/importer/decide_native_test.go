@@ -262,13 +262,13 @@ func TestDecideNative_IndexModeGroupKeepsEverySegmentSource(t *testing.T) {
 		"manifest": func(*Inputs) {},
 		"artifact schema": func(in *Inputs) {
 			in.Artifact.Manifest.Groups[0].IndexMode = false
-			in.Artifact.Measures[ResourceKey{"sw_metric", "cpm"}].IndexMode = true
+			in.Artifact.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}].IndexMode = true
 		},
 		"target schema": func(in *Inputs) {
 			in.Artifact.Manifest.Groups[0].IndexMode = false
 			m := testMeasure("sw_metric", "cpm")
 			m.IndexMode = true
-			in.Target.Measures[ResourceKey{"sw_metric", "cpm"}] = m
+			in.Target.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}] = m
 		},
 	}
 	for name, mutate := range cases {
@@ -378,11 +378,11 @@ func TestDecideNative_IndexRuleGate(t *testing.T) {
 		return nativeInputs(t, func(in *Inputs) {
 			rule := testIndexRule("sw_metric", "tier")
 			rule.Metadata.Id = artifactID
-			in.Artifact.IndexRules[ResourceKey{"sw_metric", "tier"}] = rule
+			in.Artifact.IndexRules[ResourceKey{Group: "sw_metric", Name: "tier"}] = rule
 			in.TargetIndexRuleIDs = targetIDs
 		})
 	}
-	p := Decide(withRules(map[ResourceKey]uint32{{"sw_metric", "tier"}: 9}, 7))
+	p := Decide(withRules(map[ResourceKey]uint32{{Group: "sw_metric", Name: "tier"}: 9}, 7))
 	rejected := gateRejections(p, GateIndexRule)
 	require.NotEmpty(t, rejected, "%v", rejectedGates(p))
 	for _, r := range rejected {
@@ -392,9 +392,9 @@ func TestDecideNative_IndexRuleGate(t *testing.T) {
 	assert.True(t, p.Refused())
 
 	cases := map[string]Inputs{
-		"same id":               withRules(map[ResourceKey]uint32{{"sw_metric", "tier"}: 7}, 7),
+		"same id":               withRules(map[ResourceKey]uint32{{Group: "sw_metric", Name: "tier"}: 7}, 7),
 		"rule the target lacks": withRules(map[ResourceKey]uint32{}, 7),
-		"artifact rule id 0":    withRules(map[ResourceKey]uint32{{"sw_metric", "tier"}: 9}, 0),
+		"artifact rule id 0":    withRules(map[ResourceKey]uint32{{Group: "sw_metric", Name: "tier"}: 9}, 0),
 	}
 	for name, in := range cases {
 		t.Run(name, func(t *testing.T) {

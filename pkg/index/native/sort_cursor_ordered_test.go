@@ -31,59 +31,64 @@ import (
 )
 
 func TestIndexedSortCursorBoundedFirstPage(t *testing.T) {
-	for _, field := range []string{"score", timestampField} {
-		for _, desc := range []bool{false, true} {
-			var baseline uint64
-			for _, rows := range []int{1000, 10000, 100000} {
-				t.Run(fmt.Sprintf("%s/desc=%v/rows=%d", field, desc, rows), func(t *testing.T) {
-					owner, begin, end := seedIncrementalSortOwner(t, 1, rows, false)
-					view, err := owner.Acquire(context.Background())
-					require.NoError(t, err)
-					defer func() { require.NoError(t, view.Close()) }()
-					request := SortCursorRequest{
-						Selection: TermSetRequest{Scope: QueryScope{TimeRange: &TimeRange{Lower: begin, Upper: end, IncludesLower: true, IncludesUpper: true}}},
-						Filter:    FilterTerms(TermSetRequest{Field: "status", Terms: [][]byte{[]byte("ok")}, Mode: MatchAnyTerm}),
-						SortField: field, IndexedSortValues: true, Desc: desc, PageSize: 64,
-					}
-					cursor, err := view.NewSortCursor(context.Background(), request)
-					require.NoError(t, err)
-					defer func() { require.NoError(t, cursor.Close()) }()
-					visits := uint64(0)
-					stop := SetSortReadHookForTest(func(_ context.Context, _ uint64, ordinal uint64) error {
-						visits++
-						if ordinal >= 128 {
-							return fmt.Errorf("next posting run crossed first-page barrier")
+	// The smallest population sets each ordering's retained-bytes baseline for the larger ones.
+	baselines := make(map[string]uint64)
+	for _, rows := range []int{1000, 10000, 100000} {
+		t.Run(fmt.Sprintf("rows=%d", rows), func(t *testing.T) {
+			// Cursors only read, so every ordering shares one seeded owner.
+			owner, begin, end := seedIncrementalSortOwner(t, 1, rows, false)
+			for _, field := range []string{"score", timestampField} {
+				for _, desc := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/desc=%v", field, desc), func(t *testing.T) {
+						view, err := owner.Acquire(context.Background())
+						require.NoError(t, err)
+						defer func() { require.NoError(t, view.Close()) }()
+						request := SortCursorRequest{
+							Selection: TermSetRequest{Scope: QueryScope{TimeRange: &TimeRange{Lower: begin, Upper: end, IncludesLower: true, IncludesUpper: true}}},
+							Filter:    FilterTerms(TermSetRequest{Field: "status", Terms: [][]byte{[]byte("ok")}, Mode: MatchAnyTerm}),
+							SortField: field, IndexedSortValues: true, Desc: desc, PageSize: 64,
 						}
-						return nil
-					})
-					page, err := cursor.NextPage(context.Background())
-					stop()
-					require.NoError(t, err)
-					require.Len(t, page, 64)
-					require.LessOrEqual(t, visits, uint64(128))
-					expected := 0
-					if desc {
-						expected = rows - 2
-					}
-					for _, hit := range page {
-						require.Equal(t, convert.Uint64ToBytes(uint64(expected+1)), hit.Identifier)
+						cursor, err := view.NewSortCursor(context.Background(), request)
+						require.NoError(t, err)
+						defer func() { require.NoError(t, cursor.Close()) }()
+						visits := uint64(0)
+						stop := SetSortReadHookForTest(func(_ context.Context, _ uint64, ordinal uint64) error {
+							visits++
+							if ordinal >= 128 {
+								return fmt.Errorf("next posting run crossed first-page barrier")
+							}
+							return nil
+						})
+						page, err := cursor.NextPage(context.Background())
+						stop()
+						require.NoError(t, err)
+						require.Len(t, page, 64)
+						require.LessOrEqual(t, visits, uint64(128))
+						expected := 0
 						if desc {
-							expected -= 2
-						} else {
-							expected += 2
+							expected = rows - 2
 						}
-					}
-					retained := cursor.RetainedBytes()
-					if baseline == 0 {
-						baseline = retained
-					}
-					require.LessOrEqual(t, retained, baseline+(32<<10), "fixed source count must not retain matching population")
-					for _, seg := range cursor.segments {
-						require.Nil(t, seg.candidates)
-					}
-				})
+						for _, hit := range page {
+							require.Equal(t, convert.Uint64ToBytes(uint64(expected+1)), hit.Identifier)
+							if desc {
+								expected -= 2
+							} else {
+								expected += 2
+							}
+						}
+						retained := cursor.RetainedBytes()
+						baselineKey := fmt.Sprintf("%s/desc=%v", field, desc)
+						if baselines[baselineKey] == 0 {
+							baselines[baselineKey] = retained
+						}
+						require.LessOrEqual(t, retained, baselines[baselineKey]+(32<<10), "fixed source count must not retain matching population")
+						for _, seg := range cursor.segments {
+							require.Nil(t, seg.candidates)
+						}
+					})
+				}
 			}
-		}
+		})
 	}
 }
 
@@ -197,6 +202,7 @@ func TestIndexedSortCursorNumericPrefixAndPredicateParity(t *testing.T) {
 }
 
 func TestIndexedSortCursorFullDrainFixedBudget(t *testing.T) {
+	t.Parallel()
 	const rows = 100000
 	owner, _, _ := seedIncrementalSortOwner(t, 1, rows, false)
 	view, err := owner.Acquire(context.Background())

@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"slices"
@@ -30,6 +31,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -53,8 +55,8 @@ const (
 	orderedDurationIndex  = "duration_idx"
 )
 
-// orderedSpan is one span of the ordered query tests. Its index rows are in a series of its own, so an index block never
-// holds a trace twice.
+// orderedSpan is one span of the ordered query tests. Its index rows are in the series it names. An index block holds a trace
+// more than once when a part, written or merged, has several spans of the trace in one series.
 type orderedSpan struct {
 	at      time.Time
 	traceID string
@@ -390,7 +392,11 @@ func TestOrderedQueryHoldsABoundedState(t *testing.T) {
 			cursors = max(cursors, len(loader.byTrace))
 			held = max(held, int(lease.Used()))
 			require.LessOrEqual(t, len(loader.source.seen.ends), len(loader.source.seen.traces))
-			require.Equal(t, uint64(len(loader.source.seen.traces)*seenTraceBytes), loader.source.seen.charged)
+			// The IDs of orderedDays have one length. Adding them up after every trace would make the test quadratic. Slots of
+			// forgotten traces stay charged, so this is the least the remembered traces take.
+			remembered := loader.source.seen
+			require.GreaterOrEqual(t, remembered.charged, uint64(len(remembered.traces))*(seenTraceBytes+uint64(len("trace-00000000")))+
+				uint64(cap(remembered.ends))*traceEndSize)
 		}
 		return seen, cursors, held, traces
 	}
@@ -634,6 +640,9 @@ func (l *countingLease) Limit() uint64       { return l.limit }
 func (l *countingLease) Used() uint64        { return l.used }
 func (l *countingLease) Owner() any          { return l }
 
+// traceEndSize is the size of one slot of the eviction heap of seenTraces.
+const traceEndSize = uint64(unsafe.Sizeof(traceEnd{}))
+
 // A trace is forgotten only once no row of it can follow, in both directions, and never when its bounds are unknown.
 func TestSeenTracesForgetsOnlyFinishedTraces(t *testing.T) {
 	block := func(traceID string, low, high int64, known bool) *blockCursor {
@@ -661,13 +670,19 @@ func TestSeenTracesForgetsOnlyFinishedTraces(t *testing.T) {
 			seen.settle([]*blockCursor{
 				span("short", 1, 10, true), span("split", 1, 5, true), span("split", 20, 30, true), span("unknown", 1, 5, true), span("unknown", 1, 5, false),
 			})
+			// The slots stay allocated, so only the bytes of a forgotten ID come back.
+			full := lease.Used()
+			all := []string{"short", "split", "unknown", "no block"}
 			for _, step := range []struct {
+				want     []string
 				progress int64
-				want     int
-			}{{10, 4}, {11, 3}, {30, 3}, {31, 2}, {90, 2}} {
+			}{{progress: 10, want: all}, {progress: 11, want: all[1:]}, {progress: 30, want: all[1:]}, {progress: 31, want: all[2:]}, {progress: 90, want: all[2:]}} {
 				seen.advance(ctx, key(step.progress))
-				require.Len(t, seen.traces, step.want, "at %d", step.progress)
-				require.Equal(t, uint64(step.want*seenTraceBytes), lease.Used())
+				require.ElementsMatch(t, step.want, slices.Collect(maps.Keys(seen.traces)), "at %d", step.progress)
+				require.Equal(t, full-uint64(len(strings.Join(all, ""))-len(strings.Join(step.want, ""))), lease.Used())
+				for _, end := range seen.ends[len(seen.ends):cap(seen.ends)] {
+					require.Zero(t, end, "a popped slot keeps no ID")
+				}
 			}
 			added, err := seen.add(ctx, "unknown")
 			require.NoError(t, err)
@@ -676,6 +691,169 @@ func TestSeenTracesForgetsOnlyFinishedTraces(t *testing.T) {
 			require.Zero(t, lease.Used())
 		})
 	}
+}
+
+// A failed reservation, whether for an ID, a lookup slot or a larger heap, changes nothing.
+func TestSeenTracesKeepsItsStateWhenAReservationFails(t *testing.T) {
+	lease := &countingLease{limit: 1 << 20}
+	ctx := query.WithBudgetLease(context.Background(), lease)
+	seen := newSeenTraces(false, true)
+	defer func() {
+		seen.release(ctx)
+		require.Zero(t, lease.Used())
+	}()
+	add := func(id string) {
+		added, err := seen.add(ctx, id)
+		require.NoError(t, err)
+		require.True(t, added)
+	}
+	refuse := func(id string, room uint64) {
+		used, charged, ends, traces := lease.Used(), seen.charged, cap(seen.ends), maps.Clone(seen.traces)
+		lease.limit = used + room
+		added, err := seen.add(ctx, id)
+		require.ErrorContains(t, err, "over the limit")
+		require.False(t, added)
+		require.Equal(t, used, lease.Used())
+		require.Equal(t, charged, seen.charged)
+		require.Equal(t, ends, cap(seen.ends))
+		require.Equal(t, traces, seen.traces)
+		lease.limit = 1 << 20
+	}
+	// The first capacity of the eviction heap.
+	const firstEnds = 8
+	idBytes := uint64(len("next"))
+	for i := range firstEnds {
+		refuse("id", uint64(len("id"))+seenTraceBytes-1)
+		id := fmt.Sprintf("trace-%d", i)
+		add(id)
+		idBytes += uint64(len(id))
+	}
+	// The heap is full: there is room for the ID and its lookup slot only.
+	refuse("next", uint64(len("next"))+seenTraceBytes)
+	add("next")
+	// Nothing was forgotten yet, so every slot holds a trace.
+	require.Equal(t, uint64(len(seen.traces))*seenTraceBytes+uint64(cap(seen.ends))*traceEndSize+idBytes, lease.Used())
+
+	seen.settle([]*blockCursor{{bm: blockMetadata{traceID: "next", timestamps: timestampsMetadata{min: 1, max: 1, known: true}}}})
+	seen.advance(ctx, 2)
+	require.NotContains(t, seen.traces, "next")
+	// The slot of the forgotten trace is free, its ID is not.
+	refuse("other", uint64(len("other"))-1)
+	lease.limit = lease.Used() + uint64(len("other"))
+	add("other")
+}
+
+// The index rows of a trace that come in later windows do not select it again, whether their keys differ or not. IDs that
+// share a long prefix stay apart.
+func TestOrderedQueryDeduplicatesExactIDsAcrossWindows(t *testing.T) {
+	prefix := strings.Repeat("p", 1<<10)
+	a, b := prefix+"a", prefix+"b"
+
+	buffer := []byte(a)
+	seen := newSeenTraces(false, false)
+	for _, step := range []struct {
+		id    string
+		added bool
+	}{{a, true}, {b, true}, {a, false}} {
+		copy(buffer, step.id)
+		added, err := seen.add(context.Background(), convert.BytesToString(buffer))
+		require.NoError(t, err)
+		require.Equal(t, step.added, added)
+	}
+	copy(buffer, strings.Repeat("x", len(buffer)))
+	require.Equal(t, map[string]string{a: a, b: b}, seen.traces)
+
+	for name, offsets := range map[string][3]time.Duration{"distinct keys": {0, time.Second, 2 * time.Second}, "equal keys": {}} {
+		for _, desc := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/desc=%t", name, desc), func(t *testing.T) {
+				fixture := newOrderedFixture(t)
+				defer fixture.cleanup()
+				at := fixture.boundary.Add(time.Hour)
+				// The index drops a repeat within one of its blocks, so every row has a series, and with it a block, of its own.
+				fixture.write(t, []orderedSpan{
+					{traceID: a, spanID: "a-0", at: at.Add(offsets[0]), series: 1},
+					{traceID: b, spanID: "b-0", at: at.Add(offsets[1]), series: 2},
+					{traceID: a, spanID: "a-1", at: at.Add(offsets[2]), series: 3},
+				})
+				// A node without headroom takes one trace a window.
+				lease := &pressureLease{countingLease: countingLease{limit: 1 << 30}}
+				ctx := query.WithBudgetLease(query.WithIncrementalResults(context.Background()), lease)
+				timeRange := timestamp.NewInclusiveTimeRange(fixture.boundary, fixture.boundary.Add(2*time.Hour))
+				result := fixture.querySeries(ctx, t, orderedQuery{index: orderedTimestampIndex, timeRange: timeRange, desc: desc}, 1, 2, 3)
+				defer result.Release()
+				var got []string
+				for r := result.Pull(); r != nil; r = result.Pull() {
+					require.NoError(t, r.Error)
+					require.Len(t, result.(*vectorizedTraceQueryResult).loader.order, 1)
+					got = append(got, r.TID)
+					r.Charge.Release()
+				}
+				if offsets[1] == 0 {
+					require.ElementsMatch(t, []string{a, b}, got)
+				} else {
+					require.Equal(t, []string{a, b}, got)
+				}
+				result.Release()
+				require.Zero(t, lease.Used())
+			})
+		}
+	}
+}
+
+// A scan that reads the whole index and one that runs out of budget, at its start or in the middle, give every charge back.
+func TestOrderedQueryReturnsItsChargesOnExhaustionAndBudgetFailure(t *testing.T) {
+	fixture := newOrderedFixture(t)
+	defer fixture.cleanup()
+	const traces = 32
+	var spans []orderedSpan
+	for i := range traces {
+		spans = append(spans, orderedSpan{
+			traceID: fmt.Sprintf("%s-%02d", strings.Repeat("p", 4<<10), i), spanID: fmt.Sprintf("s%02d", i),
+			at: fixture.boundary.Add(time.Hour + time.Duration(i)*time.Second), series: 1, duration: int64(i),
+		})
+	}
+	fixture.write(t, spans)
+	timeRange := timestamp.NewInclusiveTimeRange(fixture.boundary, fixture.boundary.Add(2*time.Hour))
+	requireReleased := fixture.settle(t, timeRange)
+	// The duration order remembers every ID until the end.
+	q := orderedQuery{index: orderedDurationIndex, timeRange: timeRange}
+	// read returns the number of traces the query gave, its failure and the most it held.
+	read := func(t *testing.T, limit uint64, incremental bool) (int, uint64, error) {
+		lease := &pressureLease{countingLease: countingLease{limit: limit}}
+		ctx := query.WithBudgetLease(context.Background(), lease)
+		if incremental {
+			ctx = query.WithIncrementalResults(ctx)
+		}
+		result, err := fixture.query(ctx, q)
+		got := 0
+		if err == nil {
+			defer result.Release()
+			for r := result.Pull(); r != nil && err == nil; r = result.Pull() {
+				if err = r.Error; err == nil {
+					got++
+					r.Charge.Release()
+				}
+			}
+			result.Release()
+		}
+		require.Zero(t, lease.Used())
+		requireReleased(t)
+		return got, lease.peak, err
+	}
+	got, peak, err := read(t, 1<<30, true)
+	require.NoError(t, err)
+	require.Equal(t, traces, got)
+
+	// The remembered IDs grow to the end of the scan, so a lease a few IDs short of the peak fails late.
+	got, _, err = read(t, peak-16<<10, true)
+	require.ErrorContains(t, err, "over the limit")
+	require.Positive(t, got)
+	require.Less(t, got, traces)
+
+	// A query that collects its result selects every trace first: the index block fits, all the IDs do not.
+	got, _, err = read(t, 200<<10, false)
+	require.EqualError(t, err, "over the limit")
+	require.Zero(t, got)
 }
 
 // A scan of many parts keeps one primary block at a time, whatever the number of parts.

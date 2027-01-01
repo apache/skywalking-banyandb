@@ -62,7 +62,7 @@ func TestStreamRowFollowsTheTargetSchema(t *testing.T) {
 	art := dataSchemas()
 	target := dataSchemas()
 	// The target drops latency, adds region and declares its tags in another order.
-	target.Streams[ResourceKey{"sw_stream", "log"}] = &databasev1.Stream{
+	target.Streams[ResourceKey{Group: "sw_stream", Name: "log"}] = &databasev1.Stream{
 		Metadata: md("sw_stream", "log"),
 		TagFamilies: []*databasev1.TagFamilySpec{{Name: "default", Tags: []*databasev1.TagSpec{
 			{Name: "region", Type: databasev1.TagType_TAG_TYPE_STRING},
@@ -144,7 +144,7 @@ func TestCorruptRowsAreRefused(t *testing.T) {
 func TestResourceMissingFromTheTargetIsCorrupt(t *testing.T) {
 	art := dataSchemas()
 	target := dataSchemas()
-	delete(target.Streams, ResourceKey{"sw_stream", "log"})
+	delete(target.Streams, ResourceKey{Group: "sw_stream", Name: "log"})
 	_, err := decodeRows(t, art, target, commonv1.Catalog_CATALOG_STREAM, "sw_stream",
 		cells{"_name": "log", "_element_id": csvfmt.EncodeElementID(1), "_timestamp": cellTime(0)})
 	assert.ErrorIs(t, err, errCorrupt)
@@ -168,7 +168,7 @@ func traceSchemas() *Schemas {
 	s.Groups["sw_trace"] = testGroup("sw_trace", commonv1.Catalog_CATALOG_TRACE)
 	tr := testTrace("sw_trace", "segment")
 	tr.Tags = append(tr.Tags, &databasev1.TraceTagSpec{Name: "svc", Type: databasev1.TagType_TAG_TYPE_STRING})
-	s.Traces[ResourceKey{"sw_trace", "segment"}] = tr
+	s.Traces[ResourceKey{Group: "sw_trace", Name: "segment"}] = tr
 	return &s
 }
 
@@ -193,7 +193,7 @@ func TestTraceRowPlacesTheIDColumnsInTheirTags(t *testing.T) {
 func TestTraceRowFollowsTheTargetTagOrder(t *testing.T) {
 	art := traceSchemas()
 	target := traceSchemas()
-	tr := target.Traces[ResourceKey{"sw_trace", "segment"}]
+	tr := target.Traces[ResourceKey{Group: "sw_trace", Name: "segment"}]
 	byName := map[string]*databasev1.TraceTagSpec{}
 	for _, tag := range tr.Tags {
 		byName[tag.Name] = tag

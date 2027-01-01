@@ -27,27 +27,13 @@ name: Trace Pipeline E2E
 # Called from ci.yml after prepare, like test-fodc-e2e.yml: the job reuses
 # the prepare.yml build artifacts (generated code) and builds the .so and the
 # CGO server itself (CGO_ENABLED=1, no -race — see Makefile "Trace pipeline
-# plugin targets" comment for the rationale). ci.yml's
-# detect_trace_pipeline_e2e_changes job sets should_run so the gate stays off
-# unrelated changes.
+# plugin targets" comment for the rationale). ci.yml calls
+# it only when the trace_e2e output of scripts/ci/ci_changes.py is true.
 on:
   workflow_call:
-    inputs:
-      should_run:
-        required: false
-        type: boolean
-        default: true
 
 jobs:
-  skip:
-    if: ${{ !inputs.should_run }}
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Skip trace pipeline E2E
-        run: echo "Skipping trace pipeline E2E because this change does not affect trace-pipeline paths."
-
   trace-pipeline-e2e:
-    if: ${{ inputs.should_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

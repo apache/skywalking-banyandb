@@ -18,7 +18,10 @@
 package encoding_test
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -237,4 +240,333 @@ func TestBytesBlockDecoderBacking(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, values, again)
 	require.Equal(t, values, decoded, "a decode after the detach does not write into the detached array")
+}
+
+func TestDecodeBytesMalformedVarint(t *testing.T) {
+	malformedCases := []struct {
+		name string
+		src  []byte
+	}{
+		{
+			name: "nil input",
+			src:  nil,
+		},
+		{
+			name: "empty input",
+			src:  []byte{},
+		},
+		{
+			name: "truncated 1-byte varint",
+			src:  []byte{0x80},
+		},
+		{
+			name: "truncated 2-byte varint",
+			src:  []byte{0x80, 0x80},
+		},
+		{
+			name: "truncated 9-byte varint",
+			src:  bytes.Repeat([]byte{0x80}, 9),
+		},
+		{
+			name: "overflowing 10-byte varint",
+			src:  []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02},
+		},
+		{
+			name: "overflowing 11-byte varint",
+			src:  append(bytes.Repeat([]byte{0x80}, 10), 0x01),
+		},
+	}
+
+	for _, tc := range malformedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tail, val, err := encoding.DecodeBytes(tc.src)
+			require.Error(t, err)
+			assert.Nil(t, tail)
+			assert.Nil(t, val)
+		})
+	}
+
+	t.Run("valid empty and non-empty round-trips", func(t *testing.T) {
+		for _, emptyInput := range [][]byte{nil, {}} {
+			encoded := encoding.EncodeBytes(nil, emptyInput)
+			require.Equal(t, []byte{0x00}, encoded)
+			tail, val, err := encoding.DecodeBytes(encoded)
+			require.NoError(t, err)
+			assert.Empty(t, tail)
+			assert.Empty(t, val)
+		}
+
+		encoded := append(encoding.EncodeBytes(nil, []byte("abc")), 0x42)
+		tail, val, err := encoding.DecodeBytes(encoded)
+		require.NoError(t, err)
+		assert.Equal(t, []byte("abc"), val)
+		assert.Equal(t, []byte{0x42}, tail)
+
+		var maxLen [binary.MaxVarintLen64]byte
+		n := binary.PutUvarint(maxLen[:], math.MaxUint64)
+		_, _, err = encoding.DecodeBytes(maxLen[:n])
+		require.ErrorContains(t, err, fmt.Sprintf("src is too short for reading string with size %d; len(src)=0", uint64(math.MaxUint64)))
+	})
+}
+
+func TestDecompressBlockZSTDMalformedVarintAndPlainShortError(t *testing.T) {
+	malformedZSTDCases := []struct {
+		name      string
+		zstdBlock []byte
+	}{
+		{
+			name:      "empty varint",
+			zstdBlock: []byte{1},
+		},
+		{
+			name:      "truncated 1-byte varint",
+			zstdBlock: []byte{1, 0x80},
+		},
+		{
+			name:      "truncated 2-byte varint",
+			zstdBlock: []byte{1, 0x80, 0x80},
+		},
+		{
+			name:      "overflowing 10-byte varint",
+			zstdBlock: []byte{1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02},
+		},
+		{
+			name:      "overflowing 11-byte varint",
+			zstdBlock: append(append([]byte{1}, bytes.Repeat([]byte{0x80}, 10)...), 0x01),
+		},
+	}
+
+	// Valid empty uint64 lengths block (compressTypePlain=0, blockLen=1, uintBlockType8=0) for 0 items.
+	emptyLengthsBlock := []byte{0, 1, 0}
+
+	for _, tc := range malformedZSTDCases {
+		t.Run(tc.name, func(t *testing.T) {
+			block := append(append([]byte(nil), emptyLengthsBlock...), tc.zstdBlock...)
+
+			decoder := &encoding.BytesBlockDecoder{}
+			_, _, err := decoder.DecodeWithTail(nil, block, 0)
+			require.Error(t, err)
+			require.ErrorContains(t, err, "cannot decode compressed block size")
+
+			decoder.Reset()
+			_, err = decoder.Decode(nil, block, 0)
+			require.Error(t, err)
+			require.ErrorContains(t, err, "cannot decode compressed block size")
+
+			bounded := &encoding.BytesBlockDecoder{}
+			bounded.SetMaxBytes(1024)
+			_, _, err = bounded.DecodeWithTail(nil, block, 0)
+			require.Error(t, err)
+			require.ErrorContains(t, err, "cannot decode compressed block size")
+
+			_, _, err = encoding.DecodeUint64Block(nil, tc.zstdBlock, 0)
+			require.Error(t, err)
+			require.ErrorContains(t, err, "cannot decode compressed block size")
+		})
+	}
+
+	t.Run("valid zstd block round-trip", func(t *testing.T) {
+		values := [][]byte{
+			bytes.Repeat([]byte("a"), 200),
+			bytes.Repeat([]byte("b"), 200),
+		}
+		encoded := encoding.EncodeBytesBlock(nil, values)
+
+		decoder := &encoding.BytesBlockDecoder{}
+		got, err := decoder.Decode(nil, encoded, uint64(len(values)))
+		require.NoError(t, err)
+		assert.Equal(t, values, got)
+
+		decoder.Reset()
+		withTail := append(append([]byte(nil), encoded...), 0x7f)
+		got, tail, err := decoder.DecodeWithTail(nil, withTail, uint64(len(values)))
+		require.NoError(t, err)
+		assert.Equal(t, values, got)
+		assert.Equal(t, []byte{0x7f}, tail)
+	})
+
+	t.Run("plain block short error uses decimal length", func(t *testing.T) {
+		// compressTypePlain=0, blockLen=10, only 3 bytes remain (binary "11", decimal "3").
+		shortPlain := []byte{0, 10, 1, 2, 3}
+
+		_, _, err := encoding.DecodeUint64Block(nil, shortPlain, 1)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "cannot read plain block with the size 10 bytes from 3 bytes")
+		assert.NotContains(t, err.Error(), "from 11 bytes")
+
+		decoder := &encoding.BytesBlockDecoder{}
+		_, err = decoder.Decode(nil, shortPlain, 1)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "cannot read plain block with the size 10 bytes from 3 bytes")
+		assert.NotContains(t, err.Error(), "from 11 bytes")
+	})
+}
+
+func TestDecodeUint64BlockOverflowAndBoundaryLengths(t *testing.T) {
+	makePlainUintBlock := func(blockType byte, payload []byte) []byte {
+		block := make([]byte, 0, 3+len(payload))
+		block = append(block, 0, byte(1+len(payload)), blockType)
+		return append(block, payload...)
+	}
+
+	t.Run("rejects multiplication overflow counts", func(t *testing.T) {
+		overflowCases := []struct {
+			name       string
+			payload    []byte
+			itemsCount uint64
+			blockType  byte
+		}{
+			{
+				name:       "uint16 wrap to zero",
+				blockType:  1,
+				itemsCount: uint64(1) << 63,
+			},
+			{
+				name:       "uint16 wrap to one item",
+				blockType:  1,
+				payload:    []byte{0x00, 0x01},
+				itemsCount: (uint64(1) << 63) + 1,
+			},
+			{
+				name:       "uint32 wrap to zero",
+				blockType:  2,
+				itemsCount: uint64(1) << 62,
+			},
+			{
+				name:       "uint32 wrap to one item",
+				blockType:  2,
+				payload:    []byte{0x00, 0x00, 0x00, 0x01},
+				itemsCount: (uint64(1) << 62) + 1,
+			},
+			{
+				name:       "uint64 wrap to zero",
+				blockType:  3,
+				itemsCount: uint64(1) << 61,
+			},
+			{
+				name:       "uint64 wrap to one item",
+				blockType:  3,
+				payload:    []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01},
+				itemsCount: (uint64(1) << 61) + 1,
+			},
+			{
+				name:       "uint16 max uint64",
+				blockType:  1,
+				itemsCount: math.MaxUint64,
+			},
+			{
+				name:       "uint32 max uint64",
+				blockType:  2,
+				itemsCount: math.MaxUint64,
+			},
+			{
+				name:       "uint64 max uint64",
+				blockType:  3,
+				itemsCount: math.MaxUint64,
+			},
+		}
+
+		for _, tc := range overflowCases {
+			t.Run(tc.name, func(t *testing.T) {
+				uintBlock := makePlainUintBlock(tc.blockType, tc.payload)
+				_, _, err := encoding.DecodeUint64Block(nil, uintBlock, tc.itemsCount)
+				require.Error(t, err)
+				assert.NotContains(t, err.Error(), "want 0 bytes")
+
+				// Full BytesBlockDecoder payload: lengths block + empty plain data block.
+				fullBlock := append(append([]byte(nil), uintBlock...), 0, 0)
+				decoder := &encoding.BytesBlockDecoder{}
+				_, err = decoder.Decode(nil, fullBlock, tc.itemsCount)
+				require.Error(t, err)
+
+				decoder.Reset()
+				_, _, err = decoder.DecodeWithTail(nil, fullBlock, tc.itemsCount)
+				require.Error(t, err)
+			})
+		}
+	})
+
+	t.Run("exact boundary lengths for all widths", func(t *testing.T) {
+		widths := []struct {
+			name      string
+			width     int
+			blockType byte
+		}{
+			{name: "1-byte", blockType: 0, width: 1},
+			{name: "2-byte", blockType: 1, width: 2},
+			{name: "4-byte", blockType: 2, width: 4},
+			{name: "8-byte", blockType: 3, width: 8},
+		}
+
+		for _, w := range widths {
+			t.Run(w.name, func(t *testing.T) {
+				// 0 items: 0 bytes succeeds; 1 byte and width bytes fail.
+				got, tail, err := encoding.DecodeUint64Block(nil, makePlainUintBlock(w.blockType, nil), 0)
+				require.NoError(t, err)
+				assert.Empty(t, got)
+				assert.Empty(t, tail)
+
+				_, _, err = encoding.DecodeUint64Block(nil, makePlainUintBlock(w.blockType, make([]byte, 1)), 0)
+				require.Error(t, err)
+				_, _, err = encoding.DecodeUint64Block(nil, makePlainUintBlock(w.blockType, make([]byte, w.width)), 0)
+				require.Error(t, err)
+
+				// 1 item: width-1 fails, exact width succeeds, width+1 fails.
+				_, _, err = encoding.DecodeUint64Block(nil, makePlainUintBlock(w.blockType, make([]byte, w.width-1)), 1)
+				require.Error(t, err)
+
+				oneItem := make([]byte, w.width)
+				oneItem[w.width-1] = 42
+				got, tail, err = encoding.DecodeUint64Block(nil, makePlainUintBlock(w.blockType, oneItem), 1)
+				require.NoError(t, err)
+				assert.Equal(t, []uint64{42}, got)
+				assert.Empty(t, tail)
+
+				_, _, err = encoding.DecodeUint64Block(nil, makePlainUintBlock(w.blockType, make([]byte, w.width+1)), 1)
+				require.Error(t, err)
+
+				// 2 items: 2*width-1 fails, exact 2*width succeeds, 2*width+1 fails.
+				_, _, err = encoding.DecodeUint64Block(nil, makePlainUintBlock(w.blockType, make([]byte, 2*w.width-1)), 2)
+				require.Error(t, err)
+
+				twoItems := make([]byte, 2*w.width)
+				twoItems[w.width-1] = 7
+				twoItems[2*w.width-1] = 9
+				got, tail, err = encoding.DecodeUint64Block(nil, makePlainUintBlock(w.blockType, twoItems), 2)
+				require.NoError(t, err)
+				assert.Equal(t, []uint64{7, 9}, got)
+				assert.Empty(t, tail)
+
+				_, _, err = encoding.DecodeUint64Block(nil, makePlainUintBlock(w.blockType, make([]byte, 2*w.width+1)), 2)
+				require.Error(t, err)
+
+				// Largest non-overflowing itemsCount fails with accurate byte expectation.
+				maxNoOverflow := math.MaxUint64 / uint64(w.width)
+				_, _, err = encoding.DecodeUint64Block(nil, makePlainUintBlock(w.blockType, nil), maxNoOverflow)
+				require.Error(t, err)
+				require.ErrorContains(t, err, fmt.Sprintf("want %d bytes", uint64(w.width)*maxNoOverflow))
+			})
+		}
+	})
+
+	t.Run("encode and decode round-trip across all widths", func(t *testing.T) {
+		roundTripCases := [][]uint64{
+			{},
+			{0, 1, 255},
+			{0, 256, math.MaxUint16},
+			{0, 1 << 16, math.MaxUint32},
+			{0, 1 << 32, math.MaxUint64},
+		}
+		for _, want := range roundTripCases {
+			encoded := encoding.EncodeUint64Block(nil, want)
+			got, tail, err := encoding.DecodeUint64Block(nil, encoded, uint64(len(want)))
+			require.NoError(t, err)
+			assert.Empty(t, tail)
+			if len(want) == 0 {
+				assert.Empty(t, got)
+			} else {
+				assert.Equal(t, want, got)
+			}
+		}
+	})
 }

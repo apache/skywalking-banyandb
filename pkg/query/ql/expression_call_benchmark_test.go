@@ -105,6 +105,9 @@ func callBenchValueMatches(kind string, input, output vectorized.Column, row int
 
 // Evaluate only the benchmark fixture functions, without registry or kernel calls.
 func evalBenchCall(expr *Expression, batch *vectorized.RecordBatch, row int) expressionBenchCell {
+	if expr.Function == "CONCAT" {
+		return evalStringBenchConcat(expr, batch, row)
+	}
 	value := evalExpressionBenchScalar(expr.Args[0], batch, row)
 	if value.null {
 		return value
@@ -116,7 +119,7 @@ func evalBenchCall(expr *Expression, batch *vectorized.RecordBatch, row int) exp
 	case "FN_TEXT":
 		value.text = strings.Clone(value.text)
 	default:
-		panic("unknown benchmark function")
+		return evalStringBenchCall(value, expr, batch, row)
 	}
 	return value
 }

@@ -316,6 +316,7 @@ var coverageContract = []Feature{
 	{ID: "invalid.with_target", Status: "rejection"},
 	{ID: "invalid.with_duplicate", Status: "rejection"},
 	{ID: "invalid.with_syntax", Status: "rejection"},
+	{ID: "invalid.function_call", Status: "rejection"},
 	{ID: "catalog.B1", Status: "supported"},
 	{ID: "catalog.B2", Status: "supported"},
 	{ID: "catalog.B3", Status: "supported"},
@@ -387,6 +388,7 @@ var coverageContract = []Feature{
 	{ID: "legacy.predicate_bindings", Status: "pending", Reason: "Empty/scalar/array and NULL/bytes/timestamp bindings need positional type and expansion witnesses"},
 	{ID: "legacy.aggregate_shapes", Status: "pending", Reason: "Ungrouped, empty and nullable/tag-target aggregation need independent legacy result contracts"},
 	{ID: "legacy.syntax_boundaries", Status: "pending", Reason: "Depth64/65, clause order and malformed/empty projection need generated boundary witnesses"},
+	{ID: "scalar.function_call", Status: "pending", Reason: "Successful scalar function calls need generated witnesses with an independent oracle"},
 	{ID: "legacy.default_limit", Status: "supported"},
 }
 

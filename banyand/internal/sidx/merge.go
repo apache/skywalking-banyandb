@@ -20,6 +20,7 @@ package sidx
 import (
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/apache/skywalking-banyandb/pkg/encoding"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
@@ -29,6 +30,7 @@ import (
 var (
 	errNoPartToMerge = fmt.Errorf("no part to merge")
 	errClosed        = fmt.Errorf("the merger is closed")
+	errMergePanicked = fmt.Errorf("the merge panicked")
 )
 
 // Merge implements Merger interface.
@@ -60,8 +62,17 @@ func (s *sidx) Merge(closeCh <-chan struct{}, partIDtoMerge map[uint64]struct{},
 	}
 
 	// Create new merged part
+	s.rec.mergeBegan()
+	mergeStart := time.Now()
+	// Deferred so that a merge that panics is still counted as ended. It does not recover: the panic goes on.
+	mergeErr := errMergePanicked
+	var prunedRows uint64
+	defer func() {
+		s.rec.mergeEnded(mergeErr, prunedRows, time.Since(mergeStart))
+	}()
 	newPart, err := s.mergeParts(s.fileSystem, closeCh, partsToMerge, newPartID, s.root, keep)
 	if err != nil {
+		mergeErr = err
 		return nil, err
 	}
 
@@ -82,6 +93,7 @@ func (s *sidx) Merge(closeCh <-chan struct{}, partIDtoMerge map[uint64]struct{},
 	if outputRows := newPart.p.partMetadata.TotalCount; inputRows > outputRows {
 		mergeIntro.prunedRows = inputRows - outputRows
 	}
+	mergeErr, prunedRows = nil, mergeIntro.prunedRows
 	return mergeIntro, nil
 }
 
@@ -120,6 +132,10 @@ func (s *sidx) mergeParts(fileSystem fs.FileSystem, closeCh <-chan struct{}, par
 	}()
 
 	pm, err := mergeBlocks(closeCh, bw, br, conflictTags, keep)
+	if err != nil {
+		// Only a successful merge reaches Flush, which closes the output writers.
+		bw.writers.MustClose()
+	}
 	releaseBlockWriter(bw)
 	releaseBlockReader(br)
 	for i := range pii {

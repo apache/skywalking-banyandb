@@ -24,28 +24,55 @@ on:
         required: false
         type: string
         default: '["UTC", "America/Los_Angeles"]'
+      lanes:
+        description: 'JSON list of the lanes to run: Query, Multi Segments, Streaming, Remainder'
+        required: false
+        type: string
+        default: '["Query", "Multi Segments", "Streaming", "Remainder"]'
+      skip-packages:
+        description: 'Comma-led list of more packages that the Remainder lane skips'
+        required: false
+        type: string
+        default: ''
+      packages:
+        description: 'Space-separated test packages to run in one job instead of the lanes; empty runs the lanes'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   test-integration-distributed:
+    if: inputs.packages == ''
     strategy:
       fail-fast: false
       matrix:
         tz: ${{ fromJSON(inputs.timezones) }}
-        lane:
-          - name: Query
-            pkg: ./test/integration/distributed/query/... ./test/integration/distributed/querybench/...
-            extra-options: ''
-          - name: Multi Segments
-            pkg: ./test/integration/distributed/multi_segments/...
-            extra-options: ''
-          - name: Remainder
-            pkg: ./test/integration/distributed/...
-            extra-options: --skip-package=/query,/multi_segments
+        lane: ${{ fromJSON(inputs.lanes) }}
     uses: ./.github/workflows/test.yml
     with:
-      test-name: Integration Distributed - ${{ matrix.lane.name }}
-      options: --vv --fail-fast --tags querymetrics --label-filter \\!slow ${{ matrix.lane.extra-options }}
+      test-name: Integration Distributed - ${{ matrix.lane }}
+      options: >-
+        --vv --fail-fast --tags querymetrics --label-filter \\!slow
+        ${{ matrix.lane == 'Remainder' && format('--skip-package=/query,/multi_segments,/stream_stream,/trace_stream,/measure_stream,/capacity,/backup{0}', inputs.skip-packages) || '' }}
       timeout-minutes: 60
-      pkg: ${{ matrix.lane.pkg }}
+      pkg: >-
+        ${{ matrix.lane == 'Query' && './test/integration/distributed/query/... ./test/integration/distributed/query_budget/... ./test/integration/distributed/querybench/...'
+        || matrix.lane == 'Multi Segments' && './test/integration/distributed/multi_segments/...'
+        || matrix.lane == 'Streaming' && format('./test/integration/distributed/stream_stream/... ./test/integration/distributed/trace_stream/... ./test/integration/distributed/measure_stream/... ./test/integration/distributed/capacity/...{0}', inputs.skip-packages == '' && ' ./test/integration/distributed/backup/...' || '')
+        || './test/integration/distributed/...' }}
+      coverage-flag: integration-distributed
+      timezone: ${{ matrix.tz }}
+  selected:
+    if: inputs.packages != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        tz: ${{ fromJSON(inputs.timezones) }}
+    uses: ./.github/workflows/test.yml
+    with:
+      test-name: Integration Distributed - Selected
+      options: --vv --fail-fast --tags querymetrics --label-filter \\!slow
+      timeout-minutes: 60
+      pkg: ${{ inputs.packages }}
       coverage-flag: integration-distributed
       timezone: ${{ matrix.tz }}

@@ -42,6 +42,15 @@ type Options struct {
 	// It is used to load the snapshot and validate the part IDs.
 	// MANDATORY: Must be provided and cannot be nil.
 	AvailablePartIDs []uint64
+
+	// Metrics, when set together with MetricLabels, makes the instance report
+	// its writes, flushes, merges, queries and snapshot state. Optional: a nil
+	// Metrics disables reporting.
+	Metrics *Metrics
+
+	// MetricLabels are the label values this instance reports under, in the
+	// label order Metrics was created with.
+	MetricLabels []string
 }
 
 // MergePolicy defines the strategy for merging parts in SIDX.

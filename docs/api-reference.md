@@ -3671,7 +3671,7 @@ FieldSpec is the specification of field
 | ----- | ---- | ----- | ----------- |
 | name | [string](#string) |  | name is the identity of a field |
 | field_type | [FieldType](#banyandb-database-v1-FieldType) |  | field_type denotes the type of field value |
-| encoding_method | [EncodingMethod](#banyandb-database-v1-EncodingMethod) |  | encoding_method indicates how to encode data during writing |
+| encoding_method | [EncodingMethod](#banyandb-database-v1-EncodingMethod) |  | **Deprecated.** Deprecated: ignored by the storage engine, which selects encoding automatically. Retained for compatibility with existing schemas; new schemas should omit this field. |
 | compression_method | [CompressionMethod](#banyandb-database-v1-CompressionMethod) |  | compression_method indicates how to compress data during writing |
 
 
@@ -3739,7 +3739,7 @@ Measure intends to store data point
 | interval | [string](#string) |  | interval indicates how frequently to send a data point valid time units are &#34;ns&#34;, &#34;us&#34; (or &#34;µs&#34;), &#34;ms&#34;, &#34;s&#34;, &#34;m&#34;, &#34;h&#34;, &#34;d&#34;. |
 | updated_at | [google.protobuf.Timestamp](#google-protobuf-Timestamp) |  | updated_at indicates when the measure is updated |
 | index_mode | [bool](#bool) |  | index_mode specifies whether the data should be stored exclusively in the index, meaning it will not be stored in the data storage system. |
-| sharding_key | [ShardingKey](#banyandb-database-v1-ShardingKey) |  | sharding_key determines the distribution of TopN-related data. |
+| sharding_key | [ShardingKey](#banyandb-database-v1-ShardingKey) |  | sharding_key lists the tags which decide the shard of a data point. The entity decides it if sharding_key is not set. The shard also decides which liaison ranks the data point for a TopNAggregation. A TopNAggregation is cheaper if its group_by_tag_names contain all of these tags. |
 | created_at | [google.protobuf.Timestamp](#google-protobuf-Timestamp) |  | created_at is the first-appearance timestamp; survives updates unchanged. |
 
 
@@ -3859,7 +3859,7 @@ TopNAggregation generates offline TopN statistics for a measure&#39;s TopN appro
 | source_measure | [banyandb.common.v1.Metadata](#banyandb-common-v1-Metadata) |  | source_measure denotes the data source of this aggregation |
 | field_name | [string](#string) |  | field_name is the name of field used for ranking |
 | field_value_sort | [banyandb.model.v1.Sort](#banyandb-model-v1-Sort) |  | field_value_sort indicates how to sort fields ASC: bottomN DESC: topN UNSPECIFIED: topN &#43; bottomN todo validate plugin exist bug https://github.com/bufbuild/protoc-gen-validate/issues/672 |
-| group_by_tag_names | [string](#string) | repeated | group_by_tag_names groups data points into statistical counters |
+| group_by_tag_names | [string](#string) | repeated | group_by_tag_names groups data points into statistical counters. If it contains all the tags of the source measure&#39;s sharding_key, or of its entity if sharding_key is not set, one liaison ranks a whole group. Otherwise, several liaisons can rank parts of it, and compaction joins their results, which takes more CPU. |
 | criteria | [banyandb.model.v1.Criteria](#banyandb-model-v1-Criteria) |  | criteria select partial data points from measure |
 | counters_number | [int32](#int32) |  | counters_number sets the number of counters to be tracked. The default value is 1000 |
 | lru_size | [int32](#int32) |  | lru_size defines how much entry is allowed to be maintained in the memory |
@@ -3928,7 +3928,8 @@ TraceTagSpec defines the specification of a tag in a trace.
 <a name="banyandb-database-v1-EncodingMethod"></a>
 
 ### EncodingMethod
-
+Deprecated: encoding is selected automatically by the storage engine.
+Retained to read existing schemas; callers should omit FieldSpec.encoding_method.
 
 | Name | Number | Description |
 | ---- | ------ | ----------- |

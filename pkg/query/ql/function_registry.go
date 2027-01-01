@@ -69,7 +69,15 @@ type FunctionRegistry struct {
 	entries map[string]*FunctionDescriptor
 }
 
-var defaultFunctions FunctionRegistry
+var defaultFunctions = newDefaultFunctions()
+
+func newDefaultFunctions() FunctionRegistry {
+	registry, err := NewFunctionRegistry(append(mathFunctions(), stringFunctions()...)...)
+	if err != nil {
+		panic(err)
+	}
+	return *registry
+}
 
 // DefaultFunctionRegistry returns the built-in production scalar function catalog.
 func DefaultFunctionRegistry() *FunctionRegistry {

@@ -95,8 +95,8 @@ func TestOpenArtifact(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, a.Warnings)
 	assert.Len(t, a.Groups, 2)
-	assert.Contains(t, a.Streams, ResourceKey{"sw_stream", "log"})
-	assert.Contains(t, a.Measures, ResourceKey{"sw_metric", csvfmt.TopNResultMeasure})
+	assert.Contains(t, a.Streams, ResourceKey{Group: "sw_stream", Name: "log"})
+	assert.Contains(t, a.Measures, ResourceKey{Group: "sw_metric", Name: csvfmt.TopNResultMeasure})
 
 	l, err := a.Layout(commonv1.Catalog_CATALOG_MEASURE, "sw_metric")
 	require.NoError(t, err)
@@ -210,7 +210,7 @@ func TestOpenArtifactWarnsOnUnknownSchemaFields(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, a.Warnings, 1)
 	assert.Contains(t, a.Warnings[0], "schema/stream.jsonl line 1")
-	assert.Contains(t, a.Streams, ResourceKey{"sw_stream", "log"})
+	assert.Contains(t, a.Streams, ResourceKey{Group: "sw_stream", Name: "log"})
 }
 
 func TestOpenArtifactLeavesOutInternalGroups(t *testing.T) {
