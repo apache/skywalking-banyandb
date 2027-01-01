@@ -40,7 +40,6 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/meter"
 	resourceSchema "github.com/apache/skywalking-banyandb/pkg/schema"
-	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
 type writeQueueCallback struct {
@@ -90,16 +89,10 @@ func (w *writeQueueCallback) handle(dst map[string]*tracesInQueue, writeEvent *t
 	if !ok {
 		return nil, errTraceNotFound(w.schemaRepo, metadata)
 	}
-	specMap := buildSpecMap(spec)
-	idx, err := getTagIndex(stm, stm.schema.TimestampTagName, specMap)
+	ts, err := rowTimestamp(stm, writeEvent.Request.Tags, spec)
 	if err != nil {
 		return nil, err
 	}
-	t := writeEvent.Request.Tags[idx].GetTimestamp().AsTime().Local()
-	if err = timestamp.Check(t); err != nil {
-		return nil, common.NewRowDropError(common.DropReasonInvalidTimestamp, fmt.Errorf("invalid timestamp: %w", err))
-	}
-	ts := t.UnixNano()
 	eq, err := w.prepareElementsInQueue(dst, metadata)
 	if err != nil {
 		return nil, err
