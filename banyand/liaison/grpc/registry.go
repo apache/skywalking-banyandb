@@ -500,7 +500,7 @@ func (rs *measureRegistryServer) Update(ctx context.Context,
 		rs.metrics.totalRegistryLatency.Inc(time.Since(start).Seconds(), g, "measure", "update")
 	}()
 	// Read the measure before the update to tell whether the update changes its sharding key.
-	// The read only serves a warning, so its failure doesn't fail the request.
+	// The read only serves a log message, so its failure doesn't fail the request.
 	prev, prevErr := rs.schemaRegistry.MeasureRegistry().GetMeasure(ctx, req.GetMeasure().GetMetadata())
 	modRevision, err := rs.schemaRegistry.MeasureRegistry().UpdateMeasure(ctx, req.GetMeasure())
 	if err != nil {
@@ -508,7 +508,7 @@ func (rs *measureRegistryServer) Update(ctx context.Context,
 		return nil, err
 	}
 	if prevErr == nil && !slices.Equal(validate.EffectiveShardingKey(prev), validate.EffectiveShardingKey(req.GetMeasure())) {
-		rs.warnTopNShardingKey(ctx, req.GetMeasure())
+		rs.logTopNShardingKey(ctx, req.GetMeasure())
 	}
 	return &databasev1.MeasureRegistryServiceUpdateResponse{
 		ModRevision: modRevision,
@@ -934,7 +934,7 @@ func (ts *topNAggregationRegistryServer) Create(ctx context.Context,
 		recordRegistryErr(ts.metrics, err, g, "topn_aggregation", "create")
 		return nil, err
 	}
-	ts.warnTopNShardingKey(ctx, req.GetTopNAggregation())
+	ts.logTopNShardingKey(ctx, req.GetTopNAggregation())
 	return &databasev1.TopNAggregationRegistryServiceCreateResponse{
 		ModRevision: modRevision,
 	}, nil
@@ -955,7 +955,7 @@ func (ts *topNAggregationRegistryServer) Update(ctx context.Context,
 		recordRegistryErr(ts.metrics, err, g, "topn_aggregation", "update")
 		return nil, err
 	}
-	ts.warnTopNShardingKey(ctx, req.GetTopNAggregation())
+	ts.logTopNShardingKey(ctx, req.GetTopNAggregation())
 	return &databasev1.TopNAggregationRegistryServiceUpdateResponse{
 		ModRevision: modRevision,
 	}, nil

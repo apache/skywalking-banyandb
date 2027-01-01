@@ -1115,9 +1115,19 @@ func poisonValues(values [][]byte) {
 }
 
 type blockPointer struct {
+	// topNVersions has the version of each entry of the TopN results that the running merge has merged, by timestamp.
+	// The row has only the highest one, which must not make the entries of the older row look newer than they are.
+	topNVersions map[int64][]int64
 	block
 	bm  blockMetadata
 	idx int
+}
+
+func (bi *blockPointer) setTopNVersions(timestamp int64, versions []int64) {
+	if bi.topNVersions == nil {
+		bi.topNVersions = make(map[int64][]int64)
+	}
+	bi.topNVersions[timestamp] = versions
 }
 
 func (bi *blockPointer) updateMetadata() {
@@ -1202,6 +1212,14 @@ func (bi *blockPointer) append(b *blockPointer, offset int) {
 	bi.timestamps = append(bi.timestamps, b.timestamps[b.idx:offset]...)
 	assertIdxAndOffset("versions", len(b.versions), bi.idx, offset)
 	bi.versions = append(bi.versions, b.versions[b.idx:offset]...)
+	if len(b.topNVersions) == 0 {
+		return
+	}
+	for _, ts := range b.timestamps[b.idx:offset] {
+		if versions, ok := b.topNVersions[ts]; ok {
+			bi.setTopNVersions(ts, versions)
+		}
+	}
 }
 
 func fastTagAppend(bi, b *blockPointer, offset int) error {
@@ -1390,8 +1408,9 @@ func (bi *blockPointer) mergeAndAppendTopN(
 	decoder := GenerateTopNValuesDecoder()
 	defer ReleaseTopNValuesDecoder(decoder)
 
-	uTimestamp := uint64(right.timestamps[rightIdx])
 	leftVer, rightVer := left.versions[leftIdx], right.versions[rightIdx]
+	leftVersions := topNVersions{row: leftVer, entries: left.topNVersions[left.timestamps[leftIdx]]}
+	rightVersions := topNVersions{row: rightVer, entries: right.topNVersions[right.timestamps[rightIdx]]}
 
 	if len(bi.field.columns) == 0 {
 		for _, c := range right.field.columns {
@@ -1404,15 +1423,14 @@ func (bi *blockPointer) mergeAndAppendTopN(
 	}
 
 	for idx := range right.field.columns {
-		merged, mergeErr := MergeTopNBinaryValues(
+		merged, versions, mergeErr := joinTopNValues(
 			left.field.columns[idx].values[leftIdx],
 			right.field.columns[idx].values[rightIdx],
 			topN,
 			sort,
 			decoder,
-			uTimestamp,
-			leftVer,
-			rightVer,
+			leftVersions,
+			rightVersions,
 			fieldType,
 		)
 		if mergeErr != nil {
@@ -1422,15 +1440,19 @@ func (bi *blockPointer) mergeAndAppendTopN(
 		}
 
 		bi.field.columns[idx].values = append(bi.field.columns[idx].values, merged)
+		// A TopN result has one field.
+		if len(versions) > 0 {
+			bi.setTopNVersions(right.timestamps[rightIdx], versions)
+		}
 	}
 
-	if rightVer >= leftVer {
+	// A newer legacy row has no tags. Keep the series parameters for the next merge.
+	if right.hasTopNParameters(rightIdx) && (rightVer >= leftVer || !left.hasTopNParameters(leftIdx)) {
 		bi.appendTagFamilies(right, rightIdx+1)
-		bi.versions = append(bi.versions, rightVer)
 	} else {
 		bi.appendTagFamilies(left, leftIdx+1)
-		bi.versions = append(bi.versions, leftVer)
 	}
+	bi.versions = append(bi.versions, max(leftVer, rightVer))
 	bi.timestamps = append(bi.timestamps, right.timestamps[rightIdx])
 }
 
@@ -1461,8 +1483,30 @@ func (bi *blockPointer) isFull() bool {
 	return bi.bm.count >= maxBlockLength || bi.bm.uncompressedSizeBytes >= maxUncompressedBlockSize
 }
 
+// exceedsBlockLimits tells whether the rows are too many, or too large, for one block. Unlike isFull, it counts the rows
+// in memory instead of reading the metadata, which a merge doesn't update.
+func (bi *blockPointer) exceedsBlockLimits() bool {
+	return len(bi.timestamps) > maxBlockLength || bi.uncompressedSizeBytes() > maxUncompressedBlockSize
+}
+
+// topNRowSizeBytes returns the part of uncompressedSizeBytes that a row of a TopN block takes, names of tags included.
+func (bi *blockPointer) topNRowSizeBytes(row int) uint64 {
+	n := uint64(8 + 8) // timestamp and version
+	for _, family := range bi.tagFamilies {
+		n += uint64(len(family.name))
+		for _, c := range family.columns {
+			n += uint64(2*len(c.name) + len(c.values[row]))
+		}
+	}
+	for _, c := range bi.field.columns {
+		n += uint64(len(c.name) + len(c.values[row]))
+	}
+	return n
+}
+
 func (bi *blockPointer) reset() {
 	bi.idx = 0
+	bi.topNVersions = nil
 	bi.block.reset()
 	bi.bm.reset()
 }
