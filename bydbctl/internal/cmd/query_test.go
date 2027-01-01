@@ -43,6 +43,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	bydbqlv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/bydbql/v1"
+	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
@@ -182,6 +183,58 @@ func expectSameResult(g Gomega, addr, input string, compare func(g Gomega, plain
 		g.Expect(protojson.Unmarshal([]byte(line), row)).To(Succeed())
 	}
 	return entries
+}
+
+// lineBreakingTexts are stored values with the line breaks of YAML that are not "\n". If a printer misses these breaks, the
+// text after them is read as YAML: the quote of the first value then hides the rows up to the quote of the third one.
+var lineBreakingTexts = []string{"x\n\u2028k: \"", "victim", `end"`, "x\n\u2029y"}
+
+func textTag(text string) *modelv1.Tag {
+	return &modelv1.Tag{Key: "text", Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: text}}}}
+}
+
+func lineBreakingMeasureResult() *bydbqlv1.QueryResponse {
+	result := &measurev1.QueryResponse{Trace: &commonv1.Trace{}}
+	for _, text := range lineBreakingTexts {
+		result.DataPoints = append(result.DataPoints, &measurev1.DataPoint{
+			TagFamilies: []*modelv1.TagFamily{{Name: "default", Tags: []*modelv1.Tag{textTag(text)}}},
+		})
+		result.Trace.Spans = append(result.Trace.Spans, &commonv1.Span{Message: text})
+	}
+	return &bydbqlv1.QueryResponse{Result: &bydbqlv1.QueryResponse_MeasureResult{MeasureResult: result}}
+}
+
+func lineBreakingTraceResult() *bydbqlv1.QueryResponse {
+	result := &tracev1.QueryResponse{TraceQueryResult: &commonv1.Trace{}}
+	for _, text := range lineBreakingTexts {
+		result.Traces = append(result.Traces, &tracev1.Trace{Spans: []*tracev1.Span{{Tags: []*modelv1.Tag{textTag(text)}}}})
+		result.TraceQueryResult.Spans = append(result.TraceQueryResult.Spans, &commonv1.Span{Message: text})
+	}
+	return &bydbqlv1.QueryResponse{Result: &bydbqlv1.QueryResponse_TraceResult{TraceResult: result}}
+}
+
+// streamOf returns the events that stream a measure or trace result.
+func streamOf(result *bydbqlv1.QueryResponse) []*bydbqlv1.StreamQueryResponse {
+	header := &bydbqlv1.StreamQueryHeader{
+		Header:     &modelv1.StreamHeader{ResultSemantics: modelv1.StreamResultSemantics_STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT},
+		ResultType: bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_MEASURE,
+	}
+	chunk := &bydbqlv1.StreamQueryResponse{Event: &bydbqlv1.StreamQueryResponse_MeasureChunk{
+		MeasureChunk: &measurev1.DataPointChunk{DataPoints: result.GetMeasureResult().GetDataPoints()},
+	}}
+	executionTrace := result.GetMeasureResult().GetTrace()
+	if traces := result.GetTraceResult(); traces != nil {
+		header.ResultType = bydbqlv1.StreamQueryResultType_STREAM_QUERY_RESULT_TYPE_TRACE
+		chunk.Event = &bydbqlv1.StreamQueryResponse_TraceChunk{TraceChunk: &tracev1.TraceChunk{Traces: traces.GetTraces()}}
+		executionTrace = traces.GetTraceQueryResult()
+	}
+	return []*bydbqlv1.StreamQueryResponse{
+		{Event: &bydbqlv1.StreamQueryResponse_Header{Header: header}},
+		chunk,
+		{Event: &bydbqlv1.StreamQueryResponse_Trailer{Trailer: &modelv1.StreamTrailer{
+			TraceQueryResult: executionTrace, Completion: modelv1.StreamCompletion_STREAM_COMPLETION_EXHAUSTED,
+		}}},
+	}
 }
 
 var _ = Describe("BydbQL query", Ordered, func() {
@@ -328,6 +381,37 @@ var _ = Describe("BydbQL query", Ordered, func() {
 		Expect(err).To(MatchError(ContainSubstring("unexpected event")))
 		Expect(err).To(MatchError(ContainSubstring("the 2 rows already printed are an incomplete result")))
 	})
+
+	DescribeTable("keeps stored text with unusual line breaks inside its value", func(
+		result *bydbqlv1.QueryResponse, compare func(g Gomega, plain, streamed, messages string) int, row proto.Message,
+	) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer GinkgoRecover()
+			if r.URL.Path != streamPath {
+				body, err := protojson.Marshal(result)
+				Expect(err).NotTo(HaveOccurred())
+				_, err = w.Write(body)
+				Expect(err).NotTo(HaveOccurred())
+				return
+			}
+			for _, event := range streamOf(result) {
+				line, err := protojson.Marshal(event)
+				Expect(err).NotTo(HaveOccurred())
+				_, err = fmt.Fprintf(w, `{"result":%s}`+"\n", line)
+				Expect(err).NotTo(HaveOccurred())
+			}
+		}))
+		defer server.Close()
+		Expect(expectSameResult(Default, server.URL, limited, compare, row)).To(Equal(len(lineBreakingTexts)))
+
+		var streamed bytes.Buffer
+		_, err := runQuery(context.Background(), &streamed, server.URL, limited, "--stream")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cmp.Diff(result, resultOf(streamed.String()), protocmp.Transform())).To(BeEmpty())
+	},
+		Entry("trace", lineBreakingTraceResult(), expectSameTraces, &tracev1.Trace{}),
+		Entry("measure", lineBreakingMeasureResult(), expectSameMeasureResult, &measurev1.DataPoint{}),
+	)
 
 	It("cancels the request", func() {
 		ctx, cancel := context.WithCancel(context.Background())

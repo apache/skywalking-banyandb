@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -227,7 +228,7 @@ func (p *streamPrinter) open(rows string) error {
 	if p.index > 0 {
 		separator = "---\n"
 	}
-	statuses, err := yamlField("groupStatuses", p.groupStatuses)
+	statuses, err := p.yamlField("groupStatuses", p.groupStatuses)
 	if err != nil {
 		return err
 	}
@@ -236,11 +237,20 @@ func (p *streamPrinter) open(rows string) error {
 }
 
 // yamlField renders a field of the result. An absent value is null.
-func yamlField(name string, value json.RawMessage) ([]byte, error) {
+func (p *streamPrinter) yamlField(name string, value json.RawMessage) ([]byte, error) {
 	if len(value) == 0 {
 		value = json.RawMessage("null")
 	}
-	object, err := json.Marshal(map[string]json.RawMessage{name: value})
+	return yamlBelow(map[string]json.RawMessage{name: value}, p.result.name)
+}
+
+// yamlBelow renders value as it is in a document below the nested keys, without the lines of the keys. The text must not
+// be indented afterwards: YAML has more line breaks than "\n", and stored text after a missed one would be read as YAML.
+func yamlBelow(value any, keys ...string) ([]byte, error) {
+	for _, key := range slices.Backward(keys) {
+		value = map[string]any{key: value}
+	}
+	object, err := json.Marshal(value)
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +258,10 @@ func yamlField(name string, value json.RawMessage) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return indentYAML(text), nil
+	for range keys {
+		_, text, _ = bytes.Cut(text, []byte("\n"))
+	}
+	return text, nil
 }
 
 func (p *streamPrinter) printRows(rows []json.RawMessage) error {
@@ -263,11 +276,11 @@ func (p *streamPrinter) printRows(rows []json.RawMessage) error {
 			}
 			text.WriteByte('\n')
 		} else {
-			item, err := yaml.JSONToYAML(bytes.Join([][]byte{[]byte("["), row, []byte("]")}, nil))
+			item, err := yamlBelow([]json.RawMessage{row}, p.result.name, p.result.rows)
 			if err != nil {
 				return err
 			}
-			text.Write(indentYAML(item))
+			text.Write(item)
 		}
 		if _, err := p.w.Write(text.Bytes()); err != nil {
 			return err
@@ -285,22 +298,10 @@ func (p *streamPrinter) finish(executionTrace json.RawMessage) error {
 	if err := p.open(" []"); err != nil {
 		return err
 	}
-	text, err := yamlField(p.result.executionTrace, executionTrace)
+	text, err := p.yamlField(p.result.executionTrace, executionTrace)
 	if err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(p.w, "%s\n", text)
 	return err
-}
-
-// indentYAML moves a block two columns to the right.
-func indentYAML(block []byte) []byte {
-	var out bytes.Buffer
-	for line := range bytes.Lines(block) {
-		if len(bytes.TrimSpace(line)) > 0 {
-			out.WriteString("  ")
-		}
-		out.Write(line)
-	}
-	return out.Bytes()
 }
