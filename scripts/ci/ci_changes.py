@@ -96,6 +96,11 @@ PATH_CHECKS = {
 }
 # No other check reads these, so a push to a pull request builds the images for them.
 IMAGE_BUILD_FILES = ("scripts/build/docker.mk", "scripts/build/dockerfiles/", ".github/workflows/test-images.yml")
+# The suites that each integration workflow runs.
+INTEGRATION_SUITES = {
+    "standalone": ("test/integration/standalone/",),
+    "distributed": ("test/integration/distributed/", "test/integration/handoff"),
+}
 # A longer package list would not fit the timeout of the single job that runs it.
 MAX_PACKAGES = 8
 
@@ -214,8 +219,8 @@ def classify(paths, root=ROOT):
     for component in ("bydbctl", "fodc"):
         if any(package.startswith(component + "/") for package in tested):
             selected[f"test_{component}"] = "all"
-    for mode in ("standalone", "distributed"):
-        selected[mode] = packages(tested, f"test/integration/{mode}/")
+    for mode, suites in INTEGRATION_SUITES.items():
+        selected[mode] = packages(tested, *suites)
     return selected
 
 

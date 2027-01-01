@@ -58,7 +58,7 @@ jobs:
       pkg: >-
         ${{ matrix.lane == 'Query' && './test/integration/distributed/query/... ./test/integration/distributed/query_budget/... ./test/integration/distributed/querybench/...'
         || matrix.lane == 'Multi Segments' && './test/integration/distributed/multi_segments/...'
-        || matrix.lane == 'Streaming' && format('./test/integration/distributed/stream_stream/... ./test/integration/distributed/trace_stream/... ./test/integration/distributed/measure_stream/... ./test/integration/distributed/capacity/...{0}', inputs.skip-packages == '' && ' ./test/integration/distributed/backup/...' || '')
+        || matrix.lane == 'Streaming' && format('./test/integration/distributed/stream_stream/... ./test/integration/distributed/trace_stream/... ./test/integration/distributed/measure_stream/... ./test/integration/distributed/capacity/... ./test/integration/handoff/...{0}', inputs.skip-packages == '' && ' ./test/integration/distributed/backup/...' || '')
         || './test/integration/distributed/...' }}
       coverage-flag: integration-distributed
       timezone: ${{ matrix.tz }}
