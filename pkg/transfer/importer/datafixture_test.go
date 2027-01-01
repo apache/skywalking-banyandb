@@ -79,10 +79,10 @@ func dataSchemas() *Schemas {
 	} {
 		s.Groups[g.GetMetadata().GetName()] = g
 	}
-	s.Streams[ResourceKey{"sw_stream", "log"}] = testStream("sw_stream", "log")
-	s.Measures[ResourceKey{"sw_metric", "cpm"}] = testMeasure("sw_metric", "cpm")
-	s.Measures[ResourceKey{"sw_metric", csvfmt.TopNResultMeasure}] = testTopNResult("sw_metric")
-	s.Properties[ResourceKey{"sw_prop", "ui"}] = testProperty("sw_prop", "ui")
+	s.Streams[ResourceKey{Group: "sw_stream", Name: "log"}] = testStream("sw_stream", "log")
+	s.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}] = testMeasure("sw_metric", "cpm")
+	s.Measures[ResourceKey{Group: "sw_metric", Name: csvfmt.TopNResultMeasure}] = testTopNResult("sw_metric")
+	s.Properties[ResourceKey{Group: "sw_prop", Name: "ui"}] = testProperty("sw_prop", "ui")
 	return &s
 }
 
@@ -122,9 +122,9 @@ func writeDataArtifactFrom(t *testing.T, s *Schemas, measureRows ...cells) strin
 	dir := t.TempDir()
 	byKind := map[string][]proto.Message{
 		schemasync.KindGroup:    {s.Groups["sw_metric"], s.Groups["sw_prop"], s.Groups["sw_stream"]},
-		schemasync.KindStream:   {s.Streams[ResourceKey{"sw_stream", "log"}]},
-		schemasync.KindMeasure:  {s.Measures[ResourceKey{"sw_metric", "cpm"}], s.Measures[ResourceKey{"sw_metric", csvfmt.TopNResultMeasure}]},
-		schemasync.KindProperty: {s.Properties[ResourceKey{"sw_prop", "ui"}]},
+		schemasync.KindStream:   {s.Streams[ResourceKey{Group: "sw_stream", Name: "log"}]},
+		schemasync.KindMeasure:  {s.Measures[ResourceKey{Group: "sw_metric", Name: "cpm"}], s.Measures[ResourceKey{Group: "sw_metric", Name: csvfmt.TopNResultMeasure}]},
+		schemasync.KindProperty: {s.Properties[ResourceKey{Group: "sw_prop", Name: "ui"}]},
 	}
 	m := &manifest.Manifest{
 		Format: "csv", ArtifactVersion: 1, ExportedAt: "2026-10-17T00:00:00Z",

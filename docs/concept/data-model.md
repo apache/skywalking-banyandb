@@ -79,11 +79,9 @@ tag_families:
 fields:
   - name: total
     field_type: FIELD_TYPE_INT
-    encoding_method: ENCODING_METHOD_GORILLA
     compression_method: COMPRESSION_METHOD_ZSTD
   - name: value
     field_type: FIELD_TYPE_INT
-    encoding_method: ENCODING_METHOD_GORILLA
     compression_method: COMPRESSION_METHOD_ZSTD
 entity:
   tag_names:
@@ -123,12 +121,11 @@ functions to them.
 - **DATA_BINARY** : Raw binary
 - **FLOAT** : 64 bits double-precision floating-point number
 
-`Measure` declares the following encoding/compression options on each field:
+`Measure` retains `encoding_method` and its enum values for compatibility with existing schemas. The field is deprecated and ignored; omit it from new schemas. The engine selects encoding automatically.
 
-- **GORILLA** (`encoding_method`) : a lossless encoding hint for numerical sequences with similar values.
-- **ZSTD** (`compression_method`) : Zstandard, a real-time compression algorithm with high compression ratios.
+`Measure` declares **ZSTD** (`compression_method`): Zstandard, a real-time compression algorithm with high compression ratios.
 
-> **How values are actually encoded on disk.** These two enums are schema-level *hints*; the columnar storage engine selects the concrete encoding from the value type and data shape, not from the enum. Numeric (`INT`/`FLOAT`) field columns are delta / delta-of-delta / const encoded with zigzag-varint (floats are first converted to a decimal-int mantissa + exponent); non-numeric columns use dictionary or plain encoding. ZSTD is applied generically by a size threshold (whole index blocks and byte payloads ≥ 128 bytes), not per field. See [Storage & File Format](storage-and-format.md#7-encoding--compression-primitives-shared) for the exact scheme.
+> **How values are actually encoded on disk.** The columnar storage engine selects the concrete encoding from the value type and data shape. Numeric (`INT`/`FLOAT`) field columns are delta / delta-of-delta / const encoded with zigzag-varint (floats are first converted to a decimal-int mantissa + exponent); non-numeric columns use dictionary or plain encoding. ZSTD is applied generically by a size threshold (whole index blocks and byte payloads ≥ 128 bytes), not per field. See [Storage & File Format](storage-and-format.md#7-encoding--compression-primitives-shared) for the exact scheme.
 
 Another option named `interval` indicates the time range between two adjacent data points in a time series and implies that all data points belonging to the same time series are distributed based on a fixed interval. A better practice for naming a measure is to append the interval literal to the tail, for example, `service_cpm_minute`.
 
@@ -193,6 +190,29 @@ The pre-calculated ranking is approximate. A window is stored several times whil
 To get a more accurate ranking, raise `counters_number`: the more entities a result holds, the more of them have their latest value in it. If `counters_number` is not smaller than the number of entities in the group, no entity is pushed out, and no old value remains for this reason. The price is more memory and larger stored results. BanyanDB doesn't store the entities that have left the ranking to correct their earlier values, because the size of a result would then depend on how often the ranking changes and no longer on `counters_number`.
 
 `lru_size` is a late data optimizing flag. The higher the number, the more late data, but the more memory space is consumed.
+
+##### Group-by tags and the sharding key
+
+The liaison which ranks a data point is chosen by the shard of that data point, and the shard comes from the source measure's `sharding_key`, or from its `entity` if the measure has no `sharding_key`. So `group_by_tag_names` decides how many liaisons rank a group:
+
+- If it contains all of these tags, all data points of a group are on one shard, and one liaison ranks the whole group.
+- Otherwise, a group spans shards, and several liaisons can each rank a part of it. They store their results for a window under the same series and timestamp, and compaction joins them: it keeps the newest value of each entity, then the best `counters_number` entities.
+
+For a measure with the entity `(service_id, entity_id)`:
+
+| `sharding_key` | `group_by_tag_names` | Who ranks a group |
+|---|---|---|
+| `service_id` | `service_id` | One liaison |
+| `service_id` | `service_id`, `entity_id` | One liaison |
+| `service_id` | `attr0`, or empty | Several liaisons: `service_id` is missing |
+| not set | `service_id` | Several liaisons: `entity_id` is missing |
+
+Both kinds are valid. The second one takes more CPU on the data nodes, because joining two results means to decode, sort and encode them, so prefer the first one if it answers the same question. BanyanDB logs a message for the second kind when the aggregation is created or updated, and when an update of the source measure changes its sharding key. A group with a single shard doesn't need to join results.
+
+There are two limits:
+
+- Results are joined with the version of each entity only within one compaction. If a later compaction joins the outcome with an older result that was not part of it, an entity can keep an outdated value for that window.
+- If one liaison ranks a whole group, compaction keeps the newest result instead of joining. A window may then miss entries when a liaison restarts, joins or leaves during the window. This case is possible but hasn't been tested.
 
 A TopN query with an aggregation function (`AGGREGATE BY` in BydbQL) aggregates every stored value of an entity in the time range, then ranks the entities by the aggregated value. It can only aggregate what the windows retained: `COUNT`, for example, counts the windows in which an entity made the stored list. In a cluster, a query aggregates within one TopN group: all the windows of one group-by value in one lifecycle stage are stored on one shard. When a query reads one lifecycle stage of one group and its conditions pin every tag in `group_by_tag_names` (or the TopN has no `group_by_tag_names`), each data node aggregates its shards and returns its local top N, which the liaison merges into the exact result. Any other query spreads an entity's windows over several shards: a query spanning several lifecycle stages (or groups) finds each group-by value on one shard per stage, and a query without conditions reads every group-by value, each on its own shard, while an entity can be reported under several of them. Each shard then returns its best `counters_number` entities with their partial aggregates, and the merged result is exact as long as no shard holds more entities than that in the range, approximate otherwise. TopN result rows written before 0.12.0 were placed on the shard of a window's last-ranked entity, so these guarantees hold only for TopN data written by 0.12.0 or later.
 

@@ -197,23 +197,6 @@ func deriveMergedRuleToTag(measures []*databasev1.Measure, rules []*databasev1.I
 	return out
 }
 
-// fieldTypeToValueType maps the schema FieldType enum to the storage ValueType
-// used by dumpmeasure.DecodeFieldValue.
-func fieldTypeToValueType(t databasev1.FieldType) pbv1.ValueType {
-	switch t {
-	case databasev1.FieldType_FIELD_TYPE_STRING:
-		return pbv1.ValueTypeStr
-	case databasev1.FieldType_FIELD_TYPE_INT:
-		return pbv1.ValueTypeInt64
-	case databasev1.FieldType_FIELD_TYPE_FLOAT:
-		return pbv1.ValueTypeFloat64
-	case databasev1.FieldType_FIELD_TYPE_DATA_BINARY:
-		return pbv1.ValueTypeBinaryData
-	default:
-		return pbv1.ValueTypeUnknown
-	}
-}
-
 // buildEntityTagIndex maps Entity.TagNames positionally onto the decoded
 // EntityValues so the per-tag builders can backfill entity tags that live
 // neither in the column store nor in the IndexResolver output.
@@ -292,7 +275,7 @@ func buildMeasureFields(specs []*databasev1.FieldSpec, row dumpmeasure.Row) []*m
 		}
 		vt, hasType := row.FieldTypes[spec.Name]
 		if !hasType {
-			vt = fieldTypeToValueType(spec.FieldType)
+			vt = pbv1.FieldTypeToValueType(spec.FieldType)
 		}
 		out = append(out, dumpmeasure.DecodeFieldValue(vt, raw))
 	}

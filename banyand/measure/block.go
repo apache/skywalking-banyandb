@@ -477,6 +477,9 @@ var blockPool = pool.Register[*block]("measure-block")
 // until the last batch that holds it is released.
 type blockCursor struct {
 	schemaTagTypes map[string]pbv1.ValueType
+	// schemaFieldTypes holds the current type of each field. A block that stores a field with another type
+	// was written before the field was recreated, and its values read as null.
+	schemaFieldTypes map[string]pbv1.ValueType
 	// res is the scan's memory reservation for this cursor, released when the
 	// last reference goes (see releaseBlockCursor). It is nil outside a window scan.
 	res *scanReservation
@@ -529,6 +532,7 @@ func (bc *blockCursor) reset() {
 	bc.tagProjection = bc.tagProjection[:0]
 	bc.fieldProjection = bc.fieldProjection[:0]
 	bc.schemaTagTypes = nil
+	bc.schemaFieldTypes = nil
 
 	bc.timestamps = bc.timestamps[:0]
 	bc.versions = bc.versions[:0]
@@ -550,6 +554,7 @@ func (bc *blockCursor) init(p *part, bm *blockMetadata, queryOpts queryOptions) 
 	bc.tagProjection = queryOpts.TagProjection
 	bc.fieldProjection = queryOpts.FieldProjection
 	bc.schemaTagTypes = queryOpts.schemaTagTypes
+	bc.schemaFieldTypes = queryOpts.schemaFieldTypes
 }
 
 func (bc *blockCursor) copyAllTo(r *model.MeasureResult, storedIndexValue map[common.SeriesID]map[string]*modelv1.TagValue,
@@ -861,6 +866,23 @@ func (bc *blockCursor) replace(r *model.MeasureResult, storedIndexValue map[comm
 	}
 }
 
+// projectFieldColumns returns the stored column to read for each projected field. A field that the block does
+// not store, or stores with another type than the schema has now, gets a column of unknown type, which reads as null.
+func projectFieldColumns(projection []string, stored []columnMetadata, schemaTypes map[string]pbv1.ValueType) []columnMetadata {
+	columns := make([]columnMetadata, len(projection))
+	for i, name := range projection {
+		columns[i] = columnMetadata{name: name, valueType: pbv1.ValueTypeUnknown}
+		schemaType, hasSchemaType := schemaTypes[name]
+		for j := range stored {
+			if stored[j].name == name && (!hasSchemaType || stored[j].valueType == schemaType) {
+				columns[i] = stored[j]
+				break
+			}
+		}
+	}
+	return columns
+}
+
 // loadData reads the cursor's block into tmpBlock and copies the rows inside the
 // query time range into bc. typedNumeric keeps null-free int64/float64 columns in
 // their typed form; pass true only when every reader of bc is a batch reader
@@ -870,21 +892,7 @@ func (bc *blockCursor) loadData(tmpBlock *block, typedNumeric bool) bool {
 		bc.boundDecodeBacking(tmpBlock)
 	}
 	tmpBlock.reset()
-	cfm := make([]columnMetadata, 0, len(bc.fieldProjection))
-NEXT_FIELD:
-	for _, fp := range bc.fieldProjection {
-		for _, cm := range bc.bm.field.columnMetadata {
-			if cm.name == fp {
-				cfm = append(cfm, cm)
-				continue NEXT_FIELD
-			}
-		}
-		cfm = append(cfm, columnMetadata{
-			name:      fp,
-			valueType: pbv1.ValueTypeUnknown,
-		})
-	}
-	bc.bm.field.columnMetadata = cfm
+	bc.bm.field.columnMetadata = projectFieldColumns(bc.fieldProjection, bc.bm.field.columnMetadata, bc.schemaFieldTypes)
 	bc.bm.tagProjection = bc.tagProjection
 	var tf map[string]*dataBlock
 	for _, tp := range bc.tagProjection {
@@ -1115,9 +1123,19 @@ func poisonValues(values [][]byte) {
 }
 
 type blockPointer struct {
+	// topNVersions has the version of each entry of the TopN results that the running merge has merged, by timestamp.
+	// The row has only the highest one, which must not make the entries of the older row look newer than they are.
+	topNVersions map[int64][]int64
 	block
 	bm  blockMetadata
 	idx int
+}
+
+func (bi *blockPointer) setTopNVersions(timestamp int64, versions []int64) {
+	if bi.topNVersions == nil {
+		bi.topNVersions = make(map[int64][]int64)
+	}
+	bi.topNVersions[timestamp] = versions
 }
 
 func (bi *blockPointer) updateMetadata() {
@@ -1202,6 +1220,14 @@ func (bi *blockPointer) append(b *blockPointer, offset int) {
 	bi.timestamps = append(bi.timestamps, b.timestamps[b.idx:offset]...)
 	assertIdxAndOffset("versions", len(b.versions), bi.idx, offset)
 	bi.versions = append(bi.versions, b.versions[b.idx:offset]...)
+	if len(b.topNVersions) == 0 {
+		return
+	}
+	for _, ts := range b.timestamps[b.idx:offset] {
+		if versions, ok := b.topNVersions[ts]; ok {
+			bi.setTopNVersions(ts, versions)
+		}
+	}
 }
 
 func fastTagAppend(bi, b *blockPointer, offset int) error {
@@ -1390,8 +1416,9 @@ func (bi *blockPointer) mergeAndAppendTopN(
 	decoder := GenerateTopNValuesDecoder()
 	defer ReleaseTopNValuesDecoder(decoder)
 
-	uTimestamp := uint64(right.timestamps[rightIdx])
 	leftVer, rightVer := left.versions[leftIdx], right.versions[rightIdx]
+	leftVersions := topNVersions{row: leftVer, entries: left.topNVersions[left.timestamps[leftIdx]]}
+	rightVersions := topNVersions{row: rightVer, entries: right.topNVersions[right.timestamps[rightIdx]]}
 
 	if len(bi.field.columns) == 0 {
 		for _, c := range right.field.columns {
@@ -1404,15 +1431,14 @@ func (bi *blockPointer) mergeAndAppendTopN(
 	}
 
 	for idx := range right.field.columns {
-		merged, mergeErr := MergeTopNBinaryValues(
+		merged, versions, mergeErr := joinTopNValues(
 			left.field.columns[idx].values[leftIdx],
 			right.field.columns[idx].values[rightIdx],
 			topN,
 			sort,
 			decoder,
-			uTimestamp,
-			leftVer,
-			rightVer,
+			leftVersions,
+			rightVersions,
 			fieldType,
 		)
 		if mergeErr != nil {
@@ -1422,15 +1448,19 @@ func (bi *blockPointer) mergeAndAppendTopN(
 		}
 
 		bi.field.columns[idx].values = append(bi.field.columns[idx].values, merged)
+		// A TopN result has one field.
+		if len(versions) > 0 {
+			bi.setTopNVersions(right.timestamps[rightIdx], versions)
+		}
 	}
 
-	if rightVer >= leftVer {
+	// A newer legacy row has no tags. Keep the series parameters for the next merge.
+	if right.hasTopNParameters(rightIdx) && (rightVer >= leftVer || !left.hasTopNParameters(leftIdx)) {
 		bi.appendTagFamilies(right, rightIdx+1)
-		bi.versions = append(bi.versions, rightVer)
 	} else {
 		bi.appendTagFamilies(left, leftIdx+1)
-		bi.versions = append(bi.versions, leftVer)
 	}
+	bi.versions = append(bi.versions, max(leftVer, rightVer))
 	bi.timestamps = append(bi.timestamps, right.timestamps[rightIdx])
 }
 
@@ -1461,8 +1491,30 @@ func (bi *blockPointer) isFull() bool {
 	return bi.bm.count >= maxBlockLength || bi.bm.uncompressedSizeBytes >= maxUncompressedBlockSize
 }
 
+// exceedsBlockLimits tells whether the rows are too many, or too large, for one block. Unlike isFull, it counts the rows
+// in memory instead of reading the metadata, which a merge doesn't update.
+func (bi *blockPointer) exceedsBlockLimits() bool {
+	return len(bi.timestamps) > maxBlockLength || bi.uncompressedSizeBytes() > maxUncompressedBlockSize
+}
+
+// topNRowSizeBytes returns the part of uncompressedSizeBytes that a row of a TopN block takes, names of tags included.
+func (bi *blockPointer) topNRowSizeBytes(row int) uint64 {
+	n := uint64(8 + 8) // timestamp and version
+	for _, family := range bi.tagFamilies {
+		n += uint64(len(family.name))
+		for _, c := range family.columns {
+			n += uint64(2*len(c.name) + len(c.values[row]))
+		}
+	}
+	for _, c := range bi.field.columns {
+		n += uint64(len(c.name) + len(c.values[row]))
+	}
+	return n
+}
+
 func (bi *blockPointer) reset() {
 	bi.idx = 0
+	bi.topNVersions = nil
 	bi.block.reset()
 	bi.bm.reset()
 }

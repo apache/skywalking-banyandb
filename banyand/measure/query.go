@@ -72,7 +72,8 @@ type Measure interface {
 var _ Measure = (*measure)(nil)
 
 type queryOptions struct {
-	schemaTagTypes map[string]pbv1.ValueType
+	schemaTagTypes   map[string]pbv1.ValueType
+	schemaFieldTypes map[string]pbv1.ValueType
 	model.MeasureQueryOptions
 	vectorized   vmeasure.VectorizedConfig
 	minTimestamp int64
@@ -143,7 +144,7 @@ func (m *measure) Query(ctx context.Context, mqo model.MeasureQueryOptions) (mqr
 			"group":   m.group,
 			"measure": mqo.Name,
 		})
-		return m.buildIndexQueryResult(ctx, mqo, segments)
+		return m.buildIndexQueryResult(ctx, mqo, segments, tsdb.ShardNum())
 	}
 
 	if validateErr := validateMeasureEntities(mqo); validateErr != nil {
@@ -172,6 +173,25 @@ func (m *measure) Query(ctx context.Context, mqo model.MeasureQueryOptions) (mqr
 	segmentsNeedRelease = false
 	m.finishResult(result, mqo)
 	return result, nil
+}
+
+// schemaValueTypes returns the type the schema has now for each tag and field.
+func schemaValueTypes(schema *databasev1.Measure) (tagTypes, fieldTypes map[string]pbv1.ValueType) {
+	tagTypes = make(map[string]pbv1.ValueType)
+	for _, tf := range schema.GetTagFamilies() {
+		for _, tag := range tf.GetTags() {
+			if vt := pbv1.TagValueSpecToValueType(tag.GetType()); vt != pbv1.ValueTypeUnknown {
+				tagTypes[tag.GetName()] = vt
+			}
+		}
+	}
+	fieldTypes = make(map[string]pbv1.ValueType, len(schema.GetFields()))
+	for _, field := range schema.GetFields() {
+		if vt := pbv1.FieldTypeToValueType(field.GetFieldType()); vt != pbv1.ValueTypeUnknown {
+			fieldTypes[field.GetName()] = vt
+		}
+	}
+	return tagTypes, fieldTypes
 }
 
 // queryRound runs the series search and the block scan of a normal-mode query once, with the series search limited to
@@ -212,20 +232,13 @@ func (m *measure) queryRound(ctx context.Context, mqo model.MeasureQueryOptions,
 	}()
 	mqo.TagProjection = newTagProjection
 
-	schemaTagTypes := make(map[string]pbv1.ValueType)
-	for _, tf := range m.schema.GetTagFamilies() {
-		for _, tag := range tf.GetTags() {
-			vt := pbv1.TagValueSpecToValueType(tag.GetType())
-			if vt != pbv1.ValueTypeUnknown {
-				schemaTagTypes[tag.GetName()] = vt
-			}
-		}
-	}
+	schemaTagTypes, schemaFieldTypes := schemaValueTypes(m.schema)
 
 	var parts []partRef
 	qo := queryOptions{
 		MeasureQueryOptions: mqo,
 		schemaTagTypes:      schemaTagTypes,
+		schemaFieldTypes:    schemaFieldTypes,
 		minTimestamp:        mqo.TimeRange.Start.UnixNano(),
 		maxTimestamp:        mqo.TimeRange.End.UnixNano(),
 		vectorized:          m.vectorized,
@@ -548,7 +561,7 @@ func (m *measure) buildStoredIndexValue(
 }
 
 func (m *measure) buildIndexQueryResult(ctx context.Context, mqo model.MeasureQueryOptions,
-	segments []storage.Segment[*tsTable, option],
+	segments []storage.Segment[*tsTable, option], shardNum uint32,
 ) (model.MeasureQueryResult, error) {
 	defer func() {
 		for i := range segments {
@@ -576,6 +589,7 @@ func (m *measure) buildIndexQueryResult(ctx context.Context, mqo model.MeasureQu
 		return nil, projectionErr
 	}
 	r.tfl = projection.TagFamilies
+	r.shardRouter = newIndexShardRouter(m.schema, is.fieldIndexLocation, shardNum, &projection)
 	opts := storage.IndexSearchOpts{
 		Criteria:             mqo.Criteria,
 		PatternRequests:      mqo.PatternRequests,
@@ -1171,6 +1185,7 @@ type indexSortResult struct {
 	batchSchema *vectorized.BatchSchema
 	tfl         []document.TagFamilyLocation
 	segResults  segResultHeap
+	shardRouter indexShardRouter
 }
 
 // Pull implements model.MeasureQueryResult.
@@ -1203,5 +1218,7 @@ func (iqr *indexSortResult) Pull() *model.MeasureResult {
 func (iqr *indexSortResult) Release() {}
 
 func (iqr *indexSortResult) copyTo(src *segResult) *model.MeasureResult {
-	return document.BuildRow(iqr.tfl, segRow{sr: src, i: src.I}, mustDecodeIndexedTagValue)
+	r := document.BuildRow(iqr.tfl, segRow{sr: src, i: src.I}, mustDecodeIndexedTagValue)
+	r.ShardIDs = []common.ShardID{iqr.shardRouter.locate(src, src.I)}
+	return r
 }

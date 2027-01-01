@@ -16,13 +16,8 @@
 
 name: publish-docker
 
+# test-images.yml builds the images that a pull request can break.
 on:
-  pull_request:
-    paths-ignore:
-      - 'canopy/**'
-      - 'docs/**'
-      - '**.md'
-      - '.github/workflows/canopy.yml'
   push:
     branches:
       - main
@@ -57,10 +52,6 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             release_tag="${{ inputs.tag }}"
-          elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            echo "HUB=ghcr.io/apache" >> "$GITHUB_ENV"
-            echo "TAG=${{ github.sha }}" >> "$GITHUB_ENV"
-            exit 0
           else
             echo "HUB=ghcr.io/apache" >> "$GITHUB_ENV"
             echo "DOCKER_REGISTRY=ghcr.io" >> "$GITHUB_ENV"
@@ -94,8 +85,7 @@ jobs:
       - name: Generate codes
         run: make generate
       - name: Build Linux binaries
-        run: |
-          TARGET_OS=linux PLATFORMS=linux/amd64,linux/arm64 make release
+        run: TARGET_OS=linux PLATFORMS=linux/amd64,linux/arm64 make release
       # Regression gate (Critic Major #2 / plugin-packaging DD6): the default
       # banyand-server binary must stay CGO_ENABLED=0 and statically linked —
       # a Go plugin host requires CGO+dynamic linking, so any accidental drift
@@ -128,24 +118,13 @@ jobs:
               fi
             done
           done
-      - name: Build docker image
-        if: github.event_name == 'pull_request'
-        run: |
-          make docker.build || make docker.build
-          BINARYTYPE=slim make -C banyand docker || BINARYTYPE=slim make -C banyand docker
-          PLATFORMS=linux/amd64 make -C canopy docker || PLATFORMS=linux/amd64 make -C canopy docker
-          make -C test/docker build || make -C test/docker build
-          make -C mcp docker || make -C mcp docker
-          docker image ls
       - name: Log in to the Container registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: github.event_name != 'pull_request'
         with:
           registry: ${{ env.DOCKER_REGISTRY }}
           username: ${{ env.DOCKER_USERNAME }}
           password: ${{ env.DOCKER_PASSWORD }}
       - name: Push docker image
-        if: github.event_name != 'pull_request'
         run: |
           if [[ "$HUB" == "apache" ]]; then
             PLATFORMS=linux/amd64,linux/arm64 make -C banyand docker.push
@@ -184,7 +163,7 @@ jobs:
   # a same-artifact swap, not a scope change. Revisit this number after the
   # first real arm64 run.
   push-banyandb-plugins-image:
-    if: github.repository == 'apache/skywalking-banyandb' && (github.event_name == 'pull_request' || github.event_name == 'push')
+    if: github.repository == 'apache/skywalking-banyandb' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -199,11 +178,6 @@ jobs:
       - name: Set publish environment
         shell: bash
         run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            echo "HUB=ghcr.io/apache" >> "$GITHUB_ENV"
-            echo "TAG=${{ github.sha }}" >> "$GITHUB_ENV"
-            exit 0
-          fi
           echo "HUB=ghcr.io/apache" >> "$GITHUB_ENV"
           echo "DOCKER_REGISTRY=ghcr.io" >> "$GITHUB_ENV"
           echo "DOCKER_USERNAME=${{ github.actor }}" >> "$GITHUB_ENV"
@@ -232,21 +206,13 @@ jobs:
       - name: Build companion binaries (backup/restore/lifecycle/migration)
         run: |
           TARGET_OS=linux PLATFORMS=linux/amd64,linux/arm64 make release
-      - name: Build plugin images (host + carrier)
-        if: github.event_name == 'pull_request'
-        run: |
-          BINARYTYPE=plugins make -C banyand docker || BINARYTYPE=plugins make -C banyand docker
-          make -C banyand docker.plugins-carrier || make -C banyand docker.plugins-carrier
-          docker image ls
       - name: Log in to the Container registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: github.event_name != 'pull_request'
         with:
           registry: ${{ env.DOCKER_REGISTRY }}
           username: ${{ env.DOCKER_USERNAME }}
           password: ${{ env.DOCKER_PASSWORD }}
       - name: Push plugin images (host + carrier, same <sha> tag)
-        if: github.event_name != 'pull_request'
         run: |
           PLATFORMS=linux/amd64,linux/arm64 BINARYTYPE=plugins make -C banyand docker.push || \
             PLATFORMS=linux/amd64,linux/arm64 BINARYTYPE=plugins make -C banyand docker.push

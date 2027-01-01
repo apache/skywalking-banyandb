@@ -18,12 +18,19 @@ name: Test Pkg
 
 on:
   workflow_call:
+    inputs:
+      packages:
+        description: 'Space-separated test packages to run in one job instead of the lanes; empty runs the lanes'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   # The index packages are the slowest of ./pkg/... under the race detector, so they run in their own job. The other job
   # runs all of ./pkg/... except the sub-packages of pkg/index (pkg/index itself runs in both), so a package added
   # anywhere else, even next to it, is still tested without listing it here.
   test-pkg-index:
+    if: inputs.packages == ''
     uses: ./.github/workflows/test.yml
     with:
       test-name: Pkg Index Tests
@@ -32,10 +39,20 @@ jobs:
       pkg: ./pkg/index/...
       coverage-flag: pkg
   test-pkg:
+    if: inputs.packages == ''
     uses: ./.github/workflows/test.yml
     with:
       test-name: Pkg Tests
       options: --vv --fail-fast --label-filter \\!slow --skip-package=/pkg/index/
       timeout-minutes: 30
-      pkg: ./pkg/...
+      pkg: ./pkg/... ./plugins/...
+      coverage-flag: pkg
+  selected:
+    if: inputs.packages != ''
+    uses: ./.github/workflows/test.yml
+    with:
+      test-name: Pkg Tests - Selected
+      options: --vv --fail-fast --label-filter \\!slow
+      timeout-minutes: 30
+      pkg: ${{ inputs.packages }}
       coverage-flag: pkg

@@ -20,6 +20,7 @@ package bydbql
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/apache/skywalking-banyandb/pkg/query/ql"
@@ -177,6 +178,7 @@ func (m *MeasureTemplate) bindGroupKeys(bound *BoundQuery, functions *ql.Functio
 		if !group.computed {
 			continue
 		}
+		resolved = lowerDateTruncGroup(plan, index, resolved, functions)
 		definition, err := groupExpressionOutputColumn(group.column.Name, resolved.Type)
 		if err != nil {
 			return fmt.Errorf("GROUP BY expression: %w", err)
@@ -193,6 +195,54 @@ func (m *MeasureTemplate) bindGroupKeys(bound *BoundQuery, functions *ql.Functio
 		plan.GroupExpressions.Outputs = append(plan.GroupExpressions.Outputs, ql.ExpressionOutput{Expr: resolved, Column: definition})
 	}
 	return nil
+}
+
+// Only fixed UTC periods of the built-in time column have the same epoch
+// boundaries as a native bucket. Explicit buckets already own the single slot.
+func lowerDateTruncGroup(plan *ql.AggregatePlan, index int, expr *ql.Expression, functions *ql.FunctionRegistry) *ql.Expression {
+	if plan.TimeBucketWidth != "" || expr.Op != "call" || expr.Function != "DATE_TRUNC" {
+		return expr
+	}
+	// A custom registry can assign different semantics to the same function ID.
+	if functions != nil && *functions != *ql.DefaultFunctionRegistry() {
+		return expr
+	}
+	if !isUTCDateTruncOnTime(expr.Args) {
+		return expr
+	}
+	width, duration := dateTruncBucketWidth(expr.Args[0].Literal.String)
+	if width == "" {
+		return expr
+	}
+	plan.TimeBucketWidth, plan.TimeBucketIndex = width, index
+	plan.SuppressBucketTimestamp = true
+	return &ql.Expression{
+		Op: "time_bucket", Type: ql.ExpressionTimestamp, Args: []*ql.Expression{expr.Args[1]},
+		Literal: ql.ExpressionScalar{Int64: int64(duration)},
+	}
+}
+
+func isUTCDateTruncOnTime(args []*ql.Expression) bool {
+	ts := args[1]
+	if ts.Op != "column" || ts.Source.Role != vectorized.RoleTimestamp || args[0].Literal.Null {
+		return false
+	}
+	return len(args) == 2 || !args[2].Literal.Null && args[2].Literal.String == "UTC"
+}
+
+func dateTruncBucketWidth(unit string) (string, time.Duration) {
+	switch strings.ToLower(unit) {
+	case "second":
+		return "1s", time.Second
+	case "minute":
+		return "1m", time.Minute
+	case "hour":
+		return "1h", time.Hour
+	case "day":
+		return "1d", 24 * time.Hour
+	default:
+		return "", 0
+	}
 }
 
 func (m *MeasureTemplate) bindGroupOutputs(plan *ql.AggregatePlan, types []ql.ExpressionType) error {

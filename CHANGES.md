@@ -9,6 +9,7 @@ Release Notes.
 ### Bug Fixes
 
 - Fix `timestamp.ParseDuration` silently overflowing for large day counts such as `106752d` and `213504d`, which wrapped to negative or small positive durations with no error. Values beyond the exact `time.Duration` range are now rejected, while the exact maximum and minimum durations still parse. Fixes [apache/skywalking#14420](https://github.com/apache/skywalking/issues/14420).
+- Keep Canopy measure chart series separate when a grouped tag value contains ` / `.
 - Restore the measure grammar coverage audit with rejection cases for trace-only, duplicate, and malformed WITH options.
 - Isolate Go test caches from Docker-only jobs and split expensive CI suites to avoid job timeouts.
 - Keep canceled batch writes out of node-health accounting so stopping a writer cannot trigger failover or open circuit breakers for healthy nodes.
@@ -26,6 +27,7 @@ Release Notes.
 - Upgrade the Go toolchain to 1.26.12 and `golang.org/x/net` to v0.64.0 to clear GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039 and GO-2026-7037.
 - Fix `propertyServer.Query` mutating the shared `Property.Tags` slice in place when `TagProjection` is set, preventing a data race with asynchronous read-repair and avoiding silent loss of unprojected tags on lagging replicas. Fixes [apache/skywalking#14321](https://github.com/apache/skywalking/issues/14321).
 - Upgrade `vite` to 8.3.7 in Canopy and 6.4.6 in MCP, and `semver` to 7.8.6 and 6.3.2 in Canopy, to address GHSA-p4f5-76q4-ffq7 and GHSA-rfgr-cjwv-66j6.
+- Keep matching Canopy options visible when a search matches a long suffix or widely spaced characters.
 - Merge FODC proxy self-metrics with agent-collected metrics before encoding `GET /metrics`, stamping proxy identity labels (`node_role="fodc-proxy"` and `pod_name` when available) so shared native-log metric families emit a single `# HELP` / `# TYPE` header instead of failing Prometheus scrapes. Fixes [apache/skywalking#14317](https://github.com/apache/skywalking/issues/14317).
 - Preserve milliseconds in `bydbctl` query start and end times so a search within one second returns matching events. Fixes [apache/skywalking#14376](https://github.com/apache/skywalking/issues/14376).
 - Fix an ordered trace query returning traces out of order, or the wrong ones under a limit, when the index holds more blocks with overlapping key ranges than one scan batch reads, as it does with many series. The index query now keeps a key back until no unread block can precede it.

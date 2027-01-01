@@ -49,6 +49,8 @@ catalog:
             path: "/interacting/bydbctl/agent"
           - name: "CRUD Schema"
             catalog:
+              - name: "Schema Compatibility"
+                path: "/interacting/bydbctl/schema/diff"
               - name: "Group"
                 path: "/interacting/bydbctl/schema/group"
               - name: "Measure"

@@ -26,6 +26,7 @@ import (
 	"github.com/apache/skywalking-banyandb/bydbctl/internal/tui/agent"
 	"github.com/apache/skywalking-banyandb/bydbctl/internal/tui/agent/fake"
 	"github.com/apache/skywalking-banyandb/bydbctl/internal/tui/bridge"
+	tuibydbql "github.com/apache/skywalking-banyandb/bydbctl/internal/tui/bydbql"
 	"github.com/apache/skywalking-banyandb/bydbctl/internal/tui/session"
 	"github.com/apache/skywalking-banyandb/bydbctl/internal/tui/tools"
 )
@@ -380,6 +381,108 @@ func TestRepairFragmentedQueryAggregateAVG(t *testing.T) {
 	}
 }
 
+func TestCleanBydbqlCandidate(t *testing.T) {
+	const query = "SELECT * FROM STREAM sw IN default"
+	const where = query + " WHERE msg = "
+	for _, tc := range []struct {
+		name  string
+		input string
+		keep  bool
+	}{
+		{"plain", where + "'abc'", true},
+		{"single quotes", where + "'a;b'", true},
+		{"double quotes", where + `"x;y"`, true},
+		{"several semicolons", where + "'a;b;c'", true},
+		{"only semicolon", where + "';'", true},
+		{"mixed quotes", where + `'a"b;c' AND name = "a'b;c"`, true},
+		{"escaped single quote", where + `'it\'s;ok'`, true},
+		{"escaped double quote", where + `"a\";b"`, true},
+		{"escaped backslash", where + `'a\\;b'`, true},
+		{"odd backslashes", where + `'a\\\';b'`, true},
+		{"unicode", where + "'中文;日志'", true},
+		{"statement text", where + "'a; SELECT b'", true},
+		{"show top", "SHOW TOP 10 FROM MEASURE m IN g WHERE path = 'a;b' ORDER BY DESC", true},
+		{"trim multiline", "  select *\nFROM STREAM sw IN default WHERE msg = 'a;b'  \n", true},
+		{"empty literal", where + "'' AND name = ';'", true},
+		{"trailing", query + ";", false},
+		{"trailing whitespace", query + ";  \n", false},
+		{"after literal", where + "'a;b';", false},
+		{"multiple statements", query + "; " + query, false},
+		{"multiple after literal", where + "'a;b'; " + query, false},
+		{"before literal", where + ";'a;b'", false},
+		{"unclosed single quote", where + "'a;b", false},
+		{"unclosed double quote", where + `"a;b`, false},
+		{"escaped last quote", where + `'a;b\'`, false},
+		{"dangling backslash", where + `'a;b\`, false},
+		{"even backslashes", where + `'foo\\'; ` + query, false},
+		{"outside backslash", query + `\;`, false},
+		{"consecutive separators", query + ";;", false},
+		{"unclosed second literal", where + "'a;b' AND name = 'z", false},
+		{"empty", "", false},
+		{"whitespace", "  \n", false},
+		{"wrong prefix", "DELETE FROM STREAM sw IN default", false},
+		{"missing from", "SELECT 'a;b'", false},
+		{"unclosed without semicolon", where + "'abc", true},
+		{"incomplete without semicolon", query + " WHERE", true},
+		{"fullwidth punctuation", query + "；", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var want string
+			if tc.keep {
+				want = strings.TrimSpace(tc.input)
+			}
+			if got := cleanBydbqlCandidate(tc.input); got != want {
+				t.Fatalf("cleanBydbqlCandidate(%q) = %q, want %q", tc.input, got, want)
+			}
+		})
+	}
+}
+
+func TestFinalCandidateQuotedSemicolons(t *testing.T) {
+	const query = "SELECT * FROM STREAM sw IN default"
+	proposal := func(candidate string, status agent.EventStatus) agent.Event {
+		return agent.Event{
+			Kind:      agent.EventKindCandidate,
+			Origin:    agent.EventOriginToolBridge,
+			ToolName:  bridge.ToolProposeQueryPlan,
+			Candidate: candidate,
+			Status:    status,
+		}
+	}
+	older := proposal(query, agent.EventStatusSucceeded)
+	quoted := proposal(query+" WHERE endpoint = 'a;b'", agent.EventStatusSucceeded)
+	doubleQuoted := proposal(query+` WHERE msg = "x;y"`, agent.EventStatusSucceeded)
+	trailing := proposal(quoted.Candidate+";", agent.EventStatusSucceeded)
+	failed := proposal(quoted.Candidate, agent.EventStatusFailed)
+	canceled := proposal(quoted.Candidate, agent.EventStatusCancelled)
+	provider := quoted
+	provider.Origin = agent.EventOriginProvider
+	otherTool := quoted
+	otherTool.ToolName = "validate_bydbql"
+	for _, tc := range []struct {
+		name   string
+		want   string
+		events []agent.Event
+	}{
+		{"single quotes", quoted.Candidate, []agent.Event{quoted}},
+		{"double quotes", doubleQuoted.Candidate, []agent.Event{doubleQuoted}},
+		{"trailing", "", []agent.Event{trailing}},
+		{"provider", "", []agent.Event{provider}},
+		{"other tool", "", []agent.Event{otherTool}},
+		{"failed", "", []agent.Event{failed}},
+		{"canceled", "", []agent.Event{canceled}},
+		{"latest proposal", quoted.Candidate, []agent.Event{older, quoted}},
+		{"skip rejected text", query, []agent.Event{older, trailing}},
+		{"failed proposal supersedes older", "", []agent.Event{older, failed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := finalCandidate(tc.events); got != tc.want {
+				t.Fatalf("finalCandidate() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestFinalCandidateDoesNotInferFromProviderMessageFragments(t *testing.T) {
 	fragments := []string{
 		"```", "b", "yd", "b", "ql", "text", "SH", "OW", "TOP", "text", "10", "FROM", "ME", "AS", "URE",
@@ -679,13 +782,11 @@ func TestRunAgentTurnSynchronizesControlledBridgeState(t *testing.T) {
 		Loaded: true,
 		Columns: []session.SchemaColumn{
 			{Name: "latency", Kind: session.SchemaColumnField, Type: session.SchemaValueTypeFloat},
+			{Name: "endpoint", Kind: session.SchemaColumnTag, Type: session.SchemaValueTypeString, Indexed: true},
 		},
 	}
 	executor := &catalogExecutor{schema: schema}
-	validator := &sequenceValidator{reports: []session.ValidationReport{
-		{Valid: true, QueryType: "MEASURE"},
-		{Valid: true, QueryType: "MEASURE"},
-	}}
+	validator := tuibydbql.NewSemanticValidator()
 	toolBridge := bridge.New(bridge.Config{Executor: executor, Validator: validator})
 	runner := NewRunner(Config{
 		AgentGateway: controlledBridgeGateway{toolBridge: toolBridge},
@@ -708,8 +809,14 @@ func TestRunAgentTurnSynchronizesControlledBridgeState(t *testing.T) {
 	if len(querySession.PlannedQueries) != 1 || querySession.CurrentPlannedQuery() == nil {
 		t.Fatalf("expected the runner to synchronize the controlled plan: %+v", querySession.PlannedQueries)
 	}
+	if !strings.Contains(querySession.CurrentPlannedQuery().Query, "WHERE endpoint = 'a;b'") {
+		t.Fatalf("expected the compiled plan to preserve the filter: %s", querySession.CurrentPlannedQuery().Query)
+	}
 	if querySession.CurrentCandidate() == nil || querySession.CurrentCandidate().Query != querySession.CurrentPlannedQuery().Query {
-		t.Fatalf("expected the synchronized plan to publish the current candidate: %+v", querySession)
+		t.Fatalf("expected the synchronized plan to publish the current candidate, got %+v", querySession.CurrentCandidate())
+	}
+	if querySession.Phase != session.PhaseReady {
+		t.Fatalf("expected a validated candidate, got phase %s and validation %+v", querySession.Phase, querySession.Validation)
 	}
 }
 
@@ -884,6 +991,7 @@ func (gateway controlledBridgeGateway) Send(ctx context.Context, _ string, _ age
 		Name: bridge.ToolProposeQueryPlan,
 		Arguments: map[string]any{"plan": map[string]any{
 			"resource": map[string]any{"type": "MEASURE", "name": "service_latency", "groups": []any{"production"}},
+			"filter":   map[string]any{"column": "endpoint", "operator": "=", "value": "a;b"},
 			"limit":    10,
 		}},
 	})

@@ -677,6 +677,45 @@ var _ = Describe("Schema Change", func() {
 		})
 	})
 
+	Context("Measure schema with a field recreated with another type", func() {
+		It("querying data should return null for the values of the old type", func() {
+			measureName := "schema_change_recreated_field"
+			now := timestamp.NowMilli()
+
+			env := setupSchemaChangeMeasure(svcs, measureName, measureSetupOptions{withExtraField: true})
+			writeSchemaChangeMeasureData(svcs, measureName, now.Add(-2*time.Hour), 5, measureWriteDataOptions{withExtraField: true})
+			deleteExtraField(svcs, measureName)
+			addExtraStringField(svcs, measureName)
+			writeSchemaChangeMeasureData(svcs, measureName, now.Add(-1*time.Hour), 3, measureWriteDataOptions{withExtraFieldString: true})
+
+			Eventually(func(innerGm Gomega) {
+				dataPoints := querySchemaChangeMeasureData(svcs, measureName, now.Add(-3*time.Hour), now,
+					[]string{"id", "entity_id"}, []string{"total", "extra_field"})
+				innerGm.Expect(dataPoints).To(HaveLen(8))
+
+				nullCount := 0
+				stringCount := 0
+				for _, dp := range dataPoints {
+					for _, field := range dp.Fields {
+						if field.Name != "extra_field" {
+							continue
+						}
+						switch field.Value.GetValue().(type) {
+						case *modelv1.FieldValue_Null:
+							nullCount++
+						case *modelv1.FieldValue_Str:
+							stringCount++
+						}
+					}
+				}
+				innerGm.Expect(nullCount).To(Equal(5), "values of the old INT type should read as null")
+				innerGm.Expect(stringCount).To(Equal(3), "new values should be strings")
+			}, flags.EventuallyTimeout).Should(Succeed())
+
+			env.cleanup()
+		})
+	})
+
 	Context("Measure schema change restrictions", func() {
 		It("updating entity should fail", func() {
 			ctx := context.TODO()
@@ -860,6 +899,16 @@ func deleteExtraField(svcs *services, measureName string) {
 	})
 }
 
+func addExtraStringField(svcs *services, measureName string) {
+	updateMeasureSchema(svcs, measureName, func(m *databasev1.Measure) {
+		m.Fields = append(m.Fields, &databasev1.FieldSpec{
+			Name:              "extra_field",
+			FieldType:         databasev1.FieldType_FIELD_TYPE_STRING,
+			CompressionMethod: databasev1.CompressionMethod_COMPRESSION_METHOD_ZSTD,
+		})
+	})
+}
+
 func deleteExtraMeasureTag(svcs *services, measureName string) {
 	updateMeasureSchema(svcs, measureName, func(m *databasev1.Measure) {
 		m.TagFamilies[0].Tags = []*databasev1.TagSpec{
@@ -901,11 +950,12 @@ func deleteExtraMeasureTagFamily(svcs *services, measureName string) {
 }
 
 type measureWriteDataOptions struct {
-	entityIDPrefix     string
-	withExtraTag       bool
-	withExtraTagString bool
-	withExtraField     bool
-	withExtraFamily    bool
+	entityIDPrefix       string
+	withExtraTag         bool
+	withExtraTagString   bool
+	withExtraField       bool
+	withExtraFieldString bool
+	withExtraFamily      bool
 }
 
 func writeSchemaChangeMeasureData(svcs *services, name string, baseTime time.Time, count int, opts measureWriteDataOptions) {
@@ -936,6 +986,9 @@ func writeSchemaChangeMeasureData(svcs *services, name string, baseTime time.Tim
 		}
 		if opts.withExtraField {
 			fields = append(fields, &modelv1.FieldValue{Value: &modelv1.FieldValue_Int{Int: &modelv1.Int{Value: int64(i * 10)}}})
+		}
+		if opts.withExtraFieldString {
+			fields = append(fields, &modelv1.FieldValue{Value: &modelv1.FieldValue_Str{Str: &modelv1.Str{Value: "extra_" + iStr}}})
 		}
 
 		tagFamilies := []*modelv1.TagFamilyForWrite{{

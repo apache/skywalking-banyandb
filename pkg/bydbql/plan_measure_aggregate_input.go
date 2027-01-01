@@ -112,12 +112,16 @@ func (m *MeasureTemplate) bindAggregateInputs(bound *BoundQuery, plan *ql.Aggreg
 		if err != nil {
 			return err
 		}
+		function := plan.Calls[input.call].Function
+		// Check logical types before timestamps become int64 storage columns.
+		if !acceptsAggregateTimestamp(function) && resolved.Type == ql.ExpressionTimestamp {
+			return fmt.Errorf("%w: numeric aggregate argument requires an explicit cast from TIMESTAMP", ql.ErrInvalidExpression)
+		}
 		source, err := expressionOutputColumn(plan.Calls[input.call].Source.Name, resolved.Type)
 		if err != nil {
 			return fmt.Errorf("aggregate argument: %w", err)
 		}
 		source.Role, source.TagFamily = vectorized.RoleField, ""
-		function := plan.Calls[input.call].Function
 		if err = input.bindSource(&plan.Calls[input.call], source); err != nil {
 			return err
 		}
@@ -128,6 +132,10 @@ func (m *MeasureTemplate) bindAggregateInputs(bound *BoundQuery, plan *ql.Aggreg
 		input.bindOutputs(plan.Outputs, function, source.Type)
 	}
 	return nil
+}
+
+func acceptsAggregateTimestamp(function ql.AggregateFunction) bool {
+	return function == ql.AggregateCount || function == ql.AggregateCountDistinct
 }
 
 func (input measureAggregateInput) bindSource(call *ql.AggregateCall, source vectorized.ColumnDef) error {

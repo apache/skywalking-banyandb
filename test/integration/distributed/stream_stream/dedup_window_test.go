@@ -74,6 +74,14 @@ var _ = ginkgo.Describe("Distributed stream_deduplication_window", ginkgo.Ordere
 		}
 	}
 
+	offsetsOf := func(rows []*streamv1.Element) []int64 {
+		out := make([]int64, len(rows))
+		for i, r := range rows {
+			out[i] = r.GetTimestamp().AsTime().Sub(base).Milliseconds()
+		}
+		return out
+	}
+
 	ginkgo.BeforeAll(func() {
 		tmpDir, tmpDirCleanup, err := test.NewSpace()
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -103,15 +111,21 @@ var _ = ginkgo.Describe("Distributed stream_deduplication_window", ginkgo.Ordere
 			{elemID: "e-zero", traceID: "zero", serviceID: svc1, duration: 2, size: 8, at: base.Add(20 * time.Millisecond)},
 			{elemID: "e-zero", traceID: "zero", serviceID: svc0, duration: 3, size: 8, at: base.Add(21 * time.Millisecond)},
 		})
+		// The rows reach each data node through its own part sync, so wait until every distinct
+		// timestamp is visible. A zero window keeps them all, while the default exact dedup returns
+		// one row per element as soon as any of its rows arrives.
 		gomega.Eventually(func(innerGm gomega.Gomega) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			res, qErr := stream_test_data.CollectStream(ctx, innerGm, conn, &streamv1.StreamQueryRequest{
-				Query: buildQuery("cross", modelv1.Sort_SORT_ASC, 0, 10),
-			})
-			innerGm.Expect(qErr).NotTo(gomega.HaveOccurred())
-			innerGm.Expect(res.Rows).To(gomega.HaveLen(1))
-			innerGm.Expect(res.Trailer.GetStats().GetNodesQueried()).To(gomega.Equal(uint32(2)))
+			for traceID, offsets := range map[string][]int64{"cross": {8, 10, 55}, "exp": {0, 20, 45, 46}, "zero": {20, 21}} {
+				res, qErr := stream_test_data.CollectStream(ctx, innerGm, conn, &streamv1.StreamQueryRequest{
+					Query:   buildQuery(traceID, modelv1.Sort_SORT_ASC, 0, 10),
+					Options: &modelv1.StreamOptions{StreamDeduplicationWindow: &modelv1.StreamDeduplicationWindow{}},
+				})
+				innerGm.Expect(qErr).NotTo(gomega.HaveOccurred())
+				innerGm.Expect(offsetsOf(res.Rows)).To(gomega.Equal(offsets), traceID)
+				innerGm.Expect(res.Trailer.GetStats().GetNodesQueried()).To(gomega.Equal(uint32(2)))
+			}
 		}, time.Minute, time.Second).Should(gomega.Succeed())
 	})
 
@@ -128,14 +142,6 @@ var _ = ginkgo.Describe("Distributed stream_deduplication_window", ginkgo.Ordere
 			cleanup()
 		}
 	})
-
-	offsetsOf := func(rows []*streamv1.Element) []int64 {
-		out := make([]int64, len(rows))
-		for i, r := range rows {
-			out[i] = r.GetTimestamp().AsTime().Sub(base).Milliseconds()
-		}
-		return out
-	}
 
 	ginkgo.It("bypasses data-node dedup so global cross-node window dedup is exact in ASC and DESC", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

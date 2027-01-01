@@ -40,70 +40,26 @@ import (
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
-	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	"github.com/apache/skywalking-banyandb/pkg/schemadiff"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/format/bnc"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/format/csvfmt"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/format/manifest"
-	"github.com/apache/skywalking-banyandb/pkg/transfer/schemasync"
 )
 
 // ResourceKey identifies a group-scoped schema resource.
-type ResourceKey struct {
-	Group string
-	Name  string
-}
+type ResourceKey = schemadiff.ResourceKey
 
-// Schemas holds schema resources: groups by name, every other kind by group and name.
-type Schemas struct {
-	Groups            map[string]*commonv1.Group
-	Streams           map[ResourceKey]*databasev1.Stream
-	Measures          map[ResourceKey]*databasev1.Measure
-	Traces            map[ResourceKey]*databasev1.Trace
-	Properties        map[ResourceKey]*databasev1.Property
-	IndexRules        map[ResourceKey]*databasev1.IndexRule
-	IndexRuleBindings map[ResourceKey]*databasev1.IndexRuleBinding
-	TopNs             map[ResourceKey]*databasev1.TopNAggregation
-}
+// Schemas holds schema resources and provides the importer's CSV layout adapter.
+type Schemas schemadiff.Schemas
 
 // NewSchemas returns empty, non-nil schema maps.
-func NewSchemas() Schemas {
-	return Schemas{
-		Groups:            map[string]*commonv1.Group{},
-		Streams:           map[ResourceKey]*databasev1.Stream{},
-		Measures:          map[ResourceKey]*databasev1.Measure{},
-		Traces:            map[ResourceKey]*databasev1.Trace{},
-		Properties:        map[ResourceKey]*databasev1.Property{},
-		IndexRules:        map[ResourceKey]*databasev1.IndexRule{},
-		IndexRuleBindings: map[ResourceKey]*databasev1.IndexRuleBinding{},
-		TopNs:             map[ResourceKey]*databasev1.TopNAggregation{},
-	}
-}
+func NewSchemas() Schemas { return Schemas(schemadiff.NewSchemas()) }
 
-// Add stores a schema resource of kind (a schemasync kind name) under its metadata.
+// Add stores a schema resource under its metadata.
 func (s *Schemas) Add(kind string, m proto.Message) error {
-	switch v := m.(type) {
-	case *commonv1.Group:
-		s.Groups[v.GetMetadata().GetName()] = v
-	case *databasev1.Stream:
-		s.Streams[keyOf(v.GetMetadata())] = v
-	case *databasev1.Measure:
-		s.Measures[keyOf(v.GetMetadata())] = v
-	case *databasev1.Trace:
-		s.Traces[keyOf(v.GetMetadata())] = v
-	case *databasev1.Property:
-		s.Properties[keyOf(v.GetMetadata())] = v
-	case *databasev1.IndexRule:
-		s.IndexRules[keyOf(v.GetMetadata())] = v
-	case *databasev1.IndexRuleBinding:
-		s.IndexRuleBindings[keyOf(v.GetMetadata())] = v
-	case *databasev1.TopNAggregation:
-		s.TopNs[keyOf(v.GetMetadata())] = v
-	default:
-		return fmt.Errorf("unsupported %s resource %T", kind, m)
-	}
-	return nil
+	return (*schemadiff.Schemas)(s).Add(kind, m)
 }
 
 func keyOf(md *commonv1.Metadata) ResourceKey {
@@ -111,28 +67,7 @@ func keyOf(md *commonv1.Metadata) ResourceKey {
 }
 
 // newMessage returns an empty message of a schemasync kind.
-func newMessage(kind string) (proto.Message, error) {
-	switch kind {
-	case schemasync.KindGroup:
-		return &commonv1.Group{}, nil
-	case schemasync.KindStream:
-		return &databasev1.Stream{}, nil
-	case schemasync.KindMeasure:
-		return &databasev1.Measure{}, nil
-	case schemasync.KindTrace:
-		return &databasev1.Trace{}, nil
-	case schemasync.KindProperty:
-		return &databasev1.Property{}, nil
-	case schemasync.KindIndexRule:
-		return &databasev1.IndexRule{}, nil
-	case schemasync.KindIndexRuleBinding:
-		return &databasev1.IndexRuleBinding{}, nil
-	case schemasync.KindTopNAggregation:
-		return &databasev1.TopNAggregation{}, nil
-	default:
-		return nil, fmt.Errorf("unknown schema kind %q", kind)
-	}
-}
+func newMessage(kind string) (proto.Message, error) { return schemadiff.NewResource(kind) }
 
 // Artifact is an opened, checked CSV or native artifact with its decoded schema.
 type Artifact struct {

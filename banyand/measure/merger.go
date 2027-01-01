@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -330,6 +331,13 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 		br.loadBlockData(getDecoder())
 		renameConflictColumns(&br.block.block, conflictColumns)
 	}
+	// The pending block borrows cells from the decoder, so it is written before the decoder is released.
+	replacePending := func() {
+		mustWritePendingBlock(bw, pendingBlock)
+		releaseDecoder()
+		loadAndRename()
+		pendingBlock.copyFrom(br.block)
+	}
 	for br.nextBlockMetadata() {
 		select {
 		case <-closeCh:
@@ -338,6 +346,26 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 		}
 		b := br.block
 
+		if !pendingBlockIsEmpty && pendingBlock.bm.seriesID == b.bm.seriesID && isTopNBlock(pendingBlock) && pendingBlock.exceedsBlockLimits() {
+			// The blocks of a series come in the order of their first window, so b and the blocks after it can't have results
+			// of the windows before b. Keep the others until all their results are joined.
+			if settled, _ := slices.BinarySearch(pendingBlock.timestamps, b.bm.timestamps.min); settled > 0 {
+				if tmpBlock == nil {
+					tmpBlock = generateBlockPointer()
+					defer releaseBlockPointer(tmpBlock)
+				}
+				writeTopNRows(bw, pendingBlock, settled, tmpBlock)
+				tmpBlock.reset()
+				tmpBlock.bm.seriesID = pendingBlock.bm.seriesID
+				tmpBlock.appendAll(pendingBlock)
+				tmpBlock.updateMetadata()
+				tmpBlock.detachValues()
+				pendingBlock, tmpBlock = tmpBlock, pendingBlock
+				pendingBlockIsEmpty = len(pendingBlock.timestamps) == 0
+				releaseDecoder()
+			}
+		}
+
 		if pendingBlockIsEmpty {
 			loadAndRename()
 			pendingBlock.copyFrom(b)
@@ -345,12 +373,16 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 			continue
 		}
 
-		if pendingBlock.bm.seriesID != b.bm.seriesID ||
-			(pendingBlock.isFull() && pendingBlock.bm.timestamps.max < b.bm.timestamps.min) {
-			bw.mustWriteBlock(pendingBlock.bm.seriesID, &pendingBlock.block)
-			releaseDecoder()
+		order := orderOfSeparateBlocks(pendingBlock, b)
+		if order == pendingBlockFirst {
+			replacePending()
+			continue
+		}
+		if order == nextBlockFirst {
 			loadAndRename()
-			pendingBlock.copyFrom(b)
+			bw.mustWriteBlock(b.bm.seriesID, &b.block)
+			// Only the tail of a split block starts after the next block, and that tail owns its cells.
+			releaseDecoder()
 			continue
 		}
 
@@ -362,7 +394,8 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 		tmpBlock.bm.seriesID = b.bm.seriesID
 		loadAndRename()
 		mergeTwoBlocks(tmpBlock, pendingBlock, b)
-		if len(tmpBlock.timestamps) <= maxBlockLength && tmpBlock.uncompressedSizeBytes() <= maxUncompressedBlockSize {
+		// A TopN block is not written before the next block shows which of its windows are complete.
+		if isTopNBlock(tmpBlock) || !tmpBlock.exceedsBlockLimits() {
 			if len(tmpBlock.timestamps) == 0 {
 				pendingBlockIsEmpty = true
 			}
@@ -397,13 +430,85 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 		return nil, nil, fmt.Errorf("cannot read block to merge: %w", err)
 	}
 	if !pendingBlockIsEmpty {
-		bw.mustWriteBlock(pendingBlock.bm.seriesID, &pendingBlock.block)
+		mustWritePendingBlock(bw, pendingBlock)
 	}
 	releaseDecoder()
 	var result partMetadata
 	mergedTagType := make(tagType)
 	bw.Flush(&result, &mergedTagType)
 	return &result, &mergedTagType, nil
+}
+
+type separateBlocksOrder int
+
+const (
+	mergeable separateBlocksOrder = iota
+	pendingBlockFirst
+	nextBlockFirst
+)
+
+// orderOfSeparateBlocks reports whether next can be merged into pending, and if not, which of the two is
+// written first. A column holds values of one type, so rows whose field changed its type stay in separate
+// blocks. Blocks of a series are written in the order of their first timestamps.
+func orderOfSeparateBlocks(pending, next *blockPointer) separateBlocksOrder {
+	if pending.bm.seriesID != next.bm.seriesID ||
+		(pending.isFull() && pending.bm.timestamps.max < next.bm.timestamps.min) {
+		return pendingBlockFirst
+	}
+	if !fieldTypesConflict(pending.field.columns, next.bm.field.columnMetadata) {
+		return mergeable
+	}
+	if next.bm.timestamps.min < pending.timestamps[0] {
+		return nextBlockFirst
+	}
+	return pendingBlockFirst
+}
+
+// fieldTypesConflict reports whether a field is stored with different types in two blocks, which happens after
+// the field, or its measure, is deleted and created again with another type.
+func fieldTypesConflict(columns []column, metadata []columnMetadata) bool {
+	for i := range columns {
+		if i < len(metadata) && columns[i].name == metadata[i].name {
+			if columns[i].valueType != metadata[i].valueType {
+				return true
+			}
+			continue
+		}
+		for j := range metadata {
+			if columns[i].name == metadata[j].name && columns[i].valueType != metadata[j].valueType {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mustWritePendingBlock(bw *blockWriter, b *blockPointer) {
+	if !isTopNBlock(b) || !b.exceedsBlockLimits() {
+		bw.mustWriteBlock(b.bm.seriesID, &b.block)
+		return
+	}
+	scratch := generateBlockPointer()
+	defer releaseBlockPointer(scratch)
+	writeTopNRows(bw, b, len(b.timestamps), scratch)
+}
+
+// writeTopNRows writes the rows of b before end, in blocks that keep the limits, and moves b.idx behind them.
+func writeTopNRows(bw *blockWriter, b *blockPointer, end int, scratch *blockPointer) {
+	for b.idx < end {
+		size, next := uint64(0), b.idx
+		for next < end && next-b.idx < maxBlockLength {
+			size += b.topNRowSizeBytes(next)
+			if size > maxUncompressedBlockSize && next > b.idx {
+				break
+			}
+			next++
+		}
+		scratch.reset()
+		scratch.append(b, next)
+		bw.mustWriteBlock(b.bm.seriesID, &scratch.block)
+		b.idx = next
+	}
 }
 
 func renameConflictColumns(b *block, conflictColumns map[string]map[string]struct{}) {
@@ -497,17 +602,21 @@ func mergeTwoBlocks(target, left, right *blockPointer) {
 	var topNSort modelv1.Sort
 	var topNFieldType databasev1.FieldType
 
-	if isTopNBlock(left) {
-		sort, limit, ft, err := parseTopNMeta(left)
-		if err != nil {
-			log.Error().Err(err).Msg("failed to parse TopN metadata, falling back to normal merge")
-			isTopN = false
-		} else {
-			isTopN = true
-			topNLimit = limit
-			topNSort = sort
-			topNFieldType = ft
+	// Both blocks belong to one series, so one with the tags is enough: parts of older versions don't have them.
+	for _, b := range []*blockPointer{left, right} {
+		if !isTopNBlock(b) {
+			continue
 		}
+		sort, limit, ft, err := parseTopNMeta(b)
+		if err != nil {
+			log.Error().Err(err).Msg("failed to parse TopN metadata")
+			continue
+		}
+		isTopN = true
+		topNLimit = limit
+		topNSort = sort
+		topNFieldType = ft
+		break
 	}
 
 	for {
@@ -519,6 +628,7 @@ func mergeTwoBlocks(target, left, right *blockPointer) {
 		if i > left.idx && left.timestamps[i-1] == ts2 {
 			if isTopN {
 				target.append(left, i-1)
+				left.idx = i - 1 // the rows before it are in target, with their tags
 				target.mergeAndAppendTopN(left, i-1, right, right.idx, topNLimit, topNSort, topNFieldType)
 			} else {
 				if left.versions[i-1] >= right.versions[right.idx] {
@@ -558,12 +668,25 @@ func isTopNBlock(b *blockPointer) bool {
 	return false
 }
 
+func (b *blockPointer) hasTopNParameters(row int) bool {
+	return isTopNBlock(b) && len(b.tagFamilies[0].columns) >= 4 && len(b.tagFamilies[0].columns[3].values[row]) > 0
+}
+
 func parseTopNMeta(b *blockPointer) (modelv1.Sort, int32, databasev1.FieldType, error) {
 	tf := b.tagFamilies[0]
 
-	sortVal := mustDecodeTagValue(tf.columns[1].valueType, tf.columns[1].values[b.idx])
+	// A row merged from a part of an older version has no tags. The others all have the same ones.
+	row := b.idx
+	for row < len(b.timestamps) && !b.hasTopNParameters(row) {
+		row++
+	}
+	if row >= len(b.timestamps) {
+		return modelv1.Sort_SORT_UNSPECIFIED, 0, databasev1.FieldType_FIELD_TYPE_UNSPECIFIED, errors.New("no row has the topN parameters")
+	}
 
-	paramsVal := mustDecodeTagValue(tf.columns[3].valueType, tf.columns[3].values[b.idx])
+	sortVal := mustDecodeTagValue(tf.columns[1].valueType, tf.columns[1].values[row])
+
+	paramsVal := mustDecodeTagValue(tf.columns[3].valueType, tf.columns[3].values[row])
 	paramStr := paramsVal.GetStr().Value
 	params, err := ParseTopNParameters(paramStr)
 	if err != nil {

@@ -21,8 +21,9 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
-	"hash/maphash"
 	"math"
+	"strings"
+	"unsafe"
 
 	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
@@ -52,12 +53,10 @@ const (
 //
 // For a consumer that collects the whole result, one window selects all the traces.
 type orderedTraceSource struct {
-	t         *trace
-	cursor    *sidx.QueryCursor
-	seen      *seenTraces
+	t *trace
+	// traceCandidates select the traces. Its pending traces are not looked up yet.
+	*traceCandidates
 	snapshots []*snapshot
-	// pending are the traces that were selected and not looked up yet.
-	pending []selectedTrace
 	// completion are the segments that only complete traces. The query owns the others.
 	completion []storage.Segment[*tsTable, option]
 	qo         queryOptions
@@ -68,15 +67,7 @@ type orderedTraceSource struct {
 	// traceBytes is what the metadata of a trace needed in the last window.
 	traceBytes uint64
 	scattered  bool
-	exhausted  bool
 	done       bool
-}
-
-// selectedTrace is the index row that selected a trace.
-type selectedTrace struct {
-	id     string
-	key    int64
-	partID uint64
 }
 
 // newOrderedTraceSource pins the view the query reads. maxTraces limits the selected traces; 0 means no limit. The caller
@@ -101,7 +92,6 @@ func (t *trace) newOrderedTraceSource(
 	}
 	s := &orderedTraceSource{
 		t: t, qo: qo, completion: completion,
-		seen:      newSeenTraces(sidxRequestDesc(req), t.orderedByTimestamp(qo)),
 		remaining: math.MaxInt, window: math.MaxInt, traceBytes: firstTraceBytes,
 	}
 	if maxTraces > 0 {
@@ -112,7 +102,7 @@ func (t *trace) newOrderedTraceSource(
 	}
 	var indexes []*sidx.Snapshot
 	indexes, s.snapshots = pinTraceView(sidxInstances, tables)
-	s.cursor = sidx.NewQueryCursor(ctx, req, indexes, t.pm, t.l)
+	s.traceCandidates = newTraceCandidates(ctx, req, indexes, t.orderedByTimestamp(qo), t.pm, t.l)
 	return s, nil
 }
 
@@ -182,9 +172,10 @@ func (s *orderedTraceSource) next(ctx context.Context) (*scanBatch, error) {
 			charge = query.HoldCharge(ctx, held)
 			s.measure(size, held, primaryBlocks)
 		}
-		s.pending = s.pending[size:]
-		s.done = s.exhausted && len(s.pending) == 0
-		s.seen.settle(cursors)
+		s.consume(ctx, size)
+		s.remaining -= size
+		s.done = s.drained()
+		s.settle(cursors)
 		return &scanBatch{traceBatch: window, cursors: cursors, charge: charge}, nil
 	}
 }
@@ -232,41 +223,15 @@ func newTraceWindow(selected []selectedTrace) traceBatch {
 	return window
 }
 
-// selectTraces reads the index until size traces are pending or no trace is left.
+// selectTraces reads the index until size traces are pending or no trace is left, and no further than the limit of the
+// query.
 func (s *orderedTraceSource) selectTraces(ctx context.Context, size int) error {
-	for len(s.pending) < size && !s.exhausted {
-		if s.remaining == 0 {
-			s.exhausted = true
-			break
-		}
-		row, ok, err := s.cursor.Next(ctx)
-		if err != nil {
-			return fmt.Errorf("query trace index: %w", err)
-		}
-		if !ok {
-			s.exhausted = true
-			break
-		}
-		if len(row.Data) < 2 || idFormat(row.Data[0]) != idFormatV1 {
-			return fmt.Errorf("query trace index: invalid trace ID %x", row.Data)
-		}
-		s.seen.advance(ctx, row.Key)
-		traceID := string(row.Data[1:])
-		added, err := s.seen.add(ctx, traceID)
-		if err != nil {
-			return err
-		}
-		if added {
-			s.pending = append(s.pending, selectedTrace{id: traceID, key: row.Key, partID: row.PartID})
-			s.remaining--
-		}
+	if _, err := s.peek(ctx, min(size, s.remaining)); err != nil {
+		return err
 	}
-	if s.remaining == 0 {
-		s.exhausted = true
-	}
-	if s.exhausted {
+	if len(s.pending) >= s.remaining {
 		// The rest of the query reads core data only.
-		s.cursor.Close() //nolint:contextcheck // reference counting cleanup does not require context.
+		s.finish() //nolint:contextcheck // reference counting cleanup does not require context.
 	}
 	return nil
 }
@@ -274,8 +239,7 @@ func (s *orderedTraceSource) selectTraces(ctx context.Context, size int) error {
 // release gives up everything the source holds.
 func (s *orderedTraceSource) release(ctx context.Context) {
 	s.done = true
-	s.cursor.Close() //nolint:contextcheck // reference counting cleanup does not require context.
-	s.seen.release(ctx)
+	s.close(ctx)
 	for _, snapshot := range s.snapshots {
 		snapshot.decRef()
 	}
@@ -284,11 +248,14 @@ func (s *orderedTraceSource) release(ctx context.Context) {
 	s.completion = nil
 }
 
-// seenTraceBytes is the memory one trace needs in seenTraces, charged to the query.
-const seenTraceBytes = 64
-
-// traceFingerprint stands for a trace ID. It has 128 bits under random seeds, so two IDs never share one in practice.
-type traceFingerprint [2]uint64
+const (
+	// seenTraceBytes estimates the lookup slot of one trace in seenTraces. The bytes of its ID are charged on top.
+	seenTraceBytes = 96
+	// traceEndBytes is the size of one slot of the eviction heap.
+	traceEndBytes = uint64(unsafe.Sizeof(traceEnd{}))
+	// minTraceEnds is the first capacity of the eviction heap.
+	minTraceEnds = 8
+)
 
 // seenTraces remembers the traces an ordered query has selected, because the index has a row for every span and the later
 // rows of a trace must not select it again.
@@ -297,25 +264,24 @@ type traceFingerprint [2]uint64
 // the timestamp of the span as its key, and the blocks have the timestamp bounds of all the spans. The trace is then
 // forgotten, and what is left are the traces that are open at the current key. With any other key, or for a block without
 // known bounds, a trace is remembered until the query ends.
+//
+// The query is charged before anything is allocated. Forgetting a trace gives back the bytes of its ID only: the lookup and
+// heap slots stay allocated, so they stay charged until release.
 type seenTraces struct {
-	traces map[traceFingerprint]struct{}
-	// ends has the traces to forget, the one whose last row passes first at the top.
-	ends        traceEnds
-	seeds       [2]maphash.Seed
+	// traces maps every ID to the copy of it that seenTraces owns.
+	traces map[string]string
+	// ends has the traces to forget, the one whose last row passes first at the top. In timestamp order it always has
+	// capacity for every trace in traces.
+	ends traceEnds
+	// slots is the most traces that were remembered at once.
+	slots       int
 	charged     uint64
 	desc        bool
 	byTimestamp bool
 }
 
 func newSeenTraces(desc, byTimestamp bool) *seenTraces {
-	return &seenTraces{
-		traces: make(map[traceFingerprint]struct{}), seeds: [2]maphash.Seed{maphash.MakeSeed(), maphash.MakeSeed()},
-		desc: desc, byTimestamp: byTimestamp,
-	}
-}
-
-func (s *seenTraces) fingerprint(traceID string) traceFingerprint {
-	return traceFingerprint{maphash.String(s.seeds[0], traceID), maphash.String(s.seeds[1], traceID)}
+	return &seenTraces{traces: make(map[string]string), desc: desc, byTimestamp: byTimestamp}
 }
 
 // progress maps a key to a number that grows in the direction of the scan.
@@ -326,18 +292,44 @@ func (s *seenTraces) progress(key int64) int64 {
 	return key
 }
 
-// add remembers a trace and reports whether it is new.
+// add remembers a copy of a trace ID and reports whether it is new. On an error nothing changes.
 func (s *seenTraces) add(ctx context.Context, traceID string) (bool, error) {
-	id := s.fingerprint(traceID)
-	if _, ok := s.traces[id]; ok {
+	if _, ok := s.traces[traceID]; ok {
 		return false, nil
 	}
-	if err := query.Charge(ctx, seenTraceBytes); err != nil {
+	size := uint64(len(traceID))
+	newSlot := len(s.traces) == s.slots
+	if newSlot {
+		size += seenTraceBytes
+	}
+	grown := 0
+	if s.byTimestamp && len(s.traces) == cap(s.ends) {
+		grown = max(minTraceEnds, 2*cap(s.ends))
+		size += uint64(grown) * traceEndBytes
+	}
+	if err := query.Charge(ctx, size); err != nil {
 		return false, err
 	}
-	s.charged += seenTraceBytes
-	s.traces[id] = struct{}{}
+	s.charged += size
+	if newSlot {
+		s.slots++
+	}
+	if grown > 0 {
+		old := uint64(cap(s.ends)) * traceEndBytes
+		ends := make(traceEnds, len(s.ends), grown)
+		copy(ends, s.ends)
+		s.ends = ends
+		s.charged -= old
+		query.Refund(ctx, old)
+	}
+	owned := strings.Clone(traceID)
+	s.traces[owned] = owned
 	return true, nil
+}
+
+// id returns the owned copy of a remembered trace ID.
+func (s *seenTraces) id(traceID string) string {
+	return s.traces[traceID]
 }
 
 // advance forgets the traces that have no row at key or after it.
@@ -346,8 +338,10 @@ func (s *seenTraces) advance(ctx context.Context, key int64) {
 	var forgotten uint64
 	for len(s.ends) > 0 && s.ends[0].last < progress {
 		end := heap.Pop(&s.ends).(traceEnd)
-		delete(s.traces, end.id)
-		forgotten += seenTraceBytes
+		if _, ok := s.traces[end.id]; ok {
+			delete(s.traces, end.id)
+			forgotten += uint64(len(end.id))
+		}
 	}
 	if forgotten > 0 {
 		s.charged -= forgotten
@@ -378,21 +372,26 @@ func (s *seenTraces) settle(cursors []*blockCursor) {
 		bounds[cursor.bm.traceID] = bound{last: max(b.last, last), known: b.known && timestamps.known}
 	}
 	for traceID, b := range bounds {
-		if b.known {
-			heap.Push(&s.ends, traceEnd{id: s.fingerprint(traceID), last: b.last})
+		// A full heap would have to grow without a charge, so the trace is remembered instead.
+		if !b.known || len(s.ends) == cap(s.ends) {
+			continue
+		}
+		// The ID of a cursor is not kept: the heap refers to the owned copy.
+		if id, ok := s.traces[traceID]; ok {
+			heap.Push(&s.ends, traceEnd{id: id, last: b.last})
 		}
 	}
 }
 
 func (s *seenTraces) release(ctx context.Context) {
 	query.Refund(ctx, s.charged)
-	s.charged = 0
+	s.charged, s.slots = 0, 0
 	s.traces, s.ends = nil, nil
 }
 
 // traceEnd is the progress of the scan after which a trace has no more rows.
 type traceEnd struct {
-	id   traceFingerprint
+	id   string
 	last int64
 }
 
@@ -406,6 +405,7 @@ func (e *traceEnds) Push(x any)        { *e = append(*e, x.(traceEnd)) }
 func (e *traceEnds) Pop() any {
 	last := len(*e) - 1
 	end := (*e)[last]
+	(*e)[last] = traceEnd{}
 	*e = (*e)[:last]
 	return end
 }

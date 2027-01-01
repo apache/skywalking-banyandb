@@ -16,47 +16,17 @@
 
 name: FODC Dashboard Metrics E2E (Kind)
 
+# ci.yml calls this in the merge queue, for the paths in PATH_CHECKS of scripts/ci/ci_changes.py.
 on:
   workflow_call:
-    inputs:
-      should_run:
-        required: false
-        type: boolean
-        default: true
   workflow_dispatch: {}
-  pull_request:
-    paths:
-      - 'fodc/**'
-      - 'banyand/observability/**'
-      - 'banyand/queue/**'
-      - 'test/e2e-v2/cases/fodc/**'
-      - 'docs/operation/grafana-fodc-*.json'
-      - '.github/workflows/test-fodc-dashboard-e2e.yml'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: fodc-dashboard-e2e-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  skip:
-    if: ${{ github.event_name == 'workflow_call' && !inputs.should_run }}
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Skip FODC Dashboard E2E
-        run: echo "Skipping FODC Dashboard E2E because this change does not affect FODC-related paths."
-
-  fodc-dashboard-sync-check:
-    if: ${{ github.event_name != 'workflow_call' || inputs.should_run }}
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-      - name: Verify dashboard metrics match test lists
-        run: bash test/e2e-v2/cases/fodc/check-dashboard-sync.sh
-
   fodc-dashboard-kind:
-    needs: fodc-dashboard-sync-check
-    if: ${{ github.event_name != 'workflow_call' || inputs.should_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -64,6 +34,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-tags: true
+
+      - name: Verify dashboard metrics match test lists
+        run: bash test/e2e-v2/cases/fodc/check-dashboard-sync.sh
 
       - name: Load env
         run: grep -v '^#' test/e2e-v2/script/env >> "$GITHUB_ENV"

@@ -55,6 +55,8 @@ const (
 // groups holds the groups by their number of replicas.
 var groups = []string{"replicas_0", "replicas_1"}
 
+var indexMeasures = []string{"indexed", "indexed_key"}
+
 func TestReplicaAggregation(t *testing.T) {
 	gm.RegisterFailHandler(g.Fail)
 	g.RunSpecs(t, "Distributed Replica Aggregation Suite", g.Label(integration_distributed.Labels...))
@@ -88,7 +90,10 @@ var _ = g.BeforeSuite(func() {
 	}, flags.EventuallyTimeout).Should(gm.Succeed())
 	base = timestamp.NowMilli().Truncate(time.Minute).Add(-10 * time.Minute)
 	for _, group := range groups {
-		write(group)
+		write(group, measureName)
+		for _, name := range indexMeasures {
+			write(group, name)
+		}
 	}
 })
 
@@ -121,25 +126,49 @@ func createSchema(ctx context.Context, registry schema.Registry) error {
 		}); err != nil {
 			return err
 		}
+		for _, name := range indexMeasures {
+			m := &databasev1.Measure{
+				Metadata: &commonv1.Metadata{Name: name, Group: group},
+				Entity:   &databasev1.Entity{TagNames: []string{"entity_id", "svc"}},
+				Interval: "1m", IndexMode: true,
+				TagFamilies: []*databasev1.TagFamilySpec{{Name: "default", Tags: []*databasev1.TagSpec{
+					{Name: "entity_id", Type: databasev1.TagType_TAG_TYPE_STRING},
+					{Name: "svc", Type: databasev1.TagType_TAG_TYPE_STRING},
+					{Name: "value", Type: databasev1.TagType_TAG_TYPE_INT},
+				}}},
+			}
+			if name == "indexed_key" {
+				m.ShardingKey = &databasev1.ShardingKey{TagNames: []string{"entity_id"}}
+			}
+			if _, err := registry.CreateMeasure(ctx, m); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
 // write stores one point per entity, with the values 1 to entities.
-func write(group string) {
+func write(group, name string) {
 	stream, err := measurev1.NewMeasureServiceClient(conn).Write(context.Background())
 	gm.Expect(err).NotTo(gm.HaveOccurred())
 	strTag := func(value string) *modelv1.TagValue {
 		return &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: value}}}
 	}
 	for i := 1; i <= entities; i++ {
+		family := &modelv1.TagFamilyForWrite{Tags: []*modelv1.TagValue{strTag(fmt.Sprintf("entity-%d", i)), strTag("svc")}}
+		point := &measurev1.DataPointValue{
+			Timestamp:   timestamppb.New(base.Add(time.Duration(i%2) * time.Minute)),
+			TagFamilies: []*modelv1.TagFamilyForWrite{family},
+		}
+		value := &modelv1.Int{Value: int64(i)}
+		if name == measureName {
+			point.Fields = []*modelv1.FieldValue{{Value: &modelv1.FieldValue_Int{Int: value}}}
+		} else {
+			family.Tags = append(family.Tags, &modelv1.TagValue{Value: &modelv1.TagValue_Int{Int: value}})
+		}
 		gm.Expect(stream.Send(&measurev1.WriteRequest{
-			Metadata: &commonv1.Metadata{Name: measureName, Group: group}, MessageId: uint64(i),
-			DataPoint: &measurev1.DataPointValue{
-				Timestamp:   timestamppb.New(base.Add(time.Duration(i%2) * time.Minute)),
-				TagFamilies: []*modelv1.TagFamilyForWrite{{Tags: []*modelv1.TagValue{strTag(fmt.Sprintf("entity-%d", i)), strTag("svc")}}},
-				Fields:      []*modelv1.FieldValue{{Value: &modelv1.FieldValue_Int{Int: &modelv1.Int{Value: int64(i)}}}},
-			},
+			Metadata: &commonv1.Metadata{Name: name, Group: group}, MessageId: uint64(i), DataPoint: point,
 		})).To(gm.Succeed())
 	}
 	gm.Expect(stream.CloseSend()).To(gm.Succeed())
@@ -154,12 +183,16 @@ func write(group string) {
 }
 
 func values(innerGm gm.Gomega, group string, function modelv1.AggregationFunction, groupBy *measurev1.QueryRequest_GroupBy) []int64 {
-	resp, err := measurev1.NewMeasureServiceClient(conn).Query(context.Background(), &measurev1.QueryRequest{
+	return queryValues(innerGm, &measurev1.QueryRequest{
 		Groups: []string{group}, Name: measureName, TagProjection: svcProjection(),
 		TimeRange:       &modelv1.TimeRange{Begin: timestamppb.New(base.Add(-time.Hour)), End: timestamppb.New(base.Add(time.Hour))},
 		FieldProjection: &measurev1.QueryRequest_FieldProjection{Names: []string{"value"}},
 		GroupBy:         groupBy, Agg: &measurev1.QueryRequest_Aggregation{Function: function, FieldName: "value"},
 	})
+}
+
+func queryValues(innerGm gm.Gomega, req *measurev1.QueryRequest) []int64 {
+	resp, err := measurev1.NewMeasureServiceClient(conn).Query(context.Background(), req)
 	innerGm.Expect(err).NotTo(gm.HaveOccurred())
 	var got []int64
 	for _, point := range resp.GetDataPoints() {
@@ -174,6 +207,26 @@ func svcProjection() *modelv1.TagProjection {
 
 var _ = g.Describe("Measure aggregates over shards spread across nodes", func() {
 	for _, group := range groups {
+		for _, name := range indexMeasures {
+			g.It("counts each series once in "+group+"/"+name, func() {
+				bySvc := &measurev1.QueryRequest_GroupBy{TagProjection: svcProjection()}
+				test.EventuallyConsistently(func(inner gm.Gomega) {
+					for _, groupBy := range []*measurev1.QueryRequest_GroupBy{nil, bySvc} {
+						req := &measurev1.QueryRequest{
+							Groups: []string{group}, Name: name, TagProjection: svcProjection(), GroupBy: groupBy,
+							TimeRange: &modelv1.TimeRange{Begin: timestamppb.New(base.Add(-time.Hour)), End: timestamppb.New(base.Add(time.Hour))},
+							Agg: &measurev1.QueryRequest_Aggregation{
+								Function:  modelv1.AggregationFunction_AGGREGATION_FUNCTION_COUNT,
+								TagFamily: "default", TagName: "value",
+							},
+						}
+						inner.Expect(queryValues(inner, req)).To(gm.Equal([]int64{40}))
+						req.Agg.Function = modelv1.AggregationFunction_AGGREGATION_FUNCTION_SUM
+						inner.Expect(queryValues(inner, req)).To(gm.Equal([]int64{820}))
+					}
+				}, flags.EventuallyTimeout).Should(gm.Succeed())
+			})
+		}
 		g.It("counts every point once in "+group, func() {
 			bySvc := &measurev1.QueryRequest_GroupBy{TagProjection: svcProjection(), FieldName: "value"}
 			byBucket := &measurev1.QueryRequest_GroupBy{

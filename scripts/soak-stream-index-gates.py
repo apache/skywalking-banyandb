@@ -128,9 +128,12 @@ def to_float(value: str | None) -> float | None:
     if value is None:
         return None
     try:
-        return float(re.sub(r"[^0-9.\-]", "", value) or "nan")
+        parsed = float(re.sub(r"[^0-9.\-]", "", value) or "nan")
     except ValueError:
         return None
+    # An empty cell is an unavailable metric (soak-stream-index.sh prints nothing
+    # for an absent series); it must not turn into a number.
+    return None if parsed != parsed else parsed
 
 
 def gate_parity(dist: str, res: Result) -> None:
@@ -429,6 +432,8 @@ def gate_index_metrics(dist: str, res: Result) -> None:
     disjoint = col("time_disjoint")
     pruned = col("candidates_pruned")
     errors = col("idx_errors")
+    merge_failed = col("idx_merge_failed")
+    disk_bytes = col("idx_disk_bytes")
 
     if doc_count:
         first, last = doc_count[0], doc_count[-1]
@@ -514,9 +519,26 @@ def gate_index_metrics(dist: str, res: Result) -> None:
         res.add("index_time_pruning_observed", False,
                 "native_time_segments_total never scraped — no query in the run reached the index")
 
+    # Required series: a native index always exports them (0 when healthy), so a
+    # missing one means the instrumentation is gone, not that the index is fine.
     if errors:
         res.add("index_no_errors", errors[-1] == 0, f"inverted_index_total_errors={errors[-1]:.0f}",
                 measured=int(errors[-1]), threshold=0)
+    else:
+        res.add("index_no_errors", False, "inverted_index_total_errors never scraped — unavailable, not healthy")
+
+    if merge_failed:
+        res.add("index_no_merge_failures", merge_failed[-1] == 0, f"native_merge_failed_total={merge_failed[-1]:.0f}",
+                measured=int(merge_failed[-1]), threshold=0)
+    else:
+        res.add("index_no_merge_failures", False, "native_merge_failed_total never scraped — unavailable, not healthy")
+
+    if disk_bytes:
+        res.add("index_disk_footprint_observed", disk_bytes[-1] > 0,
+                f"DIAGNOSTIC inverted_index_cur_on_disk_bytes={disk_bytes[-1]:.0f} (owner directory, all files)",
+                measured=int(disk_bytes[-1]), threshold="> 0")
+    else:
+        res.add("index_disk_footprint_observed", False, "inverted_index_cur_on_disk_bytes never scraped — unavailable, not zero")
 
     # At least one non-"contained" classification must be observed. Without a
     # narrow-window catalog entry every segment is time-contained, the pruner

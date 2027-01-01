@@ -64,3 +64,12 @@ func TestParseSizeTooLarge(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSizeNonFinite(t *testing.T) {
+	for _, input := range []string{"NaN B", "+NaN KB", "-NaN GB", "NaN ", "nan MiB", "Inf B", "+Inf KB", "-Inf GB"} {
+		result, err := convert.ParseSize(input)
+		if err == nil {
+			t.Errorf("Expected an error for non-finite input %q, got %d", input, result)
+		}
+	}
+}

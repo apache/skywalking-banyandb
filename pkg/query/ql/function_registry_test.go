@@ -206,7 +206,13 @@ func TestFunctionRegistryCopiesDeclarations(t *testing.T) {
 	require.Equal(t, FunctionID("NUM"), id)
 	_, ok = r.Lookup("other")
 	require.False(t, ok)
-	require.Empty(t, DefaultFunctionRegistry().entries)
+	_, ok = DefaultFunctionRegistry().Lookup("NUM_ALIAS")
+	require.False(t, ok)
+	for _, name := range []string{"DATE_TRUNC", "DATE_PART", "TZ"} {
+		canonical, found := DefaultFunctionRegistry().Lookup(strings.ToLower(name))
+		require.True(t, found)
+		require.Equal(t, FunctionID(name), canonical)
+	}
 	_, err = ResolveExpressionWithRegistry(callExpr("num_alias", expressionInt(2)), r)
 	require.NoError(t, err)
 	_, err = ResolveExpression(callExpr("NUM", expressionInt(2)))
@@ -225,6 +231,18 @@ func TestFunctionRegistryRejectsUnsupportedResult(t *testing.T) {
 func TestFunctionRegistryDefaultIsolation(t *testing.T) {
 	handle := DefaultFunctionRegistry()
 	*handle = *testCallRegistry(t)
-	_, found := DefaultFunctionRegistry().Lookup("NUM")
+	_, found := handle.Lookup("ABS")
 	require.False(t, found)
+	_, found = DefaultFunctionRegistry().Lookup("NUM")
+	require.False(t, found)
+	for name, want := range map[string]FunctionID{
+		"aBs": "ABS", "ceil": "CEIL", "CeIlInG": "CEIL", "floor": "FLOOR",
+		"ROUND": "ROUND", "power": "POWER", "pOw": "POWER", "SQRT": "SQRT",
+		"lower": "LOWER", "Upper": "UPPER", "LENGTH": "LENGTH", "trim": "TRIM", "sUbStR": "SUBSTR", "concat": "CONCAT",
+		"date_trunc": "DATE_TRUNC", "Date_Part": "DATE_PART", "tz": "TZ",
+	} {
+		id, ok := DefaultFunctionRegistry().Lookup(name)
+		require.True(t, ok, name)
+		require.Equal(t, want, id, name)
+	}
 }

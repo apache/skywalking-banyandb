@@ -165,6 +165,30 @@ describe('PropertyEntryModal — edit', () => {
     const [, , id] = (apiDataSource.applyPropertyDocument as ReturnType<typeof vi.fn>).mock.calls[0];
     expect(id).toBe('doc-1');
   });
+
+  it('preserves sub-millisecond timestamps when editing another tag', async () => {
+    const entry: PropertyDocument = {
+      id: 'doc-1',
+      tags: [
+        { key: 'menu_name', valueType: 'str', value: 'Home' },
+        { key: 'created', valueType: 'timestamp', value: '2026-06-27T00:00:00.123456789Z' },
+        { key: 'updated', valueType: 'timestamp', value: '2026-06-28T00:00:00.000321+05:30' },
+      ],
+    };
+    renderIn(
+      <PropertyEntryModal mode="edit" groupName="sw" propName="ui_menu" entry={entry} onClose={() => {}} onApplied={() => {}} />,
+    );
+    fireEvent.change(screen.getByDisplayValue('Home'), { target: { value: 'Overview' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() => expect(apiDataSource.applyPropertyDocument).toHaveBeenCalledTimes(1));
+    const req = vi.mocked(apiDataSource.applyPropertyDocument).mock.calls[0][3];
+    expect(req.property.tags).toEqual([
+      { key: 'menu_name', value: { str: { value: 'Overview' } } },
+      { key: 'created', value: { timestamp: '2026-06-27T00:00:00.123456789Z' } },
+      { key: 'updated', value: { timestamp: '2026-06-27T18:30:00.000321Z' } },
+    ]);
+  });
 });
 
 describe('DeletePropertyEntryModal', () => {

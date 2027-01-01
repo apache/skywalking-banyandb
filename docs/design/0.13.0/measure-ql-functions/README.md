@@ -278,7 +278,8 @@ range. Explicit NULL options follow strict NULL propagation and yield typed NULL
   Monday at 00:00 in `zone`; months and years begin on their first day at 00:00 in `zone`. For
   `second`, `minute` and `hour` in a non-UTC zone, subtract the sub-unit remainder in the instant's
   offset so fall-back repeated hours stay in the same offset; for `day`, `week`, `month` and `year`,
-  construct midnight with Go `time.Date(..., 0, 0, 0, 0, loc)`.
+  normalize local midnight to the first instant of that calendar period in `zone` (at the transition
+  instant when midnight is skipped, and the earlier occurrence when midnight is repeated).
 - `DATE_PART` accepts `year`, `quarter` (1–4), `month` (1–12), `week` (ISO-8601 week 1–53),
   `day` (1–31), `doy` (1–366), `dow` (Sunday 0 through Saturday 6), `hour` (0–23), `minute` (0–59),
   `second` (0–59), `millisecond` (0–59999: `second * 1000 + ts.Nanosecond()/1e6`, matching

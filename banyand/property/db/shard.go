@@ -158,9 +158,7 @@ func (db *database) newShard(
 	persistInterval := time.Duration(batchWaitSec) * time.Second
 	var err error
 	//nolint:contextcheck // constructor has no context-bearing API
-	if si.nativeStore, err = newNativePropertyStore(location, db.nativeLease, wait, persistInterval, func(count, size int64) {
-		nativeMetrics.ObserveNative(count, size)
-	}, si.prepareNativeMerge); err != nil {
+	if si.nativeStore, err = newNativePropertyStore(location, db.nativeLease, wait, persistInterval, nativeMetrics.Owner(), si.prepareNativeMerge); err != nil {
 		return nil, err
 	}
 	repairBaseDir = path.Join(repairBaseDir, group, sName)

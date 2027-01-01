@@ -108,7 +108,7 @@ func RootCmdFlags(command *cobra.Command) {
 
 	command.AddCommand(newGroupCmd(), newUseCmd(), newStreamCmd(), newMeasureCmd(), newTopnCmd(),
 		newIndexRuleCmd(), newIndexRuleBindingCmd(), newPropertyCmd(), newTraceCmd(), newQueryCmd(),
-		newHealthCheckCmd(), newAnalyzeCmd(), newAgentCmd(), newAgentToolBridgeCmd(), newDataCmd(), newRCACmd())
+		newHealthCheckCmd(), newAnalyzeCmd(), newAgentCmd(), newAgentToolBridgeCmd(), newDataCmd(), newRCACmd(), newSchemaCmd())
 	activeRoot = command
 }
 
@@ -163,6 +163,13 @@ func initConfig() {
 	snapshotExplicitRootFlags(activeRoot, activeRootArgs())
 	command, _, findErr := activeRoot.Find(activeRootArgs())
 	if findErr == nil && command.Name() == "agent-tool-bridge" {
+		return
+	}
+	// Schema comparison loads an existing config only for live mode, in RunE, so failures can
+	// become structured reports. Do not copy viper defaults into flags before that read.
+	if findErr == nil && isSchemaCommand(command) {
+		viper.SetEnvPrefix(envPrefix)
+		viper.AutomaticEnv()
 		return
 	}
 	// The data commands take their settings from flags, plan.yaml and BYDBCTL_* only, rca from flags: they

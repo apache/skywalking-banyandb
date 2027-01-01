@@ -73,7 +73,7 @@ func TestWriteSchemaKeepsIndexRuleIDsOnCreate(t *testing.T) {
 	art := NewSchemas()
 	src := testIndexRule("g", "level")
 	src.Metadata.Id = 7
-	art.IndexRules[ResourceKey{"g", "level"}] = src
+	art.IndexRules[ResourceKey{Group: "g", Name: "level"}] = src
 	orig := proto.Clone(src)
 	write := func(f *fakeLiaison, disposition Disposition, keep bool) {
 		t.Helper()
@@ -84,7 +84,7 @@ func TestWriteSchemaKeepsIndexRuleIDsOnCreate(t *testing.T) {
 		require.NoError(t, err)
 	}
 	stored := func(f *fakeLiaison) uint32 {
-		return f.schema.IndexRules[ResourceKey{"g", "level"}].GetMetadata().GetId()
+		return f.schema.IndexRules[ResourceKey{Group: "g", Name: "level"}].GetMetadata().GetId()
 	}
 
 	f := newFakeLiaison()
@@ -99,7 +99,7 @@ func TestWriteSchemaKeepsIndexRuleIDsOnCreate(t *testing.T) {
 	f = newFakeLiaison()
 	target := testIndexRule("g", "level")
 	target.Metadata.Id = 9
-	f.schema.IndexRules[ResourceKey{"g", "level"}] = target
+	f.schema.IndexRules[ResourceKey{Group: "g", Name: "level"}] = target
 	write(f, DispositionOverwrite, true)
 	assert.Equal(t, uint32(0), stored(f), "an update sends no artifact id; the registry keeps the target's")
 }

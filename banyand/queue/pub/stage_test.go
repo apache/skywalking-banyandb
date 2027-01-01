@@ -127,3 +127,91 @@ func TestResolveStageResourceOpts_TTLUnitMismatchErrors(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, matched)
 }
+
+func TestResolveStageResourceOpts_SkipsSelectorlessCloudStage(t *testing.T) {
+	t.Run("hot_node_keeps_group_default_when_terminal_cloud_stage_has_empty_selector", func(t *testing.T) {
+		ro := &commonv1.ResourceOpts{
+			ShardNum:        1,
+			SegmentInterval: day(1),
+			Ttl:             day(7),
+			Stages: []*commonv1.LifecycleStage{
+				{Name: "warm", ShardNum: 2, SegmentInterval: day(10), Ttl: day(14), NodeSelector: "type=warm"},
+				{
+					Name:            "cold",
+					ShardNum:        2,
+					SegmentInterval: day(30),
+					Ttl:             day(90),
+					Close:           true,
+					CloudStorage:    &commonv1.CloudStorage{Provider: "s3", Target: "banyandb-cold"},
+				},
+			},
+		}
+
+		resolved, matched, idx, err := ResolveStageResourceOpts(ro, map[string]string{"type": "hot"})
+		require.NoError(t, err)
+		require.Nil(t, matched)
+		require.Equal(t, -1, idx)
+		require.Equal(t, uint32(1), resolved.GetSegmentInterval().GetNum())
+		require.Equal(t, uint32(7), resolved.GetTtl().GetNum())
+
+		warmResolved, warmMatched, warmIdx, err := ResolveStageResourceOpts(ro, map[string]string{"type": "warm"})
+		require.NoError(t, err)
+		require.NotNil(t, warmMatched)
+		require.Equal(t, "warm", warmMatched.GetName())
+		require.Equal(t, 0, warmIdx)
+		require.Equal(t, uint32(10), warmResolved.GetSegmentInterval().GetNum())
+		require.Equal(t, uint32(21), warmResolved.GetTtl().GetNum())
+	})
+
+	t.Run("earlier_selectorless_cloud_stage_still_accumulates_ttl", func(t *testing.T) {
+		ro := &commonv1.ResourceOpts{
+			ShardNum:        1,
+			SegmentInterval: day(1),
+			Ttl:             day(7),
+			Stages: []*commonv1.LifecycleStage{
+				{
+					Name:            "cloud-a",
+					ShardNum:        1,
+					SegmentInterval: day(30),
+					Ttl:             day(10),
+					Close:           true,
+					CloudStorage:    &commonv1.CloudStorage{Provider: "s3", Target: "b-a"},
+				},
+				{Name: "warm", ShardNum: 2, SegmentInterval: day(5), Ttl: day(14), NodeSelector: "type=warm"},
+			},
+		}
+
+		resolved, matched, idx, err := ResolveStageResourceOpts(ro, map[string]string{"type": "warm"})
+		require.NoError(t, err)
+		require.NotNil(t, matched)
+		require.Equal(t, "warm", matched.GetName())
+		require.Equal(t, 1, idx)
+		require.Equal(t, uint32(5), resolved.GetSegmentInterval().GetNum())
+		require.Equal(t, uint32(31), resolved.GetTtl().GetNum(), "7 base + 10 cloud-a + 14 warm")
+	})
+
+	t.Run("explicit_selector_on_cloud_stage_still_matches_physical_node", func(t *testing.T) {
+		ro := stagedOpts()
+		ro.Stages[1].CloudStorage = &commonv1.CloudStorage{Provider: "s3", Target: "b-cold"}
+
+		resolved, matched, idx, err := ResolveStageResourceOpts(ro, map[string]string{"type": "cold"})
+		require.NoError(t, err)
+		require.NotNil(t, matched)
+		require.Equal(t, "cold", matched.GetName())
+		require.Equal(t, 1, idx)
+		require.Equal(t, uint32(20), resolved.GetSegmentInterval().GetNum())
+		require.Equal(t, uint32(38), resolved.GetTtl().GetNum())
+	})
+}
+
+func TestStageMatchesNode_EmptyCriteria(t *testing.T) {
+	labels := map[string]string{"type": "hot"}
+	for _, raw := range []string{"", "  ", ",", " , , "} {
+		matched, err := StageMatchesNode(raw, true, labels)
+		require.NoError(t, err)
+		require.False(t, matched, "cloud selector %q", raw)
+		matched, err = StageMatchesNode(raw, false, labels)
+		require.NoError(t, err)
+		require.True(t, matched, "physical selector %q", raw)
+	}
+}
