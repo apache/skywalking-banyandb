@@ -241,14 +241,19 @@ func TestFloatTermValue_Unmarshal_InvalidData(t *testing.T) {
 			expectedErr: "invalid term value type, expected float (1), got 0",
 		},
 		{
-			name:        "incomplete data after type byte",
+			name:        "missing float length",
 			data:        []byte{1},
+			expectedErr: "failed to decode float value: cannot decode string size: cannot decode varuint from empty data",
+		},
+		{
+			name:        "zero float length",
+			data:        []byte{1, 0},
 			expectedErr: "invalid float value length: 0",
 		},
 		{
-			name:        "wrong float value length",
-			data:        []byte{1, 0, 0, 0, 0, 0, 0}, // 7 bytes instead of 8
-			expectedErr: "invalid float value length: 0",
+			name:        "seven-byte float",
+			data:        []byte{1, 7, 0, 0, 0, 0, 0, 0, 0},
+			expectedErr: "invalid float value length: 7",
 		},
 	}
 
