@@ -451,8 +451,7 @@ func (c *compiledPlanCache) uncached(ctx context.Context, statement *bydbql.Prep
 		return nil, "bypass", err
 	}
 	if template == nil {
-		release.release(c)
-		return nil, "bypass", nil
+		return nil, "bypass", errors.New("uncached measure compilation returned no template")
 	}
 	cost := int64(template.EstimatedSize())
 	entry := &compiledPlanEntry{template: template, references: 1, cost: cost, reservation: release}

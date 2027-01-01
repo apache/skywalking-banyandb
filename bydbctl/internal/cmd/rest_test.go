@@ -20,12 +20,18 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 
+	propertyv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/property/v1"
+	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
@@ -126,6 +132,61 @@ id: test-id-123
 	assert.Equal(t, "test-property", requests[0].name)
 	assert.Equal(t, "test-group", requests[0].group)
 	assert.Equal(t, "test-id-123", requests[0].id)
+}
+
+func TestParseFromYAMLForPropertyPreservesLargeIntegers(t *testing.T) {
+	oldPath, oldName, oldID := filePath, name, id
+	t.Cleanup(func() { filePath, name, id = oldPath, oldName, oldID })
+	filePath = "-"
+
+	for _, want := range []int64{9007199254740993, -9007199254740993, math.MaxInt64, math.MinInt64} {
+		t.Run(strconv.FormatInt(want, 10), func(t *testing.T) {
+			requests, err := parseFromYAMLForProperty(bytes.NewBufferString(fmt.Sprintf(`
+metadata:
+  name: test-property
+  group: test-group
+id: test-id-123
+tags:
+  - key: state
+    value:
+      int:
+        value: %d
+`, want)))
+			require.NoError(t, err)
+			require.Len(t, requests, 1)
+			property := new(propertyv1.Property)
+			require.NoError(t, protojson.Unmarshal(requests[0].data, property))
+			require.Len(t, property.GetTags(), 1)
+			assert.Equal(t, want, property.GetTags()[0].GetValue().GetInt().GetValue())
+		})
+	}
+}
+
+func TestParseTimeRangePreservesLargeIntegers(t *testing.T) {
+	oldPath, oldName, oldStart, oldEnd := filePath, name, start, end
+	t.Cleanup(func() { filePath, name, start, end = oldPath, oldName, oldStart, oldEnd })
+	filePath, start, end = "-", "", ""
+
+	for _, want := range []int64{9007199254740993, -9007199254740993, math.MaxInt64, math.MinInt64} {
+		t.Run(strconv.FormatInt(want, 10), func(t *testing.T) {
+			requests, err := parseTimeRangeFromFlagAndYAML(bytes.NewBufferString(fmt.Sprintf(`
+name: sw
+groups: [default]
+criteria:
+  condition:
+    name: user_id
+    op: BINARY_OP_EQ
+    value:
+      int:
+        value: %d
+`, want)))
+			require.NoError(t, err)
+			require.Len(t, requests, 1)
+			query := new(streamv1.QueryRequest)
+			require.NoError(t, protojson.Unmarshal(requests[0].data, query))
+			assert.Equal(t, want, query.GetCriteria().GetCondition().GetValue().GetInt().GetValue())
+		})
+	}
 }
 
 func TestParseTimeRangePreservesMilliseconds(t *testing.T) {

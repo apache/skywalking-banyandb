@@ -18,10 +18,8 @@ name: Flaky Test
 
 on:
   schedule:
-    # Every four hours. main gets a commit or two a day, so hourly re-swept the
-    # same commit a dozen or more times, at ~3.5 runner-hours a sweep on the
-    # runner pool all ASF projects share (apache/skywalking#14312).
-    - cron: '50 */4 * * *'
+    # Leave shared runners available for PRs during the day.
+    - cron: '50 1 * * *'
   # Manual trigger. The sweep is otherwise schedule-only, so a change to this
   # workflow cannot be exercised before it is merged -- which is how a 50-minute
   # timeout that no longer fit its suite stayed in place for days.
@@ -46,6 +44,7 @@ env:
 
 jobs:
   prepare:
+    if: github.repository == 'apache/skywalking-banyandb'
     uses: ./.github/workflows/prepare.yml
   # Keep independent suites in separate lanes. The qlgen contract tests alone
   # took about 44 minutes under race/coverage on 2026-12-21, pushing the combined
@@ -61,21 +60,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # --skip-package matches substrings: /query also skips query_budget and
+          # querybench, so the query lanes list them. The catch-all lanes take the
+          # whole tree, so that a new suite runs. scripts/ci/test_ci_changes.py
+          # checks that every integration suite is in exactly one lane.
           - lane: standalone-query
-            pkg: ./test/integration/standalone/query/...
+            pkg: ./test/integration/standalone/query/... ./test/integration/standalone/query_budget/...
           - lane: standalone-bulk
             pkg: ./test/integration/standalone/multi_segments/... ./test/integration/standalone/cold_query/...
+          - lane: standalone-rest
+            pkg: ./test/integration/standalone/...
+            extra-options: --skip-package=/query,/multi_segments,/cold_query
           - lane: distributed-query
-            pkg: ./test/integration/distributed/query/...
+            pkg: ./test/integration/distributed/query/... ./test/integration/distributed/query_budget/... ./test/integration/distributed/querybench/...
+          - lane: distributed-streaming
+            pkg: ./test/integration/distributed/stream_stream/... ./test/integration/distributed/trace_stream/... ./test/integration/distributed/measure_stream/... ./test/integration/distributed/capacity/...
           - lane: distributed-rest
-            pkg: ./test/integration/distributed ./test/integration/distributed/active_series/... ./test/integration/distributed/backup/... ./test/integration/distributed/cluster_state/... ./test/integration/distributed/deletion/... ./test/integration/distributed/inspection/... ./test/integration/distributed/lifecycle/... ./test/integration/distributed/multi_segments/... ./test/integration/distributed/nativelog/... ./test/integration/distributed/nativelog_failover/... ./test/integration/distributed/nativelog_liaison/... ./test/integration/distributed/nativelog_producer/... ./test/integration/distributed/nativelog_producer_public/... ./test/integration/distributed/querybench/... ./test/integration/distributed/schema/... ./test/integration/distributed/sync_retry/...
+            pkg: ./test/integration/distributed/...
+            extra-options: --skip-package=/query,/stream_stream,/trace_stream,/measure_stream,/capacity
           - lane: integration-rest
-            pkg: ./test/integration/standalone ./test/integration/standalone/active_series/... ./test/integration/standalone/backup/... ./test/integration/standalone/benchmark/... ./test/integration/standalone/deletion/... ./test/integration/standalone/inspection/... ./test/integration/standalone/nativelog/... ./test/integration/standalone/observability/... ./test/integration/standalone/other/... ./test/integration/standalone/schema/... ./test/integration/dockertesthelper/... ./test/integration/handoff/... ./test/integration/load/... ./test/integration/replication/... ./test/cases/... ./test/property_repair/... ./test/soak/cmd/...
+            pkg: ./test/integration/dockertesthelper/... ./test/integration/handoff/... ./test/integration/load/... ./test/integration/replication/... ./test/cases/... ./test/property_repair/... ./test/soak/cmd/...
             extra-options: --skip-package=/test/cases/measure/qlgen
           - lane: qlgen
             pkg: ./test/cases/measure/qlgen/...
           - lane: unit
-            pkg: ./api/... ./banyand/... ./bydbctl/... ./fodc/... ./mcp/... ./pkg/... ./scripts/...
+            pkg: ./api/... ./banyand/... ./bydbctl/... ./fodc/... ./mcp/... ./pkg/... ./plugins/... ./scripts/...
     uses: ./.github/workflows/test.yml
     with:
       test-name: Flaky Tests ${{ matrix.lane }}

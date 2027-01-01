@@ -921,7 +921,9 @@ of cardinality: 1M distinct values cost at most `shard_num` integers per group.
 > and without a `GROUP BY` even at `replicas=0`. All partials are per-shard now,
 > except those of index-mode measures, whose rows carry no shard id yet. In a group without replicas in any stage,
 > each data node is its own dedup scope: nothing is dropped when a shard moves or a query reads several stages, but
-> points that two nodes hold are counted twice. (b) is still open for groups with replicas, and `COUNT_DISTINCT` still
+> points that two nodes hold are counted twice. In a group with replicas the stage is part of the identity (b): the
+> liaison takes it from the node selector a data node matched, so the partial does not carry it. Points that the
+> lifecycle migration has copied but not yet deleted from the source stage are counted twice. `COUNT_DISTINCT` still
 > keeps only one node's count for a shard that moved, and for an index-mode measure.
 
 #### Composition and touch points

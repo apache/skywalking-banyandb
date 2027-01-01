@@ -348,6 +348,13 @@ func (d *database[T, O]) SegmentInterval() IntervalRule {
 	return d.segmentController.getSegmentInterval()
 }
 
+func (d *database[T, O]) ShardNum() uint32 {
+	sc := d.segmentController
+	sc.optsMutex.RLock()
+	defer sc.optsMutex.RUnlock()
+	return sc.opts.ShardNum
+}
+
 func (d *database[T, O]) UpdateOptions(resourceOpts *commonv1.ResourceOpts) {
 	if d.closed.Load() {
 		return

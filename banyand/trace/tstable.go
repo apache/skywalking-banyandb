@@ -408,6 +408,7 @@ func (tst *tsTable) getOrCreateSidx(name string) (sidx.SIDX, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot create sidx options for %s: %w", name, err)
 	}
+	tst.bindSidxMetrics(sidxOpts, name)
 
 	newSidx, err := sidx.NewSIDX(tst.fileSystem, sidxOpts)
 	if err != nil {
@@ -514,6 +515,7 @@ func (tst *tsTable) loadSidxMap(availablePartIDs []uint64) {
 			continue
 		}
 		sidxOpts.AvailablePartIDs = availablePartIDs
+		tst.bindSidxMetrics(sidxOpts, sidxName)
 		newSidx, err := sidx.NewSIDX(tst.fileSystem, sidxOpts)
 		if err != nil {
 			tst.l.Error().Err(err).Str("name", sidxName).Msg("failed to create sidx instance, skipping")
@@ -522,6 +524,15 @@ func (tst *tsTable) loadSidxMap(availablePartIDs []uint64) {
 		tst.sidxMap[sidxName] = newSidx
 		tst.l.Debug().Str("name", sidxName).Str("path", sidxPath).Msg("loaded sidx instance")
 	}
+}
+
+// bindSidxMetrics makes the sidx named name report through the table's sidx metrics, if it has any.
+func (tst *tsTable) bindSidxMetrics(opts *sidx.Options, name string) {
+	if tst.metrics == nil || tst.metrics.sidxMetrics == nil {
+		return
+	}
+	opts.Metrics = tst.metrics.sidxMetrics
+	opts.MetricLabels = tst.sidxMetricLabels(name)
 }
 
 func (tst *tsTable) closeSidxMap() error {

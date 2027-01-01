@@ -212,3 +212,25 @@ func TestAggregateDropsCopiesOnlyInGroupsWithReplicas(t *testing.T) {
 		})
 	}
 }
+
+func TestParseNodeSelectorHasOneSelectorPerStage(t *testing.T) {
+	warm := &commonv1.LifecycleStage{Name: "warm", NodeSelector: "type=warm"}
+	hot := &commonv1.LifecycleStage{Name: "hot", NodeSelector: "type=hot"}
+	for name, tc := range map[string]struct {
+		flag   string
+		stages []*commonv1.LifecycleStage
+		want   []string
+	}{
+		"hot from the flag":           {flag: "type=hot", stages: []*commonv1.LifecycleStage{warm}, want: []string{"type=hot", "type=warm"}},
+		"hot from the group":          {stages: []*commonv1.LifecycleStage{hot, warm}, want: []string{"type=hot", "type=warm"}},
+		"hot from both, same":         {flag: "type=hot", stages: []*commonv1.LifecycleStage{hot, warm}, want: []string{"type=hot", "type=warm"}},
+		"hot from both, not the same": {flag: "role=data", stages: []*commonv1.LifecycleStage{hot, warm}, want: []string{"type=hot || role=data", "type=warm"}},
+		"hot without a selector":      {stages: []*commonv1.LifecycleStage{warm}, want: []string{"type=warm"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, ok := (&queryService{hotStageNodeSelector: tc.flag}).parseNodeSelector([]string{"hot", "warm"}, &commonv1.ResourceOpts{Stages: tc.stages})
+			require.True(t, ok)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}

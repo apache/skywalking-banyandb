@@ -69,6 +69,7 @@ const (
 //	R4 -- the reserved CRC32 bytes decide neither the count nor the corruption
 //	      classification, in either the segment footer or the manifest.
 func TestReadOnlyDocCountSingleSegment(t *testing.T) {
+	t.Parallel()
 	manifest := loadNIDX01AProvenance(t)
 
 	t.Run("R1_committed_generation_counts_two_and_changes_nothing", func(t *testing.T) {

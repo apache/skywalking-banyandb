@@ -148,7 +148,7 @@ make -C test/plugin-sidecar e2e-plugin-sidecar
 ```
 
 It also runs automatically in CI (`.github/workflows/test-plugin-sidecar-e2e.yml`)
-on PRs that touch the plugin surface.
+in the merge queue, for PRs that touch the plugin surface.
 
 ## Third-party plugins
 

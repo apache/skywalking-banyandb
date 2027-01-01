@@ -225,6 +225,9 @@ jobs:
       - name: Lint (server)
         run: npm run -w server lint
 
+      - name: Test (web — unit)
+        run: npm run -w web test
+
       - name: Test (server — unit + contract)
         run: npm run -w server test
 
@@ -401,34 +404,3 @@ jobs:
       - name: Teardown
         if: always()
         run: docker compose -f docker-compose.${{ matrix.mode }}.yml down -v
-
-  # ── Required-check shims for canopy-only PRs ────────────────────────────────
-  # Branch protection requires the Go pipeline's aggregate checks ("Continuous
-  # Integration" from ci.yml and "push-banyandb-image" from publish-docker.yml).
-  # Those workflows are `paths-ignore: canopy/**`, so on a canopy-only PR they
-  # never run and GitHub parks the required checks as "Expected", blocking merge
-  # even though the change touches no Go code. canopy.yml is the workflow that DOES
-  # run for canopy-only changes (and is itself ignored by ci.yml/publish-docker.yml),
-  # so report the same check contexts here as trivially-successful placeholders —
-  # GitHub's documented pattern for required checks behind path filters. A PR that
-  # also touches Go code triggers the real workflows, which report these contexts
-  # for real.
-  #
-  # Restricted to pull_request: on a push to main this workflow runs for EVERY
-  # commit, and so do the real ci.yml / publish-docker.yml. Two workflows
-  # reporting the same check context on one commit would let these no-op jobs
-  # mask a genuine failure of the real ones. Branch protection only evaluates
-  # required checks on PRs, so gating here costs nothing.
-  continuous-integration:
-    name: Continuous Integration
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    steps:
-      - run: echo "Canopy-only change — Go CI (ci.yml) skipped via paths-ignore; required check satisfied."
-
-  push-banyandb-image:
-    name: push-banyandb-image
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    steps:
-      - run: echo "Canopy-only change — docker image build (publish-docker.yml) skipped via paths-ignore; required check satisfied."

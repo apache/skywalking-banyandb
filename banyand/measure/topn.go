@@ -1291,6 +1291,13 @@ func mergeTopNBinaryValues[K streaming.TopSortKey](
 
 	topNPostAggregator.Reset()
 
+	// The older value goes first, so that the newer one corrects its items before it adds others. Otherwise an item
+	// whose newer value is trimmed would come back with the older one.
+	if leftVersion > rightVersion {
+		left, right = right, left
+		leftVersion, rightVersion = rightVersion, leftVersion
+	}
+
 	var valueName string
 	var entityTagNames []string
 	hasValidData := false
@@ -1336,7 +1343,10 @@ func mergeTopNBinaryValues[K streaming.TopSortKey](
 }
 
 func putEntitiesToAggregator[K streaming.TopSortKey](topNValue *TopNValue[K], aggregator PostProcessor[K], timestamp uint64, version int64) {
-	for i, entityList := range topNValue.entities {
+	// A stored ranking begins with its best item. The last one goes first, so that an item whose value got worse is
+	// corrected before a better one needs its place.
+	for i := len(topNValue.entities) - 1; i >= 0; i-- {
+		entityList := topNValue.entities[i]
 		entityValues := make(pbv1.EntityValues, len(entityList))
 		copy(entityValues, entityList)
 		aggregator.Put(entityValues, topNValue.values[i], timestamp, version)

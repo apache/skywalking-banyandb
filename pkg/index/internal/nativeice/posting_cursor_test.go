@@ -42,8 +42,10 @@ func postingCursorFixture(t *testing.T, bitmap *roaringpkg.Bitmap) (*TermPosting
 }
 
 func TestTermPostingCursorPortableContainers(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"array", "bitmap", "run-small", "run-offsets", "mixed", "empty", "many-headers"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			oracle := roaringpkg.New()
 			switch kind {
 			case "array":

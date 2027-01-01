@@ -55,8 +55,8 @@ const (
 	orderedDurationIndex  = "duration_idx"
 )
 
-// orderedSpan is one span of the ordered query tests. Its index rows are in a series of its own, so an index block never
-// holds a trace twice.
+// orderedSpan is one span of the ordered query tests. Its index rows are in the series it names. An index block holds a trace
+// more than once when a part, written or merged, has several spans of the trace in one series.
 type orderedSpan struct {
 	at      time.Time
 	traceID string

@@ -29,7 +29,7 @@ export function fuzzyScore(query: string, target: string): number {
   if (t === q) return 1000;
   if (t.startsWith(q)) return 500;
   const idx = t.indexOf(q);
-  if (idx >= 0) return 250 - idx;
+  if (idx >= 0) return Math.max(1, 250 - idx);
   // Subsequence match.
   let qi = 0;
   let lastMatch = -1;
@@ -41,7 +41,7 @@ export function fuzzyScore(query: string, target: string): number {
   }
   if (qi < q.length) return 0;
   // Reward tight clusters of matched characters.
-  return 100 - (lastMatch - q.length + 1);
+  return Math.max(1, 100 - (lastMatch - q.length + 1));
 }
 
 /** fuzzyFilter — rank and filter an option list by query. */

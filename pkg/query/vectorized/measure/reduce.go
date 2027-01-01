@@ -243,8 +243,8 @@ func (r *PartialReducer) Consume(b *vectorized.RecordBatch) error {
 }
 
 // ConsumeScoped is Consume for a partial from the replica-dedup scope given (see
-// BatchAggregation.SetDedupScope). Shard ids are only unique within a group, so partials of different groups must
-// not be taken for replicas of one another.
+// BatchAggregation.SetDedupScope). Shard ids are only unique within a stage of a group, so partials of
+// different groups or stages must not be taken for replicas of one another.
 func (r *PartialReducer) ConsumeScoped(b *vectorized.RecordBatch, scope int64) error {
 	return r.consume(b, r.partials, scope, 0, nil)
 }

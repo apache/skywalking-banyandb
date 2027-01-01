@@ -186,6 +186,8 @@ type TSDB[T TSTable, O any] interface {
 	PeekSegments(timeRange timestamp.TimeRange) []SegmentPeek
 	// SegmentInterval returns the current segment interval rule.
 	SegmentInterval() IntervalRule
+	// ShardNum returns the current shard count for this database's stage.
+	ShardNum() uint32
 	Tick(ts int64)
 	UpdateOptions(opts *commonv1.ResourceOpts)
 	TakeFileSnapshot(dst string) (bool, error)

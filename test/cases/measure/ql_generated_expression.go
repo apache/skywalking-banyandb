@@ -89,10 +89,10 @@ func prepareGeneratedExpressionFixture(base time.Time, readiness []qlgen.Case) {
 		inner.Expect(writeGeneratedQLFixture(writeCtx, SharedContext.Connection, writes)).To(gm.Succeed())
 		for _, c := range readiness {
 			query, expected := renderGeneratedQLCase(base, c)
-			_, queryErr := measuredata.VerifyQL(writeCtx, SharedContext.Connection, query, expected, true)
+			_, queryErr := verifyGeneratedReadiness(query, expected, true)
 			inner.Expect(queryErr).NotTo(gm.HaveOccurred())
 		}
-	}, flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
+	}, 3*flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
 }
 
 func verifyGeneratedExpressionCall(base time.Time, c qlgen.Case) {

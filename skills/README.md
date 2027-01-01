@@ -49,7 +49,7 @@ Create a GitHub pull request following project conventions.
 **What it does:**
 1. Guides through pre-PR checks (generate, build, lint, check, license, tests)
 2. Creates branch and pushes to remote
-3. Opens PR with proper format
+3. Opens PR with proper format, including the Release note section
 
 ### vendor-update
 

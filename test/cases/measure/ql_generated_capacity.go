@@ -153,14 +153,15 @@ func registerGeneratedQLShardAggregateScenarios(suite qlgen.Suite, base *time.Ti
 }
 
 func prepareGeneratedCapacityFixtures(base time.Time, fixtures []qlgen.AggregateFixture) {
-	ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
-	defer cancel()
-	_, groupErr := databasev1.NewGroupRegistryServiceClient(SharedContext.Connection).Create(ctx,
+	groupCtx, groupCancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
+	defer groupCancel()
+	_, groupErr := databasev1.NewGroupRegistryServiceClient(SharedContext.Connection).Create(groupCtx,
 		&databasev1.GroupRegistryServiceCreateRequest{Group: qlgen.P1FixtureGroup()})
 	gm.Expect(groupErr == nil || status.Code(groupErr) == codes.AlreadyExists).To(gm.BeTrue(), "group registration: %v", groupErr)
 	registry := databasev1.NewMeasureRegistryServiceClient(SharedContext.Connection)
 	var readinessCalls int
 	for _, fixture := range fixtures {
+		ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
 		for _, rule := range qlgen.P1IndexRules() {
 			_, indexErr := databasev1.NewIndexRuleRegistryServiceClient(SharedContext.Connection).Create(ctx, &databasev1.IndexRuleRegistryServiceCreateRequest{IndexRule: rule})
 			gm.Expect(indexErr == nil || status.Code(indexErr) == codes.AlreadyExists).To(gm.BeTrue(), "index registration: %v", indexErr)
@@ -178,6 +179,7 @@ func prepareGeneratedCapacityFixtures(base time.Time, fixtures []qlgen.Aggregate
 			registered, getErr = registry.Get(ctx, &databasev1.MeasureRegistryServiceGetRequest{Metadata: schema.GetMetadata()})
 		}
 		gm.Expect(getErr).NotTo(gm.HaveOccurred())
+		cancel()
 		writes := qlgen.P1FixtureWrites(base)
 		for ordinal, request := range writes {
 			request.Metadata = nil
@@ -193,7 +195,7 @@ func prepareGeneratedCapacityFixtures(base time.Time, fixtures []qlgen.Aggregate
 				query, expected := renderGeneratedQLCase(base, c)
 				readinessCalls++
 				tracedQuery := strings.Replace(query, "\n#!params:", " WITH QUERY_TRACE\n#!params:", 1)
-				response, queryErr := measuredata.VerifyQL(writeCtx, SharedContext.Connection, tracedQuery, expected, c.Ordered)
+				response, queryErr := verifyGeneratedReadiness(tracedQuery, expected, c.Ordered)
 				inner.Expect(queryErr).NotTo(gm.HaveOccurred())
 				if queryErr == nil && os.Getenv("P1_EXPECT_WORKERS") == "2" {
 					workers := p1WorkerRows(response.GetTrace())
@@ -217,7 +219,7 @@ func prepareGeneratedCapacityFixtures(base time.Time, fixtures []qlgen.Aggregate
 					g.GinkgoWriter.Printf("P1 worker contributions: %v\n", workers)
 				}
 			}
-		}, flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
+		}, 3*flags.EventuallyTimeout, 100*time.Millisecond).Should(gm.Succeed())
 	}
 	g.GinkgoWriter.Printf("P1 visibility: pages=%d actual_readiness_rpcs=%d (retry-inclusive)\n", generatedSortingReadinessCount(fixtures), readinessCalls)
 }

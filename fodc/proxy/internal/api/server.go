@@ -1129,10 +1129,10 @@ func (s *Server) handlePressureProfileDownload(w http.ResponseWriter, r *http.Re
 			http.Error(w, fmt.Sprintf("Profile not available: %v", fetchErr), http.StatusNotFound)
 			return
 		}
-		// Bytes are already on the wire, so the connection is simply truncated; the client
-		// sees an incomplete download. Log for diagnosis.
 		s.logger.Error().Err(fetchErr).Str("pod_name", podName).Str("profile_id", profileID).
 			Str("type", profType).Msg("Failed to stream pressure profile")
+		// The status is already sent, and returning would end the reply as a complete one.
+		panic(http.ErrAbortHandler)
 	}
 }
 
