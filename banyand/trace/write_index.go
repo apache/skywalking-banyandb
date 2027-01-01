@@ -19,15 +19,54 @@ package trace
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/apache/skywalking-banyandb/api/common"
+	"github.com/apache/skywalking-banyandb/api/data"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/encoding"
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
+
+const (
+	// maxSeriesDocsMessageBytes limits the documents in one message. It is the size of the chunks that parts are sent
+	// in, so a data node that accepts parts accepts the documents too.
+	maxSeriesDocsMessageBytes = 1 << 20
+	seriesDocsTimeout         = 15 * time.Second
+)
+
+// publishSeriesDocs sends marshaled series documents to a node, in several messages if they are large, and waits until
+// the node has inserted them. Inserting a document that exists is a no-op, so they may be sent again after an error.
+func publishSeriesDocs(ctx context.Context, client bus.Publisher, node, group string, timestamp int64, docs []byte) error {
+	return index.SplitDocuments(docs, maxSeriesDocsMessageBytes, func(piece []byte) error {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("stopped publishing series documents: %w", err)
+		}
+		message := bus.NewMessageWithNodeAndGroup(bus.MessageID(time.Now().UnixNano()), node, group,
+			encodeSeriesIndexMessage(group, timestamp, piece))
+		future, err := publishWithContext(ctx, client, message)
+		if err != nil {
+			return fmt.Errorf("failed to publish series documents: %w", err)
+		}
+		if _, err = future.Get(); err != nil {
+			return fmt.Errorf("failed to get response from publish series documents: %w", err)
+		}
+		return nil
+	})
+}
+
+// publishWithContext binds the message to ctx if the client supports it, which Publish doesn't do.
+func publishWithContext(ctx context.Context, client bus.Publisher, message bus.Message) (bus.Future, error) {
+	if publisher, ok := client.(interface {
+		PublishContext(ctx context.Context, timeout time.Duration, topic bus.Topic, messages ...bus.Message) (bus.Future, error)
+	}); ok {
+		return publisher.PublishContext(ctx, seriesDocsTimeout, data.TopicTraceSidxSeriesWrite, message)
+	}
+	return client.Publish(ctx, data.TopicTraceSidxSeriesWrite, message)
+}
 
 // encodeSeriesIndexMessage builds the payload of data.TopicTraceSidxSeriesWrite: the group name and a timestamp
 // that selects the segment, followed by the marshaled documents.

@@ -50,6 +50,7 @@ type handoffController struct {
 	replayTriggerChan       chan string
 	nodeQueues              map[string]*handoffNodeQueue
 	maxPartIDs              map[handoffShard]uint64
+	replayCursors           map[string]handoffPartKey
 	replayStopChan          chan struct{}
 	replayCancel            context.CancelFunc
 	healthyNodes            map[string]struct{}
@@ -110,6 +111,7 @@ func newHandoffController(fileSystem fs.FileSystem, root string, tire2Client que
 		fileSystem:              fileSystem,
 		nodeQueues:              make(map[string]*handoffNodeQueue),
 		maxPartIDs:              make(map[handoffShard]uint64),
+		replayCursors:           make(map[string]handoffPartKey),
 		root:                    handoffRoot,
 		tire2Client:             tire2Client,
 		allDataNodes:            dataNodeList,
@@ -1033,7 +1035,8 @@ func (hc *handoffController) replayWorkerLoop(ctx context.Context) {
 	}
 }
 
-// replayBatchForNode processes a batch of parts for a specific node.
+// replayBatchForNode processes a batch of parts for a specific node. Each batch continues after the last one and starts
+// over at the end of the queue, so parts that the node keeps rejecting stay queued without blocking the others.
 // Returns the number of parts successfully replayed and any error.
 func (hc *handoffController) replayBatchForNode(ctx context.Context, nodeAddr string, maxParts int) (int, error) {
 	// Get pending parts for this node
@@ -1047,14 +1050,16 @@ func (hc *handoffController) replayBatchForNode(ctx context.Context, nodeAddr st
 	}
 
 	// A part travels with its secondary indexes, so the batch counts parts and not part types
-	parts := groupPendingParts(pending)
-	if len(parts) > maxParts {
-		parts = parts[:maxParts]
-	}
+	parts := hc.nextReplayParts(nodeAddr, groupPendingParts(pending), maxParts)
 
 	successCount := 0
 
 	for _, part := range parts {
+		if ctx.Err() != nil {
+			return successCount, fmt.Errorf("stopped replaying parts: %w", ctx.Err())
+		}
+		hc.setReplayCursor(nodeAddr, part.key)
+
 		// Check if already in-flight
 		if hc.isInFlight(nodeAddr, part.key) {
 			hc.l.Debug().
@@ -1082,6 +1087,26 @@ func (hc *handoffController) replayBatchForNode(ctx context.Context, nodeAddr st
 	}
 
 	return successCount, nil
+}
+
+// nextReplayParts returns up to maxParts of the sorted parts, beginning after the one that was tried last.
+func (hc *handoffController) nextReplayParts(nodeAddr string, parts []pendingPart, maxParts int) []pendingPart {
+	hc.mu.RLock()
+	cursor, ok := hc.replayCursors[nodeAddr]
+	hc.mu.RUnlock()
+	if ok {
+		next := slices.IndexFunc(parts, func(part pendingPart) bool { return part.key.compare(cursor) > 0 })
+		if next > 0 {
+			parts = slices.Concat(parts[next:], parts[:next])
+		}
+	}
+	return parts[:min(len(parts), maxParts)]
+}
+
+func (hc *handoffController) setReplayCursor(nodeAddr string, key handoffPartKey) {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	hc.replayCursors[nodeAddr] = key
 }
 
 // pendingPart is a part in a handoff queue with all its types, the core part first.
@@ -1166,19 +1191,7 @@ func (hc *handoffController) sendSeriesDocs(ctx context.Context, nodeAddr string
 		}
 		return fmt.Errorf("failed to read series documents from handoff: %w", err)
 	}
-	if len(docs) == 0 {
-		return nil
-	}
-	message := bus.NewMessageWithNodeAndGroup(bus.MessageID(time.Now().UnixNano()), nodeAddr, key.Group,
-		encodeSeriesIndexMessage(key.Group, minTimestamp, docs))
-	future, err := hc.tire2Client.Publish(ctx, data.TopicTraceSidxSeriesWrite, message)
-	if err != nil {
-		return fmt.Errorf("failed to publish series documents: %w", err)
-	}
-	if _, err = future.Get(); err != nil {
-		return fmt.Errorf("failed to get response from publish series documents: %w", err)
-	}
-	return nil
+	return publishSeriesDocs(ctx, hc.tire2Client, nodeAddr, key.Group, minTimestamp, docs)
 }
 
 // completePart removes all types of a part from a node's handoff queue. The core part goes first: if a

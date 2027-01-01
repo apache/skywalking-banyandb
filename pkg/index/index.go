@@ -21,6 +21,7 @@ package index
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
@@ -575,6 +576,41 @@ func (docs *Documents) Unmarshal(data []byte) error {
 		*docs = append(*docs, doc)
 	}
 
+	return nil
+}
+
+// SplitDocuments passes marshaled Documents to yield in pieces of at most maxBytes, which are marshaled Documents as
+// well. A document that does not fit is passed on its own. It stops at the first error of yield.
+func SplitDocuments(data []byte, maxBytes int, yield func(piece []byte) error) error {
+	if len(data) == 0 {
+		return nil
+	}
+	tail, remaining := encoding.BytesToVarUint64(data)
+	if remaining > 0 && len(data) <= maxBytes {
+		return yield(data)
+	}
+	for remaining > 0 {
+		rest := tail
+		var count uint64
+		for count < remaining {
+			next, _, err := encoding.DecodeBytes(rest)
+			if err != nil {
+				return fmt.Errorf("failed to decode one of the last %d documents: %w", remaining-count, err)
+			}
+			if count > 0 && binary.MaxVarintLen64+len(tail)-len(next) > maxBytes {
+				break
+			}
+			rest = next
+			count++
+		}
+		docs := tail[:len(tail)-len(rest)]
+		piece := encoding.VarUint64ToBytes(make([]byte, 0, binary.MaxVarintLen64+len(docs)), count)
+		if err := yield(append(piece, docs...)); err != nil {
+			return err
+		}
+		tail = rest
+		remaining -= count
+	}
 	return nil
 }
 
