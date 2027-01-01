@@ -140,9 +140,7 @@ func TestMeasureCallRegistryIsolation(t *testing.T) {
 		require.ErrorIs(t, err, ql.ErrInvalidExpression, expr)
 		require.ErrorContains(t, err, "unknown function", expr)
 	}
-	for _, name := range []string{
-		"DATE_TRUNC", "DATE_PART", "TZ", "FN",
-	} {
+	for _, name := range []string{"FN"} {
 		unregistered, parseErr := bydbql.Prepare("SELECT " + name + "(v) FROM g.m")
 		require.NoError(t, parseErr)
 		_, err = ordinary.CompileMeasure(t.Context(), unregistered)

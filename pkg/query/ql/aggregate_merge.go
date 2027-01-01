@@ -93,7 +93,7 @@ type nativeAggregateOperator struct {
 // MergeNativeAggregate executes leaves sequentially and owns each opened source.
 // All leaves finish before any final SQL group is emitted.
 func MergeNativeAggregate(ctx context.Context, plan *NativeAggregatePlan, open NativeAggregateSource) (_ vectorized.PullOperator, err error) {
-	o := &nativeAggregateOperator{open: open, bucketIndex: -1}
+	o := &nativeAggregateOperator{open: open}
 	defer func() {
 		if err != nil {
 			_ = o.Close()
@@ -105,32 +105,41 @@ func MergeNativeAggregate(ctx context.Context, plan *NativeAggregatePlan, open N
 	if plan == nil || plan.Aggregate == nil || len(plan.Aggregate.Outputs) == 0 || len(plan.Aggregate.Calls) == 0 || open == nil {
 		return nil, fmt.Errorf("native aggregate requires a plan, calls, outputs and a source opener")
 	}
+	if err = o.prepare(ctx, plan); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+func (o *nativeAggregateOperator) prepare(ctx context.Context, plan *NativeAggregatePlan) error {
 	if plan.MaxCount < 0 || plan.MaxCount > 1<<53 {
-		return nil, fmt.Errorf("native aggregate COUNT bound must be within [0, 2^53]")
+		return fmt.Errorf("native aggregate COUNT bound must be within [0, 2^53]")
 	}
 	o.tracker = vectorized.QueryMemoryTracker(ctx, 256<<20)
 	metadata, boundErr := rawDescriptorBound(len(plan.Aggregate.GroupBy)+len(plan.Aggregate.Calls)+len(plan.Aggregate.Outputs)+len(plan.Leaves), 0, 0)
 	if boundErr != nil {
-		return nil, boundErr
+		return boundErr
 	}
-	if err = o.reserve(metadata); err != nil {
-		return nil, err
+	if err := o.reserve(metadata); err != nil {
+		return err
 	}
 	o.metadata, o.maxCount, o.maxGroups = metadata, plan.MaxCount, plan.MaxGroups
-	o.groupDefs = append([]vectorized.ColumnDef(nil), plan.Aggregate.GroupBy...)
+	o.bucketIndex, o.bucketWidth = plan.Aggregate.outputBucket()
+	if err := o.compileGroups(plan.Aggregate.GroupBy); err != nil {
+		return err
+	}
+	return o.compile(plan)
+}
+
+func (o *nativeAggregateOperator) compileGroups(keys []vectorized.ColumnDef) error {
+	o.groupDefs = append([]vectorized.ColumnDef(nil), keys...)
 	o.groupValues = make([]aggregateValue, len(o.groupDefs))
-	for index, def := range o.groupDefs {
+	for _, def := range o.groupDefs {
 		if !aggregateScalarType(def.Type) || (def.Role != vectorized.RoleTag && def.Role != vectorized.RoleField && def.Role != vectorized.RoleTimestamp) {
-			return nil, fmt.Errorf("native aggregate grouping column %q has unsupported type or role", def.Name)
-		}
-		if index == plan.Aggregate.TimeBucketIndex && plan.Aggregate.TimeBucketWidth != "" {
-			o.bucketIndex, o.bucketWidth = index, plan.Aggregate.TimeBucketWidth
+			return fmt.Errorf("native aggregate grouping column %q has unsupported type or role", def.Name)
 		}
 	}
-	if err = o.compile(plan); err != nil {
-		return nil, err
-	}
-	return o, nil
+	return nil
 }
 
 func (o *nativeAggregateOperator) compile(plan *NativeAggregatePlan) error {
