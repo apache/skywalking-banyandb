@@ -95,6 +95,30 @@ func TestDateTruncZonedBoundaries(t *testing.T) {
 	}
 }
 
+func TestDateTruncMidnightTransitions(t *testing.T) {
+	for _, tc := range []struct{ unit, zone, input, want string }{
+		{"day", "America/Santiago", "2024-09-08T15:00:00Z", "2024-09-08T04:00:00Z"},
+		{"week", "America/Asuncion", "1990-10-04T12:00:00Z", "1990-10-01T04:00:00Z"},
+		{"month", "America/Asuncion", "2023-10-15T15:00:00Z", "2023-10-01T04:00:00Z"},
+		{"year", "America/Lima", "1994-06-01T12:00:00Z", "1994-01-01T05:00:00Z"},
+		{"year", "Asia/Kathmandu", "1986-06-01T12:00:00Z", "1985-12-31T18:30:00Z"},
+		{"day", "Asia/Amman", "2021-10-28T21:30:00Z", "2021-10-28T21:00:00Z"},
+		{"day", "Asia/Amman", "2021-10-28T22:30:00Z", "2021-10-28T21:00:00Z"},
+	} {
+		t.Run(tc.unit+"/"+tc.zone+"/"+tc.input, func(t *testing.T) {
+			input := instantNanos(t, tc.input)
+			truncate := func(nanos int64) int64 {
+				expr := callExpr("DATE_TRUNC", callText(tc.unit), timeLiteral(nanos), callText(tc.zone))
+				return timeScalar(t, expr, ExpressionTimestamp).Int64()
+			}
+			got := truncate(input)
+			require.Equal(t, instantNanos(t, tc.want), got)
+			require.LessOrEqual(t, got, input)
+			require.Equal(t, got, truncate(got))
+		})
+	}
+}
+
 func TestDatePartFields(t *testing.T) {
 	ts := timeLiteral(instantNanos(t, "2024-02-29T23:59:59.987654321Z"))
 	for _, tc := range []struct {

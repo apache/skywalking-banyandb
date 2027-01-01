@@ -157,27 +157,62 @@ func truncation(unit string) func(time.Time) time.Time {
 			return t.Add(-time.Duration(minute*60+second)*time.Second - time.Duration(t.Nanosecond()))
 		}
 	case "day":
-		return func(t time.Time) time.Time { return midnight(t, 0) }
+		return func(t time.Time) time.Time {
+			year, month, day := t.Date()
+			return midnight(year, month, day, t.Location())
+		}
 	case "week":
 		return func(t time.Time) time.Time {
 			daysSinceMonday := (int(t.Weekday()) + 6) % 7
-			return midnight(t, -daysSinceMonday)
+			year, month, day := t.Date()
+			return midnight(year, month, day-daysSinceMonday, t.Location())
 		}
 	case "month":
 		return func(t time.Time) time.Time {
 			year, month, _ := t.Date()
-			return time.Date(year, month, 1, 0, 0, 0, 0, t.Location())
+			return midnight(year, month, 1, t.Location())
 		}
 	case "year":
-		return func(t time.Time) time.Time { return time.Date(t.Year(), time.January, 1, 0, 0, 0, 0, t.Location()) }
+		return func(t time.Time) time.Time { return midnight(t.Year(), time.January, 1, t.Location()) }
 	default:
 		return nil
 	}
 }
 
-func midnight(t time.Time, days int) time.Time {
-	year, month, day := t.Date()
-	return time.Date(year, month, day+days, 0, 0, 0, 0, t.Location())
+// midnight returns the first instant of a local calendar date. The day can
+// fall outside the month when finding the Monday of a week.
+func midnight(year int, month time.Month, day int, loc *time.Location) time.Time {
+	start := time.Date(year, month, day, 0, 0, 0, 0, loc)
+	if loc == time.UTC {
+		return start
+	}
+
+	// For a skipped midnight, Date may land on either side of the gap.
+	// Compare wall times on a common scale and choose the transition itself.
+	begin, end := start.ZoneBounds()
+	_, offset := start.Zone()
+	wall := start.Add(time.Duration(offset) * time.Second)
+	target := time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
+	if wall.Before(target) {
+		return end
+	}
+	if wall.After(target) {
+		return begin
+	}
+
+	// If Date chose the second midnight, the previous offset maps the
+	// same wall time to an instant before the transition.
+	if begin.IsZero() {
+		return start
+	}
+	_, previous := begin.Add(-time.Nanosecond).Zone()
+	earlier := start.Add(time.Duration(offset-previous) * time.Second)
+	if earlier.Before(begin) {
+		if _, actual := earlier.Zone(); actual == previous {
+			return earlier
+		}
+	}
+	return start
 }
 
 func newDatePart(expr *Expression) (FunctionKernel, error) {
