@@ -193,22 +193,26 @@ To get a more accurate ranking, raise `counters_number`: the more entities a res
 
 ##### Group-by tags and the sharding key
 
-In a cluster with several liaisons, `group_by_tag_names` should contain all the tags of the source measure's `sharding_key`, or of its `entity` if the measure has no `sharding_key`.
+The liaison which ranks a data point is chosen by the shard of that data point, and the shard comes from the source measure's `sharding_key`, or from its `entity` if the measure has no `sharding_key`. So `group_by_tag_names` decides how many liaisons rank a group:
 
-The liaison which ranks a data point is chosen by the shard of that data point. If `group_by_tag_names` contains the sharding key tags, all data points of a group are on one shard, and one liaison ranks the whole group. Otherwise, several liaisons can each rank a part of the group. They store their results for a window under the same series and timestamp, and compaction keeps only the one with the higher version, so entries are lost without any error.
+- If it contains all of these tags, all data points of a group are on one shard, and one liaison ranks the whole group.
+- Otherwise, a group spans shards, and several liaisons can each rank a part of it. They store their results for a window under the same series and timestamp, and compaction joins them: it keeps the newest value of each entity, then the best `counters_number` entities.
 
 For a measure with the entity `(service_id, entity_id)`:
 
-| `sharding_key` | `group_by_tag_names` | Meets the requirement |
+| `sharding_key` | `group_by_tag_names` | Who ranks a group |
 |---|---|---|
-| `service_id` | `service_id` | Yes |
-| `service_id` | `service_id`, `entity_id` | Yes |
-| `service_id` | `attr0`, or empty | No: `service_id` is missing |
-| not set | `service_id` | No: `entity_id` is missing |
+| `service_id` | `service_id` | One liaison |
+| `service_id` | `service_id`, `entity_id` | One liaison |
+| `service_id` | `attr0`, or empty | Several liaisons: `service_id` is missing |
+| not set | `service_id` | Several liaisons: `entity_id` is missing |
 
-A group with a single shard, or a cluster with a single liaison, isn't affected. BanyanDB therefore accepts an aggregation which doesn't meet the requirement. It logs a warning when the aggregation is created or updated, and when an update of the source measure changes its sharding key.
+Both kinds are valid. The second one takes more CPU on the data nodes, because joining two results means to decode, sort and encode them, so prefer the first one if it answers the same question. BanyanDB logs a message for the second kind when the aggregation is created or updated, and when an update of the source measure changes its sharding key. A group with a single shard doesn't need to join results.
 
-Even if the requirement is met, a window may still get two partial results when a liaison restarts, joins or leaves during the window. This case is possible but hasn't been tested.
+There are two limits:
+
+- Results are joined with the version of each entity only within one compaction. If a later compaction joins the outcome with an older result that was not part of it, an entity can keep an outdated value for that window.
+- If one liaison ranks a whole group, compaction keeps the newest result instead of joining. A window may then miss entries when a liaison restarts, joins or leaves during the window. This case is possible but hasn't been tested.
 
 A TopN query with an aggregation function (`AGGREGATE BY` in BydbQL) aggregates every stored value of an entity in the time range, then ranks the entities by the aggregated value. It can only aggregate what the windows retained: `COUNT`, for example, counts the windows in which an entity made the stored list. In a cluster, a query aggregates within one TopN group: all the windows of one group-by value in one lifecycle stage are stored on one shard. When a query reads one lifecycle stage of one group and its conditions pin every tag in `group_by_tag_names` (or the TopN has no `group_by_tag_names`), each data node aggregates its shards and returns its local top N, which the liaison merges into the exact result. Any other query spreads an entity's windows over several shards: a query spanning several lifecycle stages (or groups) finds each group-by value on one shard per stage, and a query without conditions reads every group-by value, each on its own shard, while an entity can be reported under several of them. Each shard then returns its best `counters_number` entities with their partial aggregates, and the merged result is exact as long as no shard holds more entities than that in the range, approximate otherwise. TopN result rows written before 0.12.0 were placed on the shard of a window's last-ranked entity, so these guarantees hold only for TopN data written by 0.12.0 or later.
 

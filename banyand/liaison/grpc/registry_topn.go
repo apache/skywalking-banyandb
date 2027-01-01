@@ -25,9 +25,9 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
-// warnTopNShardingKey warns if group_by_tag_names of a TopN aggregation doesn't cover the
+// logTopNShardingKey logs if group_by_tag_names of a TopN aggregation doesn't cover the
 // sharding key of its source measure. A source measure which can't be read is not checked.
-func (ts *topNAggregationRegistryServer) warnTopNShardingKey(ctx context.Context, topN *databasev1.TopNAggregation) {
+func (ts *topNAggregationRegistryServer) logTopNShardingKey(ctx context.Context, topN *databasev1.TopNAggregation) {
 	measure, err := ts.schemaRegistry.MeasureRegistry().GetMeasure(ctx, topN.GetSourceMeasure())
 	if err != nil {
 		ts.log.Debug().Err(err).Str("group", topN.GetMetadata().GetGroup()).Str("topN", topN.GetMetadata().GetName()).
@@ -37,8 +37,8 @@ func (ts *topNAggregationRegistryServer) warnTopNShardingKey(ctx context.Context
 	logTopNShardingKeyMismatch(ts.log, measure, topN)
 }
 
-// warnTopNShardingKey checks the TopN aggregations of a measure against its new sharding key.
-func (rs *measureRegistryServer) warnTopNShardingKey(ctx context.Context, measure *databasev1.Measure) {
+// logTopNShardingKey checks the TopN aggregations of a measure against its new sharding key.
+func (rs *measureRegistryServer) logTopNShardingKey(ctx context.Context, measure *databasev1.Measure) {
 	topNs, err := rs.schemaRegistry.MeasureRegistry().TopNAggregations(ctx, measure.GetMetadata())
 	if err != nil {
 		rs.log.Debug().Err(err).Str("group", measure.GetMetadata().GetGroup()).Str("measure", measure.GetMetadata().GetName()).
@@ -55,7 +55,7 @@ func logTopNShardingKeyMismatch(l *logger.Logger, measure *databasev1.Measure, t
 	if len(missing) == 0 {
 		return
 	}
-	l.Warn().
+	l.Info().
 		Str("group", topN.GetMetadata().GetGroup()).
 		Str("topN", topN.GetMetadata().GetName()).
 		Str("sourceMeasure", topN.GetSourceMeasure().GetGroup()+"/"+topN.GetSourceMeasure().GetName()).
@@ -63,5 +63,5 @@ func logTopNShardingKeyMismatch(l *logger.Logger, measure *databasev1.Measure, t
 		Strs("groupByTagNames", topN.GetGroupByTagNames()).
 		Strs("missingTags", missing).
 		Msg("group_by_tag_names of the TopN aggregation doesn't cover the sharding key of its source measure: " +
-			"with several shards and liaisons, TopN entries can be lost silently")
+			"several liaisons can rank a group, and compaction joins their results, which takes more CPU")
 }

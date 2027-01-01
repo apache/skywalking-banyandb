@@ -39,6 +39,7 @@ import (
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	measurev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/measure/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/api/validate"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/convert"
@@ -859,21 +860,6 @@ func (manager *topNProcessorManager) register(ctx context.Context, topNSchema *d
 	manager.Unlock()
 }
 
-// groupByCoversShardingKey tells whether all the data points of a TopN group are on one shard, so that one liaison
-// ranks the whole group. The shard comes from the sharding key, or from the entity if there is none.
-func groupByCoversShardingKey(m *databasev1.Measure, topNSchema *databasev1.TopNAggregation) bool {
-	shardingTags := m.GetShardingKey().GetTagNames()
-	if len(shardingTags) == 0 {
-		shardingTags = m.GetEntity().GetTagNames()
-	}
-	for _, tagName := range shardingTags {
-		if !slices.Contains(topNSchema.GetGroupByTagNames(), tagName) {
-			return false
-		}
-	}
-	return true
-}
-
 func (manager *topNProcessorManager) start(ctx context.Context, topNSchema *databasev1.TopNAggregation) error {
 	if manager.m == nil {
 		return nil
@@ -889,7 +875,8 @@ func (manager *topNProcessorManager) start(ctx context.Context, topNSchema *data
 		sortDirections = append(sortDirections, topNSchema.GetFieldValueSort())
 	}
 
-	splitGroups := manager.liaison && !groupByCoversShardingKey(manager.m, topNSchema)
+	// Without all the sharding key tags, the data points of a group are on several shards, which several liaisons can rank.
+	splitGroups := manager.liaison && len(validate.MissingShardingKeyTags(manager.m, topNSchema)) > 0
 	processorList := make([]topNProcessor, len(sortDirections))
 	for i, sortDirection := range sortDirections {
 		srcCh := make(chan interface{})

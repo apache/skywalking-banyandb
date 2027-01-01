@@ -159,26 +159,3 @@ func TestTopNResultTagsOnlyForSplitGroups(t *testing.T) {
 		})
 	}
 }
-
-func TestGroupByCoversShardingKey(t *testing.T) {
-	entity := &databasev1.Entity{TagNames: []string{"service_id", "entity_id"}}
-	byService := &databasev1.ShardingKey{TagNames: []string{"service_id"}}
-	for _, tt := range []struct {
-		shardingKey *databasev1.ShardingKey
-		name        string
-		groupBy     []string
-		want        bool
-	}{
-		{name: "same tags", shardingKey: byService, groupBy: []string{"service_id"}, want: true},
-		{name: "more tags", shardingKey: byService, groupBy: []string{"attr0", "service_id"}, want: true},
-		{name: "other tag", shardingKey: byService, groupBy: []string{"attr0"}},
-		{name: "no group-by", shardingKey: byService},
-		{name: "entity covered", groupBy: []string{"entity_id", "service_id"}, want: true},
-		{name: "entity not covered", groupBy: []string{"service_id"}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, groupByCoversShardingKey(&databasev1.Measure{Entity: entity, ShardingKey: tt.shardingKey},
-				&databasev1.TopNAggregation{GroupByTagNames: tt.groupBy}))
-		})
-	}
-}
