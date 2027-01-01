@@ -1144,7 +1144,67 @@ with. `--dry-run` writes nothing. See
 
 ## RCA collect
 
-`bydbctl rca collect` saves the metrics the [FODC](../../operation/fodc/overview.md) agents hold for an incident window. They are only in the agents' memory, so collect them soon.
+`bydbctl rca collect` saves what is known about an incident window into an export folder. `--source` chooses what to collect:
+
+| `--source` | Collects | From |
+| --- | --- | --- |
+| [`native-log`](#native-logs) | the logs BanyanDB stored of its own nodes | the liaisons (`--nodes`) |
+| [`fodc-metrics`](#fodc-metrics) | the metrics the FODC agents hold | the FODC proxy (`--fodc`) |
+
+A flag of the other source is refused. The files are private and not sanitized. To have both in one folder, collect `native-log` first: it
+needs a new folder, and `fodc-metrics` can add to it.
+
+### Native logs
+
+The servers have to [store their own logs](../../operation/observability/logging.md), in the stream `log` of the group `_monitoring_log`.
+
+```shell
+bydbctl rca collect --source native-log --nodes liaison-1:17912 \
+  --start 2026-12-24T10:00:00Z --end 2026-12-24T10:05:00Z \
+  --node 10.0.0.5:17912 --level error --level warn --output ./incident
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--nodes` | the **liaisons** to connect to. This, `--liaison-rate-limit` and the flags for TLS, credentials and logging work as for [`data export`](#data-export), with their `BYDBCTL_*` variables |
+| `--plan` | a `plan.yaml`. Only its `connection` part is used; `export` and `import` are not |
+| `--node` | a node that **wrote** the logs, as in the tag `node_id`; repeatable |
+| `--level` | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic` or `none`; repeatable |
+| `--start`, `--end` | the window, RFC 3339 with at most milliseconds; `--end` is excluded |
+| `--max-rows` | most rows, default `10000` |
+| `--max-bytes` | most bytes of CSV, headers included, default `32MiB`, at least `1KiB` |
+| `--timeout` | limit of the whole run, default `2m` |
+| `--output` | a new folder |
+
+There can be at most 64 combinations of `--node` and `--level`.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | saved: every row that was on disk when the data nodes took their snapshots is there, and every `--node` has rows in every `--level` |
+| `1` | bad flags, or the servers do not store their logs |
+| `2` | nothing was collected: the folder exists, no liaison can be used, permission denied, or another export session is held |
+| `3` | failed, `--timeout` or Ctrl-C |
+| `8` | saved, with gaps: a limit was reached, or a `--node` has no rows in a `--level` |
+
+Good to know:
+
+- The run reads a snapshot, which holds only the rows that were already flushed to disk. Rows still in memory are missing, and the run ends
+  with `0` all the same. So wait at least one flush interval (`--stream-flush-timeout` of the servers) after `--end` before you collect.
+- The `rca` block of `manifest.json` tells what the files prove. When a limit was reached, every row of the snapshot before `coveredUntil`
+  is there.
+- No rows does not mean that a node was down. It can also have logged nothing in that level.
+- A folder without `manifest.json` is not evidence.
+- A run takes the only export session of the cluster and releases it at the end. A run that fails after it created the session keeps it and
+  prints its id. Release it with `bydbctl data release-session --id <id> --nodes <liaison>`, delete the folder and run again.
+- Every data node that is registered in the cluster has to be reachable. One that has left the cluster is not asked, and its rows are not
+  missed: compare `data nodes: N`, which the run prints first, with the number you expect.
+- The [permissions](#permissions) are those of `data export`.
+
+The [design](../../design/0.13.0/rca/README.md) explains the rest.
+
+### FODC metrics
+
+`--source fodc-metrics` saves the metrics the [FODC](../../operation/fodc/overview.md) agents hold for an incident window. They are only in the agents' memory, so collect them soon.
 
 ```shell
 bydbctl rca collect --source fodc-metrics --fodc http://fodc-proxy:17913 \
@@ -1152,15 +1212,14 @@ bydbctl rca collect --source fodc-metrics --fodc http://fodc-proxy:17913 \
 ```
 
 `--output` is a new or empty folder, or the folder of a finished `data export`. The samples go to `rca/fodc_metrics/samples.csv` and
-what is known about them to the `rca` block of `manifest.json`. The files are private and not sanitized.
+what is known about them to the `rca` block of `manifest.json`.
 
 | Flag | Meaning |
 | --- | --- |
-| `--source` | `fodc-metrics` |
 | `--fodc` | URL of the FODC proxy; it is not recorded |
 | `--start`, `--end` | the window, RFC 3339 in whole seconds; `--end` is excluded and can't be in the future |
 | `--pod` | `pod_name` of an agent, repeatable; put the most important first |
-| `--max-bytes` | most bytes of CSV, default 32 MiB; a pod over it keeps its earliest rows |
+| `--max-bytes` | most bytes of CSV, default `32MiB`; a pod over it keeps its earliest rows |
 | `--timeout` | limit of the whole run, default `2m` |
 | `--output` | the folder |
 

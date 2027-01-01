@@ -22,10 +22,13 @@ import (
 	"errors"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
+	"github.com/apache/skywalking-banyandb/pkg/transfer/config"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/exitcode"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/rca"
 	"github.com/apache/skywalking-banyandb/pkg/version"
@@ -33,8 +36,13 @@ import (
 
 const (
 	sourceFODCMetrics = "fodc-metrics"
+	sourceNativeLog   = "native-log"
 	minRCABytes       = 1 << 10
 )
+
+// fodcMetricsFlags are all flags of fodc-metrics. Every other one is refused there, so that a flag
+// added for another source is never ignored in silence.
+var fodcMetricsFlags = []string{"source", "fodc", "start", "end", "pod", "max-bytes", "timeout", "output"}
 
 var errNotWholeSecond = errors.New("must be an RFC 3339 time in whole seconds")
 
@@ -58,56 +66,69 @@ func newRCACmd() *cobra.Command {
 }
 
 type rcaCollectFlags struct {
-	source, fodc, start, end, output string
-	pods                             []string
-	maxBytes                         int64
-	timeout                          time.Duration
+	source, fodc, start, end, output, maxBytes string
+	pods, nodes, levels                        []string
+	conn                                       config.Connection
+	rate                                       config.LiaisonRate
+	timeout                                    time.Duration
+	maxRows                                    uint64
 }
 
 func newRCACollectCmd() *cobra.Command {
 	f := &rcaCollectFlags{}
 	c := &cobra.Command{
 		Use:           "collect",
-		Short:         "Save the metrics the FODC agents hold for a time window into an export folder",
+		Short:         "Save the logs or the metrics of a time window into an export folder",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			m, err := f.metrics(time.Now())
-			if err != nil {
-				return err
+			switch f.source {
+			case sourceFODCMetrics:
+				return f.collectMetrics(cmd)
+			case sourceNativeLog:
+				return f.collectNativeLogs(cmd)
+			default:
+				return exitcode.Exit(exitcode.ExitUsage, "--source must be %s or %s", sourceNativeLog, sourceFODCMetrics)
 			}
-			ctx, stop := signalContext(cmd.Context())
-			defer stop()
-			ctx, cancel := context.WithTimeout(ctx, f.timeout)
-			defer cancel()
-			return rca.CollectMetrics(ctx, m, cmd.OutOrStdout())
 		},
 	}
-	c.Flags().StringVar(&f.source, "source", "", "what to collect: "+sourceFODCMetrics)
-	c.Flags().StringVar(&f.fodc, "fodc", "", "URL of the FODC proxy, such as http://fodc-proxy:17913")
-	c.Flags().StringVar(&f.start, "start", "", "start of the window, included (RFC 3339, whole seconds)")
-	c.Flags().StringVar(&f.end, "end", "", "end of the window, excluded (RFC 3339, whole seconds, not in the future)")
-	c.Flags().StringArrayVar(&f.pods, "pod", nil, "pod_name of an agent, repeatable; the most important first")
-	c.Flags().Int64Var(&f.maxBytes, "max-bytes", 32<<20, "most bytes of CSV to save, header included")
+	c.Flags().StringVar(&f.source, "source", "", "what to collect: "+sourceNativeLog+" or "+sourceFODCMetrics)
+	c.Flags().StringVar(&f.start, "start", "", "start of the window, included (RFC 3339; "+sourceFODCMetrics+": whole seconds, "+sourceNativeLog+": down to milliseconds)")
+	c.Flags().StringVar(&f.end, "end", "", "end of the window, excluded (like --start; "+sourceFODCMetrics+": not in the future)")
+	c.Flags().StringVar(&f.maxBytes, "max-bytes", "32MiB", "most bytes of CSV to save, header included, such as 32MiB")
 	c.Flags().DurationVar(&f.timeout, "timeout", 2*time.Minute, "limit of the whole run")
-	c.Flags().StringVar(&f.output, "output", "", "export folder to add to, or a new one")
+	c.Flags().StringVar(&f.output, "output", "", "export folder: a new one, or for "+sourceFODCMetrics+" also one to add to")
+	c.Flags().StringVar(&f.fodc, "fodc", "", sourceFODCMetrics+": URL of the FODC proxy, such as http://fodc-proxy:17913")
+	c.Flags().StringArrayVar(&f.pods, "pod", nil, sourceFODCMetrics+": pod_name of an agent, repeatable; the most important first")
+	c.Flags().StringArrayVar(&f.nodes, "node", nil, sourceNativeLog+": node_id of a node that wrote the logs, repeatable; not a liaison address, which is --nodes")
+	c.Flags().StringArrayVar(&f.levels, "level", nil, sourceNativeLog+": level of the logs, repeatable: "+strings.Join(nativeLogLevels, ", "))
+	c.Flags().Uint64Var(&f.maxRows, "max-rows", 10000, sourceNativeLog+": most rows to save")
+	config.Bind(c.Flags(), &f.conn, &f.rate)
 	return c
+}
+
+// collectMetrics runs the source fodc-metrics.
+func (f *rcaCollectFlags) collectMetrics(cmd *cobra.Command) error {
+	if err := refuseFlags(cmd, func(name string) bool { return !slices.Contains(fodcMetricsFlags, name) }); err != nil {
+		return err
+	}
+	m, err := f.metrics(time.Now())
+	if err != nil {
+		return err
+	}
+	ctx, stop := signalContext(cmd.Context())
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, f.timeout)
+	defer cancel()
+	return rca.CollectMetrics(ctx, m, cmd.OutOrStdout())
 }
 
 // metrics checks the flags; every failure is a usage error.
 func (f *rcaCollectFlags) metrics(now time.Time) (rca.Metrics, error) {
-	m := rca.Metrics{Output: f.output, MaxBytes: f.maxBytes, Tool: "bydbctl " + version.Parse()}
+	m := rca.Metrics{Output: f.output, Tool: "bydbctl " + version.Parse()}
 	usage := func(format string, args ...any) (rca.Metrics, error) {
 		return m, exitcode.Exit(exitcode.ExitUsage, format, args...)
-	}
-	for _, name := range []string{"addr", "group", "config", "username", "password"} {
-		if explicitRootFlags[name] {
-			return usage("--%s does not apply to rca collect", name)
-		}
-	}
-	if f.source != sourceFODCMetrics {
-		return usage("--source must be %s", sourceFODCMetrics)
 	}
 	proxy, err := url.Parse(f.fodc)
 	if err != nil || proxy.Scheme != "http" && proxy.Scheme != "https" || proxy.Host == "" || proxy.RawQuery != "" || proxy.Fragment != "" {
@@ -127,23 +148,58 @@ func (f *rcaCollectFlags) metrics(now time.Time) (rca.Metrics, error) {
 	if m.End.After(now) {
 		return usage("--end is in the future")
 	}
-	for _, pod := range f.pods {
-		if pod == "" {
-			return usage("--pod is empty")
-		}
-		if !slices.Contains(m.Pods, pod) {
-			m.Pods = append(m.Pods, pod)
-		}
+	if m.Pods, err = distinct("pod", f.pods); err != nil {
+		return m, err
 	}
-	switch {
-	case len(m.Pods) == 0:
-		return usage("--pod is required")
-	case f.maxBytes < minRCABytes:
-		return usage("--max-bytes must be at least %d", minRCABytes)
-	case f.timeout <= 0:
-		return usage("--timeout must be positive")
-	case f.output == "":
-		return usage("--output is required")
+	maxBytes, err := f.limits()
+	if err != nil {
+		return m, err
 	}
+	m.MaxBytes = int64(maxBytes) // ParseSize refuses a size over int64
 	return m, nil
+}
+
+// limits checks the flags that mean the same for every source and returns --max-bytes.
+func (f *rcaCollectFlags) limits() (uint64, error) {
+	maxBytes, err := config.ParseSize(f.maxBytes)
+	switch {
+	case err != nil:
+		return 0, exitcode.Exit(exitcode.ExitUsage, "--max-bytes: %w", err)
+	case maxBytes < minRCABytes:
+		return 0, exitcode.Exit(exitcode.ExitUsage, "--max-bytes must be at least %d", minRCABytes)
+	case f.timeout <= 0:
+		return 0, exitcode.Exit(exitcode.ExitUsage, "--timeout must be positive")
+	case f.output == "":
+		return 0, exitcode.Exit(exitcode.ExitUsage, "--output is required")
+	}
+	return maxBytes, nil
+}
+
+// distinct returns the values of the repeatable flag --name without repeats, in the order given.
+func distinct(name string, values []string) ([]string, error) {
+	var result []string
+	for _, value := range values {
+		if strings.TrimSpace(value) == "" {
+			return nil, exitcode.Exit(exitcode.ExitUsage, "--%s is empty", name)
+		}
+		if !slices.Contains(result, value) {
+			result = append(result, value)
+		}
+	}
+	if len(result) == 0 {
+		return nil, exitcode.Exit(exitcode.ExitUsage, "--%s is required", name)
+	}
+	return result, nil
+}
+
+// refuseFlags refuses a flag of the command line that refused names. Visit leaves out the root flags
+// that only got their value from a BYDBCTL_* variable or a default.
+func refuseFlags(cmd *cobra.Command, refused func(name string) bool) error {
+	var err error
+	cmd.Flags().Visit(func(flag *pflag.Flag) {
+		if err == nil && refused(flag.Name) {
+			err = exitcode.Exit(exitcode.ExitUsage, "--%s does not apply to this --source of rca collect", flag.Name)
+		}
+	})
+	return err
 }

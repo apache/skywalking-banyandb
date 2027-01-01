@@ -54,7 +54,7 @@ groups:
     event:
     {{- contains .data.event }}
     - _name: event
-      _element_id: {{ notEmpty ._element_id }}
+      _element_id: "{{ notEmpty ._element_id }}"
       _timestamp: {{ gt ._timestamp 0 }}
       uuid: export-e2e-1
       timestamp: {{ gt .timestamp 0 }}
@@ -69,7 +69,7 @@ groups:
       end_time: {{ gt .end_time 0 }}
       layer: 2
     - _name: event
-      _element_id: {{ notEmpty ._element_id }}
+      _element_id: "{{ notEmpty ._element_id }}"
       _timestamp: {{ gt ._timestamp 0 }}
       uuid: export-e2e-2
       timestamp: {{ gt .timestamp 0 }}
@@ -84,7 +84,7 @@ groups:
       end_time: {{ gt .end_time 0 }}
       layer: 2
     - _name: event
-      _element_id: {{ notEmpty ._element_id }}
+      _element_id: "{{ notEmpty ._element_id }}"
       _timestamp: {{ gt ._timestamp 0 }}
       uuid: export-e2e-3
       timestamp: {{ gt .timestamp 0 }}
