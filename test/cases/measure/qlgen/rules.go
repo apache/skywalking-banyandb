@@ -175,6 +175,20 @@ func generateWithOptionRejections(b *suiteBuilder) {
 	}
 }
 
+// generateFunctionCallRejections covers what the call syntax itself refuses. Unknown names are refused later, against the
+// function registry (see t14.invalid_reference).
+func generateFunctionCallRejections(b *suiteBuilder) {
+	from := " FROM MEASURE " + FixtureName + " IN " + FixtureGroup + " TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}'"
+	for _, scenario := range []struct{ name, call string }{
+		{"hyphenated_name", "ROUND-HALF(v)"},
+		{"reserved_name", "NOW(v)"},
+		{"trailing_comma", "ABS(v,)"},
+		{"unclosed", "ABS(v"},
+	} {
+		b.reject("generated_call_"+scenario.name, "SELECT "+scenario.call+" AS result"+from, "invalid.function_call", codes.InvalidArgument)
+	}
+}
+
 func generateRejections(b *suiteBuilder) {
 	if b.err != nil {
 		return
@@ -208,6 +222,7 @@ func generateRejections(b *suiteBuilder) {
 		b.reject("generated_invalid_distinct_"+function, queryText, "invalid.aggregate", codes.InvalidArgument)
 	}
 	generateWithOptionRejections(b)
+	generateFunctionCallRejections(b)
 }
 
 func (b *suiteBuilder) reject(name, query, feature string, code codes.Code) {

@@ -18,12 +18,18 @@
 package measure
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
+	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
+	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/test"
 )
@@ -117,4 +123,49 @@ func TestCollectClosedShardInfo_ExcludesOrphanPart(t *testing.T) {
 	require.Len(t, infos, 1)
 	require.Equal(t, wantCount, infos[0].DataCount, "orphan part must not be counted")
 	require.Equal(t, int64(1), infos[0].PartCount)
+}
+
+// unreachableRegistry fails every read, like a registry whose schema servers are gone.
+type unreachableRegistry struct {
+	schema.Measure
+	runCtx context.Context
+	called chan struct{}
+}
+
+func (r *unreachableRegistry) GetMeasure(context.Context, *commonv1.Metadata) (*databasev1.Measure, error) {
+	select {
+	case r.called <- struct{}{}:
+	default:
+	}
+	return nil, errors.New("no schema server is reachable")
+}
+
+func (r *unreachableRegistry) RunContext() context.Context { return r.runCtx }
+
+// The registry closes before the repository and waits for its event handlers, so creating the top-N result measure must not
+// outlive the registry. It used to retry until the repository closed, which never happened.
+func TestCreateTopNResultMeasureStopsWithTheRegistry(t *testing.T) {
+	runCtx, closeRegistry := context.WithCancel(context.Background())
+	defer closeRegistry()
+	repoCtx, closeRepo := context.WithCancel(context.Background())
+	defer closeRepo()
+	registry := &unreachableRegistry{runCtx: runCtx, called: make(chan struct{}, 1)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		(&schemaRepo{}).createTopNResultMeasure(repoCtx, registry, "test-group")
+	}()
+	<-registry.called
+	select {
+	case <-done:
+		require.Fail(t, "it must retry while the registry runs")
+	case <-time.After(100 * time.Millisecond):
+	}
+	closeRegistry()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "it still retries after the registry started to close")
+	}
+	require.NoError(t, repoCtx.Err())
 }
