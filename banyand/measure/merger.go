@@ -360,6 +360,8 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 		if order == nextBlockFirst {
 			loadAndRename()
 			bw.mustWriteBlock(b.bm.seriesID, &b.block)
+			// Only the tail of a split block starts after the next block, and that tail owns its cells.
+			releaseDecoder()
 			continue
 		}
 

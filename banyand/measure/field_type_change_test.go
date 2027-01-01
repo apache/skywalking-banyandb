@@ -31,6 +31,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/pkg/convert"
+	"github.com/apache/skywalking-banyandb/pkg/encoding"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
@@ -148,6 +149,48 @@ func TestMergePartsKeepsValuesOfRecreatedField(t *testing.T) {
 			require.Len(t, found, len(newest), "the newest version of every row must survive the merge")
 		})
 	}
+}
+
+// largestPooledDecoder empties the decoder pool and returns the size of the largest buffer in it.
+func largestPooledDecoder() int {
+	largest := 0
+	var decoders []*encoding.BytesBlockDecoder
+	for {
+		decoder := generateColumnValuesDecoder()
+		decoders = append(decoders, decoder)
+		if decoder.BackingCap() == 0 {
+			break
+		}
+		largest = max(largest, decoder.BackingCap())
+		decoder.DetachBacking()
+	}
+	for _, decoder := range decoders {
+		releaseColumnValuesDecoder(decoder)
+	}
+	return largest
+}
+
+// TestMergeReleasesDecoderAfterSeparateBlocks pins that blocks written ahead of the tail of a split block do not
+// pile up in the decoder, so the memory of a merge does not grow with the number of such blocks.
+func TestMergeReleasesDecoderAfterSeparateBlocks(t *testing.T) {
+	const textBlocks = 12
+	root := t.TempDir()
+	fileSystem := fs.NewLocalFileSystem()
+	inputs := []*partWrapper{
+		// The first two parts are merged and split. The tail starts after every block of the third part.
+		openRecreatedFieldPart(t, fileSystem, root, 1, recreatedFieldPart{1, 32, maxBlockLength, pbv1.ValueTypeInt64}),
+		openRecreatedFieldPart(t, fileSystem, root, 2, recreatedFieldPart{2, 32, maxBlockLength, pbv1.ValueTypeInt64}),
+		openRecreatedFieldPart(t, fileSystem, root, 3, recreatedFieldPart{3, 1, textBlocks * maxBlockLength, pbv1.ValueTypeStr}),
+	}
+	textSize := 0
+	for ts := range textBlocks * maxBlockLength {
+		textSize += len(recreatedFieldValue(pbv1.ValueTypeStr, int64(ts+3)))
+	}
+	largestPooledDecoder()
+	merged, err := (&tsTable{pm: protector.Nop{}}).mergeParts(fileSystem, make(chan struct{}), inputs, 100, root)
+	require.NoError(t, err)
+	t.Cleanup(merged.decRef)
+	require.Less(t, largestPooledDecoder(), textSize/2, "the decoder must not hold all separate blocks together")
 }
 
 // TestLoadDataReadsRecreatedFieldAsNull pins that a query reads a field stored with another type than the
