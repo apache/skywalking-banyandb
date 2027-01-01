@@ -23,8 +23,10 @@ on:
         required: false
         type: boolean
         default: false
-      cases:
-        description: 'JSON list of the case names to run; empty runs every case'
+      matrix:
+        description: >-
+          The cases to run, as ci_changes.py prints them. The caller has uploaded the image. Empty builds the image here
+          and runs every case.
         required: false
         type: string
         default: ''
@@ -42,42 +44,17 @@ jobs:
     name: Build Docker image
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    if: ${{ inputs.matrix == '' }}
     outputs:
-      cases: ${{ steps.cases.outputs.cases }}
+      matrix: ${{ steps.cases.outputs.e2e_matrix }}
     steps:
-      # The Transfer cases build bydbctl and the export checker on the host, which needs the generated
-      # protobuf code (gitignored) from the prepare job's build artifacts: download-artifacts.
-      - name: Select cases
-        id: cases
-        env:
-          NAMES: ${{ inputs.cases }}
-          CASES: |
-            [
-              {"name": "Storage", "config": "test/e2e-v2/cases/storage/banyandb/e2e.yaml"},
-              {"name": "Trace Profiling", "config": "test/e2e-v2/cases/profiling/trace/banyandb/e2e.yaml"},
-              {"name": "Event", "config": "test/e2e-v2/cases/event/banyandb/e2e.yaml"},
-              {"name": "Log", "config": "test/e2e-v2/cases/log/banyandb/e2e.yaml"},
-              {"name": "Zipkin", "config": "test/e2e-v2/cases/zipkin/banyandb/e2e.yaml"},
-              {"name": "AI Agent", "config": "test/e2e-v2/cases/ai-agent/banyandb/e2e.yaml"},
-              {"name": "Cluster", "config": "test/e2e-v2/cases/cluster/e2e.yaml"},
-              {"name": "RBAC", "config": "test/e2e-v2/cases/rbac/e2e.yaml"},
-              {"name": "RBAC Cluster", "config": "test/e2e-v2/cases/rbac-cluster/e2e.yaml"},
-              {"name": "Rover eBPF - Istio mesh, Kind", "config": "test/e2e-v2/cases/rover/process/istio/banyandb/e2e-banyandb.yaml", "runs-on": "ubuntu-24.04"},
-              {"name": "Native Logs", "config": "test/e2e-v2/cases/nativelog/e2e.yaml"},
-              {"name": "Native Logs Producers", "config": "test/e2e-v2/cases/nativelog-producers/e2e.yaml"},
-              {"name": "Lifecycle File Discovery", "config": "test/e2e-v2/cases/lifecycle/file-discovery/e2e.yaml"},
-              {"name": "Lifecycle DNS Discovery", "config": "test/e2e-v2/cases/lifecycle/dns-discovery/e2e.yaml"},
-              {"name": "Transfer CSV", "config": "test/e2e-v2/cases/transfer/csv/e2e.yaml", "download-artifacts": "true"},
-              {"name": "Transfer Native", "config": "test/e2e-v2/cases/transfer/native/e2e.yaml", "download-artifacts": "true"},
-              {"name": "Transfer Resume CSV", "config": "test/e2e-v2/cases/transfer/resume-csv/e2e.yaml", "download-artifacts": "true"},
-              {"name": "Transfer Resume Native", "config": "test/e2e-v2/cases/transfer/resume-native/e2e.yaml", "download-artifacts": "true"}
-            ]
-        run: |
-          echo "cases=$(jq -c --argjson names "${NAMES:-null}" 'map(select(.name as $name | $names == null or ($names | index([$name]))))' <<< "$CASES")" >> "$GITHUB_OUTPUT"
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           fetch-tags: true
+      - name: Select cases
+        id: cases
+        run: python3 scripts/ci/ci_changes.py --all | grep '^e2e_matrix=' >> "$GITHUB_OUTPUT"
       - name: Setup build environment
         uses: ./.github/actions/setup-build-env
         with:
@@ -92,13 +69,16 @@ jobs:
 
   StoragePlugins:
     name: ${{ matrix.test.name }}
-    runs-on: ${{ matrix.test.runs-on || 'ubuntu-24.04' }}
+    # Keep this literal: automation that approves the workflow runs of a fork has to see where they run.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     needs: [DockerImage]
+    # The image job is skipped when the caller built the image.
+    if: ${{ !cancelled() && (inputs.matrix != '' || needs.DockerImage.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
-        test: ${{ fromJSON(needs.DockerImage.outputs.cases) }}
+        test: ${{ fromJSON(inputs.matrix || needs.DockerImage.outputs.matrix) }}
     env:
       TAG: ${{ github.sha }}
     steps:
@@ -168,14 +148,6 @@ jobs:
         with:
           name: lifecycle-data-${{ matrix.test.name }}
           path: "test/e2e-v2/cases/lifecycle/data-generator/tmp"
-
-  Storage:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    needs: [StoragePlugins]
-    steps:
-      - name: To pass or not pass
-        run: echo "Just to make the GitHub merge button green"
 
   RBACStress:
     name: RBAC Cluster Stress

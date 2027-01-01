@@ -387,6 +387,8 @@ func (s *server) PreRun(ctx context.Context) error {
 	s.traceSVC.setLogger(s.log.Named("trace"))
 	s.propertyServer.SetLogger(s.log)
 	s.bydbQLSVC.setLogger(s.log.Named("bydbql"))
+	s.measureRegistryServer.log = s.log.Named("measure-registry")
+	s.topNAggregationRegistryServer.log = s.log.Named("topn-registry")
 	s.groupRegistryServer.deletionTaskManager = newGroupDeletionTaskManager(
 		s.groupRegistryServer.schemaRegistry, s.propertyServer, s.groupRepo, s.log.Named("group-deletion"),
 	)

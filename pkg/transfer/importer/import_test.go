@@ -370,7 +370,7 @@ func mirrorWithConflict(f *fakeLiaison) {
 	mirrorFake(f, dataSchemas())
 	other := testStream("sw_stream", "log")
 	other.TagFamilies[0].Tags = append(other.TagFamilies[0].Tags, &databasev1.TagSpec{Name: "extra", Type: databasev1.TagType_TAG_TYPE_STRING})
-	f.schema.Streams[ResourceKey{"sw_stream", "log"}] = other
+	f.schema.Streams[ResourceKey{Group: "sw_stream", Name: "log"}] = other
 }
 
 func TestLogRatesFollowsTheFormat(t *testing.T) {

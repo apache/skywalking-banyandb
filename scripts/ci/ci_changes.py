@@ -50,8 +50,31 @@ E2E_BINARIES = {
     "bydbctl/cmd/cli": ("RBAC", "RBAC Cluster", *TRANSFER_CASES),
     "test/e2e-v2/cases/transfer/common/checker": TRANSFER_CASES,
 }
+# The cases that e2e.yml runs. The Transfer cases build bydbctl and the export checker on the host,
+# which needs the generated code of the build artifacts.
+E2E_CASES = (
+    {"name": "Storage", "config": "test/e2e-v2/cases/storage/banyandb/e2e.yaml"},
+    {"name": "Trace Profiling", "config": "test/e2e-v2/cases/profiling/trace/banyandb/e2e.yaml"},
+    {"name": "Event", "config": "test/e2e-v2/cases/event/banyandb/e2e.yaml"},
+    {"name": "Log", "config": "test/e2e-v2/cases/log/banyandb/e2e.yaml"},
+    {"name": "Zipkin", "config": "test/e2e-v2/cases/zipkin/banyandb/e2e.yaml"},
+    {"name": "AI Agent", "config": "test/e2e-v2/cases/ai-agent/banyandb/e2e.yaml"},
+    {"name": "Cluster", "config": "test/e2e-v2/cases/cluster/e2e.yaml"},
+    {"name": "RBAC", "config": "test/e2e-v2/cases/rbac/e2e.yaml"},
+    {"name": "RBAC Cluster", "config": "test/e2e-v2/cases/rbac-cluster/e2e.yaml"},
+    {"name": "Rover eBPF - Istio mesh, Kind", "config": "test/e2e-v2/cases/rover/process/istio/banyandb/e2e-banyandb.yaml"},
+    {"name": "Native Logs", "config": "test/e2e-v2/cases/nativelog/e2e.yaml"},
+    {"name": "Native Logs Producers", "config": "test/e2e-v2/cases/nativelog-producers/e2e.yaml"},
+    {"name": "Lifecycle File Discovery", "config": "test/e2e-v2/cases/lifecycle/file-discovery/e2e.yaml"},
+    {"name": "Lifecycle DNS Discovery", "config": "test/e2e-v2/cases/lifecycle/dns-discovery/e2e.yaml"},
+    {"name": "Transfer CSV", "config": "test/e2e-v2/cases/transfer/csv/e2e.yaml", "download-artifacts": "true"},
+    {"name": "Transfer Native", "config": "test/e2e-v2/cases/transfer/native/e2e.yaml", "download-artifacts": "true"},
+    {"name": "Transfer Resume CSV", "config": "test/e2e-v2/cases/transfer/resume-csv/e2e.yaml", "download-artifacts": "true"},
+    {"name": "Transfer Resume Native", "config": "test/e2e-v2/cases/transfer/resume-native/e2e.yaml",
+     "download-artifacts": "true"},
+)
 FODC_BINARIES = ("fodc/agent/cmd/agent", "fodc/proxy/cmd/proxy")
-# The images that publish-docker.yml builds, and the binaries that they hold.
+# The images that test-images.yml builds, and the binaries that they hold.
 IMAGES = {
     "banyand": ("banyand/cmd/",),
     "bydbctl": ("bydbctl/cmd/",),
@@ -61,6 +84,18 @@ IMAGES = {
     "mcp": (),
     "canopy": (),
 }
+# The workflows that build everything they test, and the paths that they test. A
+# shared input does not select them.
+PATH_CHECKS = {
+    "fodc_dashboard": (
+        "fodc/", "banyand/observability/", "banyand/queue/", "test/e2e-v2/cases/fodc/", "docs/operation/grafana-fodc-",
+        ".github/workflows/test-fodc-dashboard-e2e.yml"),
+    "plugin_sidecar": (
+        "plugins/", "pkg/pipeline/sdk/", "banyand/trace/", "banyand/Dockerfile", "scripts/build/docker.mk",
+        "test/plugin-sidecar/", ".github/workflows/test-plugin-sidecar-e2e.yml"),
+}
+# No other check reads these, so a push to a pull request builds the images for them.
+IMAGE_BUILD_FILES = ("scripts/build/docker.mk", "scripts/build/dockerfiles/", ".github/workflows/test-images.yml")
 # A longer package list would not fit the timeout of the single job that runs it.
 MAX_PACKAGES = 8
 
@@ -189,7 +224,7 @@ def images(paths, root=ROOT):
     selected, changed_code = set(), set()
     for path in paths:
         if path.startswith(".github/"):
-            if path.startswith(".github/actions/") or path == ".github/workflows/publish-docker.yml":
+            if path.startswith(".github/actions/") or path == ".github/workflows/test-images.yml":
                 return list(IMAGES)
             continue
         # canopy.yml builds the Canopy image for a change under canopy/.
@@ -217,6 +252,33 @@ def images(paths, root=ROOT):
     return [image for image in IMAGES if image in selected]
 
 
+def image_build_files(paths):
+    """Return the changed files that say how to build an image."""
+    return [path for path in paths if path.startswith(IMAGE_BUILD_FILES)
+            or PurePosixPath(path).name in ("Dockerfile", ".dockerignore")]
+
+
+def e2e_matrix(selection):
+    """Return the job matrix of e2e.yml for an "e2e" selection."""
+    names = [case["name"] for case in E2E_CASES] if selection == "all" else [] if selection == "none" else json.loads(selection)
+    return json.dumps([case for case in E2E_CASES if case["name"] in names])
+
+
+def outputs(paths):
+    """Return what ci.yml reads; paths is None to select everything."""
+    if paths is None:
+        # publish-docker.yml builds the images on main.
+        selected = {**everything(), **dict.fromkeys(PATH_CHECKS, True), "images": " ".join(IMAGES), "images_on_push": "none"}
+    else:
+        selected = {
+            **classify(paths),
+            **{check: any(path.startswith(prefixes) for path in paths) for check, prefixes in PATH_CHECKS.items()},
+            "images": " ".join(images(paths)) or "none",
+            "images_on_push": " ".join(images(image_build_files(paths))) or "none",
+        }
+    return {**selected, "e2e_matrix": e2e_matrix(selected["e2e"])}
+
+
 def changed_paths(base, head, cwd=None):
     """Include deletions and both sides of renames, with no filename quoting."""
     merge_base = subprocess.check_output(
@@ -236,19 +298,17 @@ def main():
     parser.add_argument("base", nargs="?")
     parser.add_argument("head", nargs="?")
     parser.add_argument("--all", action="store_true", help="Run every check for non-PR events")
-    parser.add_argument("--images", action="store_true", help="Print the images to build instead of the checks")
     args = parser.parse_args()
     if args.all:
         if args.base or args.head:
             parser.error("--all cannot be combined with base/head")
-        selected = {"images": " ".join(IMAGES)} if args.images else everything()
+        selected = outputs(None)
     else:
         if not args.base or not args.head:
             parser.error("provide base and head, or --all")
         # Git failures deliberately fail the detector job instead of silently
         # reporting an empty diff and allowing an untested PR to merge.
-        paths = changed_paths(args.base, args.head)
-        selected = {"images": " ".join(images(paths))} if args.images else classify(paths)
+        selected = outputs(changed_paths(args.base, args.head))
     for check, enabled in selected.items():
         print(f"{check}={str(enabled).lower() if isinstance(enabled, bool) else enabled}")
 

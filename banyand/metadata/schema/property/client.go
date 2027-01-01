@@ -1918,6 +1918,12 @@ func (r *SchemaRegistry) IsAbsent(kind schema.Kind, group, name string) bool {
 	return !found
 }
 
+// RunContext returns a context that is done as soon as the registry starts to close. Close waits for the event handlers that
+// are running, so a handler that may block has to stop with it.
+func (r *SchemaRegistry) RunContext() context.Context {
+	return r.closer.Ctx()
+}
+
 // Close stops all watchers and gracefully stops ConnManager.
 func (r *SchemaRegistry) Close() error {
 	if r.caCertReloader != nil {

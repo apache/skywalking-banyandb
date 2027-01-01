@@ -663,6 +663,81 @@ func TestRuntimeTraceFragmentGuardRetriesLosslesslyWhenPublicationEpochChanges(t
 	waitForImplementationFilePartCount(t, tst, 2)
 }
 
+// A part that arrives between the guard's check and the publication does not cost the merge its sampling when it holds
+// none of the dropped traces. Only when that keeps happening is the merge repeated without the filter.
+func TestRuntimeTraceFragmentGuardRepublishesAfterUnrelatedEpochChange(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		changes  int
+		lossless bool
+	}{
+		{name: "one change", changes: 1},
+		{name: "a change before every publication", changes: maxGuardedPublications, lossless: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const group = "runtime-republish"
+			resetRegistries()
+			t.Cleanup(resetRegistries)
+			sampler := &implementationDropSampler{dropID: "trace-a"}
+			t.Cleanup(registerSampler(group, sampler))
+			tst := newImplementationGuardTable(t, group)
+
+			tst.mustAddTraces(tracesWithIDs("trace-a"), nil)
+			waitForImplementationFilePartCount(t, tst, 1)
+			tst.mustAddTraces(tracesWithIDs("trace-b"), nil)
+			selected := waitForImplementationFileParts(t, tst, 2)
+			defer releaseImplementationParts(selected)
+
+			pendingIntroductions := make(chan *mergerIntroduction)
+			resultCh := make(chan error, 1)
+			closeCh := make(chan struct{})
+			defer close(closeCh)
+			go func() {
+				_, mergeErr := tst.mergePartsThenSendIntroduction(
+					snapshotCreatorMerger, selected, implementationPartIDs(selected), pendingIntroductions, closeCh, mergeTypeFile, mergeLaneFast, nil,
+				)
+				resultCh <- mergeErr
+			}()
+			receive := func() *mergerIntroduction {
+				select {
+				case pending := <-pendingIntroductions:
+					return pending
+				case <-time.After(10 * time.Second):
+					t.Fatal("timed out waiting for a merge output")
+					return nil
+				}
+			}
+
+			pending := receive()
+			filteredPart := pending.newPart
+			for i := range tt.changes {
+				require.NotNil(t, pending.guard, "the output offered must be the filtered one")
+				require.Same(t, filteredPart, pending.newPart, "the filtered output must not be built again")
+				tst.mustAddTraces(tracesWithIDs("outside-c"), nil)
+				// The flush changes the snapshot too, so wait for it: only this loop may come between check and publication.
+				waitForImplementationFilePartCount(t, tst, 3+i)
+				tst.mergeCh <- pending
+				pending = receive()
+			}
+			require.Equal(t, tt.lossless, pending.guard == nil)
+			tst.mergeCh <- pending
+
+			select {
+			case mergeErr := <-resultCh:
+				require.NoError(t, mergeErr)
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for the merge")
+			}
+			want := uint64(1 + tt.changes)
+			if tt.lossless {
+				want++
+			}
+			assert.Equal(t, want, snapshotTotalCount(tst), "trace-a must go unless the merge was repeated without the filter")
+			assert.Equal(t, int64(1), sampler.calls.Load(), "the sampler must not decide again")
+		})
+	}
+}
+
 func TestRuntimeTraceFragmentGuardUsesMergeGrace(t *testing.T) {
 	const group = "runtime-merge-grace"
 	resetRegistries()

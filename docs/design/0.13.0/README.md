@@ -1,5 +1,7 @@
 # 0.13.0 Design Documents
 
+- [Schema diff and compatibility](schema-diff/README.md)
+
 - [Document Index: a first-class document model](document-index/README.md)
 - [Measure QL Catalog C1: scalar functions](measure-ql-functions/README.md)
 - [RCA evidence collection: bounded native-log export](rca/README.md)

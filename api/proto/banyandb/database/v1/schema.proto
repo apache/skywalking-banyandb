@@ -167,7 +167,9 @@ message Measure {
   // index_mode specifies whether the data should be stored exclusively in the index,
   // meaning it will not be stored in the data storage system.
   bool index_mode = 7;
-  // sharding_key determines the distribution of TopN-related data.
+  // sharding_key lists the tags which decide the shard of a data point. The entity decides it if sharding_key is not set.
+  // The shard also decides which liaison ranks the data point for a TopNAggregation. A TopNAggregation is cheaper if its
+  // group_by_tag_names contain all of these tags.
   ShardingKey sharding_key = 8;
   // created_at is the first-appearance timestamp; survives updates unchanged.
   google.protobuf.Timestamp created_at = 9;
@@ -191,7 +193,10 @@ message TopNAggregation {
   // UNSPECIFIED: topN + bottomN
   // todo validate plugin exist bug https://github.com/bufbuild/protoc-gen-validate/issues/672
   model.v1.Sort field_value_sort = 4;
-  // group_by_tag_names groups data points into statistical counters
+  // group_by_tag_names groups data points into statistical counters.
+  // If it contains all the tags of the source measure's sharding_key, or of its entity if sharding_key is not set, one
+  // liaison ranks a whole group. Otherwise, several liaisons can rank parts of it, and compaction joins their results,
+  // which takes more CPU.
   repeated string group_by_tag_names = 5;
   // criteria select partial data points from measure
   model.v1.Criteria criteria = 6;

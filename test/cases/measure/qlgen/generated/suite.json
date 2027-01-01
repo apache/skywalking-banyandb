@@ -618147,7 +618147,7 @@
     {
       "ticket": "T14",
       "name": "t14_reject_unknown_function",
-      "query": "SELECT host, SUM(v) AS total FROM replicated_group.ql_t14 WHERE time \u003e= ? AND time \u003c ? GROUP BY host HAVING ABS(SUM(v)) \u003e 3\n#!params: [{\"str\":{\"value\":\"{{time:-1}}\"}},{\"str\":{\"value\":\"{{time:8000}}\"}}]",
+      "query": "SELECT host, SUM(v) AS total FROM replicated_group.ql_t14 WHERE time \u003e= ? AND time \u003c ? GROUP BY host HAVING NO_SUCH_FUNC(SUM(v)) \u003e 3\n#!params: [{\"str\":{\"value\":\"{{time:-1}}\"}},{\"str\":{\"value\":\"{{time:8000}}\"}}]",
       "features": [
         "t14.invalid_reference"
       ],
@@ -786819,6 +786819,10 @@
       "status": "rejection"
     },
     {
+      "id": "invalid.function_call",
+      "status": "rejection"
+    },
+    {
       "id": "invalid.parameters",
       "status": "rejection"
     },
@@ -788112,6 +788116,11 @@
       "id": "legacy.syntax_boundaries",
       "status": "pending",
       "reason": "Depth64/65, clause order and malformed/empty projection need generated boundary witnesses"
+    },
+    {
+      "id": "scalar.function_call",
+      "status": "pending",
+      "reason": "Successful scalar function calls need generated witnesses with an independent oracle"
     }
   ],
   "cases": [
@@ -814201,6 +814210,38 @@
       "query": "SELECT rid FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}' WITH NO_SPAN",
       "features": [
         "invalid.with_syntax"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_call_hyphenated_name",
+      "query": "SELECT ROUND-HALF(v) AS result FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}'",
+      "features": [
+        "invalid.function_call"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_call_reserved_name",
+      "query": "SELECT NOW(v) AS result FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}'",
+      "features": [
+        "invalid.function_call"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_call_trailing_comma",
+      "query": "SELECT ABS(v,) AS result FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}'",
+      "features": [
+        "invalid.function_call"
+      ],
+      "want_code": 3
+    },
+    {
+      "name": "generated_call_unclosed",
+      "query": "SELECT ABS(v AS result FROM MEASURE ql_generated IN replicated_group TIME BETWEEN '{{time:-1}}' AND '{{time:8000}}'",
+      "features": [
+        "invalid.function_call"
       ],
       "want_code": 3
     },

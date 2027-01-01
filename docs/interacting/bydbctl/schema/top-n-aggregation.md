@@ -96,6 +96,8 @@ EOF
 
 Tags in `group_by_tag_names` are used as dimensions. These tags can be searched (only equality is supported) in the query phase. Tags do not exist in `group_by_tag_names` will be dropped in the pre-calculating phase.
 
+An aggregation is cheapest if `group_by_tag_names` contains all the tags of the source measure's `sharding_key`, or of its `entity` if `sharding_key` is not set, as `service_id` does in the above example. Otherwise, a cluster with several liaisons has to join their results during compaction. See [Group-by tags and the sharding key](../../../concept/data-model.md#group-by-tags-and-the-sharding-key).
+
 `counters_number` denotes the number of entity cardinality. As the above example shows, calculating the Top 100 among 10 thousands is easier than among 10 millions.
 
 `lru_size` is a late data optimizing flag. The higher the number, the more late data, but the more memory space is consumed.

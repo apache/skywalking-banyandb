@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,9 +30,11 @@ import (
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	"github.com/apache/skywalking-banyandb/api/validate"
 	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
 // recordRegistryErr counts a failed registry call in total_registry_err. A missing resource is not counted: it is
@@ -461,6 +464,7 @@ type measureRegistryServer struct {
 	databasev1.UnimplementedMeasureRegistryServiceServer
 	schemaRegistry metadata.Repo
 	metrics        *metrics
+	log            *logger.Logger
 }
 
 func (rs *measureRegistryServer) Create(ctx context.Context,
@@ -495,10 +499,16 @@ func (rs *measureRegistryServer) Update(ctx context.Context,
 		rs.metrics.totalRegistryFinished.Inc(1, g, "measure", "update")
 		rs.metrics.totalRegistryLatency.Inc(time.Since(start).Seconds(), g, "measure", "update")
 	}()
+	// Read the measure before the update to tell whether the update changes its sharding key.
+	// The read only serves a log message, so its failure doesn't fail the request.
+	prev, prevErr := rs.schemaRegistry.MeasureRegistry().GetMeasure(ctx, req.GetMeasure().GetMetadata())
 	modRevision, err := rs.schemaRegistry.MeasureRegistry().UpdateMeasure(ctx, req.GetMeasure())
 	if err != nil {
 		recordRegistryErr(rs.metrics, err, g, "measure", "update")
 		return nil, err
+	}
+	if prevErr == nil && !slices.Equal(validate.EffectiveShardingKey(prev), validate.EffectiveShardingKey(req.GetMeasure())) {
+		rs.logTopNShardingKey(ctx, req.GetMeasure())
 	}
 	return &databasev1.MeasureRegistryServiceUpdateResponse{
 		ModRevision: modRevision,
@@ -906,6 +916,7 @@ type topNAggregationRegistryServer struct {
 	databasev1.UnimplementedTopNAggregationRegistryServiceServer
 	schemaRegistry metadata.Repo
 	metrics        *metrics
+	log            *logger.Logger
 }
 
 func (ts *topNAggregationRegistryServer) Create(ctx context.Context,
@@ -923,6 +934,7 @@ func (ts *topNAggregationRegistryServer) Create(ctx context.Context,
 		recordRegistryErr(ts.metrics, err, g, "topn_aggregation", "create")
 		return nil, err
 	}
+	ts.logTopNShardingKey(ctx, req.GetTopNAggregation())
 	return &databasev1.TopNAggregationRegistryServiceCreateResponse{
 		ModRevision: modRevision,
 	}, nil
@@ -943,6 +955,7 @@ func (ts *topNAggregationRegistryServer) Update(ctx context.Context,
 		recordRegistryErr(ts.metrics, err, g, "topn_aggregation", "update")
 		return nil, err
 	}
+	ts.logTopNShardingKey(ctx, req.GetTopNAggregation())
 	return &databasev1.TopNAggregationRegistryServiceUpdateResponse{
 		ModRevision: modRevision,
 	}, nil

@@ -21,21 +21,17 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
-	"sort"
-	"strconv"
 	"strings"
 
-	gocmp "github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/testing/protocmp"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/api/validate"
 	"github.com/apache/skywalking-banyandb/pkg/schema/topnschema"
+	"github.com/apache/skywalking-banyandb/pkg/schemadiff"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/config"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/format/csvfmt"
@@ -659,98 +655,20 @@ func PrepareForWrite(m proto.Message) proto.Message {
 	return out
 }
 
-// DiffFields lists the differing fields of two resources of a kind, ignoring updated_at,
-// created_at, Metadata.{id, create_revision, mod_revision} and unknown fields, each with its
-// class. artifact and target must be of the same message type.
+// DiffFields classifies structural differences for the importer's policy rules.
 func DiffFields(kind string, artifact, target proto.Message) []FieldDiff {
-	rep := &pathReporter{}
-	gocmp.Equal(artifact, target,
-		protocmp.Transform(),
-		protocmp.IgnoreUnknown(),
-		protocmp.IgnoreFields(artifact, "updated_at", "created_at"),
-		protocmp.IgnoreFields(&commonv1.Metadata{}, "id", "create_revision", "mod_revision"),
-		gocmp.Reporter(rep),
-	)
-	for i := range rep.diffs {
-		rep.diffs[i].Class = Classify(kind, snakePath(rep.diffs[i].Path))
+	raw := schemadiff.DiffFields(artifact, target)
+	diffs := make([]FieldDiff, 0, len(raw))
+	for _, d := range raw {
+		diffs = append(diffs, FieldDiff{Path: d.Path, Artifact: d.Artifact, Target: d.Target, Class: Classify(kind, snakePath(d.Path))})
 	}
-	return rep.diffs
+	if len(diffs) == 0 {
+		return nil
+	}
+	return diffs
 }
 
 const noneValue = "<none>"
-
-// pathReporter collects the path and both values of every unequal leaf cmp reports.
-type pathReporter struct {
-	path  gocmp.Path
-	diffs []FieldDiff
-}
-
-func (r *pathReporter) PushStep(ps gocmp.PathStep) { r.path = append(r.path, ps) }
-
-func (r *pathReporter) PopStep() { r.path = r.path[:len(r.path)-1] }
-
-func (r *pathReporter) Report(rs gocmp.Result) {
-	if rs.Equal() {
-		return
-	}
-	vx, vy := r.path.Last().Values()
-	r.diffs = append(r.diffs, FieldDiff{Path: renderPath(r.path), Artifact: formatValue(vx), Target: formatValue(vy)})
-}
-
-// renderPath renders a cmp path over protocmp messages as "resourceOpts.stages[warm].ttl":
-// field names in lower camel case, list elements by their name field when they have one.
-func renderPath(p gocmp.Path) string {
-	var b strings.Builder
-	for i, step := range p {
-		switch s := step.(type) {
-		case gocmp.MapIndex:
-			key := fmt.Sprint(s.Key().Interface())
-			if i > 0 && p[i-1].Type() == messageType {
-				if b.Len() > 0 {
-					b.WriteByte('.')
-				}
-				b.WriteString(lowerCamel(key))
-				continue
-			}
-			b.WriteString("[" + key + "]")
-		case gocmp.SliceIndex:
-			b.WriteString("[" + elementLabel(s) + "]")
-		}
-	}
-	return b.String()
-}
-
-var messageType = reflect.TypeOf(protocmp.Message{})
-
-// elementLabel names a list element by its name field, else by its index.
-func elementLabel(s gocmp.SliceIndex) string {
-	vx, vy := s.Values()
-	for _, v := range []reflect.Value{vx, vy} {
-		if !v.IsValid() {
-			continue
-		}
-		if m, ok := v.Interface().(protocmp.Message); ok {
-			if name, ok := m["name"].(string); ok && name != "" {
-				return name
-			}
-		}
-	}
-	ix, iy := s.SplitKeys()
-	if ix < 0 {
-		return strconv.Itoa(iy)
-	}
-	return strconv.Itoa(ix)
-}
-
-func lowerCamel(snake string) string {
-	parts := strings.Split(snake, "_")
-	for i := 1; i < len(parts); i++ {
-		if parts[i] != "" {
-			parts[i] = strings.ToUpper(parts[i][:1]) + parts[i][1:]
-		}
-	}
-	return strings.Join(parts, "")
-}
 
 // snakePath turns a rendered path into the dotted proto field names without list elements,
 // e.g. "resourceOpts.stages[warm].ttl" into "resource_opts.stages.ttl".
@@ -773,57 +691,6 @@ func snakePath(rendered string) string {
 		}
 	}
 	return b.String()
-}
-
-// formatValue renders a compared value deterministically.
-func formatValue(v reflect.Value) string {
-	if !v.IsValid() {
-		return noneValue
-	}
-	return formatAny(v.Interface())
-}
-
-func formatAny(x any) string {
-	switch val := x.(type) {
-	case protocmp.Message:
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			if !strings.HasPrefix(k, "@") {
-				keys = append(keys, k)
-			}
-		}
-		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, k := range keys {
-			parts = append(parts, lowerCamel(k)+":"+formatAny(val[k]))
-		}
-		return "{" + strings.Join(parts, " ") + "}"
-	case protocmp.Enum:
-		return val.String()
-	case string:
-		return strconv.Quote(val)
-	case []byte:
-		return fmt.Sprintf("%x", val)
-	default:
-		rv := reflect.ValueOf(x)
-		if rv.Kind() == reflect.Slice {
-			parts := make([]string, 0, rv.Len())
-			for i := 0; i < rv.Len(); i++ {
-				parts = append(parts, formatAny(rv.Index(i).Interface()))
-			}
-			return "[" + strings.Join(parts, " ") + "]"
-		}
-		if rv.Kind() == reflect.Map {
-			keys := rv.MapKeys()
-			sort.Slice(keys, func(i, j int) bool { return fmt.Sprint(keys[i].Interface()) < fmt.Sprint(keys[j].Interface()) })
-			parts := make([]string, 0, len(keys))
-			for _, k := range keys {
-				parts = append(parts, fmt.Sprint(k.Interface())+":"+formatAny(rv.MapIndex(k).Interface()))
-			}
-			return "{" + strings.Join(parts, " ") + "}"
-		}
-		return fmt.Sprint(x)
-	}
 }
 
 // classes maps "<kind>/<top-level field>" or "<kind>/<field>.<sub-field>" to its class.

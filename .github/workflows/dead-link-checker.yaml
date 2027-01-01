@@ -72,15 +72,3 @@ jobs:
             fi
           done
           exit "$status"
-
-  # publish-docker.yml ignores '**.md', so it never reports "push-banyandb-image" on a markdown-only PR. Report it
-  # here, as canopy.yml does. Don't add a job named "Continuous Integration": ci.yml reports that required check for
-  # every PR, and a second one with the same name would let a PR merge before its tests finish.
-  #
-  # Only for pull requests: on a push to main the real job reports this check, and this one could hide its failure.
-  push-banyandb-image:
-    name: push-banyandb-image
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    steps:
-      - run: echo "Markdown-only change — docker image build (publish-docker.yml) skipped via paths-ignore; required check satisfied."
