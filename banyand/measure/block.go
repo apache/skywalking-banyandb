@@ -477,6 +477,9 @@ var blockPool = pool.Register[*block]("measure-block")
 // until the last batch that holds it is released.
 type blockCursor struct {
 	schemaTagTypes map[string]pbv1.ValueType
+	// schemaFieldTypes holds the current type of each field. A block that stores a field with another type
+	// was written before the field was recreated, and its values read as null.
+	schemaFieldTypes map[string]pbv1.ValueType
 	// res is the scan's memory reservation for this cursor, released when the
 	// last reference goes (see releaseBlockCursor). It is nil outside a window scan.
 	res *scanReservation
@@ -529,6 +532,7 @@ func (bc *blockCursor) reset() {
 	bc.tagProjection = bc.tagProjection[:0]
 	bc.fieldProjection = bc.fieldProjection[:0]
 	bc.schemaTagTypes = nil
+	bc.schemaFieldTypes = nil
 
 	bc.timestamps = bc.timestamps[:0]
 	bc.versions = bc.versions[:0]
@@ -550,6 +554,7 @@ func (bc *blockCursor) init(p *part, bm *blockMetadata, queryOpts queryOptions) 
 	bc.tagProjection = queryOpts.TagProjection
 	bc.fieldProjection = queryOpts.FieldProjection
 	bc.schemaTagTypes = queryOpts.schemaTagTypes
+	bc.schemaFieldTypes = queryOpts.schemaFieldTypes
 }
 
 func (bc *blockCursor) copyAllTo(r *model.MeasureResult, storedIndexValue map[common.SeriesID]map[string]*modelv1.TagValue,
@@ -861,6 +866,23 @@ func (bc *blockCursor) replace(r *model.MeasureResult, storedIndexValue map[comm
 	}
 }
 
+// projectFieldColumns returns the stored column to read for each projected field. A field that the block does
+// not store, or stores with another type than the schema has now, gets a column of unknown type, which reads as null.
+func projectFieldColumns(projection []string, stored []columnMetadata, schemaTypes map[string]pbv1.ValueType) []columnMetadata {
+	columns := make([]columnMetadata, len(projection))
+	for i, name := range projection {
+		columns[i] = columnMetadata{name: name, valueType: pbv1.ValueTypeUnknown}
+		schemaType, hasSchemaType := schemaTypes[name]
+		for j := range stored {
+			if stored[j].name == name && (!hasSchemaType || stored[j].valueType == schemaType) {
+				columns[i] = stored[j]
+				break
+			}
+		}
+	}
+	return columns
+}
+
 // loadData reads the cursor's block into tmpBlock and copies the rows inside the
 // query time range into bc. typedNumeric keeps null-free int64/float64 columns in
 // their typed form; pass true only when every reader of bc is a batch reader
@@ -870,21 +892,7 @@ func (bc *blockCursor) loadData(tmpBlock *block, typedNumeric bool) bool {
 		bc.boundDecodeBacking(tmpBlock)
 	}
 	tmpBlock.reset()
-	cfm := make([]columnMetadata, 0, len(bc.fieldProjection))
-NEXT_FIELD:
-	for _, fp := range bc.fieldProjection {
-		for _, cm := range bc.bm.field.columnMetadata {
-			if cm.name == fp {
-				cfm = append(cfm, cm)
-				continue NEXT_FIELD
-			}
-		}
-		cfm = append(cfm, columnMetadata{
-			name:      fp,
-			valueType: pbv1.ValueTypeUnknown,
-		})
-	}
-	bc.bm.field.columnMetadata = cfm
+	bc.bm.field.columnMetadata = projectFieldColumns(bc.fieldProjection, bc.bm.field.columnMetadata, bc.schemaFieldTypes)
 	bc.bm.tagProjection = bc.tagProjection
 	var tf map[string]*dataBlock
 	for _, tp := range bc.tagProjection {

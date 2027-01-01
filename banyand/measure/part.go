@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync/atomic"
 
@@ -197,7 +198,7 @@ func (mp *memPart) mustInitFromDataPoints(dps *dataPoints) {
 		}
 
 		if uncompressedBlockSizeBytes >= maxUncompressedBlockSize ||
-			(i-indexPrev) > maxBlockLength || sid != sidPrev {
+			(i-indexPrev) > maxBlockLength || !fitsBlockOfPreviousRow(dps, i) {
 			bsw.MustWriteDataPoints(sidPrev, dps.timestamps[indexPrev:i], dps.versions[indexPrev:i], dps.tagFamilies[indexPrev:i], dps.fields[indexPrev:i])
 			sidPrev = sid
 			indexPrev = i
@@ -209,6 +210,20 @@ func (mp *memPart) mustInitFromDataPoints(dps *dataPoints) {
 	bsw.MustWriteDataPoints(sidPrev, dps.timestamps[indexPrev:], dps.versions[indexPrev:], dps.tagFamilies[indexPrev:], dps.fields[indexPrev:])
 	bsw.Flush(&mp.partMetadata, &mp.tagType)
 	releaseBlockWriter(bsw)
+}
+
+// fitsBlockOfPreviousRow reports whether row i belongs to the same series as the row before it and stores the same
+// fields with the same types. A block has one column per field, and a column holds values of one type.
+func fitsBlockOfPreviousRow(dps *dataPoints, i int) bool {
+	if i == 0 {
+		return true
+	}
+	if dps.seriesIDs[i-1] != dps.seriesIDs[i] {
+		return false
+	}
+	return slices.EqualFunc(dps.fields[i-1].values, dps.fields[i].values, func(previous, current *nameValue) bool {
+		return previous.name == current.name && previous.valueType == current.valueType
+	})
 }
 
 func (mp *memPart) mustFlush(fileSystem fs.FileSystem, path string) {

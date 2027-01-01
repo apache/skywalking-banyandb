@@ -331,6 +331,13 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 		br.loadBlockData(getDecoder())
 		renameConflictColumns(&br.block.block, conflictColumns)
 	}
+	// The pending block borrows cells from the decoder, so it is written before the decoder is released.
+	replacePending := func() {
+		mustWritePendingBlock(bw, pendingBlock)
+		releaseDecoder()
+		loadAndRename()
+		pendingBlock.copyFrom(br.block)
+	}
 	for br.nextBlockMetadata() {
 		select {
 		case <-closeCh:
@@ -366,12 +373,16 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 			continue
 		}
 
-		if pendingBlock.bm.seriesID != b.bm.seriesID ||
-			(pendingBlock.isFull() && pendingBlock.bm.timestamps.max < b.bm.timestamps.min) {
-			mustWritePendingBlock(bw, pendingBlock)
-			releaseDecoder()
+		order := orderOfSeparateBlocks(pendingBlock, b)
+		if order == pendingBlockFirst {
+			replacePending()
+			continue
+		}
+		if order == nextBlockFirst {
 			loadAndRename()
-			pendingBlock.copyFrom(b)
+			bw.mustWriteBlock(b.bm.seriesID, &b.block)
+			// Only the tail of a split block starts after the next block, and that tail owns its cells.
+			releaseDecoder()
 			continue
 		}
 
@@ -426,6 +437,50 @@ func mergeBlocks(closeCh <-chan struct{}, bw *blockWriter, br *blockReader, conf
 	mergedTagType := make(tagType)
 	bw.Flush(&result, &mergedTagType)
 	return &result, &mergedTagType, nil
+}
+
+type separateBlocksOrder int
+
+const (
+	mergeable separateBlocksOrder = iota
+	pendingBlockFirst
+	nextBlockFirst
+)
+
+// orderOfSeparateBlocks reports whether next can be merged into pending, and if not, which of the two is
+// written first. A column holds values of one type, so rows whose field changed its type stay in separate
+// blocks. Blocks of a series are written in the order of their first timestamps.
+func orderOfSeparateBlocks(pending, next *blockPointer) separateBlocksOrder {
+	if pending.bm.seriesID != next.bm.seriesID ||
+		(pending.isFull() && pending.bm.timestamps.max < next.bm.timestamps.min) {
+		return pendingBlockFirst
+	}
+	if !fieldTypesConflict(pending.field.columns, next.bm.field.columnMetadata) {
+		return mergeable
+	}
+	if next.bm.timestamps.min < pending.timestamps[0] {
+		return nextBlockFirst
+	}
+	return pendingBlockFirst
+}
+
+// fieldTypesConflict reports whether a field is stored with different types in two blocks, which happens after
+// the field, or its measure, is deleted and created again with another type.
+func fieldTypesConflict(columns []column, metadata []columnMetadata) bool {
+	for i := range columns {
+		if i < len(metadata) && columns[i].name == metadata[i].name {
+			if columns[i].valueType != metadata[i].valueType {
+				return true
+			}
+			continue
+		}
+		for j := range metadata {
+			if columns[i].name == metadata[j].name && columns[i].valueType != metadata[j].valueType {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func mustWritePendingBlock(bw *blockWriter, b *blockPointer) {
