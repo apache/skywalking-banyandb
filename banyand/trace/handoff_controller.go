@@ -480,70 +480,48 @@ func (hc *handoffController) calculateOfflineNodes(onlineNodes []string, group s
 	return offlineNodes
 }
 
-// enqueueForOfflineNodes enqueues the provided core and sidx parts for the offline nodes that own the shard. received holds
-// the distinct nodes that have each part. A part is queued only for as many nodes as it lacks copies.
+// isNodeConnected tells whether the client has a connection to a node right now.
+func (hc *handoffController) isNodeConnected(node string) bool {
+	return hc.tire2Client != nil && slices.Contains(hc.tire2Client.HealthyNodes(), node)
+}
+
+// enqueueForOfflineNodes enqueues the provided core and sidx parts for the offline nodes that own the shard, and for the
+// nodes that delivery could not reach. A part is queued only for as many nodes as it lacks copies.
 func (hc *handoffController) enqueueForOfflineNodes(
 	offlineNodes []string,
 	coreParts []partInfo,
 	sidxParts map[string][]partInfo,
-	received map[uint64][]string,
+	delivery *partDelivery,
 ) error {
-	if hc == nil || len(offlineNodes) == 0 {
+	if hc == nil || (len(offlineNodes) == 0 && !delivery.hasUnreachable()) {
 		return nil
 	}
 
 	var copies int
 	group, shardID, hasShardInfo := extractShardDetails(coreParts, sidxParts)
 	if hasShardInfo {
-		filtered, required := hc.filterNodesForShard(offlineNodes, group, shardID)
-		if len(filtered) == 0 {
-			hc.l.Debug().
-				Str("group", group).
-				Uint32("shardID", shardID).
-				Msg("no offline shard owners to enqueue")
-			return nil
-		}
-		offlineNodes, copies = filtered, required
+		offlineNodes, copies = hc.filterNodesForShard(offlineNodes, group, shardID)
 	}
 
 	// The secondary indexes of a part are queued with it: a data node cannot use them on their own.
-	sidxSources := make(map[uint64][]handoffSource, len(coreParts))
-	for sidxName, parts := range sidxParts {
-		for _, sidxInfo := range parts {
-			sidxSources[sidxInfo.partID] = append(sidxSources[sidxInfo.partID], hc.newSource(sidxName, sidxInfo.path))
-		}
-	}
+	sidxSources := hc.newSidxSources(sidxParts)
 
 	// Track enqueue statistics
 	totalEnqueued := 0
 	var lastErr error
 
 	for _, coreInfo := range coreParts {
-		holders := received[coreInfo.partID]
-		missing := copies - len(holders)
-		if missing <= 0 {
+		missing := copies - len(delivery.holders(coreInfo.partID))
+		candidates := delivery.handoffCandidates(coreInfo.partID, offlineNodes)
+		if missing <= 0 || len(candidates) == 0 {
 			continue
 		}
-		key := handoffPartKey{Group: coreInfo.group, PartID: coreInfo.partID, ShardID: uint32(coreInfo.shardID)}
 		sources := append([]handoffSource{hc.newSource(PartTypeCore, coreInfo.path)}, sidxSources[coreInfo.partID]...)
-		for _, nodeAddr := range offlineNodes {
-			if missing == 0 {
-				break
-			}
-			if slices.Contains(holders, nodeAddr) {
-				continue
-			}
-			if err := hc.enqueuePartForNode(nodeAddr, key, sources); err != nil {
-				hc.l.Warn().Err(err).
-					Str("node", nodeAddr).
-					Uint64("partID", coreInfo.partID).
-					Msg("failed to enqueue part")
-				lastErr = err
-				continue
-			}
-			missing--
-			totalEnqueued++
+		enqueued, err := hc.enqueueCopies(candidates, missing, coreInfo, sources)
+		if err != nil {
+			lastErr = err
 		}
+		totalEnqueued += enqueued
 	}
 	if totalEnqueued == 0 {
 		return lastErr
@@ -551,13 +529,47 @@ func (hc *handoffController) enqueueForOfflineNodes(
 
 	// Log summary
 	hc.l.Info().
-		Int("offlineNodes", len(offlineNodes)).
+		Strs("offlineOwners", offlineNodes).
 		Str("group", group).
 		Uint32("shardID", shardID).
 		Int("partsEnqueued", totalEnqueued).
 		Msg("enqueued parts for offline nodes")
 
 	return lastErr
+}
+
+// newSidxSources describes the secondary indexes to enqueue, by part ID.
+func (hc *handoffController) newSidxSources(sidxParts map[string][]partInfo) map[uint64][]handoffSource {
+	sources := make(map[uint64][]handoffSource)
+	for sidxName, parts := range sidxParts {
+		for _, sidxInfo := range parts {
+			sources[sidxInfo.partID] = append(sources[sidxInfo.partID], hc.newSource(sidxName, sidxInfo.path))
+		}
+	}
+	return sources
+}
+
+// enqueueCopies queues a part for the first nodes that take it, until the given number of copies is queued. It returns
+// how many are, and the last error.
+func (hc *handoffController) enqueueCopies(nodes []string, copies int, part partInfo, sources []handoffSource) (int, error) {
+	key := handoffPartKey{Group: part.group, PartID: part.partID, ShardID: uint32(part.shardID)}
+	enqueued := 0
+	var lastErr error
+	for _, nodeAddr := range nodes {
+		if enqueued == copies {
+			break
+		}
+		if err := hc.enqueuePartForNode(nodeAddr, key, sources); err != nil {
+			hc.l.Warn().Err(err).
+				Str("node", nodeAddr).
+				Uint64("partID", part.partID).
+				Msg("failed to enqueue part")
+			lastErr = err
+			continue
+		}
+		enqueued++
+	}
+	return enqueued, lastErr
 }
 
 func extractShardDetails(coreParts []partInfo, sidxParts map[string][]partInfo) (string, uint32, bool) {

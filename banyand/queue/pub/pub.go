@@ -936,7 +936,7 @@ func (p *pub) NewChunkedSyncClient(node string, chunkSize uint32) (queue.Chunked
 func (p *pub) NewChunkedSyncClientWithConfig(node string, config *ChunkedSyncClientConfig) (queue.ChunkedSyncClient, error) {
 	c, ok := p.connMgr.GetClient(node)
 	if !ok {
-		return nil, fmt.Errorf("no active client for node %s", node)
+		return nil, fmt.Errorf("no active client for node %s: %w", node, grpchelper.ErrClientNotFound)
 	}
 
 	if config.ChunkSize == 0 {

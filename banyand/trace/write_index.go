@@ -20,6 +20,9 @@ package trace
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/apache/skywalking-banyandb/api/common"
@@ -37,6 +40,86 @@ const (
 	maxSeriesDocsMessageBytes = 1 << 20
 	seriesDocsTimeout         = 15 * time.Second
 )
+
+// seriesDocsReceipt tells which data nodes have the series documents of a part. Without it, a node that was down when
+// the part was written would get a part that can't be found by its indexed tags.
+type seriesDocsReceipt struct {
+	nodes map[string]struct{}
+	// merged are the receipts of the parts that this one was merged from.
+	merged []*seriesDocsReceipt
+	mu     sync.Mutex
+}
+
+// mergeSeriesDocsReceipts returns the receipt of a part merged from the given ones. The write path may still be sending
+// the documents of a part in memory, so the receipts of these are kept. Those of flushed parts are settled.
+func mergeSeriesDocsReceipts(parts []*partWrapper) *seriesDocsReceipt {
+	receipt := &seriesDocsReceipt{}
+	settled := true
+	for _, pw := range parts {
+		if pw.p.seriesMetadata == nil {
+			continue
+		}
+		if pw.p.seriesDocsReceipt == nil {
+			return &seriesDocsReceipt{}
+		}
+		receipt.merged = append(receipt.merged, pw.p.seriesDocsReceipt)
+		settled = settled && pw.mp == nil
+	}
+	if !settled {
+		return receipt
+	}
+	summary := &seriesDocsReceipt{}
+	for _, node := range receipt.holders() {
+		summary.add(node)
+	}
+	return summary
+}
+
+// holders returns the nodes that have the documents.
+func (r *seriesDocsReceipt) holders() []string {
+	r.mu.Lock()
+	nodes := slices.Collect(maps.Keys(r.nodes))
+	r.mu.Unlock()
+	if len(r.merged) == 0 {
+		return nodes
+	}
+	for _, node := range r.merged[0].holders() {
+		if !slices.Contains(nodes, node) && r.has(node) {
+			nodes = append(nodes, node)
+		}
+	}
+	return nodes
+}
+
+func (r *seriesDocsReceipt) add(node string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.nodes == nil {
+		r.nodes = make(map[string]struct{})
+	}
+	r.nodes[node] = struct{}{}
+}
+
+func (r *seriesDocsReceipt) has(node string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	_, ok := r.nodes[node]
+	r.mu.Unlock()
+	if ok || len(r.merged) == 0 {
+		return ok
+	}
+	for _, merged := range r.merged {
+		if !merged.has(node) {
+			return false
+		}
+	}
+	return true
+}
 
 // publishSeriesDocs sends marshaled series documents to a node, in several messages if they are large, and waits until
 // the node has inserted them. Inserting a document that exists is a no-op, so they may be sent again after an error.

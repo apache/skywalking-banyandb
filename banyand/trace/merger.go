@@ -1327,6 +1327,9 @@ func (tst *tsTable) mergeParts(fileSystem fs.FileSystem, closeCh <-chan struct{}
 	// which already fsyncs the parent directory after rename. The last atomic
 	// metadata write covers all prior dirent changes (data file creations).
 	p := mustOpenFilePart(partID, root, fileSystem)
+	if p.seriesMetadata != nil {
+		p.seriesDocsReceipt = mergeSeriesDocsReceipts(parts)
+	}
 	outputPublished = true
 	droppedTransferred = true
 	return newPartWrapper(nil, p), dropped, nil
@@ -1365,12 +1368,21 @@ func (tst *tsTable) mustWriteMergedSeriesMetadata(fileSystem fs.FileSystem, part
 	fs.MustFlushAtomic(fileSystem, content, filepath.Join(dstPath, seriesMetadataFilename), storage.FilePerm)
 }
 
-func readSeriesDocs(reader fs.Reader) (index.Documents, error) {
+// readSeriesMetadata returns the marshaled series documents of a part.
+func readSeriesMetadata(reader fs.Reader) ([]byte, error) {
 	seqReader := reader.SequentialRead()
 	defer fs.MustClose(seqReader)
 	content, err := io.ReadAll(seqReader)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read series metadata: %w", err)
+	}
+	return content, nil
+}
+
+func readSeriesDocs(reader fs.Reader) (index.Documents, error) {
+	content, err := readSeriesMetadata(reader)
+	if err != nil {
+		return nil, err
 	}
 	var docs index.Documents
 	if err = docs.Unmarshal(content); err != nil {

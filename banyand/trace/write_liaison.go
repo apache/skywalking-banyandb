@@ -25,7 +25,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/apache/skywalking-banyandb/api/common"
-	"github.com/apache/skywalking-banyandb/api/data"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	tracev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/trace/v1"
@@ -251,8 +250,9 @@ func (w *writeQueueCallback) Rev(ctx context.Context, message bus.Message) (resp
 					sidxMemPartMap[sidxName] = siMemPart
 				}
 			}
+			var receipt *seriesDocsReceipt
 			if es.tsTable != nil && es.traces != nil {
-				es.tsTable.mustAddTracesWithSegmentID(es.traces, es.timeRange.Start.UnixNano(), sidxMemPartMap, seriesMetadataBytes)
+				receipt = es.tsTable.mustAddTracesWithSegmentID(es.traces, es.timeRange.Start.UnixNano(), sidxMemPartMap, seriesMetadataBytes)
 				releaseTraces(es.traces)
 			}
 
@@ -264,21 +264,16 @@ func (w *writeQueueCallback) Rev(ctx context.Context, message bus.Message) (resp
 
 			// Handle series index writing
 			if len(seriesMetadataBytes) > 0 {
-				combinedData := encodeSeriesIndexMessage(g.name, es.timeRange.Start.UnixNano(), seriesMetadataBytes)
-
-				// Send to all nodes for this shard
+				// The rows are accepted already, so the end of the write stream must not stop the documents.
+				publishCtx := context.WithoutCancel(ctx)
+				// Send to all nodes for this shard. The syncer sends them to the nodes that miss them here.
 				for _, node := range nodes {
-					message := bus.NewMessageWithNodeAndGroup(bus.MessageID(time.Now().UnixNano()), node, g.name, combinedData)
-					future, publishErr := w.tire2Client.Publish(ctx, data.TopicTraceSidxSeriesWrite, message)
+					publishErr := publishSeriesDocs(publishCtx, w.tire2Client, node, g.name, es.timeRange.Start.UnixNano(), seriesMetadataBytes)
 					if publishErr != nil {
 						w.l.Error().Err(publishErr).Str("node", node).Uint32("shardID", uint32(es.shardID)).Msg("failed to publish series index to node")
 						continue
 					}
-					_, getErr := future.Get()
-					if getErr != nil {
-						w.l.Error().Err(getErr).Str("node", node).Uint32("shardID", uint32(es.shardID)).Msg("failed to get response from publish series index")
-						continue
-					}
+					receipt.add(node)
 				}
 			}
 		}

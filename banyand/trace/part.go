@@ -63,6 +63,7 @@ type part struct {
 	tagType              tagType
 	traceIDFilter        traceIDFilter
 	seriesMetadata       fs.Reader // Optional: series metadata reader
+	seriesDocsReceipt    *seriesDocsReceipt
 	path                 string
 	primaryBlockMetadata []primaryBlockMetadata
 	partMetadata         partMetadata
@@ -100,6 +101,7 @@ func openMemPart(mp *memPart) *part {
 	p.spans = &mp.spans
 	if len(mp.seriesMetadata.Buf) > 0 {
 		p.seriesMetadata = &mp.seriesMetadata
+		p.seriesDocsReceipt = &seriesDocsReceipt{}
 	}
 	if mp.tags != nil {
 		p.tags = make(map[string]fs.Reader)
@@ -405,6 +407,7 @@ func mustOpenFilePart(id uint64, root string, fileSystem fs.FileSystem) *part {
 		}
 	} else {
 		p.seriesMetadata = reader
+		p.seriesDocsReceipt = &seriesDocsReceipt{}
 	}
 
 	ee := fileSystem.ReadDir(partPath)

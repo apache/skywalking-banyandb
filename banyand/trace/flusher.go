@@ -231,6 +231,7 @@ func (tst *tsTable) flush(snapshot *snapshot, flushCh chan *flusherIntroduction)
 		pw.mp.mustFlush(tst.fileSystem, partPath)
 		newPW := newPartWrapper(nil, mustOpenFilePart(pw.ID(), tst.root, tst.fileSystem))
 		newPW.p.partMetadata.ID = pw.ID()
+		newPW.p.seriesDocsReceipt = pw.p.seriesDocsReceipt
 		ind.flushed[newPW.ID()] = newPW
 		partIDMap[newPW.ID()] = struct{}{}
 	}
