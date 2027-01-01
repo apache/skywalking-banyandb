@@ -18,10 +18,11 @@
 package trace
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,6 +58,21 @@ type handoffPartKey struct {
 	ShardID uint32
 	// legacy marks a part queued by a version that named its directory after the part ID only.
 	legacy bool
+}
+
+// compare orders the parts of a queue: the oldest of a shard first.
+func (k handoffPartKey) compare(other handoffPartKey) int {
+	if order := cmp.Or(cmp.Compare(k.PartID, other.PartID), cmp.Compare(k.ShardID, other.ShardID), cmp.Compare(k.Group, other.Group)); order != 0 {
+		return order
+	}
+	switch {
+	case k.legacy == other.legacy:
+		return 0
+	case k.legacy:
+		return -1
+	default:
+		return 1
+	}
 }
 
 // handoffSource is one part type of a part to enqueue: the core part or one of its secondary indexes.
@@ -116,18 +132,15 @@ func newHandoffNodeQueue(nodeAddr, root string, fileSystem fs.FileSystem, l *log
 func (hnq *handoffNodeQueue) writeNodeInfo() error {
 	nodeInfoPath := filepath.Join(hnq.root, nodeInfoFilename)
 
-	// Check if already exists
-	if _, err := hnq.fileSystem.Read(nodeInfoPath); err == nil {
+	// Check if already exists. A crash may have left an empty file, which would hide the queue after a restart.
+	if data, err := hnq.fileSystem.Read(nodeInfoPath); err == nil && len(data) > 0 {
 		return nil // Already exists
 	}
 
-	lf, err := hnq.fileSystem.CreateLockFile(nodeInfoPath, storage.FilePerm)
-	if err != nil {
+	if _, err := hnq.fileSystem.WriteAtomic([]byte(hnq.nodeAddr), nodeInfoPath, storage.FilePerm); err != nil {
 		return fmt.Errorf("failed to create node info file: %w", err)
 	}
-
-	_, err = lf.Write([]byte(hnq.nodeAddr))
-	return err
+	return nil
 }
 
 // readNodeInfo reads the original node address from the metadata file.
@@ -205,13 +218,16 @@ func (hnq *handoffNodeQueue) stage(key handoffPartKey, source handoffSource, dst
 	return nil
 }
 
-// publish moves the staged part types to partDir: with a single rename for a part that is not queued yet.
+// publish moves the staged part types to partDir: with a single rename for a part that is not queued yet. The caller
+// drops its own copy of the part afterward, so every directory entry on the way to the part is synced.
 func (hnq *handoffNodeQueue) publish(staging, partDir string, partTypes []string) error {
 	parentDir := filepath.Dir(partDir)
 	if err := hnq.fileSystem.MkdirAll(parentDir, storage.DirPerm); err != nil {
 		return fmt.Errorf("failed to create part directory: %w", err)
 	}
+	hnq.fileSystem.SyncPath(hnq.root)
 	if !hnq.fileSystem.IsExist(partDir) {
+		hnq.fileSystem.SyncPath(staging)
 		if err := hnq.fileSystem.Rename(staging, partDir); err != nil {
 			return fmt.Errorf("failed to publish part: %w", err)
 		}
@@ -271,20 +287,8 @@ func (hnq *handoffNodeQueue) listPending() ([]partTypePair, error) {
 		}
 	}
 
-	sort.Slice(pairs, func(i, j int) bool {
-		a, b := pairs[i], pairs[j]
-		switch {
-		case a.PartID != b.PartID:
-			return a.PartID < b.PartID
-		case a.ShardID != b.ShardID:
-			return a.ShardID < b.ShardID
-		case a.Group != b.Group:
-			return a.Group < b.Group
-		case a.legacy != b.legacy:
-			return a.legacy
-		default:
-			return a.PartType < b.PartType
-		}
+	slices.SortFunc(pairs, func(a, b partTypePair) int {
+		return cmp.Or(a.compare(b.handoffPartKey), cmp.Compare(a.PartType, b.PartType))
 	})
 
 	return pairs, nil

@@ -238,13 +238,34 @@ func (hc *handoffController) enqueueForNode(nodeAddr string, partID uint64, part
 		[]handoffSource{hc.newSource(partType, sourcePath)})
 }
 
-// newSource describes one type of a part to enqueue, with the size its metadata records.
+// newSource describes one type of a part to enqueue, with the size its metadata records. That size doesn't include the
+// series documents, which are saved with a core part.
 func (hc *handoffController) newSource(partType, sourcePath string) handoffSource {
-	return handoffSource{
-		partType:  partType,
-		path:      sourcePath,
-		sizeBytes: hc.readPartSizeFromMetadata(sourcePath, partType),
+	sizeBytes := hc.readPartSizeFromMetadata(sourcePath, partType)
+	if partType == PartTypeCore {
+		sizeBytes += hc.seriesDocsSize(sourcePath)
 	}
+	return handoffSource{partType: partType, path: sourcePath, sizeBytes: sizeBytes}
+}
+
+// seriesDocsSize returns the size of the series documents saved with a core part, or 0 if it has none.
+func (hc *handoffController) seriesDocsSize(sourcePath string) uint64 {
+	docsPath := filepath.Join(sourcePath, seriesMetadataFilename)
+	file, err := hc.fileSystem.OpenFile(docsPath)
+	if err != nil {
+		var fsErr *fs.FileSystemError
+		if !errors.As(err, &fsErr) || fsErr.Code != fs.IsNotExistError {
+			hc.l.Warn().Err(err).Str("path", docsPath).Msg("failed to open series documents")
+		}
+		return 0
+	}
+	defer fs.MustClose(file)
+	size, err := file.Size()
+	if err != nil {
+		hc.l.Warn().Err(err).Str("path", docsPath).Msg("failed to read the size of series documents")
+		return 0
+	}
+	return uint64(size)
 }
 
 // enqueuePartForNode adds a part to the handoff queue for a specific node: all the given types or none.
