@@ -25,14 +25,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
+	"github.com/apache/skywalking-banyandb/pkg/test"
 )
 
 func TestDirectCopyRepeatedHour(t *testing.T) {
+	if !test.InTimeZone(t, "Europe/Berlin") {
+		return
+	}
 	loc, err := time.LoadLocation("Europe/Berlin")
 	require.NoError(t, err)
-	former := time.Local
-	time.Local = loc
-	defer func() { time.Local = former }()
 
 	// Both 02:00 instants have the same directory name. The first is still on summer time.
 	first := time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC).In(loc)

@@ -38,6 +38,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/index/native"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
+	"github.com/apache/skywalking-banyandb/pkg/test"
 	"github.com/apache/skywalking-banyandb/pkg/test/flags"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
@@ -46,11 +47,11 @@ import (
 // hourly segments left on disk with the points of 10:00 and later. The stored points must stay readable, and no new point
 // may go into that segment.
 func TestLegacyEmptySegmentRows(t *testing.T) {
+	if !test.InTimeZone(t, "Asia/Singapore") {
+		return
+	}
 	loc, err := time.LoadLocation("Asia/Singapore")
 	require.NoError(t, err)
-	former := time.Local
-	time.Local = loc
-	defer func() { time.Local = former }()
 	location := t.TempDir()
 	at := func(hour, minute int) time.Time { return time.Date(2026, 1, 1, hour, minute, 0, 0, loc) }
 	legacy := at(10, 0)

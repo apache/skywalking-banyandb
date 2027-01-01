@@ -32,6 +32,7 @@ import (
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	"github.com/apache/skywalking-banyandb/pkg/test"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
@@ -189,14 +190,14 @@ func TestTSDB_HourInterval_WritesWithRotation(t *testing.T) {
 		{"Australia/Lord_Howe", "2026-10-04 01:45", "02:30"},
 	} {
 		t.Run(c.zone+"/"+c.first, func(t *testing.T) {
+			// The rotation task converts event times to the local time zone.
+			if !test.InTimeZone(t, c.zone) {
+				return
+			}
 			loc := mustLoadLocation(t, c.zone)
 			first, err := time.ParseInLocation("2006-01-02 15:04", c.first, loc)
 			require.NoError(t, err)
 			writes := hourWrites(first)
-			// The rotation task converts event times to the local time zone.
-			former := time.Local
-			time.Local = writes[0].Location()
-			defer func() { time.Local = former }()
 			clock := timestamp.NewMockClock()
 			clock.Set(writes[0])
 			tsdb, err := OpenTSDB(timestamp.SetClock(context.Background(), clock), TSDBOpts[*MockTSTable, any]{
@@ -235,32 +236,34 @@ func TestTSDB_HourInterval_WritesWithRotation(t *testing.T) {
 // TestParseSegmentTime_HourAlignment_RoundTrip reads back the name of every segment of 2026. A restart gets the start of a
 // segment from the name of its directory.
 func TestParseSegmentTime_HourAlignment_RoundTrip(t *testing.T) {
-	former := time.Local
-	defer func() { time.Local = former }()
 	for _, zone := range []string{
 		"UTC", "Asia/Singapore", "America/New_York", "America/Havana", "Europe/London", "Europe/Berlin",
 		"Australia/Lord_Howe", // The clocks move by 30 minutes.
 		"Antarctica/Troll",    // The clocks move by two hours.
 	} {
-		time.Local = mustLoadLocation(t, zone)
-		for _, num := range []int{1, 2, 3, 5, 24} {
-			rule := IntervalRule{Unit: HOUR, Num: num}
-			start := rule.Standard(time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local))
-			for ; start.Year() < 2027; start = rule.NextTime(start) {
-				got, err := parseSegmentTime(start.Format(hourFormat), HOUR)
-				require.NoError(t, err)
-				assert.Truef(t, got.Equal(start), "%s/%dh: the segment at %s is read back as %s", zone, num, start, got)
+		t.Run(zone, func(t *testing.T) {
+			if !test.InTimeZone(t, zone) {
+				return
 			}
-		}
+			for _, num := range []int{1, 2, 3, 5, 24} {
+				rule := IntervalRule{Unit: HOUR, Num: num}
+				start := rule.Standard(time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local))
+				for ; start.Year() < 2027; start = rule.NextTime(start) {
+					got, err := parseSegmentTime(start.Format(hourFormat), HOUR)
+					require.NoError(t, err)
+					assert.Truef(t, got.Equal(start), "%s/%dh: the segment at %s is read back as %s", zone, num, start, got)
+				}
+			}
+		})
 	}
 }
 
 // TestOpen_HourInterval_RepeatedHour restarts a node whose segment starts in an hour that the clocks repeat. The name of
 // the directory stands for two instants, and the segment must keep its range.
 func TestOpen_HourInterval_RepeatedHour(t *testing.T) {
-	former := time.Local
-	time.Local = mustLoadLocation(t, "Europe/Berlin")
-	defer func() { time.Local = former }()
+	if !test.InTimeZone(t, "Europe/Berlin") {
+		return
+	}
 	sc, _, cleanup := newAlignmentTestController(t, IntervalRule{Unit: HOUR, Num: 2})
 	defer cleanup()
 	defer sc.close()
@@ -301,9 +304,9 @@ func checkWrites(t *testing.T, writes []time.Time, segmentOf func(time.Time) (ti
 // TestOpen_HourInterval_LegacyEmptySegment opens a segment [10:00, 10:00) that the former alignment left on disk. Queries
 // still select it, writes to its hours fail without a panic, and the segments next to it are writable.
 func TestOpen_HourInterval_LegacyEmptySegment(t *testing.T) {
-	former := time.Local
-	time.Local = mustLoadLocation(t, "Asia/Singapore")
-	defer func() { time.Local = former }()
+	if !test.InTimeZone(t, "Asia/Singapore") {
+		return
+	}
 	require.NoError(t, logger.Init(logger.Logging{Env: "test", Level: "info"}))
 	location := t.TempDir()
 	open := func() TSDB[*MockTSTable, any] {
@@ -385,10 +388,7 @@ func TestOpen_HourInterval_LegacyEmptySegment(t *testing.T) {
 // TestCreateSegment_AfterIntervalChange creates a segment next to the ones of the former interval, whose ends can be off the
 // new grid. The segment must contain its timestamp and stay in the gap, also after a restart.
 func TestCreateSegment_AfterIntervalChange(t *testing.T) {
-	former := time.Local
-	time.Local = time.UTC
-	defer func() { time.Local = former }()
-	at := func(day, hour int) time.Time { return time.Date(2026, 1, day, hour, 0, 0, 0, time.UTC) }
+	at := func(day, hour int) time.Time { return time.Date(2026, 1, day, hour, 0, 0, 0, time.Local) }
 	for _, c := range []struct {
 		ts, start, end time.Time
 		name           string
@@ -446,11 +446,8 @@ func TestCreateSegment_AfterIntervalChange(t *testing.T) {
 // TestTSDB_HourInterval_RotationAfterIntervalChange changes the interval of a running node. The rotation task must create the
 // segment that follows the latest one, which ends off the new grid, and later writes must use it.
 func TestTSDB_HourInterval_RotationAfterIntervalChange(t *testing.T) {
-	former := time.Local
-	time.Local = time.UTC
-	defer func() { time.Local = former }()
 	require.NoError(t, logger.Init(logger.Logging{Env: "test", Level: "info"}))
-	at := func(hour, minute int) time.Time { return time.Date(2026, 1, 1, hour, minute, 0, 0, time.UTC) }
+	at := func(hour, minute int) time.Time { return time.Date(2026, 1, 1, hour, minute, 0, 0, time.Local) }
 	for _, c := range []struct {
 		event, write, start, end time.Time
 		from                     int
@@ -501,9 +498,9 @@ func TestTSDB_HourInterval_RotationAfterIntervalChange(t *testing.T) {
 // TestOpen_HourInterval_LegacyRepeatedHour opens a segment [01:00 EDT, 01:00 EST) that the former alignment left on disk. Both
 // ends have the same directory name. The segment stays usable, and writes to the second 01:00 hour fail without a panic.
 func TestOpen_HourInterval_LegacyRepeatedHour(t *testing.T) {
-	former := time.Local
-	time.Local = mustLoadLocation(t, "America/New_York")
-	defer func() { time.Local = former }()
+	if !test.InTimeZone(t, "America/New_York") {
+		return
+	}
 	require.NoError(t, logger.Init(logger.Logging{Env: "test", Level: "info"}))
 	location := t.TempDir()
 	open := func() TSDB[*MockTSTable, any] {
