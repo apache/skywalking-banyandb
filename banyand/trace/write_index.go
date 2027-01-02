@@ -22,8 +22,12 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
@@ -35,8 +39,7 @@ import (
 )
 
 const (
-	// maxSeriesDocsMessageBytes limits the documents in one message. It is the size of the chunks that parts are sent
-	// in, so a data node that accepts parts accepts the documents too.
+	// SplitDocuments sends a document larger than this batch size on its own.
 	maxSeriesDocsMessageBytes = 1 << 20
 	seriesDocsTimeout         = 15 * time.Second
 )
@@ -124,21 +127,46 @@ func (r *seriesDocsReceipt) has(node string) bool {
 // publishSeriesDocs sends marshaled series documents to a node, in several messages if they are large, and waits until
 // the node has inserted them. Inserting a document that exists is a no-op, so they may be sent again after an error.
 func publishSeriesDocs(ctx context.Context, client bus.Publisher, node, group string, timestamp int64, docs []byte) error {
-	return index.SplitDocuments(docs, maxSeriesDocsMessageBytes, func(piece []byte) error {
+	var publish func([]byte) error
+	publish = func(piece []byte) error {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("stopped publishing series documents: %w", err)
 		}
 		message := bus.NewMessageWithNodeAndGroup(bus.MessageID(time.Now().UnixNano()), node, group,
 			encodeSeriesIndexMessage(group, timestamp, piece))
 		future, err := publishWithContext(ctx, client, message)
-		if err != nil {
+		if err == nil {
+			_, err = future.Get()
+		}
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || !isSeriesDocsSizeError(err) {
 			return fmt.Errorf("failed to publish series documents: %w", err)
 		}
-		if _, err = future.Get(); err != nil {
-			return fmt.Errorf("failed to get response from publish series documents: %w", err)
+
+		// A node may accept less than a full batch. Retry its documents individually
+		// so only a document that cannot fit on its own loses its index entry.
+		_, count := encoding.BytesToVarUint64(piece)
+		if count > 1 {
+			return index.SplitDocuments(piece, 0, publish)
 		}
+		logger.GetLogger("trace").Warn().Err(err).Str("node", node).Str("group", group).
+			Int("bytes", len(piece)).Msg("skipping oversized series document")
 		return nil
-	})
+	}
+	return index.SplitDocuments(docs, maxSeriesDocsMessageBytes, publish)
+}
+
+// ResourceExhausted also covers temporary pressure. Only gRPC's message size errors are permanent here.
+func isSeriesDocsSizeError(err error) bool {
+	s, ok := status.FromError(err)
+	if !ok || s.Code() != codes.ResourceExhausted {
+		return false
+	}
+	msg := s.Message()
+	return strings.Contains(msg, "message larger than max") || strings.Contains(msg, "message after decompression larger than max") ||
+		strings.Contains(msg, "message too large")
 }
 
 // publishWithContext binds the message to ctx if the client supports it, which Publish doesn't do.
