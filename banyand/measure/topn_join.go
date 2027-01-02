@@ -249,6 +249,30 @@ func joinRankings[K streaming.TopSortKey](
 	return data, rankings, err
 }
 
+// cutTopNValue returns the best entries of a stored value, at most limit.
+func cutTopNValue[K streaming.TopSortKey](joiners *pool.Synced[*topNJoiner[K]], data []byte, limit int, sort modelv1.Sort) ([]byte, error) {
+	decoder := GenerateTopNValuesDecoder()
+	defer ReleaseTopNValuesDecoder(decoder)
+	value := GenerateTopNValue[K]()
+	defer ReleaseTopNValue(value)
+	if err := value.unmarshalEncodedEntities(data, decoder); err != nil {
+		return nil, err
+	}
+	if len(value.values) <= limit {
+		return data, nil
+	}
+	joiner := generateTopNJoiner(joiners)
+	defer releaseTopNJoiner(joiners, joiner)
+	joiner.add(value, topNRow{})
+	joiner.cut(limit, sort)
+	kept := GenerateTopNValue[K]()
+	defer ReleaseTopNValue(kept)
+	kept.setMetadata(value.valueName, value.entityTagNames)
+	kept.encodedEntities = true
+	joiner.moveTo(kept)
+	return kept.marshal(nil)
+}
+
 func generateTopNJoiner[K streaming.TopSortKey](joiners *pool.Synced[*topNJoiner[K]]) *topNJoiner[K] {
 	if v := joiners.Get(); v != nil {
 		return v
@@ -257,7 +281,7 @@ func generateTopNJoiner[K streaming.TopSortKey](joiners *pool.Synced[*topNJoiner
 }
 
 func releaseTopNJoiner[K streaming.TopSortKey](joiners *pool.Synced[*topNJoiner[K]], j *topNJoiner[K]) {
-	if len(j.positions) > maxPooledTopNEntries {
+	if max(len(j.positions), len(j.ranked)) > maxPooledTopNEntries {
 		*j = topNJoiner[K]{positions: make(map[string]topNPosition)}
 	}
 	// Drop the views of the decoded values.

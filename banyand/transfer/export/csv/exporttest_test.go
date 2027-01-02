@@ -75,15 +75,25 @@ func (IndexModeWalker) ExportIndexModeRows(ctx context.Context, sidxDir string, 
 const UnmergeableTopN = "unmergeable"
 
 // MergeTopNResults stands in for the measure backend's merge of Top-N result versions: the
-// test values are not engine encodings, so it joins them, the latest first.
-func (IndexModeWalker) MergeTopNResults(entity []*modelv1.TagValue, _, _, _ int64, left, right []byte) ([]byte, error) {
+// test values are not engine encodings, so it joins them, the latest first. So it does with
+// their stored parameters, which every value must have.
+func (IndexModeWalker) MergeTopNResults(entity []*modelv1.TagValue, _, _, _ int64, left, right, leftParameters, rightParameters []byte,
+) (value, parameters []byte, err error) {
 	if len(entity) != 4 {
-		return nil, fmt.Errorf("unexpected Top-N entity %v", entity)
+		return nil, nil, fmt.Errorf("unexpected Top-N entity %v", entity)
 	}
 	if string(left) == UnmergeableTopN || string(right) == UnmergeableTopN {
-		return nil, errors.New("cannot merge a corrupt Top-N result")
+		return nil, nil, errors.New("cannot merge a corrupt Top-N result")
 	}
-	return []byte(string(left) + "+" + string(right)), nil
+	if len(leftParameters) == 0 || len(rightParameters) == 0 {
+		return nil, nil, errors.New("a Top-N result without its stored parameters")
+	}
+	return []byte(string(left) + "+" + string(right)), []byte(string(leftParameters) + "+" + string(rightParameters)), nil
+}
+
+// CutTopNResult keeps the merged value, because the test values have no entries to cut.
+func (IndexModeWalker) CutTopNResult(_ []*modelv1.TagValue, value []byte) ([]byte, error) {
+	return value, nil
 }
 
 // Snapshotter is the part of a storage service that takes export snapshots.
