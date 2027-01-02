@@ -49,15 +49,17 @@ type pointRow struct {
 
 // pointCollector copies the points it receives. fail names the call that returns an error.
 type pointCollector struct {
-	fail    string
-	rows    []pointRow
-	cur     pointRow
-	discard bool
+	fail       string
+	rows       []pointRow
+	cur        pointRow
+	identities int
+	discard    bool
 }
 
 var errHandler = errors.New("handler failed")
 
 func (c *pointCollector) Identity(_ context.Context, id PointIdentity) error {
+	c.identities++
 	if id.SortKey != nil {
 		id.SortKey = append([]byte{}, id.SortKey...)
 	}
@@ -146,13 +148,17 @@ func strTag(s string) *modelv1.TagValue {
 func pointTagValues() []*modelv1.TagValue {
 	return []*modelv1.TagValue{
 		strTag("svc"), strTag(""), strTag(strings.Repeat("é", 300)),
+		{Value: (*modelv1.TagValue_Str)(nil)},
 		{Value: &modelv1.TagValue_BinaryData{BinaryData: []byte{0, 1, 2}}},
 		{Value: &modelv1.TagValue_BinaryData{}},
+		{Value: (*modelv1.TagValue_BinaryData)(nil)},
 		{Value: &modelv1.TagValue_StrArray{StrArray: &modelv1.StrArray{Value: []string{"a", "", "a"}}}},
 		{Value: &modelv1.TagValue_StrArray{StrArray: &modelv1.StrArray{}}},
+		{Value: (*modelv1.TagValue_StrArray)(nil)},
 		{Value: &modelv1.TagValue_IntArray{IntArray: &modelv1.IntArray{Value: []int64{0, -1, math.MaxInt64, 128}}}},
 		{Value: &modelv1.TagValue_IntArray{IntArray: &modelv1.IntArray{Value: make([]int64, 9000)}}},
 		{Value: &modelv1.TagValue_IntArray{IntArray: &modelv1.IntArray{}}},
+		{Value: (*modelv1.TagValue_IntArray)(nil)},
 		{Value: &modelv1.TagValue_Int{Int: &modelv1.Int{Value: -7}}},
 		{Value: &modelv1.TagValue_Timestamp{Timestamp: &timestamppb.Timestamp{Seconds: 5, Nanos: 6}}},
 		{Value: &modelv1.TagValue_Null{Null: structpb.NullValue_NULL_VALUE}},
@@ -164,7 +170,9 @@ func pointFieldValues() []*modelv1.FieldValue {
 	return []*modelv1.FieldValue{
 		{Value: &modelv1.FieldValue_Str{Str: &modelv1.Str{Value: "x"}}},
 		{Value: &modelv1.FieldValue_Str{Str: &modelv1.Str{}}},
+		{Value: (*modelv1.FieldValue_Str)(nil)},
 		{Value: &modelv1.FieldValue_BinaryData{BinaryData: []byte("bin")}},
+		{Value: (*modelv1.FieldValue_BinaryData)(nil)},
 		{Value: &modelv1.FieldValue_Int{Int: &modelv1.Int{Value: 3}}},
 		{Value: &modelv1.FieldValue_Float{Float: &modelv1.Float{Value: 1.5}}},
 		{},
@@ -397,15 +405,17 @@ func TestLargePointIsNotCopied(t *testing.T) {
 	w := newPointWriter(t)
 	for name, b := range batches {
 		r := NewPointReader(&pointCollector{discard: true}, vectorized.NewMemoryTracker(32<<10))
+		var recordID uint64
 		sent := 0
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		require.NoError(t, sendPoint(t, w, b, 0, nil, func(f data.RecordFragment) error {
+			recordID = f.RecordID
 			sent += len(f.Data)
 			return r.WriteSegment(t.Context(), f.RecordID, f.Kind, f.ByteOffset, f.Data)
 		}))
 		runtime.ReadMemStats(&after)
-		require.NoError(t, r.EndRecord(t.Context(), 1, data.RecordKindNativeMeasureDataPoint, 0))
+		require.NoError(t, r.EndRecord(t.Context(), recordID, data.RecordKindNativeMeasureDataPoint, 0))
 		require.Greater(t, sent, largeSize, name)
 		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2*pointCeiling), name)
 	}
@@ -459,6 +469,7 @@ func TestPointRecordDropsUnknownFields(t *testing.T) {
 }
 
 func TestAppendPointRejectsBadRows(t *testing.T) {
+	require.Error(t, AppendPoint(t.Context(), nil, pointBatch(), 0, nil))
 	batch := func(def vectorized.ColumnDef, col vectorized.Column) *vectorized.RecordBatch {
 		return &vectorized.RecordBatch{Schema: vectorized.NewBatchSchema([]vectorized.ColumnDef{def}), Columns: []vectorized.Column{col}, Len: 1}
 	}
@@ -467,6 +478,10 @@ func TestAppendPointRejectsBadRows(t *testing.T) {
 		batch *vectorized.RecordBatch
 		row   int
 	}{
+		"nil batch":        {},
+		"nil schema":       {batch: &vectorized.RecordBatch{Len: 1}},
+		"nil column":       {batch: batch(tag, nil)},
+		"negative row":     {batch: pointBatch(), row: -1},
 		"row out of range": {batch: pointBatch(), row: 99},
 		"null timestamp": {batch: batch(vectorized.ColumnDef{Role: vectorized.RoleTimestamp, Type: vectorized.ColumnTypeInt64},
 			vectorized.NewConstNull(vectorized.ColumnTypeInt64, 1))},
@@ -506,8 +521,8 @@ func TestPointReaderRejectsBrokenRecords(t *testing.T) {
 		tracker := vectorized.NewMemoryTracker(1 << 20)
 		r := NewPointReader(&pointCollector{}, tracker)
 		require.ErrorIs(t, readPoint(t.Context(), r, record[:cut], 64), ErrTruncated, "cut at %d", cut)
-		r.Close()
 		require.Zero(t, tracker.Used())
+		r.Close()
 	}
 	oneColumn := func(role, typ byte, rest ...byte) []byte {
 		return append([]byte{1, 0, 4, role, typ, 0, 0}, rest...)
@@ -535,33 +550,60 @@ func TestPointReaderRejectsBrokenRecords(t *testing.T) {
 		"short float64":            {record: oneColumn(wireRoleField, wireTypeFloat64, 5), want: "holds 4 bytes, not 8"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.ErrorContains(t, readPoint(t.Context(), NewPointReader(&pointCollector{}, vectorized.NewMemoryTracker(1<<20)), tc.record, 3), tc.want)
+			tracker := vectorized.NewMemoryTracker(1 << 20)
+			r := NewPointReader(&pointCollector{}, tracker)
+			require.ErrorContains(t, readPoint(t.Context(), r, tc.record, 3), tc.want)
+			require.Zero(t, tracker.Used())
+			r.Close()
 		})
 	}
+	t.Run("error poisons reader until Close", func(t *testing.T) {
+		c := &pointCollector{}
+		tracker := vectorized.NewMemoryTracker(1 << 20)
+		r := NewPointReader(c, tracker)
+		defer r.Close()
+		require.ErrorIs(t, r.WriteSegment(t.Context(), 1, data.RecordKindNativeMeasureDataPoint, 0, []byte{1, 0x20}), ErrTruncated)
+		require.Zero(t, tracker.Used())
+		require.ErrorIs(t, r.WriteSegment(t.Context(), 1, data.RecordKindNativeMeasureDataPoint, 2, []byte{0}), ErrTruncated)
+		require.ErrorIs(t, r.EndRecord(t.Context(), 1, data.RecordKindNativeMeasureDataPoint, 3), ErrTruncated)
+		r.Close()
+		require.NoError(t, readPoint(t.Context(), r, record, 64))
+		require.Len(t, c.rows, 1)
+	})
 }
 
 func TestPointReaderRejectsMixedRecords(t *testing.T) {
 	record := encodePoint(t, pointBatch(), 0, nil)
 	c := &pointCollector{}
-	r := NewPointReader(c, vectorized.NewMemoryTracker(1<<20))
+	r := NewPointReader(c, nil)
 	defer r.Close()
 	require.Error(t, r.WriteSegment(t.Context(), 1, data.RecordKindNativeMeasurePartialAggregate, 0, record))
+	require.Error(t, r.EndRecord(t.Context(), 1, data.RecordKindNativeMeasurePartialAggregate, 0))
 	require.NoError(t, readPoint(t.Context(), r, record, 100))
 	require.NoError(t, readPoint(t.Context(), r, record, 100))
 	require.Len(t, c.rows, 2)
 	require.Equal(t, c.rows[0], c.rows[1])
-	require.NoError(t, r.WriteSegment(t.Context(), 3, data.RecordKindNativeMeasureDataPoint, 0, record[:10]))
+	require.NoError(t, r.WriteSegment(t.Context(), 3, data.RecordKindNativeMeasureDataPoint, 0, record))
 	require.ErrorContains(t, r.WriteSegment(t.Context(), 4, data.RecordKindNativeMeasureDataPoint, 0, record), "record 4 starts before record 3 ends")
+	require.ErrorContains(t, r.EndRecord(t.Context(), 4, data.RecordKindNativeMeasureDataPoint, 0), "record 4 ends before record 3 ends")
+	require.Error(t, r.EndRecord(t.Context(), 3, data.RecordKindNativeMeasurePartialAggregate, uint64(len(record))))
+	require.Len(t, c.rows, 2)
+	require.NoError(t, r.EndRecord(t.Context(), 3, data.RecordKindNativeMeasureDataPoint, uint64(len(record))))
+	require.Len(t, c.rows, 3)
 }
 
 func TestPointReaderReturnsHandlerErrors(t *testing.T) {
 	record := encodePoint(t, pointBatch(), 0, nil)
 	for _, call := range []string{"identity", "cell", "data", "end"} {
+		c := &pointCollector{fail: call}
 		tracker := vectorized.NewMemoryTracker(1 << 20)
-		r := NewPointReader(&pointCollector{fail: call}, tracker)
+		r := NewPointReader(c, tracker)
 		require.ErrorIs(t, readPoint(t.Context(), r, record, 100), errHandler, call)
+		require.Zero(t, tracker.Used(), call)
+		require.ErrorIs(t, r.WriteSegment(t.Context(), 2, data.RecordKindNativeMeasureDataPoint, 0, record), errHandler, call)
+		require.ErrorIs(t, r.EndRecord(t.Context(), 2, data.RecordKindNativeMeasureDataPoint, uint64(len(record))), errHandler, call)
+		require.Equal(t, 1, c.identities, call)
 		r.Close()
-		require.Zero(t, tracker.Used())
 	}
 }
 
@@ -590,7 +632,9 @@ func TestPointReaderReservesWhatArrives(t *testing.T) {
 	// 51 columns: role, type, two length bytes and "t" each, 50 one-letter names, and a second byte for the long name's length.
 	require.Equal(t, int64(identity+51*5+50+size+1), tracker.Used())
 
-	small := NewPointReader(&pointCollector{}, vectorized.NewMemoryTracker(size))
+	smallTracker := vectorized.NewMemoryTracker(size)
+	small := NewPointReader(&pointCollector{}, smallTracker)
 	defer small.Close()
 	require.ErrorIs(t, write(small, record), vectorized.ErrMemoryBudgetExceeded)
+	require.Zero(t, smallTracker.Used())
 }
