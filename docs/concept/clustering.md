@@ -212,7 +212,21 @@ BanyanDB is designed to be highly available and fault-tolerant.
 
 In case of a Data Node failure, the system can automatically recover and continue to operate.
 
-Liaison nodes have a built-in mechanism to detect the failure of a Data Node. When a Data Node fails, the Liaison Node will automatically route requests to other available Data Nodes with the same shard. This ensures that the system remains operational even in the face of node failures. Thanks to the query mode, which allows Liaison Nodes to access all Data Nodes, the system can continue to function even if some Data Nodes are unavailable. When the failed data nodes are restored, the system won't reply data to them since the data is still retrieved from other nodes.
+Liaison nodes have a built-in mechanism to detect the failure of a Data Node. When a Data Node fails, the Liaison Node will automatically route requests to other available Data Nodes with the same shard. This ensures that the system remains operational even in the face of node failures. Thanks to the query mode, which allows Liaison Nodes to access all Data Nodes, the system can continue to function even if some Data Nodes are unavailable.
+
+What a restored Data Node receives depends on the data model:
+
+- **Stream and measure**: the system doesn't replay the data written during the outage to the restored node, since the data is still retrieved from other nodes.
+- **Trace**: the Liaison Node can restore missing copies through a handoff queue. While a node is down, its share of the writes goes to the other available nodes. If there are not enough of them to hold `replicas + 1` copies, the Liaison Node keeps the affected parts on its disk and replays them once the node is back.
+
+An offline node alone is therefore no reason to queue a part. The Liaison Node first sends the part, retries the failed attempts, and counts the distinct nodes that received it together with the series documents that searches by indexed tag need. It queues the part only for as many nodes as there are copies missing: first the offline owners of the shard, then the nodes that took their place but could not be reached either, and last the owners that are up but were not among the nodes the part was sent to, for example because they had just reconnected. For example, with `replicas: 1` and Data Node B down:
+
+- With nodes A, B and C, the part reaches A and C. It has two copies, so nothing is queued for B.
+- With nodes A and B, the part reaches only A. It is queued, and B receives it after it recovers.
+
+If the Liaison Node can't read the number of replicas from the group, it may queue the part for every offline node in `--data-node-list`.
+
+The handoff queue is enabled by setting `--data-node-list` on the Liaison Nodes to the names of all the Data Nodes that trace data is written to. A part is removed from the queue after the node has received it together with its secondary indexes. Parts that the node rejects during the replay stay in the queue and are sent again after the others. The queue survives a restart of the Liaison Node. Its size, including the series documents, is limited by `--handoff-max-size-percent`; once the queue is full, further parts are not queued, and their missing copies are not restored. A part is not queued for a healthy node that keeps rejecting it. The Liaison Node saves it in the `failed-parts` directory of the shard, whose size is limited by `--failed-parts-max-size-percent`, and doesn't send it again.
 
 In the case of a Liaison Node failure, the system can be configured to have multiple Liaison Nodes for redundancy. If one Liaison Node fails, the other Liaison Nodes can take over its responsibilities, ensuring that the system remains available.
 

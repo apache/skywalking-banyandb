@@ -434,21 +434,27 @@ func (tst *tsTable) getAllSidx() map[string]sidx.SIDX {
 	return result
 }
 
-// enqueueForOfflineNodes enqueues parts for offline nodes via the handoff controller.
-func (tst *tsTable) enqueueForOfflineNodes(onlineNodes []string, partsToSync []*part, partIDsToSync map[uint64]struct{}) {
+// missedShardOwners returns the owners of the shard that are not among onlineNodes: those that are down, and those that
+// are connected.
+func (tst *tsTable) missedShardOwners(onlineNodes []string) ([]string, []string) {
 	if tst.handoffCtrl == nil {
-		return
+		return nil, nil
 	}
-
-	// Check if there are any offline nodes before doing expensive preparation work
-	offlineNodes := tst.handoffCtrl.calculateOfflineNodes(onlineNodes, tst.group, tst.shardID)
+	offlineNodes, connectedNodes := tst.handoffCtrl.nodesOutsideSync(onlineNodes, tst.group, tst.shardID)
 	tst.l.Debug().
 		Str("group", tst.group).
 		Uint32("shardID", uint32(tst.shardID)).
 		Strs("onlineNodes", onlineNodes).
 		Strs("offlineNodes", offlineNodes).
+		Strs("connectedNodes", connectedNodes).
 		Msg("handoff enqueue evaluation")
-	if len(offlineNodes) == 0 {
+	return offlineNodes, connectedNodes
+}
+
+// enqueueForOfflineNodes enqueues parts via the handoff controller for the offline nodes, and for the other
+// candidates of delivery. delivery tells which nodes have each part.
+func (tst *tsTable) enqueueForOfflineNodes(offlineNodes []string, partsToSync []*part, partIDsToSync map[uint64]struct{}, delivery *partDelivery) {
+	if tst.handoffCtrl == nil || (len(offlineNodes) == 0 && !delivery.hasCandidates()) {
 		return
 	}
 
@@ -485,7 +491,7 @@ func (tst *tsTable) enqueueForOfflineNodes(onlineNodes []string, partsToSync []*
 	}
 
 	// Call handoff controller with offline nodes
-	if err := tst.handoffCtrl.enqueueForOfflineNodes(offlineNodes, coreParts, sidxParts); err != nil {
+	if err := tst.handoffCtrl.enqueueForOfflineNodes(offlineNodes, coreParts, sidxParts, delivery); err != nil {
 		tst.l.Warn().Err(err).Msg("handoff enqueue completed with errors")
 	}
 }
@@ -599,8 +605,10 @@ func (tst *tsTable) observePartID(partID uint64) {
 	}
 }
 
-func (tst *tsTable) mustAddMemPart(mp *memPart, sidxReqsMap map[string]*sidx.MemPart) {
+// mustAddMemPart adds a part and returns the receipt of its series documents, or nil if it has none.
+func (tst *tsTable) mustAddMemPart(mp *memPart, sidxReqsMap map[string]*sidx.MemPart) *seriesDocsReceipt {
 	p := openMemPart(mp)
+	receipt := p.seriesDocsReceipt
 
 	ind := generateIntroduction()
 	defer releaseIntroduction(ind)
@@ -616,21 +624,26 @@ func (tst *tsTable) mustAddMemPart(mp *memPart, sidxReqsMap map[string]*sidx.Mem
 	case <-tst.loopCloser.CloseNotify():
 		tst.addPendingDataCount(-int64(totalCount))
 		ind.part.decRef()
-		return
+		return receipt
 	}
 	<-ind.applied
 	tst.incTotalWritten(int(totalCount))
 	tst.incTotalBatch(1)
 	tst.incTotalBatchIntroLatency(time.Since(startTime).Seconds())
+	return receipt
 }
 
 func (tst *tsTable) mustAddTraces(ts *traces, sidxReqsMap map[string]*sidx.MemPart) {
 	tst.mustAddTracesWithSegmentID(ts, 0, sidxReqsMap, nil)
 }
 
-func (tst *tsTable) mustAddTracesWithSegmentID(ts *traces, segmentID int64, sidxReqsMap map[string]*sidx.MemPart, seriesMetadata []byte) {
+// mustAddTracesWithSegmentID adds traces as a new part. It returns the receipt of the series documents, where the caller
+// records the nodes that it sends them to, or nil without documents.
+func (tst *tsTable) mustAddTracesWithSegmentID(
+	ts *traces, segmentID int64, sidxReqsMap map[string]*sidx.MemPart, seriesMetadata []byte,
+) *seriesDocsReceipt {
 	if len(ts.traceIDs) == 0 {
-		return
+		return nil
 	}
 
 	mp := generateMemPart()
@@ -644,7 +657,7 @@ func (tst *tsTable) mustAddTracesWithSegmentID(ts *traces, segmentID int64, sidx
 		}
 	}
 
-	tst.mustAddMemPart(mp, sidxReqsMap)
+	return tst.mustAddMemPart(mp, sidxReqsMap)
 }
 
 type tstIter struct {

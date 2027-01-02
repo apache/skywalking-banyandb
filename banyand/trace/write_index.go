@@ -19,14 +19,174 @@ package trace
 
 import (
 	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/apache/skywalking-banyandb/api/common"
+	"github.com/apache/skywalking-banyandb/api/data"
 	"github.com/apache/skywalking-banyandb/pkg/bus"
+	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/encoding"
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
+
+const (
+	// SplitDocuments sends a document larger than this batch size on its own.
+	maxSeriesDocsMessageBytes = 1 << 20
+	seriesDocsTimeout         = 15 * time.Second
+)
+
+// seriesDocsReceipt tells which data nodes have the series documents of a part. Without it, a node that was down when
+// the part was written would get a part that can't be found by its indexed tags.
+type seriesDocsReceipt struct {
+	nodes map[string]struct{}
+	// merged are the receipts of the parts that this one was merged from.
+	merged []*seriesDocsReceipt
+	mu     sync.Mutex
+}
+
+// mergeSeriesDocsReceipts returns the receipt of a part merged from the given ones. The write path may still be sending
+// the documents of a part in memory, so the receipts of these are kept. Those of flushed parts are settled.
+func mergeSeriesDocsReceipts(parts []*partWrapper) *seriesDocsReceipt {
+	receipt := &seriesDocsReceipt{}
+	settled := true
+	for _, pw := range parts {
+		if pw.p.seriesMetadata == nil {
+			continue
+		}
+		if pw.p.seriesDocsReceipt == nil {
+			return &seriesDocsReceipt{}
+		}
+		receipt.merged = append(receipt.merged, pw.p.seriesDocsReceipt)
+		settled = settled && pw.mp == nil
+	}
+	if !settled {
+		return receipt
+	}
+	summary := &seriesDocsReceipt{}
+	for _, node := range receipt.holders() {
+		summary.add(node)
+	}
+	return summary
+}
+
+// holders returns the nodes that have the documents.
+func (r *seriesDocsReceipt) holders() []string {
+	r.mu.Lock()
+	nodes := slices.Collect(maps.Keys(r.nodes))
+	r.mu.Unlock()
+	if len(r.merged) == 0 {
+		return nodes
+	}
+	for _, node := range r.merged[0].holders() {
+		if !slices.Contains(nodes, node) && r.has(node) {
+			nodes = append(nodes, node)
+		}
+	}
+	return nodes
+}
+
+func (r *seriesDocsReceipt) add(node string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.nodes == nil {
+		r.nodes = make(map[string]struct{})
+	}
+	r.nodes[node] = struct{}{}
+}
+
+func (r *seriesDocsReceipt) has(node string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	_, ok := r.nodes[node]
+	r.mu.Unlock()
+	if ok || len(r.merged) == 0 {
+		return ok
+	}
+	for _, merged := range r.merged {
+		if !merged.has(node) {
+			return false
+		}
+	}
+	return true
+}
+
+// publishSeriesDocs sends marshaled series documents to a node, in several messages if they are large, and waits until
+// the node has inserted them. Inserting a document that exists is a no-op, so they may be sent again after an error.
+func publishSeriesDocs(ctx context.Context, client bus.Publisher, node, group string, timestamp int64, docs []byte) error {
+	var publish func([]byte) error
+	publish = func(piece []byte) error {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("stopped publishing series documents: %w", err)
+		}
+		message := bus.NewMessageWithNodeAndGroup(bus.MessageID(time.Now().UnixNano()), node, group,
+			encodeSeriesIndexMessage(group, timestamp, piece))
+		future, err := publishWithContext(ctx, client, message)
+		if err == nil {
+			_, err = future.Get()
+		}
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || !isSeriesDocsSizeError(err) {
+			return fmt.Errorf("failed to publish series documents: %w", err)
+		}
+
+		// A node may accept less than a full batch. Retry its documents individually
+		// so only a document that cannot fit on its own loses its index entry.
+		_, count := encoding.BytesToVarUint64(piece)
+		if count > 1 {
+			return index.SplitDocuments(piece, 0, publish)
+		}
+		logger.GetLogger("trace").Warn().Err(err).Str("node", node).Str("group", group).
+			Int("bytes", len(piece)).Msg("skipping oversized series document")
+		return nil
+	}
+	return index.SplitDocuments(docs, maxSeriesDocsMessageBytes, publish)
+}
+
+// ResourceExhausted also covers temporary pressure. Only gRPC's message size errors are permanent here.
+func isSeriesDocsSizeError(err error) bool {
+	s, ok := status.FromError(err)
+	if !ok || s.Code() != codes.ResourceExhausted {
+		return false
+	}
+	msg := s.Message()
+	return strings.Contains(msg, "message larger than max") || strings.Contains(msg, "message after decompression larger than max") ||
+		strings.Contains(msg, "message too large")
+}
+
+// publishWithContext binds the message to ctx if the client supports it, which Publish doesn't do.
+func publishWithContext(ctx context.Context, client bus.Publisher, message bus.Message) (bus.Future, error) {
+	if publisher, ok := client.(interface {
+		PublishContext(ctx context.Context, timeout time.Duration, topic bus.Topic, messages ...bus.Message) (bus.Future, error)
+	}); ok {
+		return publisher.PublishContext(ctx, seriesDocsTimeout, data.TopicTraceSidxSeriesWrite, message)
+	}
+	return client.Publish(ctx, data.TopicTraceSidxSeriesWrite, message)
+}
+
+// encodeSeriesIndexMessage builds the payload of data.TopicTraceSidxSeriesWrite: the group name and a timestamp
+// that selects the segment, followed by the marshaled documents.
+func encodeSeriesIndexMessage(group string, timestamp int64, docs []byte) []byte {
+	payload := make([]byte, 0, len(docs)+len(group)+16)
+	payload = encoding.EncodeBytes(payload, convert.StringToBytes(group))
+	payload = encoding.Int64ToBytes(payload, timestamp)
+	return append(payload, docs...)
+}
 
 type seriesIndexCallback struct {
 	l          *logger.Logger
@@ -44,6 +204,8 @@ func (s *seriesIndexCallback) CheckHealth() *common.Error {
 	return nil
 }
 
+// Rev inserts the documents into the series index. It replies with an error when sending the message again may help,
+// such as when the node has not loaded the group yet. A malformed message is only logged.
 func (s *seriesIndexCallback) Rev(_ context.Context, message bus.Message) (resp bus.Message) {
 	data, ok := message.Data().([]byte)
 	if !ok {
@@ -88,7 +250,7 @@ func (s *seriesIndexCallback) Rev(_ context.Context, message bus.Message) (resp 
 	tsdb, err := s.schemaRepo.loadTSDB(group)
 	if err != nil {
 		s.l.Error().Err(err).Str("group", group).Msg("failed to load TSDB for group")
-		return
+		return bus.NewMessage(message.ID(), common.NewError("failed to load TSDB for group %s: %v", group, err))
 	}
 
 	// Use the timestamp to get the segment directly
@@ -96,14 +258,14 @@ func (s *seriesIndexCallback) Rev(_ context.Context, message bus.Message) (resp 
 	segment, err := tsdb.CreateSegmentIfNotExist(segmentTime)
 	if err != nil {
 		s.l.Error().Err(err).Str("group", group).Time("segmentTime", segmentTime).Msg("failed to create segment")
-		return
+		return bus.NewMessage(message.ID(), common.NewError("failed to create segment for group %s: %v", group, err))
 	}
 	defer segment.DecRef()
 
 	// Insert all documents into the segment's index
 	if err := segment.IndexDB().Insert(documents); err != nil {
 		s.l.Error().Err(err).Str("group", group).Int("documentCount", len(documents)).Msg("failed to insert documents to index")
-		return
+		return bus.NewMessage(message.ID(), common.NewError("failed to insert series documents of group %s: %v", group, err))
 	}
 
 	if dl := s.l.Debug(); dl.Enabled() {

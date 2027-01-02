@@ -29,8 +29,8 @@ import textwrap
 import unittest
 
 from ci_changes import (
-    CHECKS, E2E_BINARIES, E2E_CASES, FLAGS, IMAGES, PATH_CHECKS, SELECTIONS, SERVER, TRANSFER_CASES, changed_paths, classify, everything, images,
-    import_graph, outputs)
+    CHECKS, E2E_BINARIES, E2E_CASES, FLAGS, IMAGES, INTEGRATION_SUITES, PATH_CHECKS, SELECTIONS, SERVER, TRANSFER_CASES,
+    changed_paths, classify, everything, images, import_graph, outputs)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -145,6 +145,8 @@ class ClassifyTests(unittest.TestCase):
     def test_test_only_change_runs_its_package(self):
         self.assert_selects(["test/integration/distributed/lifecycle/suite_test.go"],
                             distributed=suites("distributed", "lifecycle"))
+        self.assert_selects(["test/integration/handoff/handoff_suite_test.go"],
+                            distributed="./test/integration/handoff")
 
     def test_mixed_changes_accumulate(self):
         self.assertEqual(classify(["README.md", go_file("pkg/query"), "go.mod"]), everything())
@@ -157,7 +159,7 @@ class ClassifyTests(unittest.TestCase):
 class IntegrationLaneTests(unittest.TestCase):
     def test_every_suite_runs_in_exactly_one_lane(self):
         root = Path(__file__).resolve().parents[2]
-        for mode in ("distributed", "standalone"):
+        for mode, prefixes in INTEGRATION_SUITES.items():
             with self.subTest(mode=mode):
                 workflow = (root / f".github/workflows/test-integration-{mode}.yml").read_text()
                 lanes = json.loads(re.search(r"default: '(\[\"Query.*\])'", workflow)[1])
@@ -172,7 +174,7 @@ class IntegrationLaneTests(unittest.TestCase):
                 self.assertEqual(set(lanes), {*pkgs, skip_lane})
                 self.assertNotIn(skip_lane, pkgs)
                 pkgs[skip_lane] = re.search(rf"\|\| '(\./test/integration/{mode}/\.\.\.)'", workflow)[1]
-                for directory in {f.parent for f in (root / "test/integration" / mode).rglob("*_test.go")}:
+                for directory in {f.parent for prefix in prefixes for f in (root / prefix).rglob("*_test.go")}:
                     package = "./" + directory.relative_to(root).as_posix()
                     selected = [
                         lane for lane in lanes

@@ -204,10 +204,41 @@ func (r *roundRobinSelector) RemoveNode(node *databasev1.Node) {
 func (r *roundRobinSelector) Pick(group, _ string, shardID, replicaID uint32) (string, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	k := key{group: group, shardID: shardID}
 	if len(r.nodes) == 0 {
 		return "", errNoNodesAvailable
 	}
+	i, err := r.lookup(group, shardID)
+	if err != nil {
+		return "", err
+	}
+	return r.selectNode(i, replicaID), nil
+}
+
+// Owners implements Selector.
+func (r *roundRobinSelector) Owners(group string, shardID uint32, copies int, expected []string) ([]string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	nodes := mergeNodes(r.nodes, expected)
+	if len(nodes) == 0 {
+		return nil, errNoNodesAvailable
+	}
+	i, err := r.lookup(group, shardID)
+	if err != nil {
+		return nil, err
+	}
+	// The copies of a shard sit on consecutive nodes, so they repeat only once every node has one.
+	copies = min(copies, len(nodes))
+	owners := make([]string, 0, copies)
+	for replica := range copies {
+		owners = append(owners, nodes[(i+replica)%len(nodes)])
+	}
+	sort.Strings(owners)
+	return owners, nil
+}
+
+// lookup returns the position of a shard in the lookup table. The caller holds the lock.
+func (r *roundRobinSelector) lookup(group string, shardID uint32) (int, error) {
+	k := key{group: group, shardID: shardID}
 	i := sort.Search(len(r.lookupTable), func(i int) bool {
 		if r.lookupTable[i].group == group {
 			return r.lookupTable[i].shardID >= shardID
@@ -215,9 +246,9 @@ func (r *roundRobinSelector) Pick(group, _ string, shardID, replicaID uint32) (s
 		return r.lookupTable[i].group > group
 	})
 	if i < len(r.lookupTable) && r.lookupTable[i].equal(k) {
-		return r.selectNode(i, replicaID), nil
+		return i, nil
 	}
-	return "", fmt.Errorf("%s-%d is a unknown shard", group, shardID)
+	return 0, fmt.Errorf("%s-%d is a unknown shard", group, shardID)
 }
 
 func (r *roundRobinSelector) sortEntries() {

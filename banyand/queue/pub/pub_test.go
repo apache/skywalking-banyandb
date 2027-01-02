@@ -80,6 +80,28 @@ var _ = ginkgo.Describe("Publish and Broadcast", func() {
 			gomega.Expect(cee).Should(gomega.HaveLen(0))
 		})
 
+		ginkgo.It("should stop waiting for a response when the context is canceled", func() {
+			const serverDelay = 3 * time.Second
+			addr := getAddress()
+			closeFn := setup(addr, codes.OK, serverDelay)
+			p := newPub()
+			defer func() {
+				p.GracefulStop()
+				closeFn()
+			}()
+			p.OnAddOrUpdate(getDataNode("node1", addr))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			start := time.Now()
+			f, err := p.PublishContext(ctx, 15*time.Second, data.TopicStreamWrite,
+				bus.NewMessageWithNode(bus.MessageID(1), "node1", &streamv1.InternalWriteRequest{}))
+			gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+			cancel()
+			_, err = f.Get()
+			gomega.Expect(status.Code(errors.Cause(err))).Should(gomega.Equal(codes.Canceled))
+			gomega.Expect(time.Since(start)).Should(gomega.BeNumerically("<", serverDelay))
+		})
+
 		ginkgo.It("should go to evict queue when node is unavailable", func() {
 			addr1 := getAddress()
 			addr2 := getAddress()

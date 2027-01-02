@@ -131,7 +131,8 @@ func (l *liaison) FlagSet() *run.FlagSet {
 	fs.DurationVar(&l.option.flushTimeout, "trace-flush-timeout", 3*time.Second, "the timeout for trace data flush")
 	fs.IntVar(&l.maxDiskUsagePercent, "trace-max-disk-usage-percent", 95, "the maximum disk usage percentage")
 	fs.DurationVar(&l.option.syncInterval, "trace-sync-interval", defaultSyncInterval, "the periodic sync interval for trace data")
-	fs.StringSliceVar(&l.dataNodeList, "data-node-list", nil, "comma-separated list of data node names to monitor for handoff")
+	fs.StringSliceVar(&l.dataNodeList, "data-node-list", nil, "comma-separated list of data node names to monitor for handoff. "+
+		"List every data node that trace data is written to: the nodes matching --data-node-selector if it is set")
 	fs.IntVar(&l.handoffMaxSizePercent, "handoff-max-size-percent", 10,
 		"percentage of BanyanDB's allowed disk usage allocated to handoff storage. "+
 			"Calculated as: totalDisk * trace-max-disk-usage-percent * handoff-max-size-percent / 10000. "+
@@ -238,26 +239,7 @@ func (l *liaison) PreRun(ctx context.Context) error {
 			Msg("handoff max size")
 
 		// nolint:contextcheck
-		resolveAssignments := func(group string, shardID uint32) ([]string, error) {
-			if l.metadata == nil {
-				return nil, fmt.Errorf("metadata repo is not initialized")
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			var groupSchema *commonv1.Group
-			groupSchema, err = l.metadata.GroupRegistry().GetGroup(ctx, group)
-			if err != nil {
-				return nil, err
-			}
-			if groupSchema == nil || groupSchema.ResourceOpts == nil {
-				return nil, fmt.Errorf("group %s missing resource options", group)
-			}
-			copies := groupSchema.ResourceOpts.Replicas + 1
-			return traceDataNodeRegistry.LocateAll(group, shardID, int(copies))
-		}
-
-		// nolint:contextcheck
-		l.handoffCtrl, err = newHandoffController(l.lfs, l.dataPath, l.option.tire2Client, l.dataNodeList, maxSizeBytes, l.l, resolveAssignments)
+		l.handoffCtrl, err = newHandoffController(l.lfs, l.dataPath, l.option.tire2Client, l.dataNodeList, maxSizeBytes, l.l, l.shardAssignments)
 		if err != nil {
 			return err
 		}
@@ -296,18 +278,40 @@ func (l *liaison) PreRun(ctx context.Context) error {
 	return l.pipeline.Subscribe(data.TopicTraceWrite, l.writeListener)
 }
 
+// shardAssignments returns the nodes that own a shard and the number of copies its group asks for, which is higher
+// than the number of owners if there are not enough nodes.
+func (l *liaison) shardAssignments(group string, shardID uint32) ([]string, int, error) {
+	if l.metadata == nil {
+		return nil, 0, fmt.Errorf("metadata repo is not initialized")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	groupSchema, err := l.metadata.GroupRegistry().GetGroup(ctx, group)
+	if err != nil {
+		return nil, 0, err
+	}
+	if groupSchema == nil || groupSchema.ResourceOpts == nil {
+		return nil, 0, fmt.Errorf("group %s missing resource options", group)
+	}
+	copies := int(groupSchema.ResourceOpts.Replicas) + 1
+	// A node that goes down leaves the selector, so the owners come from the configured nodes as well.
+	owners, err := l.dataNodeSelector.Owners(group, shardID, copies, l.dataNodeList)
+	return owners, copies, err
+}
+
 func (l *liaison) Serve() run.StopNotify {
 	return l.schemaRepo.StopCh()
 }
 
 func (l *liaison) GracefulStop() {
+	if l.schemaRepo.Repository != nil {
+		l.schemaRepo.Repository.Close()
+	}
+	// Close it after the write queues, which enqueue parts until they stop.
 	if l.handoffCtrl != nil {
 		if err := l.handoffCtrl.close(); err != nil {
 			l.l.Warn().Err(err).Msg("failed to close handoff controller")
 		}
-	}
-	if l.schemaRepo.Repository != nil {
-		l.schemaRepo.Repository.Close()
 	}
 	l.l.Info().Msg("trace liaison service stopped")
 }

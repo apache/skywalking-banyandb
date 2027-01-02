@@ -580,6 +580,12 @@ func (p *pub) Publish(_ context.Context, topic bus.Topic, messages ...bus.Messag
 	return p.publish(15*time.Second, topic, messages...)
 }
 
+// PublishContext is Publish for callers that must be able to give up early: the messages and their responses are
+// bound to ctx as well as to the timeout.
+func (p *pub) PublishContext(ctx context.Context, timeout time.Duration, topic bus.Topic, messages ...bus.Message) (bus.Future, error) {
+	return p.publishContext(ctx, timeout, topic, messages...)
+}
+
 // GetRouteTable implements RouteTableProvider interface.
 // Returns a RouteTable with all registered nodes and their health states.
 func (p *pub) GetRouteTable() *databasev1.RouteTable {
@@ -930,7 +936,7 @@ func (p *pub) NewChunkedSyncClient(node string, chunkSize uint32) (queue.Chunked
 func (p *pub) NewChunkedSyncClientWithConfig(node string, config *ChunkedSyncClientConfig) (queue.ChunkedSyncClient, error) {
 	c, ok := p.connMgr.GetClient(node)
 	if !ok {
-		return nil, fmt.Errorf("no active client for node %s", node)
+		return nil, fmt.Errorf("no active client for node %s: %w", node, grpchelper.ErrClientNotFound)
 	}
 
 	if config.ChunkSize == 0 {

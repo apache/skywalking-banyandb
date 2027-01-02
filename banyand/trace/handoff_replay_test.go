@@ -28,6 +28,7 @@ import (
 
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
+	"github.com/apache/skywalking-banyandb/pkg/bus"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/test"
@@ -63,6 +64,10 @@ func (m *simpleMockClient) NewChunkedSyncClient(node string, _ uint32) (queue.Ch
 		mockClient: m,
 		node:       node,
 	}, nil
+}
+
+func (m *simpleMockClient) Publish(context.Context, bus.Topic, ...bus.Message) (bus.Future, error) {
+	return publishedFuture{}, nil
 }
 
 func (m *simpleMockClient) getSendCount() int {
@@ -116,30 +121,30 @@ func TestHandoffController_InFlightTracking(t *testing.T) {
 	controller, err := newHandoffController(fileSystem, tempDir, nil, []string{nodeAddr}, 0, l, nil)
 	require.NoError(t, err)
 	defer controller.close()
-	partID := uint64(0x10)
+	key := handoffPartKey{Group: "default", PartID: 0x10}
 
 	// Initially not in-flight
-	assert.False(t, controller.isInFlight(nodeAddr, partID))
+	assert.False(t, controller.isInFlight(nodeAddr, key))
 
 	// Mark as in-flight
-	controller.markInFlight(nodeAddr, partID, true)
-	assert.True(t, controller.isInFlight(nodeAddr, partID))
+	controller.markInFlight(nodeAddr, key, true)
+	assert.True(t, controller.isInFlight(nodeAddr, key))
 
 	// Mark as not in-flight
-	controller.markInFlight(nodeAddr, partID, false)
-	assert.False(t, controller.isInFlight(nodeAddr, partID))
+	controller.markInFlight(nodeAddr, key, false)
+	assert.False(t, controller.isInFlight(nodeAddr, key))
 
 	// Test multiple parts
-	partID2 := uint64(0x11)
-	controller.markInFlight(nodeAddr, partID, true)
-	controller.markInFlight(nodeAddr, partID2, true)
-	assert.True(t, controller.isInFlight(nodeAddr, partID))
-	assert.True(t, controller.isInFlight(nodeAddr, partID2))
+	key2 := handoffPartKey{Group: "default", PartID: 0x10, ShardID: 1}
+	controller.markInFlight(nodeAddr, key, true)
+	controller.markInFlight(nodeAddr, key2, true)
+	assert.True(t, controller.isInFlight(nodeAddr, key))
+	assert.True(t, controller.isInFlight(nodeAddr, key2))
 
 	// Remove one
-	controller.markInFlight(nodeAddr, partID, false)
-	assert.False(t, controller.isInFlight(nodeAddr, partID))
-	assert.True(t, controller.isInFlight(nodeAddr, partID2))
+	controller.markInFlight(nodeAddr, key, false)
+	assert.False(t, controller.isInFlight(nodeAddr, key))
+	assert.True(t, controller.isInFlight(nodeAddr, key2))
 }
 
 // TestHandoffController_GetNodesWithPendingParts tests the node enumeration.
@@ -186,7 +191,7 @@ func TestHandoffController_GetNodesWithPendingParts(t *testing.T) {
 	assert.Contains(t, nodes, nodeAddr2)
 
 	// Complete one node's parts
-	err = controller.completeSend(nodeAddr1, partID, PartTypeCore)
+	err = controller.completeSend(nodeAddr1, handoffPartKey{Group: "default", PartID: partID}, PartTypeCore)
 	require.NoError(t, err)
 
 	nodes = controller.getNodesWithPendingParts()
@@ -218,7 +223,7 @@ func TestHandoffController_ReadPartFromHandoff(t *testing.T) {
 	require.NoError(t, err)
 
 	// Read the part back
-	streamingPart, release, err := controller.readPartFromHandoff(nodeAddr, partID, PartTypeCore)
+	streamingPart, release, err := controller.readPartFromHandoff(nodeAddr, handoffPartKey{Group: "default", PartID: partID}, PartTypeCore)
 	require.NoError(t, err)
 	require.NotNil(t, streamingPart)
 	release()
@@ -360,7 +365,7 @@ func TestHandoffController_ReplayBatchForNode_SkipsInFlight(t *testing.T) {
 	require.NoError(t, err)
 
 	// Mark first part as in-flight
-	controller.markInFlight(nodeAddr, partID1, true)
+	controller.markInFlight(nodeAddr, handoffPartKey{Group: "default", PartID: partID1}, true)
 
 	// Replay should skip first part and only process second
 	count, err := controller.replayBatchForNode(context.Background(), nodeAddr, 10)
@@ -374,8 +379,8 @@ func TestHandoffController_ReplayBatchForNode_SkipsInFlight(t *testing.T) {
 	assert.Equal(t, partID1, pending[0].PartID)
 }
 
-// TestHandoffController_SendPartToNode tests sending a part to a node.
-func TestHandoffController_SendPartToNode(t *testing.T) {
+// TestHandoffController_SendPartsToNode tests sending a part to a node.
+func TestHandoffController_SendPartsToNode(t *testing.T) {
 	tempDir, defFn := test.Space(require.New(t))
 	defer defFn()
 
@@ -391,7 +396,7 @@ func TestHandoffController_SendPartToNode(t *testing.T) {
 	defer controller.close()
 
 	// Create a streaming part
-	streamingPart := &queue.StreamingPartData{
+	streamingPart := queue.StreamingPartData{
 		ID:       0x50,
 		Group:    "default",
 		ShardID:  0,
@@ -400,7 +405,7 @@ func TestHandoffController_SendPartToNode(t *testing.T) {
 	}
 
 	// Send the part
-	err = controller.sendPartToNode(context.Background(), testNodeAddrPrimary, streamingPart)
+	err = controller.sendPartsToNode(context.Background(), testNodeAddrPrimary, []queue.StreamingPartData{streamingPart})
 	require.NoError(t, err)
 	assert.Equal(t, 1, mockClient.getSendCount())
 }
@@ -471,7 +476,7 @@ func TestHandoffController_ReadPartFromHandoff_CoreMetadata(t *testing.T) {
 
 	require.NoError(t, controller.enqueueForNode(nodeAddr, partID, PartTypeCore, partPath, "group1", 1))
 
-	streamingPart, release, err := controller.readPartFromHandoff(nodeAddr, partID, PartTypeCore)
+	streamingPart, release, err := controller.readPartFromHandoff(nodeAddr, handoffPartKey{Group: "group1", PartID: partID, ShardID: 1}, PartTypeCore)
 	require.NoError(t, err)
 	defer release()
 
@@ -517,7 +522,7 @@ func TestHandoffController_ReadPartFromHandoff_CoreMissingMetadata(t *testing.T)
 
 	require.NoError(t, controller.enqueueForNode(nodeAddr, partID, PartTypeCore, partPath, "group1", 1))
 
-	_, _, readErr := controller.readPartFromHandoff(nodeAddr, partID, PartTypeCore)
+	_, _, readErr := controller.readPartFromHandoff(nodeAddr, handoffPartKey{Group: "group1", PartID: partID, ShardID: 1}, PartTypeCore)
 	require.Error(t, readErr)
 	assert.Contains(t, readErr.Error(), "failed to read metadata.json")
 }
@@ -557,7 +562,7 @@ func TestHandoffController_ReadPartFromHandoff_CoreInvalidMetadata(t *testing.T)
 
 	require.NoError(t, controller.enqueueForNode(nodeAddr, partID, PartTypeCore, partPath, "group1", 1))
 
-	_, _, readErr := controller.readPartFromHandoff(nodeAddr, partID, PartTypeCore)
+	_, _, readErr := controller.readPartFromHandoff(nodeAddr, handoffPartKey{Group: "group1", PartID: partID, ShardID: 1}, PartTypeCore)
 	require.Error(t, readErr)
 	assert.Contains(t, readErr.Error(), "failed to parse metadata.json")
 }
@@ -593,7 +598,7 @@ func TestHandoffController_ReadPartFromHandoff_SidxWithTimestamps(t *testing.T) 
 
 	require.NoError(t, controller.enqueueForNode(nodeAddr, partID, "sidx_trace_id", sourcePath, "group1", 1))
 
-	streamingPart, release, err := controller.readPartFromHandoff(nodeAddr, partID, "sidx_trace_id")
+	streamingPart, release, err := controller.readPartFromHandoff(nodeAddr, handoffPartKey{Group: "group1", PartID: partID, ShardID: 1}, "sidx_trace_id")
 	require.NoError(t, err)
 	defer release()
 
@@ -641,7 +646,7 @@ func TestHandoffController_ReadPartFromHandoff_SidxWithSegmentIDFallback(t *test
 
 	require.NoError(t, controller.enqueueForNode(nodeAddr, partID, "sidx_trace_id", sourcePath, "group1", 1))
 
-	streamingPart, release, err := controller.readPartFromHandoff(nodeAddr, partID, "sidx_trace_id")
+	streamingPart, release, err := controller.readPartFromHandoff(nodeAddr, handoffPartKey{Group: "group1", PartID: partID, ShardID: 1}, "sidx_trace_id")
 	require.NoError(t, err)
 	defer release()
 
@@ -672,7 +677,7 @@ func TestHandoffController_ReadPartFromHandoff_SidxMissingManifest(t *testing.T)
 
 	require.NoError(t, controller.enqueueForNode(nodeAddr, partID, "sidx_trace_id", sourcePath, "group1", 1))
 
-	_, _, readErr := controller.readPartFromHandoff(nodeAddr, partID, "sidx_trace_id")
+	_, _, readErr := controller.readPartFromHandoff(nodeAddr, handoffPartKey{Group: "group1", PartID: partID, ShardID: 1}, "sidx_trace_id")
 	require.Error(t, readErr)
 	assert.Contains(t, readErr.Error(), "failed to read manifest.json")
 }
@@ -698,7 +703,7 @@ func TestHandoffController_ReadPartFromHandoff_SidxInvalidManifest(t *testing.T)
 
 	require.NoError(t, controller.enqueueForNode(nodeAddr, partID, "sidx_trace_id", sourcePath, "group1", 1))
 
-	_, _, readErr := controller.readPartFromHandoff(nodeAddr, partID, "sidx_trace_id")
+	_, _, readErr := controller.readPartFromHandoff(nodeAddr, handoffPartKey{Group: "group1", PartID: partID, ShardID: 1}, "sidx_trace_id")
 	require.Error(t, readErr)
 	assert.Contains(t, readErr.Error(), "failed to parse manifest.json")
 }
@@ -732,7 +737,7 @@ func TestHandoffController_ReadPartFromHandoff_SidxNoValidTimestamp(t *testing.T
 
 	require.NoError(t, controller.enqueueForNode(nodeAddr, partID, "sidx_trace_id", sourcePath, "group1", 1))
 
-	_, _, readErr := controller.readPartFromHandoff(nodeAddr, partID, "sidx_trace_id")
+	_, _, readErr := controller.readPartFromHandoff(nodeAddr, handoffPartKey{Group: "group1", PartID: partID, ShardID: 1}, "sidx_trace_id")
 	require.Error(t, readErr)
 	assert.Contains(t, readErr.Error(), "has no valid timestamp")
 }
