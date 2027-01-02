@@ -25,10 +25,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/apache/skywalking-banyandb/api/common"
+	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/index/posting"
 	postingroaring "github.com/apache/skywalking-banyandb/pkg/index/posting/roaring"
+	"github.com/apache/skywalking-banyandb/pkg/query/logical"
 )
 
 func TestMerge_DummyPostingList_NotMutated(t *testing.T) {
@@ -172,3 +175,135 @@ func (m *mockFilter) Execute(index.GetSearcher, common.SeriesID, *index.RangeOpt
 func (m *mockFilter) String() string { return "mockFilter" }
 
 func (m *mockFilter) ShouldSkip(index.FilterOp) (bool, error) { return false, nil }
+
+type mockSkippingSchema struct {
+	logical.Schema
+	tags  map[string]*logical.TagSpec
+	rules map[string]*databasev1.IndexRule
+}
+
+func (s *mockSkippingSchema) FindTagSpecByName(name string) *logical.TagSpec {
+	return s.tags[name]
+}
+
+func (s *mockSkippingSchema) IndexDefined(tag string) (bool, *databasev1.IndexRule) {
+	rule, ok := s.rules[tag]
+	return ok, rule
+}
+
+type mockFilterOp struct {
+	eqResult bool
+}
+
+func (m mockFilterOp) Eq(string, string) bool                      { return m.eqResult }
+func (m mockFilterOp) Range(string, index.RangeOpts) (bool, error) { return false, nil }
+func (m mockFilterOp) Having(string, []string) bool                { return m.eqResult }
+
+func TestNot_ShouldSkip_SkippingIndex(t *testing.T) {
+	statusRule := &databasev1.IndexRule{
+		Metadata: &commonv1.Metadata{Name: "status", Group: "default"},
+		Tags:     []string{"status"},
+		Type:     databasev1.IndexRule_TYPE_SKIPPING,
+	}
+	tagsRule := &databasev1.IndexRule{
+		Metadata: &commonv1.Metadata{Name: "tags", Group: "default"},
+		Tags:     []string{"tags"},
+		Type:     databasev1.IndexRule_TYPE_SKIPPING,
+	}
+	schema := &mockSkippingSchema{
+		tags: map[string]*logical.TagSpec{
+			"status": {Spec: &databasev1.TagSpec{Name: "status", Type: databasev1.TagType_TAG_TYPE_STRING}},
+			"tags":   {Spec: &databasev1.TagSpec{Name: "tags", Type: databasev1.TagType_TAG_TYPE_STRING_ARRAY}},
+		},
+		rules: map[string]*databasev1.IndexRule{
+			"status": statusRule,
+			"tags":   tagsRule,
+		},
+	}
+
+	cases := []struct {
+		criteria *modelv1.Criteria
+		name     string
+	}{
+		{
+			name: "NE skipping filter",
+			criteria: &modelv1.Criteria{
+				Exp: &modelv1.Criteria_Condition{
+					Condition: &modelv1.Condition{
+						Name:  "status",
+						Op:    modelv1.Condition_BINARY_OP_NE,
+						Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "ERROR"}}},
+					},
+				},
+			},
+		},
+		{
+			name: "NOT_IN skipping filter",
+			criteria: &modelv1.Criteria{
+				Exp: &modelv1.Criteria_Condition{
+					Condition: &modelv1.Condition{
+						Name: "status",
+						Op:   modelv1.Condition_BINARY_OP_NOT_IN,
+						Value: &modelv1.TagValue{Value: &modelv1.TagValue_StrArray{
+							StrArray: &modelv1.StrArray{Value: []string{"ERROR", "WARN"}},
+						}},
+					},
+				},
+			},
+		},
+		{
+			name: "NOT_HAVING skipping filter",
+			criteria: &modelv1.Criteria{
+				Exp: &modelv1.Criteria_Condition{
+					Condition: &modelv1.Condition{
+						Name: "tags",
+						Op:   modelv1.Condition_BINARY_OP_NOT_HAVING,
+						Value: &modelv1.TagValue{Value: &modelv1.TagValue_StrArray{
+							StrArray: &modelv1.StrArray{Value: []string{"a"}},
+						}},
+					},
+				},
+			},
+		},
+		{
+			name: "NE nested in AND with EQ",
+			criteria: &modelv1.Criteria{
+				Exp: &modelv1.Criteria_Le{
+					Le: &modelv1.LogicalExpression{
+						Op: modelv1.LogicalExpression_LOGICAL_OP_AND,
+						Left: &modelv1.Criteria{
+							Exp: &modelv1.Criteria_Condition{
+								Condition: &modelv1.Condition{
+									Name:  "status",
+									Op:    modelv1.Condition_BINARY_OP_NE,
+									Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "ERROR"}}},
+								},
+							},
+						},
+						Right: &modelv1.Criteria{
+							Exp: &modelv1.Criteria_Condition{
+								Condition: &modelv1.Condition{
+									Name:  "status",
+									Op:    modelv1.Condition_BINARY_OP_EQ,
+									Value: &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "OK"}}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _, err := buildLocalFilter(tc.criteria, schema, map[string]int{}, nil, databasev1.IndexRule_TYPE_SKIPPING)
+			require.NoError(t, err)
+			require.NotNil(t, f)
+
+			skip, err := f.ShouldSkip(mockFilterOp{eqResult: true})
+			require.NoError(t, err)
+			assert.False(t, skip)
+		})
+	}
+}
