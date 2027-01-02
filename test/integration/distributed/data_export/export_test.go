@@ -19,6 +19,7 @@ package data_export_test
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -112,19 +113,32 @@ func csvExportSpecs() {
 
 	ginkgo.BeforeAll(func() {
 		ginkgo.By("Waiting for every catalog to be flushed on both nodes")
+		// The replicas flush the Top-N results on their own. They hold the same rows once their counts
+		// are equal and did not change for a few polls.
+		const settledPolls = 3
+		var lastRows map[string]uint64
+		var unchanged int
 		gomega.Eventually(func(g gomega.Gomega) {
 			frames, err := transfertest.Plan(conn, &transferv1.PlanRequest{})
 			g.Expect(err).NotTo(gomega.HaveOccurred())
+			measureRows := rowsByNode(frames, commonv1.Catalog_CATALOG_MEASURE, transfertest.MeasureGroup)
+			if maps.Equal(measureRows, lastRows) {
+				unchanged++
+			} else {
+				lastRows, unchanged = measureRows, 0
+			}
 			for _, n := range nodeNames {
+				g.Expect(measureRows).To(gomega.HaveKeyWithValue(n, measureRows[nodeNames[0]]), "every replica has the same number of measure rows")
 				g.Expect(rowsByNode(frames, commonv1.Catalog_CATALOG_STREAM, transfertest.StreamGroup)).To(gomega.HaveKeyWithValue(n, uint64(5)), "stream on %s", n)
 				// The written points and at least one _top_n_result row on every replica.
-				g.Expect(rowsByNode(frames, commonv1.Catalog_CATALOG_MEASURE, transfertest.MeasureGroup)).
+				g.Expect(measureRows).
 					To(gomega.HaveKeyWithValue(n, gomega.BeNumerically(">", transfertest.MeasureRows+transfertest.TopNSourcePoints)), "measure and Top-N results on %s", n)
 			}
 			g.Expect(transfertest.GroupRows(frames, commonv1.Catalog_CATALOG_TRACE, transfertest.TraceGroup)).To(gomega.Equal(uint64(13)), "trace")
 			g.Expect(transfertest.IndexModeDocs(frames, transfertest.IndexModeGroup)).To(gomega.BeNumerically(">=", 3), "index-mode rows")
 			// The live property and the tombstone on both replicas.
 			g.Expect(transfertest.PropertyDocs(frames, transfertest.PropertyGroup)).To(gomega.BeNumerically(">=", 4), "property")
+			g.Expect(unchanged).To(gomega.BeNumerically(">=", settledPolls), "the measure rows settled")
 		}, flags.EventuallyTimeout, time.Second).Should(gomega.Succeed())
 		expectNoExportSession()
 	})
