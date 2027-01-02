@@ -19,6 +19,7 @@ package nativeadapter
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -170,4 +171,69 @@ func TestSearcherSortAnalyzedRawValueCompatibility(t *testing.T) {
 			require.Equal(t, want, ids)
 		})
 	}
+}
+
+func TestSearcherMatchTermsNumericAnalyzerAndNaNBitPatterns(t *testing.T) {
+	owner, err := native.NewOwner(native.OwnerOptions{Lease: testLease{}})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+
+	adapter := &Adapter{Owner: owner}
+	analyzedKey := index.FieldKey{IndexRuleID: 21, SeriesID: 1, Analyzer: index.AnalyzerKeyword}
+	rawKey := index.FieldKey{IndexRuleID: 22, SeriesID: 1}
+	require.NoError(t, adapter.Batch(context.Background(), index.Batch{Documents: []index.Document{
+		{DocID: 1, Timestamp: 10, Fields: []index.Field{index.NewIntField(analyzedKey, 42)}},
+		{DocID: 2, Timestamp: 20, Fields: []index.Field{index.NewIntField(analyzedKey, 99)}},
+		{DocID: 10, Timestamp: 30, Fields: []index.Field{index.NewIntField(rawKey, math.MinInt64)}},
+		{DocID: 11, Timestamp: 40, Fields: []index.Field{index.NewIntField(rawKey, math.MaxInt64)}},
+	}}))
+
+	searcher, err := adapter.NewSearcher(context.Background(), SearcherOptions{MaxTerms: 32, MaxCandidates: 32})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, searcher.Close()) }()
+
+	t.Run("analyzed numeric field exact match and filter", func(t *testing.T) {
+		query := index.NewIntField(analyzedKey, 42)
+		list, _, matchErr := searcher.MatchTerms(query)
+		require.NoError(t, matchErr)
+		require.Equal(t, []uint64{1}, list.ToSlice())
+
+		filter, filterErr := FilterExact(query)
+		require.NoError(t, filterErr)
+		iter, sortErr := searcher.SortFiltered(
+			context.Background(), nil, index.FieldKey{TagName: TimestampSortField},
+			modelv1.Sort_SORT_ASC, nil, 10, filter,
+		)
+		require.NoError(t, sortErr)
+		defer func() { require.NoError(t, iter.Close()) }()
+		var ids []uint64
+		for iter.Next() {
+			ids = append(ids, iter.Val().DocID)
+		}
+		require.Equal(t, []uint64{1}, ids)
+	})
+
+	t.Run("NaN-bit-pattern int64 extremes do not collide", func(t *testing.T) {
+		maxList, _, maxErr := searcher.MatchTerms(index.NewIntField(rawKey, math.MaxInt64))
+		require.NoError(t, maxErr)
+		require.Equal(t, []uint64{11}, maxList.ToSlice())
+
+		minList, _, minErr := searcher.MatchTerms(index.NewIntField(rawKey, math.MinInt64))
+		require.NoError(t, minErr)
+		require.Equal(t, []uint64{10}, minList.ToSlice())
+
+		filter, filterErr := FilterExact(index.NewIntField(rawKey, math.MaxInt64))
+		require.NoError(t, filterErr)
+		iter, sortErr := searcher.SortFiltered(
+			context.Background(), nil, index.FieldKey{TagName: TimestampSortField},
+			modelv1.Sort_SORT_ASC, nil, 10, filter,
+		)
+		require.NoError(t, sortErr)
+		defer func() { require.NoError(t, iter.Close()) }()
+		var ids []uint64
+		for iter.Next() {
+			ids = append(ids, iter.Val().DocID)
+		}
+		require.Equal(t, []uint64{11}, ids)
+	})
 }
