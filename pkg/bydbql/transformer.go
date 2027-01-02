@@ -510,20 +510,9 @@ func (r *transformRun) transformTraceQuery(ctx context.Context, grammar *Grammar
 	// convert all query tags
 	var tagProjection []string
 	if statement.Projection != nil && len(statement.Projection.Columns) > 0 {
-		for _, c := range statement.Projection.Columns {
-			// check if column is a field type
-			if c.TypeSpec != nil && strings.EqualFold(*c.TypeSpec, columnTypeField) {
-				colName, nameErr := c.Identifier.ToString(c.TypeSpec != nil)
-				if nameErr != nil {
-					return nil, fmt.Errorf("failed to parse column identifier: %w", nameErr)
-				}
-				return nil, fmt.Errorf("field %s not supported in trace query", colName)
-			}
-			colName, nameErr := c.Identifier.ToString(c.TypeSpec != nil)
-			if nameErr != nil {
-				return nil, fmt.Errorf("failed to parse column identifier: %w", nameErr)
-			}
-			tagProjection = append(tagProjection, colName)
+		tagProjection, err = convertTagOnlyProjection(statement.Projection.Columns, "trace")
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -570,6 +559,24 @@ func (r *transformRun) transformTraceQuery(ctx context.Context, grammar *Grammar
 	}, nil
 }
 
+func convertTagOnlyProjection(columns []*GrammarColumn, queryKind string) ([]string, error) {
+	tagProjection := make([]string, 0, len(columns))
+	for _, col := range columns {
+		if col.Aggregate != nil {
+			return nil, fmt.Errorf("aggregation function not supported in %s query", queryKind)
+		}
+		colName, nameErr := col.Identifier.ToString(col.TypeSpec != nil)
+		if nameErr != nil {
+			return nil, fmt.Errorf("failed to parse column identifier: %w", nameErr)
+		}
+		if col.TypeSpec != nil && strings.EqualFold(*col.TypeSpec, columnTypeField) {
+			return nil, fmt.Errorf("field %s not supported in %s query", colName, queryKind)
+		}
+		tagProjection = append(tagProjection, colName)
+	}
+	return tagProjection, nil
+}
+
 func (r *transformRun) transformPropertyQuery(ctx context.Context, grammar *Grammar) (*TransformResult, error) {
 	statement := grammar.Select
 	if statement == nil {
@@ -613,22 +620,10 @@ func (r *transformRun) transformPropertyQuery(ctx context.Context, grammar *Gram
 			}
 		} else if len(statement.Projection.Columns) > 0 {
 			// select specific columns
-			for _, col := range statement.Projection.Columns {
-				if col.TypeSpec != nil && strings.EqualFold(*col.TypeSpec, columnTypeField) {
-					colName, nameErr := col.Identifier.ToString(col.TypeSpec != nil)
-					if nameErr != nil {
-						return nil, fmt.Errorf("failed to parse column identifier: %w", nameErr)
-					}
-					return nil, fmt.Errorf("field %s not supported in property query", colName)
-				}
-				if col.Aggregate != nil {
-					return nil, fmt.Errorf("aggregation function not supported in property query")
-				}
-				colName, nameErr := col.Identifier.ToString(col.TypeSpec != nil)
-				if nameErr != nil {
-					return nil, fmt.Errorf("failed to parse column identifier: %w", nameErr)
-				}
-				tagProjection = append(tagProjection, colName)
+			var projErr error
+			tagProjection, projErr = convertTagOnlyProjection(statement.Projection.Columns, "property")
+			if projErr != nil {
+				return nil, projErr
 			}
 		}
 	}
