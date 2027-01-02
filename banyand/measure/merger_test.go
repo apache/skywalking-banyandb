@@ -312,7 +312,10 @@ func Test_mergeTwoBlocks(t *testing.T) {
 					},
 				},
 			},
-			want: &blockPointer{block: mergedTopNBlock, bm: blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}}},
+			want: &blockPointer{
+				block: mergedTopNBlock,
+				bm:    blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}},
+			},
 		},
 		{
 			name: "Merging TopN blocks where the first timestamps are equal",
@@ -408,7 +411,10 @@ func Test_mergeTwoBlocks(t *testing.T) {
 					},
 				},
 			},
-			want: &blockPointer{block: mergedTopNBlock2, bm: blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}}},
+			want: &blockPointer{
+				block: mergedTopNBlock2,
+				bm:    blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}},
+			},
 		},
 		{
 			name: "Merging TopN blocks where Left is malformed",
@@ -504,7 +510,10 @@ func Test_mergeTwoBlocks(t *testing.T) {
 					},
 				},
 			},
-			want: &blockPointer{block: mergedTopNBlock3, bm: blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}}},
+			want: &blockPointer{
+				block: mergedTopNBlock3,
+				bm:    blockMetadata{timestamps: timestampsMetadata{min: 1, max: 3}},
+			},
 		},
 		{
 			name: "Merging TopN blocks where both side are malformed",
@@ -641,18 +650,19 @@ var (
 		},
 	}
 
+	// The entries of a ranking stay together.
 	mergedTopNValue = &TopNValue[int64]{
 		valueName:      "value",
 		entityTagNames: []string{"entity_id"},
-		values:         []int64{1000, 600, 550, 530, 400, 300, 200},
+		values:         []int64{1000, 200, 600, 550, 530, 400, 300},
 		entities: [][]*modelv1.TagValue{
 			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_1"}}}},
+			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_2"}}}},
 			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_6"}}}},
 			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_3"}}}},
 			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_5"}}}},
 			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_7"}}}},
 			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_4"}}}},
-			{{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: "entity_2"}}}},
 		},
 	}
 
@@ -671,6 +681,10 @@ var (
 
 	topNParams1000 = []byte((&TopNParameters{Limit: 1000, FieldType: databasev1.FieldType_FIELD_TYPE_INT}).String())
 	topNParams2000 = []byte((&TopNParameters{Limit: 2000, FieldType: databasev1.FieldType_FIELD_TYPE_INT}).String())
+
+	rankedTopNParams = func(rankings ...TopNRanking) []byte {
+		return []byte((&TopNParameters{Limit: 1000, FieldType: databasev1.FieldType_FIELD_TYPE_INT, Rankings: rankings}).String())
+	}
 )
 
 // Test_mergeTwoBlocks_edgeCase tests the edge case that previously caused panic:
@@ -814,7 +828,7 @@ var mergedTopNBlock = block{
 					name: "parameters", valueType: pbv1.ValueTypeStr,
 					values: [][]byte{
 						topNParams1000,
-						topNParams1000,
+						rankedTopNParams(TopNRanking{Version: 2, Entries: 2}, TopNRanking{Version: 3, Entries: 5}),
 						topNParams2000,
 					},
 				},
@@ -862,7 +876,7 @@ var mergedTopNBlock2 = block{
 				{
 					name: "parameters", valueType: pbv1.ValueTypeStr,
 					values: [][]byte{
-						topNParams1000,
+						rankedTopNParams(TopNRanking{Version: 1, Entries: 2}, TopNRanking{Version: 2, Entries: 5}),
 						topNParams1000,
 						topNParams1000,
 					},
@@ -911,7 +925,7 @@ var mergedTopNBlock3 = block{
 				{
 					name: "parameters", valueType: pbv1.ValueTypeStr,
 					values: [][]byte{
-						topNParams1000,
+						rankedTopNParams(TopNRanking{Version: 2, Entries: 5}),
 						topNParams1000,
 						topNParams1000,
 					},

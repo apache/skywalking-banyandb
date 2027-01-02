@@ -106,6 +106,7 @@ class ClassifyTests(unittest.TestCase):
 
     def test_bydbctl(self):
         self.assert_selects([go_file("bydbctl/internal/cmd")], test_bydbctl="all",
+                            distributed=suites("distributed", "data_collect"),
                             e2e=e2e("RBAC", "RBAC Cluster", *TRANSFER_CASES))
 
     def test_fodc(self):

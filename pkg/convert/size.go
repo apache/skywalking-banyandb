@@ -75,7 +75,7 @@ func ParseSize(sizeStr string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if value < 0 {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 		return -1, fmt.Errorf("invalid size: '%s'", sizeStr)
 	}
 

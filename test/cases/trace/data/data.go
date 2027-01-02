@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"slices"
 	"strings"
 	"time"
@@ -61,6 +62,11 @@ var wantFS embed.FS
 
 //go:embed input/*.ql
 var qlFS embed.FS
+
+// QLFS returns the embedded BydbQL input fixtures.
+func QLFS() fs.FS {
+	return qlFS
+}
 
 //go:embed testdata/*.json
 var dataFS embed.FS

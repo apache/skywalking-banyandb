@@ -196,16 +196,21 @@ func (tst *tsTable) syncSnapshot(curSnapshot *snapshot, syncCh chan *syncIntrodu
 	// Collect parts to sync
 	partsToSync, partIDsToSync := tst.collectPartsToSync(curSnapshot)
 
-	// Validate sync preconditions
-	if !tst.needToSync(partsToSync) {
+	if len(partsToSync) == 0 {
 		return nil
+	}
+	// An error makes syncLoop retry: returning nil would record the snapshot as synced.
+	// The sync below uses this same lookup, so nodes that leave meanwhile surface as sync failures.
+	nodes := tst.getNodes()
+	if len(nodes) == 0 {
+		return fmt.Errorf("no nodes to sync parts")
 	}
 
 	// Initialize failed parts handler
 	failedPartsHandler := storage.NewFailedPartsHandler(tst.fileSystem, tst.root, tst.l, tst.option.failedPartsMaxTotalSizeBytes)
 
 	// Execute sync operation
-	failedCount, err := tst.executeSyncOperation(partsToSync, partIDsToSync, failedPartsHandler)
+	failedCount, err := tst.executeSyncOperation(partsToSync, partIDsToSync, nodes, failedPartsHandler)
 	if err != nil {
 		return err
 	}
@@ -238,12 +243,6 @@ func (tst *tsTable) collectPartsToSync(curSnapshot *snapshot) ([]*part, map[uint
 	return partsToSync, sidxPartsToSync
 }
 
-// needToSync validates that there are parts to sync and nodes available.
-func (tst *tsTable) needToSync(partsToSync []*part) bool {
-	nodes := tst.getNodes()
-	return len(partsToSync) > 0 && len(nodes) > 0
-}
-
 // collectPartsInfo builds the part info map for the failed parts handler.
 // Each part ID can have multiple entries (core + SIDX parts).
 func collectPartsInfo(partsToSync []*part, partIDsToSync map[uint64]struct{}, sidxMap map[string]sidx.SIDX) map[uint64][]*storage.PartInfo {
@@ -274,12 +273,13 @@ func collectPartsInfo(partsToSync []*part, partIDsToSync map[uint64]struct{}, si
 
 // executeSyncOperation performs the actual synchronization of parts to nodes.
 // It returns the number of parts that still failed after all retries.
-func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[uint64]struct{}, failedPartsHandler *storage.FailedPartsHandler) (int, error) {
+func (tst *tsTable) executeSyncOperation(
+	partsToSync []*part, partIDsToSync map[uint64]struct{}, nodes []string, failedPartsHandler *storage.FailedPartsHandler,
+) (int, error) {
 	sort.Slice(partsToSync, func(i, j int) bool {
 		return partsToSync[i].partMetadata.ID < partsToSync[j].partMetadata.ID
 	})
 
-	nodes := tst.getNodes()
 	if tst.loopCloser.Closed() {
 		return 0, errClosed
 	}

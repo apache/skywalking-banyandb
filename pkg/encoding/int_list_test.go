@@ -75,3 +75,61 @@ func TestInt64ListToBytes(t *testing.T) {
 		})
 	}
 }
+
+func TestBytesToInt64ListInvalidItemsCount(t *testing.T) {
+	testCases := []struct {
+		name       string
+		src        []byte
+		itemsCount int
+		mt         encoding.EncodeType
+	}{
+		{
+			name:       "const_negative_items",
+			mt:         encoding.EncodeTypeConst,
+			itemsCount: -1,
+		},
+		{
+			name:       "delta_const_negative_items",
+			mt:         encoding.EncodeTypeDeltaConst,
+			src:        encoding.VarInt64ToBytes(nil, 1),
+			itemsCount: -1,
+		},
+		{
+			name:       "delta_negative_items",
+			mt:         encoding.EncodeTypeDelta,
+			itemsCount: -1,
+		},
+		{
+			name:       "delta_zero_items",
+			mt:         encoding.EncodeTypeDelta,
+			itemsCount: 0,
+		},
+		{
+			name:       "delta_of_delta_negative_items",
+			mt:         encoding.EncodeTypeDeltaOfDelta,
+			itemsCount: -1,
+		},
+		{
+			name:       "delta_of_delta_zero_items",
+			mt:         encoding.EncodeTypeDeltaOfDelta,
+			itemsCount: 0,
+		},
+		{
+			name:       "delta_of_delta_one_item",
+			mt:         encoding.EncodeTypeDeltaOfDelta,
+			itemsCount: 1,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var decoded []int64
+			var err error
+			require.NotPanics(t, func() {
+				decoded, err = encoding.BytesToInt64List(nil, tc.src, tc.mt, 42, tc.itemsCount)
+			})
+			require.Error(t, err)
+			require.Nil(t, decoded)
+		})
+	}
+}

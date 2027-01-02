@@ -60,6 +60,7 @@ type ExpressionScalar struct {
 // NOT IN accept compact literal STRING arrays in RHS arguments; their elements
 // are membership values, while the left operand remains scalar.
 type Expression struct {
+	location *boundTimeLocation
 	Function FunctionID
 	Op       string
 	Args     []*Expression

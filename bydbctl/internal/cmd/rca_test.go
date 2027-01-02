@@ -413,11 +413,31 @@ func TestRCAMetricWindowCollect(t *testing.T) {
 		require.Contains(t, out, "another bydbctl is using")
 	})
 
+	t.Run("MaxBytesTakesAUnit", func(t *testing.T) {
+		proxy := rcaProxy(t, map[string]http.HandlerFunc{"a": rcaReply(rcaSeries("a", "x", "up", 1))})
+		for _, tc := range []struct {
+			args []string
+			want int64
+		}{
+			{want: 32 << 20},
+			{args: []string{"--max-bytes", "2048"}, want: 2048},
+			{args: []string{"--max-bytes", "1KiB"}, want: 1024},
+		} {
+			dir := t.TempDir()
+			code, out := runRCA(t, append(collectArgs(proxy, dir, "a"), tc.args...)...)
+			require.Equal(t, exitcode.ExitIncomplete, code, out)
+			e, _ := readRCA(t, dir)
+			require.Equal(t, tc.want, e.Limits.MaxBytes, "%v", tc.args)
+		}
+	})
+
 	t.Run("BadFlags", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "out")
 		good := collectArgs("http://127.0.0.1:1", dir, "a")
 		for want, args := range map[string][]string{
-			"--source":           {"--source", "native-log"},
+			"--source must be":   {"--source", "logs"},
+			"--level does not":   {"--level", "error"},
+			"--nodes does not":   {"--nodes", "127.0.0.1:1"},
 			"--fodc":             {"--fodc", "ftp://user:hunter2@x"},
 			"--start must be an": {"--start", "2026-12-01T10:00:00.5Z"},
 			"--end must be an":   {"--end", "yesterday"},
@@ -425,6 +445,8 @@ func TestRCAMetricWindowCollect(t *testing.T) {
 			"future":             {"--end", time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
 			"--pod is empty":     {"--pod", ""},
 			"--max-bytes":        {"--max-bytes", "1023"},
+			"--max-bytes: size":  {"--max-bytes", "10XB"},
+			"not be negative":    {"--max-bytes", "-1"},
 			"--timeout":          {"--timeout", "0s"},
 			"--output":           {"--output", ""},
 			"--node":             {"--node", "x"},

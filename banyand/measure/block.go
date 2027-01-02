@@ -477,6 +477,9 @@ var blockPool = pool.Register[*block]("measure-block")
 // until the last batch that holds it is released.
 type blockCursor struct {
 	schemaTagTypes map[string]pbv1.ValueType
+	// schemaFieldTypes holds the current type of each field. A block that stores a field with another type
+	// was written before the field was recreated, and its values read as null.
+	schemaFieldTypes map[string]pbv1.ValueType
 	// res is the scan's memory reservation for this cursor, released when the
 	// last reference goes (see releaseBlockCursor). It is nil outside a window scan.
 	res *scanReservation
@@ -529,6 +532,7 @@ func (bc *blockCursor) reset() {
 	bc.tagProjection = bc.tagProjection[:0]
 	bc.fieldProjection = bc.fieldProjection[:0]
 	bc.schemaTagTypes = nil
+	bc.schemaFieldTypes = nil
 
 	bc.timestamps = bc.timestamps[:0]
 	bc.versions = bc.versions[:0]
@@ -550,6 +554,7 @@ func (bc *blockCursor) init(p *part, bm *blockMetadata, queryOpts queryOptions) 
 	bc.tagProjection = queryOpts.TagProjection
 	bc.fieldProjection = queryOpts.FieldProjection
 	bc.schemaTagTypes = queryOpts.schemaTagTypes
+	bc.schemaFieldTypes = queryOpts.schemaFieldTypes
 }
 
 func (bc *blockCursor) copyAllTo(r *model.MeasureResult, storedIndexValue map[common.SeriesID]map[string]*modelv1.TagValue,
@@ -743,9 +748,27 @@ func (bc *blockCursor) copyTo(r *model.MeasureResult, storedIndexValue map[commo
 	}
 }
 
+// topNRankings returns the rankings of the current row of a TopN result, which only its block has: the series index has
+// the parameters all the rows share.
+func (bc *blockCursor) topNRankings() []TopNRanking {
+	for i := range bc.tagFamilies {
+		if bc.tagFamilies[i].name != TopNTagFamily {
+			continue
+		}
+		for _, c := range bc.tagFamilies[i].columns {
+			if c.name == topNParametersTag {
+				return parseTopNRankings(c.values[bc.idx])
+			}
+		}
+	}
+	return nil
+}
+
+// mergeTopNResult merges the current row into the last one of r. rankings are the ones of that row, and it returns the
+// ones of the merged row.
 func (bc *blockCursor) mergeTopNResult(r *model.MeasureResult, storedIndexValue map[common.SeriesID]map[string]*modelv1.TagValue,
-	topN int32, sort modelv1.Sort, fieldType databasev1.FieldType,
-) {
+	topN int32, sort modelv1.Sort, fieldType databasev1.FieldType, rankings []TopNRanking,
+) []TopNRanking {
 	r.SID = bc.bm.seriesID
 	var indexValue map[string]*modelv1.TagValue
 	if storedIndexValue != nil {
@@ -786,22 +809,25 @@ func (bc *blockCursor) mergeTopNResult(r *model.MeasureResult, storedIndexValue 
 	defer ReleaseTopNValuesDecoder(decoder)
 
 	uTimestamps := uint64(bc.timestamps[bc.idx])
+	oldVersion, newVersion := r.Versions[len(r.Versions)-1], bc.versions[bc.idx]
+	newRankings := bc.topNRankings()
 
 	for i, c := range bc.fields.columns {
 		srcFieldValue := r.Fields[i].Values[len(r.Fields[i].Values)-1]
 		destFieldValue := mustDecodeFieldValue(c.valueType, c.values[bc.idx])
 
-		merged, mergeErr := MergeTopNBinaryValues(
-			srcFieldValue.GetBinaryData(),
-			destFieldValue.GetBinaryData(),
-			topN,
-			sort,
-			decoder,
-			uTimestamps,
-			r.Versions[len(r.Versions)-1],
-			bc.versions[bc.idx],
-			fieldType,
-		)
+		var merged []byte
+		var mergeErr error
+		if len(rankings) > 0 || len(newRankings) > 0 {
+			merged, rankings, mergeErr = joinTopNValues(
+				topNRow{data: srcFieldValue.GetBinaryData(), version: oldVersion, rankings: rankings},
+				topNRow{data: destFieldValue.GetBinaryData(), version: newVersion, rankings: newRankings},
+				topN, sort, decoder, fieldType,
+			)
+		} else {
+			merged, mergeErr = MergeTopNBinaryValues(srcFieldValue.GetBinaryData(), destFieldValue.GetBinaryData(), topN, sort, decoder,
+				uTimestamps, oldVersion, newVersion, fieldType)
+		}
 		if mergeErr != nil {
 			log.Error().Err(mergeErr).Msg("failed to merge topN values, skip current batch")
 			continue
@@ -814,9 +840,8 @@ func (bc *blockCursor) mergeTopNResult(r *model.MeasureResult, storedIndexValue 
 		}
 	}
 
-	if bc.versions[bc.idx] > r.Versions[len(r.Versions)-1] {
-		r.Versions[len(r.Versions)-1] = bc.versions[bc.idx]
-	}
+	r.Versions[len(r.Versions)-1] = max(oldVersion, newVersion)
+	return rankings
 }
 
 func (bc *blockCursor) replace(r *model.MeasureResult, storedIndexValue map[common.SeriesID]map[string]*modelv1.TagValue) {
@@ -861,6 +886,23 @@ func (bc *blockCursor) replace(r *model.MeasureResult, storedIndexValue map[comm
 	}
 }
 
+// projectFieldColumns returns the stored column to read for each projected field. A field that the block does
+// not store, or stores with another type than the schema has now, gets a column of unknown type, which reads as null.
+func projectFieldColumns(projection []string, stored []columnMetadata, schemaTypes map[string]pbv1.ValueType) []columnMetadata {
+	columns := make([]columnMetadata, len(projection))
+	for i, name := range projection {
+		columns[i] = columnMetadata{name: name, valueType: pbv1.ValueTypeUnknown}
+		schemaType, hasSchemaType := schemaTypes[name]
+		for j := range stored {
+			if stored[j].name == name && (!hasSchemaType || stored[j].valueType == schemaType) {
+				columns[i] = stored[j]
+				break
+			}
+		}
+	}
+	return columns
+}
+
 // loadData reads the cursor's block into tmpBlock and copies the rows inside the
 // query time range into bc. typedNumeric keeps null-free int64/float64 columns in
 // their typed form; pass true only when every reader of bc is a batch reader
@@ -870,21 +912,7 @@ func (bc *blockCursor) loadData(tmpBlock *block, typedNumeric bool) bool {
 		bc.boundDecodeBacking(tmpBlock)
 	}
 	tmpBlock.reset()
-	cfm := make([]columnMetadata, 0, len(bc.fieldProjection))
-NEXT_FIELD:
-	for _, fp := range bc.fieldProjection {
-		for _, cm := range bc.bm.field.columnMetadata {
-			if cm.name == fp {
-				cfm = append(cfm, cm)
-				continue NEXT_FIELD
-			}
-		}
-		cfm = append(cfm, columnMetadata{
-			name:      fp,
-			valueType: pbv1.ValueTypeUnknown,
-		})
-	}
-	bc.bm.field.columnMetadata = cfm
+	bc.bm.field.columnMetadata = projectFieldColumns(bc.fieldProjection, bc.bm.field.columnMetadata, bc.schemaFieldTypes)
 	bc.bm.tagProjection = bc.tagProjection
 	var tf map[string]*dataBlock
 	for _, tp := range bc.tagProjection {
@@ -1390,8 +1418,9 @@ func (bi *blockPointer) mergeAndAppendTopN(
 	decoder := GenerateTopNValuesDecoder()
 	defer ReleaseTopNValuesDecoder(decoder)
 
-	uTimestamp := uint64(right.timestamps[rightIdx])
 	leftVer, rightVer := left.versions[leftIdx], right.versions[rightIdx]
+	leftRankings, rightRankings := left.topNRankings(leftIdx), right.topNRankings(rightIdx)
+	var rankings []TopNRanking
 
 	if len(bi.field.columns) == 0 {
 		for _, c := range right.field.columns {
@@ -1404,15 +1433,13 @@ func (bi *blockPointer) mergeAndAppendTopN(
 	}
 
 	for idx := range right.field.columns {
-		merged, mergeErr := MergeTopNBinaryValues(
-			left.field.columns[idx].values[leftIdx],
-			right.field.columns[idx].values[rightIdx],
+		// A TopN result has one field.
+		merged, joinedRankings, mergeErr := joinTopNValues(
+			topNRow{data: left.field.columns[idx].values[leftIdx], version: leftVer, rankings: leftRankings},
+			topNRow{data: right.field.columns[idx].values[rightIdx], version: rightVer, rankings: rightRankings},
 			topN,
 			sort,
 			decoder,
-			uTimestamp,
-			leftVer,
-			rightVer,
 			fieldType,
 		)
 		if mergeErr != nil {
@@ -1422,15 +1449,21 @@ func (bi *blockPointer) mergeAndAppendTopN(
 		}
 
 		bi.field.columns[idx].values = append(bi.field.columns[idx].values, merged)
+		rankings = joinedRankings
 	}
 
-	if rightVer >= leftVer {
+	// A newer legacy row has no tags. Keep the series parameters for the next merge.
+	if right.hasTopNParameters(rightIdx) && (rightVer >= leftVer || !left.hasTopNParameters(leftIdx)) {
 		bi.appendTagFamilies(right, rightIdx+1)
-		bi.versions = append(bi.versions, rightVer)
 	} else {
 		bi.appendTagFamilies(left, leftIdx+1)
-		bi.versions = append(bi.versions, leftVer)
 	}
+	if len(rankings) > 0 && (left.hasTopNParameters(leftIdx) || right.hasTopNParameters(rightIdx)) {
+		params := TopNParameters{Limit: int64(topN), FieldType: fieldType, Rankings: rankings}
+		stored := bi.tagFamilies[0].columns[3].values
+		stored[len(stored)-1] = []byte(params.String())
+	}
+	bi.versions = append(bi.versions, max(leftVer, rightVer))
 	bi.timestamps = append(bi.timestamps, right.timestamps[rightIdx])
 }
 
@@ -1459,6 +1492,27 @@ func assertIdxAndOffset(name string, length int, idx int, offset int) {
 
 func (bi *blockPointer) isFull() bool {
 	return bi.bm.count >= maxBlockLength || bi.bm.uncompressedSizeBytes >= maxUncompressedBlockSize
+}
+
+// exceedsBlockLimits tells whether the rows are too many, or too large, for one block. Unlike isFull, it counts the rows
+// in memory instead of reading the metadata, which a merge doesn't update.
+func (bi *blockPointer) exceedsBlockLimits() bool {
+	return len(bi.timestamps) > maxBlockLength || bi.uncompressedSizeBytes() > maxUncompressedBlockSize
+}
+
+// topNRowSizeBytes returns the part of uncompressedSizeBytes that a row of a TopN block takes, names of tags included.
+func (bi *blockPointer) topNRowSizeBytes(row int) uint64 {
+	n := uint64(8 + 8) // timestamp and version
+	for _, family := range bi.tagFamilies {
+		n += uint64(len(family.name))
+		for _, c := range family.columns {
+			n += uint64(2*len(c.name) + len(c.values[row]))
+		}
+	}
+	for _, c := range bi.field.columns {
+		n += uint64(len(c.name) + len(c.values[row]))
+	}
+	return n
 }
 
 func (bi *blockPointer) reset() {

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // FunctionID identifies a scalar function by its canonical ASCII name.
@@ -66,18 +67,16 @@ type FunctionDescriptor struct {
 
 // FunctionRegistry is a closed set of immutable scalar function signatures.
 type FunctionRegistry struct {
-	entries map[string]*FunctionDescriptor
+	*functionCatalog
 }
 
-var defaultFunctions = newDefaultFunctions()
-
-func newDefaultFunctions() FunctionRegistry {
-	registry, err := NewFunctionRegistry(append(mathFunctions(), stringFunctions()...)...)
-	if err != nil {
-		panic(err)
-	}
-	return *registry
+// Handles for the same catalog compare equal without inspecting function values.
+type functionCatalog struct {
+	entries   map[string]*FunctionDescriptor
+	locations timeLocationResolver
 }
+
+var defaultFunctions = builtinFunctions(time.LoadLocation)
 
 // DefaultFunctionRegistry returns the built-in production scalar function catalog.
 func DefaultFunctionRegistry() *FunctionRegistry {
@@ -99,7 +98,7 @@ func ReservedFunctionName(name string) bool {
 
 // NewFunctionRegistry validates a complete catalog and copies its declarations.
 func NewFunctionRegistry(definitions ...FunctionDescriptor) (*FunctionRegistry, error) {
-	r := &FunctionRegistry{entries: make(map[string]*FunctionDescriptor)}
+	r := &FunctionRegistry{&functionCatalog{entries: make(map[string]*FunctionDescriptor)}}
 	for _, d := range definitions {
 		if err := d.validate(); err != nil {
 			return nil, err
@@ -197,7 +196,7 @@ func (r *FunctionRegistry) lookup(name string) *FunctionDescriptor {
 	if r == nil {
 		r = DefaultFunctionRegistry()
 	}
-	if !ValidFunctionName(name) {
+	if r.functionCatalog == nil || !ValidFunctionName(name) {
 		return nil
 	}
 	return r.entries[strings.ToUpper(name)]

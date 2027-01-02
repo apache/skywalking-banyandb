@@ -33,6 +33,7 @@ import (
 	"github.com/spf13/viper"
 	str2duration "github.com/xhit/go-str2duration/v2"
 	"go.uber.org/multierr"
+	yamlv2 "go.yaml.in/yaml/v2"
 	stpb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -77,6 +78,55 @@ type reqFn func(request request) (*resty.Response, error)
 
 type paramsFn func() ([]reqBody, error)
 
+// readYAMLDocuments returns each document of the input files as JSON. An empty file is one null document.
+func readYAMLDocuments(reader io.Reader) (documents [][]byte, err error) {
+	contents, err := file.Read(filePath, reader)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range contents {
+		docs, decodeErr := decodeYAMLFile(c)
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if len(docs) == 0 {
+			docs = [][]byte{[]byte("null")}
+		}
+		documents = append(documents, docs...)
+	}
+	return documents, nil
+}
+
+// decodeYAMLFile returns every non-null document in one file as JSON.
+func decodeYAMLFile(content []byte) (documents [][]byte, err error) {
+	decoder := yamlv2.NewDecoder(bytes.NewReader(content))
+	for {
+		var document interface{}
+		decodeErr := decoder.Decode(&document)
+		if errors.Is(decodeErr, io.EOF) {
+			break
+		}
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if document == nil {
+			continue
+		}
+		// yaml.YAMLToJSON converts YAML bytes, so marshal the decoded document
+		// back to YAML before converting it to JSON.
+		y, marshalErr := yamlv2.Marshal(document)
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		j, convertErr := yaml.YAMLToJSON(y)
+		if convertErr != nil {
+			return nil, convertErr
+		}
+		documents = append(documents, j)
+	}
+	return documents, nil
+}
+
 func parseNameAndGroupFromYAML(reader io.Reader) (requests []reqBody, err error) {
 	return parseFromYAML(true, reader)
 }
@@ -86,15 +136,11 @@ func parseNameFromYAML(reader io.Reader) (requests []reqBody, err error) {
 }
 
 func parseFromYAML(tryParseGroup bool, reader io.Reader) (requests []reqBody, err error) {
-	contents, err := file.Read(filePath, reader)
+	documents, err := readYAMLDocuments(reader)
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range contents {
-		j, err := yaml.YAMLToJSON(c)
-		if err != nil {
-			return nil, err
-		}
+	for _, j := range documents {
 		data, err := decodeJSONObject(j)
 		if err != nil {
 			return nil, err
@@ -150,15 +196,11 @@ func parseFromYAML(tryParseGroup bool, reader io.Reader) (requests []reqBody, er
 }
 
 func simpleParseFromYAML(reader io.Reader) (requests []reqBody, err error) {
-	contents, err := file.Read(filePath, reader)
+	documents, err := readYAMLDocuments(reader)
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range contents {
-		j, err := yaml.YAMLToJSON(c)
-		if err != nil {
-			return nil, err
-		}
+	for _, j := range documents {
 		requests = append(requests, reqBody{
 			data: j,
 		})
@@ -250,15 +292,11 @@ func parseTime(timestamp string) (time.Time, error) {
 }
 
 func parseFromYAMLForProperty(reader io.Reader) (requests []reqBody, err error) {
-	contents, err := file.Read(filePath, reader)
+	documents, err := readYAMLDocuments(reader)
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range contents {
-		j, err := yaml.YAMLToJSON(c)
-		if err != nil {
-			return nil, err
-		}
+	for _, j := range documents {
 		data, err := decodeJSONObject(j)
 		if err != nil {
 			return nil, err
@@ -324,8 +362,8 @@ func yamlPrinter(w io.Writer, index int, _ reqBody, body []byte) error {
 	return nil
 }
 
-// newRequest returns a request with the credentials and the TLS settings. Its client has no timeout.
-func newRequest(enableTLS bool, insecure bool, cert string) (*resty.Request, error) {
+// newClient returns a client with the credentials and the TLS settings, and no timeout.
+func newClient(enableTLS bool, insecure bool, cert string) (*resty.Client, error) {
 	client := resty.New()
 	if enableTLS {
 		config := tls.Config{
@@ -345,13 +383,11 @@ func newRequest(enableTLS bool, insecure bool, cert string) (*resty.Request, err
 		}
 		client.SetTLSClientConfig(&config)
 	}
-	req := client.R()
-	// Add req headers.
 	authHeader := getAuthHeader()
 	if authHeader != "" {
-		req.Header.Set("Authorization", authHeader)
+		client.SetHeader("Authorization", authHeader)
 	}
-	return req, nil
+	return client, nil
 }
 
 func rest(w io.Writer, pfn paramsFn, fn reqFn, printer printer, enableTLS bool, insecure bool, cert string) (err error) {
@@ -365,14 +401,14 @@ func rest(w io.Writer, pfn paramsFn, fn reqFn, printer printer, enableTLS bool, 
 		}
 	}
 
+	client, err := newClient(enableTLS, insecure, cert)
+	if err != nil {
+		return err
+	}
 	for i, r := range requests {
-		req, err := newRequest(enableTLS, insecure, cert)
-		if err != nil {
-			return err
-		}
 		resp, err := fn(request{
 			reqBody: r,
-			req:     req,
+			req:     client.R(),
 		})
 		if err != nil {
 			return err

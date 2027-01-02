@@ -28,6 +28,7 @@ import (
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/format/manifest"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/output"
@@ -110,15 +111,19 @@ func segmentBounds(suffix, timezone, segmentInterval string) (start, end time.Ti
 		return time.Time{}, time.Time{}, fmt.Errorf("segment suffix %q: %w", suffix, err)
 	}
 	if unit == commonv1.IntervalRule_UNIT_HOUR {
-		return start, start.Add(time.Duration(num) * time.Hour), nil
+		return start, timestamp.NextHourBucket(start, num), nil
 	}
 	return start, start.AddDate(0, 0, num), nil
 }
 
-// parseIntervalLabel parses the manifest's interval labels "<n>d" and "<n>h".
+// maxIntervalNum is the schema's limit of IntervalRule.num (api/proto/banyandb/common/v1/common.proto).
+const maxIntervalNum = 3650
+
+// parseIntervalLabel parses the manifest's interval labels "<n>d" and "<n>h". The manifest is not validated against the
+// schema, so a number above the schema's limit is an error here: the segment arithmetic would overflow with it.
 func parseIntervalLabel(label string) (int, commonv1.IntervalRule_Unit, error) {
 	if len(label) >= 2 {
-		if num, err := strconv.Atoi(label[:len(label)-1]); err == nil && num > 0 {
+		if num, err := strconv.Atoi(label[:len(label)-1]); err == nil && num > 0 && num <= maxIntervalNum {
 			switch label[len(label)-1] {
 			case 'd':
 				return num, commonv1.IntervalRule_UNIT_DAY, nil
@@ -127,7 +132,7 @@ func parseIntervalLabel(label string) (int, commonv1.IntervalRule_Unit, error) {
 			}
 		}
 	}
-	return 0, 0, fmt.Errorf("segment interval %q is not <n>d or <n>h", label)
+	return 0, 0, fmt.Errorf("segment interval %q is not <n>d or <n>h with n from 1 to %d", label, maxIntervalNum)
 }
 
 // sourceStage returns the manifest stage of a unit's group, matched case-insensitively. The
@@ -229,10 +234,8 @@ func targetSegmentEnd(t time.Time, interval *commonv1.IntervalRule) time.Time {
 		start := time.Date(1970, 1, 1+int(floorDiv(days, num)*num), 0, 0, 0, 0, loc)
 		return start.AddDate(0, 0, int(num))
 	case commonv1.IntervalRule_UNIT_HOUR:
-		hour := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, loc)
-		hours := floorDiv(int64(hour.Sub(time.Date(1970, 1, 1, 0, 0, 0, 0, loc))), int64(time.Hour))
-		start := time.Date(1970, 1, 1, int(floorDiv(hours, num)*num), 0, 0, 0, loc)
-		return start.Add(time.Duration(num) * time.Hour)
+		_, end := timestamp.HourBucket(t, int(num))
+		return end
 	default:
 		return t
 	}

@@ -111,7 +111,7 @@ bydbctl rca collect --source native-log \
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--source` | required | `native-log`, the only value for now |
+| `--source` | required | `native-log`; `fodc-metrics` has [its own design](fodc-metrics.md) |
 | `--start`, `--end` | required | RFC 3339 with any offset, stored as UTC; `--start` is before `--end`; the window is `[start, end)`. At most millisecond precision, which is what the stream stores; a finer value is refused, not rounded |
 | `--node` | required, repeatable | **producer**: the `node_id` stored in the row, not a liaison address or a pod name |
 | `--level` | required, repeatable | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic` or `none` |
@@ -121,8 +121,9 @@ bydbctl rca collect --source native-log \
 | `--timeout` | `2m` | from the start of the command until the manifest is written |
 
 Repeated values of `--node` and `--level` are removed first. Then `--node` × `--level` gives the
-tuples, at most 64. The connection and authentication flags are those of `data export`; `--nodes`
-there names the **liaisons** to connect to.
+tuples, at most 64. The connection and authentication flags and `--liaison-rate-limit` are those of
+`data export`; `--nodes` there names the **liaisons** to connect to. Of a `--plan` file only the
+`connection` part is used.
 
 The command fixes the export options: group `_monitoring_log`, CSV, no compression, schema included.
 It has no `--preempt`: taking over somebody else's session is a decision for `data export` or
@@ -302,6 +303,11 @@ in time order gives the longest complete start of the window.
 | | Events the producer filtered or dropped (`banyandb_logging_native_log_dropped_total`) |
 | | Rows removed by retention before the snapshot |
 | | Rows written after the snapshot |
+| | Rows on a data node that is not registered in the cluster when the run starts |
+
+A registered data node that cannot be reached fails the run. One that has left the registry, because
+it was removed or its discovery dropped it, is not asked and not missed: compare
+`snapshot.storageNodes` with the nodes the cluster should have.
 
 So for an incident that just happened, wait at least one flush interval before collecting. An
 incident that takes a node down can lose its last events for good.

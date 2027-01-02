@@ -203,8 +203,26 @@ flowchart LR
 - Pre-aggregated **at ingest**: each source write is fed through a streaming flow (tumbling time window + TopN operator). On window flush, the rankings are published as a normal data point into a single shared result measure named **`_top_n_result`** (auto-created once per group). Multiple `TopNAggregation` definitions in a group share this measure, distinguished by a `name` entity tag.
 - Re-ranked **at query** (TopN post-processor merges per-timestamp heaps across blocks/segments) **and at merge** (to keep stored top-N blocks bounded). So the stored data is a *candidate set*; the final top-N is computed at read time.
 - If `field_value_sort` is unspecified, two processors run (ASC and DESC), distinguished by a `direction` entity tag.
-- **Bounded and approximate**: a stored ranking never holds more than `counters_number` entities. Entities that have left the ranking are not stored, so an earlier ranking of the same window can still show their old value. Raise `counters_number` for more accuracy, see [TopNAggregation](data-model.md#topnaggregation).
+- **Bounded and approximate**: a stored ranking never holds more than `counters_number` entities. Entities that have left the ranking are not stored. Raise `counters_number` for more accuracy, see [TopNAggregation](data-model.md#topnaggregation).
 - The persisted value is a single opaque binary blob (`TopNValue`) holding the top entities and their int64 values — one blob per (group, window), not one row per ranked entity.
+
+#### One series per group, whichever liaison ranked it
+
+In a cluster, several liaisons can rank parts of the same group, see [Group-by tags and the sharding key](data-model.md#group-by-tags-and-the-sharding-key). Their results follow one rule: **all the results of a group are one series, and compaction merges the lists of different liaisons into one list**.
+
+- The series is the rule's name, the direction, the group and the shared parameters. It must never contain a liaison's identity. Otherwise, each liaison, and each restart of one, would create its own series: the lists could never be merged, the number of series would grow with every change of the cluster, and each query would have to read and join all of them.
+- Compaction still has to know which list an entry comes from. A liaison always stores its whole list, so its newer list replaces its older one, and an entity that is no longer in it has left the ranking. The lists of different liaisons are merged instead: each entity keeps its newest value, and then the best `counters_number` entities stay.
+- So a row of such a group has the identity of its ranking in the block, in the `rankings` of its `parameters` tag. It consists of the liaison's node ID and the time at which its processor started, because a restarted liaison has lost its former list and must not replace it. If a window is opened again after it was dropped from memory, a number is added for the same reason.
+- A merged row has the identity, version and number of entries of each ranking in it, so that later compactions can go on in any order.
+
+| Row of one window | `rankings` | Entries |
+|---|---|---|
+| Liaison 1, version 10 | `1@start` | `a=90, b=80` |
+| Liaison 1, version 20 | `1@start` | `a=70, c=60`; `b` has left the ranking |
+| Liaison 2, version 15 | `2@start` | `d=75` |
+| All merged | `1@start` version 20 with 2 entries, `2@start` version 15 with 1 entry | `a=70, c=60, d=75` |
+
+Groups that one liaison ranks don't need this, so their rows have no tags in the block.
 
 ---
 

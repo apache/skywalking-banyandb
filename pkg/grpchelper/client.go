@@ -70,6 +70,13 @@ func Conn(addr string, healthCheckTimeout time.Duration, opts ...grpc.DialOption
 
 // ConnWithAuth returns a gRPC client connection once connecting the server with Auth.
 func ConnWithAuth(addr string, healthCheckTimeout time.Duration, username, password string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+	return ConnWithAuthContext(context.Background(), addr, healthCheckTimeout, username, password, opts...)
+}
+
+// ConnWithAuthContext is ConnWithAuth for a caller with a context: it stops connecting when ctx ends.
+func ConnWithAuthContext(ctx context.Context, addr string, healthCheckTimeout time.Duration, username, password string,
+	opts ...grpc.DialOption,
+) (*grpc.ClientConn, error) {
 	l := logger.GetLogger("grpc-helper")
 
 	conn, err := grpc.NewClient(addr, opts...)
@@ -85,19 +92,23 @@ func ConnWithAuth(addr string, healthCheckTimeout time.Duration, username, passw
 			_ = conn.Close()
 			return nil, err
 		}
-		ctx := context.Background()
-		ctx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
+		checkCtx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
 		md := metadata.Pairs(
 			"username", username,
 			"password", password,
 		)
-		ctx = metadata.NewOutgoingContext(ctx, md)
-		_, err = healthClient.Check(ctx, &grpc_health_v1.HealthCheckRequest{Service: ""})
+		checkCtx = metadata.NewOutgoingContext(checkCtx, md)
+		_, err = healthClient.Check(checkCtx, &grpc_health_v1.HealthCheckRequest{Service: ""})
 		cancel()
 		if err == nil {
 			break
 		}
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+			return nil, context.Cause(ctx)
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 	return conn, nil
 }

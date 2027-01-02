@@ -19,6 +19,7 @@ package measure
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -102,7 +103,7 @@ func TestTopNResultRowsAreCoLocatedOnOneShard(t *testing.T) {
 	resultMeasure := topnschema.Measure(topnschema.Metadata("g"))
 	row := publisher.rows[0].GetRequest()
 	_, locatorShard, err := partition.NewEntityLocator(resultMeasure.GetTagFamilies(), resultMeasure.GetEntity(), 0).
-		Locate(row.GetMetadata().GetName(), row.GetDataPoint().GetTagFamilies(), shardNum)
+		Locate(row.GetMetadata().GetName(), []*modelv1.TagFamilyForWrite{{Tags: publisher.rows[0].GetEntityValues()}}, shardNum)
 	require.NoError(t, err)
 	want := uint32(locatorShard)
 
@@ -119,4 +120,51 @@ func TestTopNResultRowsAreCoLocatedOnOneShard(t *testing.T) {
 		ReleaseTopNValue(value)
 	}
 	assert.Equal(t, map[string]int64{"e0": 100, "e1": 120, "e2": 20}, sums, "all windows of the group are aggregated together")
+}
+
+// TestTopNResultTagsOnlyForSplitGroups proves that only the rows which several liaisons can write for one group carry
+// the tags that make a merge join them.
+func TestTopNResultTagsOnlyForSplitGroups(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		shardNum    uint32
+		splitGroups bool
+		wantTags    int
+	}{
+		{name: "one liaison ranks the group", shardNum: 2, wantTags: 0},
+		{name: "several liaisons rank the group", shardNum: 2, splitGroups: true, wantTags: len(TopNTagNames)},
+		{name: "one shard", shardNum: 1, splitGroups: true, wantTags: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			publisher := &capturePublisher{}
+			proc := newTopNStreamingProcessor[int64](
+				&databasev1.Measure{Entity: &databasev1.Entity{TagNames: []string{"service_id"}}},
+				logger.GetLogger("topn-tags-test"), time.Minute,
+				&databasev1.TopNAggregation{Metadata: &commonv1.Metadata{Name: "topn", Group: "g"}, FieldName: "value", CountersNumber: 10},
+				modelv1.Sort_SORT_DESC, nil, nil, &captureClient{publisher: publisher}, "liaison-0", func(string) uint32 { return tt.shardNum },
+			)
+			proc.splitGroups = tt.splitGroups
+			require.NoError(t, proc.writeStreamRecord(flow.NewStreamRecord(map[string][]*streaming.Tuple2[int64]{"g": {topNTuple("e0", 10)}}, 0), nil))
+			require.Len(t, publisher.rows, 1)
+			row := publisher.rows[0]
+			assert.Len(t, row.GetEntityValues(), len(TopNTagNames), "the series identity doesn't depend on the tags")
+			params, err := ParseTopNParameters(row.GetEntityValues()[3].GetStr().GetValue())
+			require.NoError(t, err)
+			assert.Empty(t, params.Rankings, "the results of all liaisons are one series")
+			if tags := row.GetRequest().GetDataPoint().GetTagFamilies()[0].GetTags(); len(tags) > 0 {
+				params, err = ParseTopNParameters(tags[3].GetStr().GetValue())
+				require.NoError(t, err)
+				assert.Equal(t, []TopNRanking{{ID: fmt.Sprintf("liaison-0@%d", proc.startTime)}}, params.Rankings)
+			}
+
+			schema := topnschema.Measure(topnschema.Metadata("g"))
+			locator, _ := partition.ParseIndexRuleLocators(schema.GetEntity(), schema.GetTagFamilies(), nil, false)
+			families, _ := handleTagFamily(schema, row.GetRequest(), locator, nil)
+			stored := 0
+			for i := range families {
+				stored += len(families[i].values)
+			}
+			assert.Equal(t, tt.wantTags, stored)
+		})
+	}
 }

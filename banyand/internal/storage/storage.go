@@ -305,11 +305,12 @@ type IntervalRule struct {
 	Num  int
 }
 
-// NextTime returns the next time point based on the current time and interval rule.
+// NextTime returns the next time point based on the current time and interval rule. For a time returned by Standard, it is
+// the start of the next segment.
 func (ir IntervalRule) NextTime(current time.Time) time.Time {
 	switch ir.Unit {
 	case HOUR:
-		return current.Add(time.Hour * time.Duration(ir.Num))
+		return timestamp.NextHourBucket(current, ir.Num)
 	case DAY:
 		return current.AddDate(0, 0, ir.Num)
 	}
@@ -320,29 +321,28 @@ func (ir IntervalRule) NextTime(current time.Time) time.Time {
 // at 1970-01-01 in t.Location(). Boundaries always fall on local-day midnight
 // (DAY) or local-hour boundaries (HOUR), so the result format/parses cleanly
 // in t.Location() and Num=1 reduces to IntervalUnit.Standard's local alignment.
+// See timestamp.HourBucket for hours that the clocks skip or repeat.
 // The grid is per-timezone, so two nodes in different geographic timezones may
 // produce different bucket starts for the same instant.
 func (ir IntervalRule) Standard(t time.Time) time.Time {
 	if ir.Num <= 0 {
 		logger.Panicf("interval rule Num must be positive: %+v", ir)
 	}
-	if ir.Num == 1 {
-		return ir.Unit.Standard(t)
-	}
-	epochLocal := time.Date(1970, 1, 1, 0, 0, 0, 0, t.Location())
 	switch ir.Unit {
+	case HOUR:
+		start, _ := timestamp.HourBucket(t, ir.Num)
+		return start
 	case DAY:
+		if ir.Num == 1 {
+			return ir.Unit.Standard(t)
+		}
+		epochLocal := time.Date(1970, 1, 1, 0, 0, 0, 0, t.Location())
 		todayMidnight := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
 		// +12 absorbs DST-affected days that are 23 or 25 absolute hours;
 		// floorDiv handles pre-epoch (negative) inputs correctly.
 		days := floorDiv(int64(todayMidnight.Sub(epochLocal).Hours()+12), 24)
 		bucketIdx := floorDiv(days, int64(ir.Num))
 		return time.Date(1970, 1, 1+int(bucketIdx)*ir.Num, 0, 0, 0, 0, t.Location())
-	case HOUR:
-		todayHour := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, t.Location())
-		hours := floorDiv(int64(todayHour.Sub(epochLocal)), int64(time.Hour))
-		bucketIdx := floorDiv(hours, int64(ir.Num))
-		return time.Date(1970, 1, 1, int(bucketIdx)*ir.Num, 0, 0, 0, t.Location())
 	}
 	panic("invalid interval unit")
 }

@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"slices"
 	"time"
 
@@ -58,6 +59,11 @@ var wantFS embed.FS
 
 //go:embed input/*.ql
 var qlFS embed.FS
+
+// QLFS returns the embedded BydbQL input fixtures.
+func QLFS() fs.FS {
+	return qlFS
+}
 
 func verifyWithContext(ctx context.Context, innerGm gm.Gomega, sharedContext helpers.SharedContext, args helpers.Args) {
 	i, err := inputFS.ReadFile("input/" + args.Input + ".yaml")

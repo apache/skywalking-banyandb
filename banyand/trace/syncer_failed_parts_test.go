@@ -227,3 +227,22 @@ func TestSyncSnapshot_ClosedDuringRetry_NotCounted(t *testing.T) {
 	defer cur.decRef()
 	require.Len(t, cur.parts, 1, "the part is not removed from the snapshot")
 }
+
+// A node that leaves right after the sync looked it up must not make the queue drop a part that was never sent.
+func TestSyncSnapshot_NodeLeavesAfterLookup_PartIsSent(t *testing.T) {
+	client := &fakeTier2Client{syncFn: func(int32) (*queue.SyncResult, error) {
+		return &queue.SyncResult{Success: true}, nil
+	}}
+	tst := newSyncTestTable(t, client, 1)
+	var lookups atomic.Int32
+	tst.getNodes = func() []string {
+		if lookups.Add(1) == 1 {
+			return []string{"data-1"}
+		}
+		return nil
+	}
+
+	require.NoError(t, runSyncSnapshot(t, tst))
+	require.Equal(t, int32(1), client.calls.Load(), "the part was removed from the queue without being sent")
+	requireSnapshotEmpty(t, tst)
+}

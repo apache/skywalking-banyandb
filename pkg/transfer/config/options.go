@@ -56,6 +56,14 @@ type Connection struct {
 	Insecure     bool     `flag:"insecure" plan:"connection.nodesTLS.insecure" env:"INSECURE" usage:"Used to skip server's cert"`
 }
 
+// LiaisonRate is the rate limit of the liaisons, for a command that takes no other setting of an
+// export.
+//
+//nolint:lll // one field per line keeps every source of a setting in one place
+type LiaisonRate struct {
+	LiaisonRateLimit float64 `flag:"liaison-rate-limit" plan:"connection.rateLimit" env:"LIAISON_RATE_LIMIT" default:"0" parse:"rate-bytes" usage:"byte rate each liaison relays to this run, e.g. 100MiB/s; 0 = unlimited"`
+}
+
 // Export is every setting of `data export`. The liaison rate limit is plan.yaml
 // connection.rateLimit: it is a property of the liaisons, shared by export and import.
 //

@@ -62,9 +62,9 @@ func TestNativeLogScope_Check(t *testing.T) {
 		return out
 	}
 	full := logScope()
-	require.NoError(t, full.check())
+	require.NoError(t, full.Check())
 	full.Producers = producers(32)
-	require.NoError(t, full.check(), "64 combinations")
+	require.NoError(t, full.Check(), "64 combinations")
 	for name, change := range map[string]func(*NativeLogScope){
 		"no group":                 func(s *NativeLogScope) { s.Group = "" },
 		"no stream":                func(s *NativeLogScope) { s.Stream = "" },
@@ -77,7 +77,7 @@ func TestNativeLogScope_Check(t *testing.T) {
 	} {
 		scope := logScope()
 		change(scope)
-		require.Error(t, scope.check(), name)
+		require.Error(t, scope.Check(), name)
 	}
 }
 
@@ -86,10 +86,10 @@ func TestNativeLogScope_Check(t *testing.T) {
 func TestNativeLogScope_CheckRefusesARepeatedTuple(t *testing.T) {
 	scope := logScope()
 	scope.Producers = []string{"data-a", "liaison-1", "data-a"}
-	require.EqualError(t, scope.check(), `producer "data-a" is given twice`)
+	require.EqualError(t, scope.Check(), `producer "data-a" is given twice`)
 	scope = logScope()
 	scope.Levels = []string{"error", "error"}
-	require.EqualError(t, scope.check(), `level "error" is given twice`)
+	require.EqualError(t, scope.Check(), `level "error" is given twice`)
 
 	f := logFake(exampleNodes())
 	r := collectFrom(t, f, func(c *NativeLogCollection, _ *collectionBounds) { c.Scope.Producers = []string{"data-a", "data-a"} })
@@ -110,11 +110,11 @@ func TestNativeLogScope_EndBeyondUnixNano(t *testing.T) {
 	} {
 		scope := logScope()
 		change(scope)
-		require.EqualError(t, scope.check(), says, name)
+		require.EqualError(t, scope.Check(), says, name)
 	}
 	scope := logScope()
 	scope.Begin, scope.End = time.Unix(0, math.MinInt64), time.Unix(0, math.MaxInt64)
-	require.NoError(t, scope.check(), "the widest window that fits")
+	require.NoError(t, scope.Check(), "the widest window that fits")
 	require.Equal(t, int64(math.MaxInt64), scope.selection().GetEnd())
 }
 

@@ -111,6 +111,73 @@ Trace `DQB_MATRIX` modes:
 
 Trace cardinality means target total spans. Uniform trace count is derived as `round(total_spans / DQB_SPANS_PER_TRACE)`. Heavy-tail uses 95% traces at about 10 spans and 5% at about 500 spans, so the mean is about 34.5 spans/trace. `service_id=svc-0` selectivity is assigned per trace so tag-filter result sizes are deterministic and reviewable.
 
+### Whole-trace queries of AI conversations
+
+`DQB_ENGINE=trace DQB_CONV=1` runs `TestTraceConversationBaseline`, a baseline of `TraceService.Query` and the whole-trace `StreamQuery` on the workload profiles of the [trace span benchmark plan](../../../../docs/design/0.13.0/streaming-api/trace-span-benchmark.md). It uses the servers of the comparison below. Smoke run, from the repository root:
+
+```sh
+DQB_ENGINE=trace DQB_CONV=1 DQB_CONV_PROFILE=a3-mixed DQB_CONV_COUNT=100 DQB_CONV_SEED=1 DQB_STREAM_REPEATS=3 \
+  test/integration/distributed/querybench/run-docker.sh --cpus 4 --memory 8g
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DQB_CONV_PROFILE` | `a1-small` | `a0`, `a1-small`, `a2-fixed`, `a3-mixed`, `a4-reset` or `a4-noreset`, see below. |
+| `DQB_CONV_COUNT` | by profile | Turns of four spans for `a4-*`, spans for the others. |
+| `DQB_CONV_SEED` | `1` | Seed of the mixed sizes, the history sizes and the `variation` text. It does not change `a0`. |
+| `DQB_CONV_VARIANT` | `repeated` | `repeated` repeats a synthetic conversation prefix, `variation` is seeded high-variation text. `a0` has `repeated` only. |
+| `DQB_CONV_RECEIVE_BYTES` | `52428800` | Receive limit of the client in the measured calls. |
+| `DQB_STREAM_REPEATS` | `5` | Repetitions, at least 1, each with new servers and newly written data. |
+
+| Profile | Data | Default count |
+| --- | --- | ---: |
+| `a0` | The published corpus: traces of 20 spans of 128 bytes, queried by ID, as a window of 100 traces and as a full scan. The count is a multiple of 20. | 1000 |
+| `a1-small` | One conversation of 2 KiB spans. | 100 |
+| `a2-fixed` | One conversation of 256 KiB spans. | 16 |
+| `a3-mixed` | One conversation; every 100 spans are 80 of 2 KiB, 15 of 64 KiB, 4 of 1 MiB and 1 of 8 MiB. The count is a multiple of 100. | 100 |
+| `a4-reset` | One conversation with a growing history that starts again every 64 turns. | 25 |
+| `a4-noreset` | The same without the reset, so the prompt stays at 2 MiB once it gets there. | 25 |
+
+The spans are generated one at a time and written in batches of at most 1,000 spans and 16 MiB. The report directory has `trace-conversation-manifest.json`, with the seed, schema, counts, sizes, raw bytes, trace and span identities and checksums of the workload, and the results in `trace-conversation-baseline.json` and `.md`. Both query results are checked against the checksum of the manifest.
+
+The first latency is that of the first complete trace; a whole-trace response has no first-span latency. A query that is refused for a message size or a resource limit has the outcome `refused: ...` and is not a successful sample. The run fails on wrong data and on any other failure. Before the samples, a streamed query with a 512 MiB receive limit waits until the written data is visible, so the servers are warm; if that query is refused, the report says that the data is unverified.
+
+Large profiles are opt-in. Each command below is complete; run it from the repository root:
+
+```sh
+# a1-small: 100,000 spans, 195 MiB of payload.
+DQB_ENGINE=trace DQB_CONV=1 DQB_CONV_PROFILE=a1-small DQB_CONV_COUNT=100000 DQB_CONV_SEED=1 DQB_STREAM_REPEATS=3 \
+  test/integration/distributed/querybench/run-docker.sh --cpus 4 --memory 8g
+
+# a2-fixed: 10,000 spans, 2.4 GiB.
+DQB_ENGINE=trace DQB_CONV=1 DQB_CONV_PROFILE=a2-fixed DQB_CONV_COUNT=10000 DQB_CONV_SEED=1 DQB_STREAM_REPEATS=3 \
+  test/integration/distributed/querybench/run-docker.sh --cpus 4 --memory 8g
+
+# a3-mixed: 10,000 spans, 1.3 GiB.
+DQB_ENGINE=trace DQB_CONV=1 DQB_CONV_PROFILE=a3-mixed DQB_CONV_COUNT=10000 DQB_CONV_SEED=1 DQB_STREAM_REPEATS=3 \
+  test/integration/distributed/querybench/run-docker.sh --cpus 4 --memory 8g
+
+# a4-reset: 2,500 turns, several GiB.
+DQB_ENGINE=trace DQB_CONV=1 DQB_CONV_PROFILE=a4-reset DQB_CONV_COUNT=2500 DQB_CONV_SEED=1 DQB_STREAM_REPEATS=3 \
+  test/integration/distributed/querybench/run-docker.sh --cpus 4 --memory 8g
+
+# a4-noreset: 2,500 turns, several GiB.
+DQB_ENGINE=trace DQB_CONV=1 DQB_CONV_PROFILE=a4-noreset DQB_CONV_COUNT=2500 DQB_CONV_SEED=1 DQB_STREAM_REPEATS=3 \
+  test/integration/distributed/querybench/run-docker.sh --cpus 4 --memory 8g
+```
+
+#### Baseline result
+
+The smoke command above, on revision `c7a1940ea` with this benchmark added, Go 1.27.5, 4 CPUs and 8 GiB for all processes, 2 data nodes, `--allowed-bytes=1610612736` and the default query memory of the servers. The workload is 1 trace of 100 spans and 13,729,792 payload bytes; every call succeeded with a response of 13.1 MiB.
+
+| Repetition | Streamed first complete trace / completion ms | Unary first complete trace / completion ms |
+| ---: | --- | --- |
+| 1 | 89.13 / 106.75 | 49.55 / 67.08 |
+| 2 | 89.93 / 107.42 | 65.71 / 83.20 |
+| 3 | 80.42 / 97.97 | 62.82 / 80.35 |
+
+With the same settings, `a3-mixed` with a count of 1000 and `a1-small` with a count of 100000 are refused by both queries: `refused: per-query memory limit`. These numbers describe one host and are no performance gate.
+
 ### Streamed against unary trace queries
 
 `DQB_ENGINE=trace DQB_STREAM_COMPARE=1` runs `TestTraceStreamCompare` instead of the matrix. It compares `TraceService.Query` with `StreamQuery` on the same data:

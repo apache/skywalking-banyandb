@@ -41,6 +41,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
+	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
 // directStreamCopyDayFormat / directStreamCopyHourFormat mirror segmentController.format.
@@ -874,7 +875,7 @@ func parseStreamDirectCopySegStart(segName string, unit storage.IntervalUnit) (t
 	suffix := strings.TrimPrefix(segName, directStreamCopySegPrefix)
 	switch unit {
 	case storage.HOUR:
-		return time.ParseInLocation(directStreamCopyHourFormat, suffix, time.Local)
+		return timestamp.ParseFirstInLocation(directStreamCopyHourFormat, suffix, time.Local)
 	case storage.DAY:
 		return time.ParseInLocation(directStreamCopyDayFormat, suffix, time.Local)
 	}

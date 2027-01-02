@@ -146,7 +146,7 @@ func Preflight(ctx context.Context, candidates []string, opts ConnectOptions) (*
 	// still exceed gRPC's default 4 MiB; a large group simply spans several frames.
 	dialOpts = append(dialOpts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxRecvMsgSize)))
 	if opts.Username != "" {
-		// ConnWithAuth below attaches the credentials to its health check by hand; these
+		// ConnWithAuthContext below attaches the credentials to its health check by hand; these
 		// per-RPC credentials cover every call made on the connection afterwards.
 		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(basicCredentials{
 			username: opts.Username, password: opts.Password, secure: opts.EnableTLS,
@@ -240,8 +240,7 @@ func (e *unusableError) Unwrap() error { return e.err }
 // probe dials one candidate and describes it. A transport-class failure or an empty registry
 // is an unusableError; a refusal is a final exitcode.ExitError.
 func probe(ctx context.Context, addr string, timeout time.Duration, opts ConnectOptions, dialOpts []grpc.DialOption) (*grpc.ClientConn, *Info, error) {
-	// ConnWithAuth runs its own health-check deadline and takes no ctx.
-	conn, err := grpchelper.ConnWithAuth(addr, timeout, opts.Username, opts.Password, dialOpts...) //nolint:contextcheck
+	conn, err := grpchelper.ConnWithAuthContext(ctx, addr, timeout, opts.Username, opts.Password, dialOpts...)
 	if err != nil {
 		// The health check answered with a status that is not a transport loss: the
 		// liaison is up and refused this client, so the next one would refuse it too.

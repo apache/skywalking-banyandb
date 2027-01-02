@@ -19,13 +19,24 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
+	"github.com/go-resty/resty/v2"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -132,6 +143,118 @@ id: test-id-123
 	assert.Equal(t, "test-property", requests[0].name)
 	assert.Equal(t, "test-group", requests[0].group)
 	assert.Equal(t, "test-id-123", requests[0].id)
+}
+
+func TestParseEveryYAMLDocument(t *testing.T) {
+	oldPath, oldName, oldID := filePath, name, id
+	t.Cleanup(func() { filePath, name, id = oldPath, oldName, oldID })
+	filePath = "-"
+
+	const first, second = "id: a\nmetadata: {group: g, name: n1}\n", "id: b\nmetadata: {group: g, name: n2}\n"
+	for _, tc := range []struct {
+		label, input string
+		want         []string
+	}{
+		{"one", first, []string{"n1"}},
+		{"two", first + "---\n" + second, []string{"n1", "n2"}},
+		{"CRLF", strings.ReplaceAll(first+"---\n"+second, "\n", "\r\n"), []string{"n1", "n2"}},
+		{"empty documents", "# comment\n---\n" + first + "---\n---\n" + second + "---", []string{"n1", "n2"}},
+		{"marker inside a value", first + "note: |\n  ---\n", []string{"n1"}},
+		{"directives", "%YAML 1.1\n---\n" + first + "...\n%YAML 1.1\n# comment\n\n---\n" + second, []string{"n1", "n2"}},
+		{"closed empty document", first + "---\n...\n---\n" + second, []string{"n1", "n2"}},
+		{"end markers", first + "... # end\n---\n" + second + "...\n# comment\n...", []string{"n1", "n2"}},
+		{"comment after a directive", "%YAML 1.1\n  # comment\n  \n---\n" + first, []string{"n1"}},
+		{"byte order mark", "\ufeff%YAML 1.1\n---\n" + first + "---\n" + second, []string{"n1", "n2"}},
+		{"UTF-16", utf16LE("\ufeff" + first + "---\n" + second), []string{"n1", "n2"}},
+	} {
+		for parser, parse := range map[string]func(io.Reader) ([]reqBody, error){
+			"schema": parseNameAndGroupFromYAML, "property": parseFromYAMLForProperty, "query": simpleParseFromYAML,
+		} {
+			t.Run(tc.label+"/"+parser, func(t *testing.T) {
+				requests, err := parse(strings.NewReader(tc.input))
+				require.NoError(t, err)
+				var got []string
+				for _, r := range requests {
+					var body struct {
+						Metadata struct{ Name string }
+					}
+					require.NoError(t, json.Unmarshal(r.data, &body))
+					got = append(got, body.Metadata.Name)
+				}
+				assert.Equal(t, tc.want, got)
+			})
+		}
+	}
+
+	_, err := parseNameAndGroupFromYAML(strings.NewReader(""))
+	assert.ErrorIs(t, err, errMalformedInput)
+	_, err = parseNameAndGroupFromYAML(strings.NewReader(first + "---\n" + second + "---\na: b: c\n"))
+	assert.ErrorContains(t, err, "line 7:")
+	_, err = parseNameAndGroupFromYAML(strings.NewReader(first + "...\n" + second))
+	assert.ErrorContains(t, err, "did not find expected <document start>")
+}
+
+func utf16LE(s string) string {
+	var b []byte
+	for _, unit := range utf16.Encode([]rune(s)) {
+		b = binary.LittleEndian.AppendUint16(b, unit)
+	}
+	return string(b)
+}
+
+func TestReadYAMLDocumentsMemory(t *testing.T) {
+	oldPath := filePath
+	t.Cleanup(func() { filePath = oldPath })
+	filePath = "-"
+	input := strings.Repeat("\n", 256<<10) + strings.Repeat("---\nid: a\n", 1000)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	documents, err := readYAMLDocuments(strings.NewReader(input))
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	assert.Len(t, documents, 1000)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(100<<20))
+}
+
+func countConnections(t *testing.T, body string) (string, *atomic.Int32) {
+	connections := new(atomic.Int32)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, body)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.Start()
+	t.Cleanup(server.Close)
+	return server.URL, connections
+}
+
+func TestRestReusesConnection(t *testing.T) {
+	url, connections := countConnections(t, "{}")
+	err := rest(io.Discard, func() ([]reqBody, error) { return make([]reqBody, 5), nil },
+		func(r request) (*resty.Response, error) { return r.req.Get(url) }, yamlPrinter, false, false, "")
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), connections.Load())
+}
+
+func TestStreamQueryReusesConnection(t *testing.T) {
+	oldPath := filePath
+	t.Cleanup(func() { filePath = oldPath })
+	url, connections := countConnections(t, `{"result":{"header":{"resultType":"STREAM_QUERY_RESULT_TYPE_TRACE",`+
+		`"header":{"resultSemantics":"STREAM_RESULT_SEMANTICS_QUERY_EQUIVALENT"}}}}
+{"result":{"trailer":{"completion":"STREAM_COMPLETION_EXHAUSTED"}}}
+`)
+	root := &cobra.Command{Use: "root"}
+	RootCmdFlags(root)
+	root.SetArgs([]string{"query", "-a", url, "-f", "-", "--stream"})
+	root.SetIn(strings.NewReader(strings.Repeat("---\nquery: q\n", 5)))
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	require.NoError(t, root.Execute())
+	assert.Equal(t, int32(1), connections.Load())
 }
 
 func TestParseFromYAMLForPropertyPreservesLargeIntegers(t *testing.T) {

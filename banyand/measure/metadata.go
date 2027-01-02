@@ -74,6 +74,8 @@ var (
 
 	// TopNTagNames is the tag names of the topN result measure.
 	TopNTagNames = topnschema.TagNames
+	// topNParametersTag is the tag of the parameters.
+	topNParametersTag = TopNTagNames[3]
 )
 
 // SchemaService allows querying schema information.
@@ -633,6 +635,13 @@ func (sr *schemaRepo) collectPendingSyncInfo(groupName string) (partCount int64,
 }
 
 func (sr *schemaRepo) createTopNResultMeasure(ctx context.Context, measureSchemaRegistry schema.Measure, group string) {
+	// On shutdown, the registry closes before this repository and waits for the event being handled, which may be this call.
+	if registry, ok := measureSchemaRegistry.(schema.Closable); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(registry.RunContext(), cancel)() //nolint:contextcheck // the lifetime of the registry, not of this call.
+	}
 	md := GetTopNSchemaMetadata(group)
 	operation := func() error {
 		m, err := measureSchemaRegistry.GetMeasure(ctx, md)
@@ -978,6 +987,9 @@ func getKey(metadata *commonv1.Metadata) string {
 
 // TopNParameters defines the structure for the "parameters" tag value.
 type TopNParameters struct {
+	// Rankings tells which rankings the entries of a row belong to. Only the tag in the block has it. The entity must not:
+	// the results of all liaisons for a group are one series, so that a merge joins them.
+	Rankings []TopNRanking `json:"rankings,omitempty"`
 	// Limit defines the number of top items to be kept.
 	Limit int64 `json:"limit"`
 	// FieldType indicates whether the topN values are int or float.
@@ -1006,4 +1018,17 @@ func ParseTopNParameters(val string) (*TopNParameters, error) {
 		return nil, fmt.Errorf("invalid TopNParameters %q: %w", val, unmarshalErr)
 	}
 	return &params, nil
+}
+
+// parseTopNRankings returns the rankings in the stored parameters of a row, or none if they are not known.
+func parseTopNRankings(stored []byte) []TopNRanking {
+	if len(stored) == 0 {
+		return nil
+	}
+	params, err := ParseTopNParameters(string(stored))
+	if err != nil {
+		log.Warn().Err(err).Msg("failed to parse the rankings of a topN value, ignoring them")
+		return nil
+	}
+	return params.Rankings
 }

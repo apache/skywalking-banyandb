@@ -80,7 +80,7 @@ Over HTTP the route is `POST /api/v1/stream/data/stream`.
 
 ### Streamed BydbQL
 
-`BydbQLService.StreamQuery` does the same for a [BydbQL](./bydbql.md) trace, measure, or stream statement: `query` holds the statement and its parameters, as in `BydbQLService.Query`, and `options` are the options above. `BydbQLService.Query` is unchanged and still answers every statement type with one response. A client chooses by the RPC it calls; [`bydbctl query --stream`](./bydbctl/query/bydbql.md#stream-the-result) calls this one, for trace statements.
+`BydbQLService.StreamQuery` does the same for a [BydbQL](./bydbql.md) trace, measure, or stream statement: `query` holds the statement and its parameters, as in `BydbQLService.Query`, and `options` are the options above. `BydbQLService.Query` is unchanged and still answers every statement type with one response. A client chooses by the RPC it calls; [`bydbctl query --stream`](./bydbctl/query/bydbql.md#stream-the-result) calls this one, for trace, measure and stream statements.
 
 The events are those of `TraceService.StreamQuery` with two differences. The header is a `StreamQueryHeader`, which holds the header above and `result_type`, the type of the rows even if there are none. The rows come in `trace_chunk` events for trace statements, `measure_chunk` events for measure statements, and `stream_chunk` (`ElementChunk`) events for stream statements. A measure statement runs with the operators of `BydbQLService.Query`, and one without `LIMIT` that `BydbQLService.Query` answers in full has the effective limit 4294967295.
 

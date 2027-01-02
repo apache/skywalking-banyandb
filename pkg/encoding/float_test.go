@@ -265,6 +265,23 @@ func TestDecimalIntListToFloat64ListEdgeCases(t *testing.T) {
 		assert.NoError(t, err)
 		assert.InDelta(t, 1e-310, result[0], 1e-320)
 	})
+
+	t.Run("min int16 exponent underflows to zero", func(t *testing.T) {
+		result, err := DecimalIntListToFloat64List(nil, []int64{42, -42, math.MaxInt64, math.MinInt64}, math.MinInt16, 4)
+		require.NoError(t, err)
+		require.Len(t, result, 4)
+		for i, v := range result {
+			assert.Equal(t, 0.0, v, "index %d should underflow to zero", i)
+		}
+		assert.False(t, math.Signbit(result[0]))
+		assert.True(t, math.Signbit(result[1]))
+	})
+
+	t.Run("negative itemsCount rejected", func(t *testing.T) {
+		result, err := DecimalIntListToFloat64List(nil, []int64{1}, 0, -1)
+		require.Error(t, err)
+		assert.Nil(t, result)
+	})
 }
 
 func TestComputeDivisors(t *testing.T) {

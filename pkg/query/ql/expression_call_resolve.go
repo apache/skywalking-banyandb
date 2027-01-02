@@ -26,6 +26,9 @@ import (
 )
 
 func (r *FunctionRegistry) resolveCall(expr *Expression) error {
+	if r == nil {
+		r = &defaultFunctions
+	}
 	d := r.lookup(string(expr.Function))
 	if d == nil {
 		return expressionError("unknown function %q", expr.Function)
@@ -43,9 +46,11 @@ func (r *FunctionRegistry) resolveCall(expr *Expression) error {
 	}
 	expr.Type = typ
 	if d.ValidateBind != nil {
-		return callError(d.ID, d.ValidateBind(expr.Args))
+		if err = d.ValidateBind(expr.Args); err != nil {
+			return callError(d.ID, err)
+		}
 	}
-	return nil
+	return callError(d.ID, r.locations.bind(expr))
 }
 
 func (d *FunctionDescriptor) checkArguments(args []*Expression) error {

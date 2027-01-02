@@ -72,7 +72,8 @@ type Measure interface {
 var _ Measure = (*measure)(nil)
 
 type queryOptions struct {
-	schemaTagTypes map[string]pbv1.ValueType
+	schemaTagTypes   map[string]pbv1.ValueType
+	schemaFieldTypes map[string]pbv1.ValueType
 	model.MeasureQueryOptions
 	vectorized   vmeasure.VectorizedConfig
 	minTimestamp int64
@@ -174,6 +175,25 @@ func (m *measure) Query(ctx context.Context, mqo model.MeasureQueryOptions) (mqr
 	return result, nil
 }
 
+// schemaValueTypes returns the type the schema has now for each tag and field.
+func schemaValueTypes(schema *databasev1.Measure) (tagTypes, fieldTypes map[string]pbv1.ValueType) {
+	tagTypes = make(map[string]pbv1.ValueType)
+	for _, tf := range schema.GetTagFamilies() {
+		for _, tag := range tf.GetTags() {
+			if vt := pbv1.TagValueSpecToValueType(tag.GetType()); vt != pbv1.ValueTypeUnknown {
+				tagTypes[tag.GetName()] = vt
+			}
+		}
+	}
+	fieldTypes = make(map[string]pbv1.ValueType, len(schema.GetFields()))
+	for _, field := range schema.GetFields() {
+		if vt := pbv1.FieldTypeToValueType(field.GetFieldType()); vt != pbv1.ValueTypeUnknown {
+			fieldTypes[field.GetName()] = vt
+		}
+	}
+	return tagTypes, fieldTypes
+}
+
 // queryRound runs the series search and the block scan of a normal-mode query once, with the series search limited to
 // seriesLimit series (0 asks for every series). It returns a nil result when no series matches. The result holds no
 // reference to the segments: the caller keeps them, and hands them to the result it accepts. moreSeries reports that the
@@ -211,21 +231,18 @@ func (m *measure) queryRound(ctx context.Context, mqo model.MeasureQueryOptions,
 		}
 	}()
 	mqo.TagProjection = newTagProjection
-
-	schemaTagTypes := make(map[string]pbv1.ValueType)
-	for _, tf := range m.schema.GetTagFamilies() {
-		for _, tag := range tf.GetTags() {
-			vt := pbv1.TagValueSpecToValueType(tag.GetType())
-			if vt != pbv1.ValueTypeUnknown {
-				schemaTagTypes[tag.GetName()] = vt
-			}
-		}
+	if mqo.Name == TopNSchemaName {
+		// The blocks tell which rankings the rows belong to. The result takes the tag from the series index.
+		mqo.TagProjection = []model.TagProjection{{Family: TopNTagFamily, Names: []string{topNParametersTag}}}
 	}
+
+	schemaTagTypes, schemaFieldTypes := schemaValueTypes(m.schema)
 
 	var parts []partRef
 	qo := queryOptions{
 		MeasureQueryOptions: mqo,
 		schemaTagTypes:      schemaTagTypes,
+		schemaFieldTypes:    schemaFieldTypes,
 		minTimestamp:        mqo.TimeRange.Start.UnixNano(),
 		maxTimestamp:        mqo.TimeRange.End.UnixNano(),
 		vectorized:          m.vectorized,
@@ -1099,6 +1116,7 @@ func (qr *queryResult) merge(storedIndexValue map[common.SeriesID]map[string]*mo
 	var topNLimit int32
 	var topNSort modelv1.Sort
 	var topNFieldType databasev1.FieldType
+	var topNRankings []TopNRanking
 
 	if qr.topNQueryOptions != nil {
 		isTopN = true
@@ -1117,13 +1135,16 @@ func (qr *queryResult) merge(storedIndexValue map[common.SeriesID]map[string]*mo
 		if len(result.Timestamps) > 0 &&
 			topBC.timestamps[topBC.idx] == result.Timestamps[len(result.Timestamps)-1] {
 			if isTopN {
-				topBC.mergeTopNResult(result, storedIndexValue, topNLimit, topNSort, topNFieldType)
+				topNRankings = topBC.mergeTopNResult(result, storedIndexValue, topNLimit, topNSort, topNFieldType, topNRankings)
 			} else if topBC.versions[topBC.idx] > lastVersion {
 				topBC.replace(result, storedIndexValue)
 			}
 		} else {
 			topBC.copyTo(result, storedIndexValue, tagProjection)
 			lastVersion = topBC.versions[topBC.idx]
+			if isTopN {
+				topNRankings = topBC.topNRankings()
+			}
 		}
 
 		topBC.idx += step

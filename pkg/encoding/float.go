@@ -19,6 +19,7 @@ package encoding
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"unsafe"
@@ -77,6 +78,9 @@ func Float64ListToDecimalIntList(dst []int64, src []float64) ([]int64, int16, er
 
 // DecimalIntListToFloat64List restores float64 values from scaled int64s using a decimal exponent.
 func DecimalIntListToFloat64List(dst []float64, values []int64, exponent int16, itemsCount int) ([]float64, error) {
+	if itemsCount < 0 {
+		return nil, fmt.Errorf("invalid itemsCount: %d", itemsCount)
+	}
 	dst = ExtendListCapacity(dst, itemsCount)
 
 	if len(values) == 0 {
@@ -89,7 +93,7 @@ func DecimalIntListToFloat64List(dst []float64, values []int64, exponent int16, 
 		}
 	} else {
 		var divisorsBuf [4]float64
-		divisors := computeDivisors(int(-exponent), divisorsBuf[:0])
+		divisors := computeDivisors(min(-int(exponent), 616), divisorsBuf[:0])
 		for _, v := range values {
 			dst = append(dst, decodeDecimalInt(v, exponent, 0, divisors))
 		}

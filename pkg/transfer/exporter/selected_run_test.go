@@ -430,6 +430,20 @@ func TestCollectNativeLogs_FailsAfterTheSession(t *testing.T) {
 	}
 }
 
+// The liaison applies the rate, so every stream has to tell it, also the ones that only confirm.
+func TestCollectNativeLogs_InitCarriesTheLiaisonRate(t *testing.T) {
+	for want, limit := range map[uint64]float64{1 << 20: 1<<20 + 0.4, 0: 0} {
+		f := logFake(exampleNodes())
+		r := collectFrom(t, f, func(c *NativeLogCollection, _ *collectionBounds) { c.LiaisonRateLimit = limit })
+		require.NoError(t, r.err, "%s", r.log)
+		require.NotEmpty(t, f.exportInits)
+		for _, init := range f.exportInits {
+			require.Equal(t, want, init.GetLiaisonBytesPerSecond())
+		}
+		require.Equal(t, want > 0, strings.Contains(r.log.String(), "rate limit: liaison 1048576 bytes/s per liaison"))
+	}
+}
+
 func TestCollectNativeLogs_Interrupted(t *testing.T) {
 	l := exampleNodes()
 	l.tamper = func(_ string, frames []*transferv1.ExportResponse) []*transferv1.ExportResponse { return frames[:3] } // in the middle of a file

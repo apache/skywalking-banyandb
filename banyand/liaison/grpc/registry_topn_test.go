@@ -63,20 +63,20 @@ func newShardingKeyTestDeps(t *testing.T) (*metadata.MockRepo, *schema.MockMeasu
 	repo.EXPECT().TopNAggregationRegistry().Return(topNs).AnyTimes()
 	m := newMetrics(services.NewFactory(prom.NewProvider(liaisonGrpcScope, prometheus.NewRegistry()), nil, nil))
 	buf := &bytes.Buffer{}
-	zl := zerolog.New(buf).Level(zerolog.WarnLevel)
+	zl := zerolog.New(buf).Level(zerolog.InfoLevel)
 	return repo, measures, topNs, m, &logger.Logger{Logger: &zl}, buf
 }
 
-func TestTopNAggregationShardingKeyWarning(t *testing.T) {
+func TestTopNAggregationShardingKeyLog(t *testing.T) {
 	tests := []struct {
-		getErr   error
-		saveErr  error
-		name     string
-		groupBy  []string
-		wantWarn bool
+		getErr  error
+		saveErr error
+		name    string
+		groupBy []string
+		wantLog bool
 	}{
 		{name: "group by covers the sharding key", groupBy: []string{"service_id"}},
-		{name: "group by misses the sharding key", groupBy: []string{"entity_id"}, wantWarn: true},
+		{name: "group by misses the sharding key", groupBy: []string{"entity_id"}, wantLog: true},
 		{name: "source measure cannot be read", groupBy: []string{"entity_id"}, getErr: schema.ErrGRPCResourceNotFound},
 		{name: "aggregation is rejected", groupBy: []string{"entity_id"}, saveErr: errors.New("rejected")},
 	}
@@ -94,7 +94,7 @@ func TestTopNAggregationShardingKeyWarning(t *testing.T) {
 			topN := groupedTopN("t", tt.groupBy...)
 			check := func(err error) {
 				require.ErrorIs(t, err, tt.saveErr)
-				if !tt.wantWarn {
+				if !tt.wantLog {
 					assert.Empty(t, buf.String())
 					return
 				}
@@ -111,17 +111,17 @@ func TestTopNAggregationShardingKeyWarning(t *testing.T) {
 	}
 }
 
-func TestMeasureUpdateShardingKeyWarning(t *testing.T) {
+func TestMeasureUpdateShardingKeyLog(t *testing.T) {
 	tests := []struct {
-		prevErr  error
-		listErr  error
-		name     string
-		prevKey  []string
-		newKey   []string
-		wantWarn bool
+		prevErr error
+		listErr error
+		name    string
+		prevKey []string
+		newKey  []string
+		wantLog bool
 	}{
-		{name: "sharding key changes", prevKey: []string{"service_id"}, newKey: []string{"entity_id"}, wantWarn: true},
-		{name: "sharding key is removed", prevKey: []string{"service_id"}, wantWarn: true},
+		{name: "sharding key changes", prevKey: []string{"service_id"}, newKey: []string{"entity_id"}, wantLog: true},
+		{name: "sharding key is removed", prevKey: []string{"service_id"}, wantLog: true},
 		{name: "sharding key stays", prevKey: []string{"entity_id"}, newKey: []string{"entity_id"}},
 		{name: "previous measure cannot be read", newKey: []string{"entity_id"}, prevErr: errors.New("unavailable")},
 		{name: "aggregations cannot be listed", prevKey: []string{"service_id"}, newKey: []string{"entity_id"}, listErr: errors.New("unavailable")},
@@ -140,7 +140,7 @@ func TestMeasureUpdateShardingKeyWarning(t *testing.T) {
 			rs := &measureRegistryServer{schemaRegistry: repo, metrics: m, log: l}
 			_, err := rs.Update(context.Background(), &databasev1.MeasureRegistryServiceUpdateRequest{Measure: shardedMeasure(tt.newKey...)})
 			require.NoError(t, err)
-			if !tt.wantWarn {
+			if !tt.wantLog {
 				assert.Empty(t, buf.String())
 				return
 			}

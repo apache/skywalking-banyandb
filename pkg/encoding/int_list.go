@@ -55,49 +55,51 @@ func Int64ListToBytes(dst []byte, a []int64) (result []byte, mt EncodeType, firs
 
 // BytesToInt64List decodes bytes into a list of int64.
 func BytesToInt64List(dst []int64, src []byte, mt EncodeType, firstValue int64, itemsCount int) ([]int64, error) {
+	if itemsCount < 0 {
+		return nil, fmt.Errorf("invalid itemsCount: %d", itemsCount)
+	}
 	dst = ExtendListCapacity(dst, itemsCount)
 
-	var err error
 	switch mt {
 	case EncodeTypeDelta:
-		dst, err = bytesDeltaToInt64List(dst, src, firstValue, itemsCount)
-		if err != nil {
-			return nil, fmt.Errorf("cannot decode nearest delta data: %w", err)
-		}
-		return dst, nil
+		return bytesDeltaToInt64List(dst, src, firstValue, itemsCount)
 	case EncodeTypeDeltaOfDelta:
-		dst, err = bytesDeltaOfDeltaToInt64s(dst, src, firstValue, itemsCount)
-		if err != nil {
-			return nil, fmt.Errorf("cannot decode nearest delta2 data: %w", err)
-		}
-		return dst, nil
+		return bytesDeltaOfDeltaToInt64s(dst, src, firstValue, itemsCount)
 	case EncodeTypeConst:
-		if len(src) > 0 {
-			return nil, fmt.Errorf("unexpected data left in const encoding: %d bytes", len(src))
-		}
-		for itemsCount > 0 {
-			dst = append(dst, firstValue)
-			itemsCount--
-		}
-		return dst, nil
+		return bytesConstToInt64List(dst, src, firstValue, itemsCount)
 	case EncodeTypeDeltaConst:
-		v := firstValue
-		tail, d, err := BytesToVarInt64(src)
-		if err != nil {
-			return nil, fmt.Errorf("cannot decode delta value for delta const: %w", err)
-		}
-		if len(tail) > 0 {
-			return nil, fmt.Errorf("unexpected trailing data after delta const (d=%d): %d bytes", d, len(tail))
-		}
-		for itemsCount > 0 {
-			dst = append(dst, v)
-			itemsCount--
-			v += d
-		}
-		return dst, nil
+		return bytesDeltaConstToInt64List(dst, src, firstValue, itemsCount)
 	default:
 		return nil, fmt.Errorf("unknown EncodeType=%d", mt)
 	}
+}
+
+func bytesConstToInt64List(dst []int64, src []byte, firstValue int64, itemsCount int) ([]int64, error) {
+	if len(src) > 0 {
+		return nil, fmt.Errorf("unexpected data left in const encoding: %d bytes", len(src))
+	}
+	for itemsCount > 0 {
+		dst = append(dst, firstValue)
+		itemsCount--
+	}
+	return dst, nil
+}
+
+func bytesDeltaConstToInt64List(dst []int64, src []byte, firstValue int64, itemsCount int) ([]int64, error) {
+	v := firstValue
+	tail, d, err := BytesToVarInt64(src)
+	if err != nil {
+		return nil, fmt.Errorf("cannot decode delta value for delta const: %w", err)
+	}
+	if len(tail) > 0 {
+		return nil, fmt.Errorf("unexpected trailing data after delta const (d=%d): %d bytes", d, len(tail))
+	}
+	for itemsCount > 0 {
+		dst = append(dst, v)
+		itemsCount--
+		v += d
+	}
+	return dst, nil
 }
 
 // ExtendListCapacity extends the capacity of the given list.

@@ -214,7 +214,7 @@ func (b *measureProtoBuilder) fillFields(specs []*databasev1.FieldSpec, cb *dump
 		}
 		vt, hasType := cb.FieldTypes[spec.Name]
 		if !hasType {
-			vt = fieldTypeToValueType(spec.FieldType)
+			vt = pbv1.FieldTypeToValueType(spec.FieldType)
 		}
 		if b.fields[fi] == nil || b.fields[fi] == pbv1.NullFieldValue {
 			b.fields[fi] = dumpmeasure.DecodeFieldValue(vt, col[i])
