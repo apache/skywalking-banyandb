@@ -478,7 +478,7 @@ func (t *trace) buildRequestedScanBatch(
 	if phase1Err != nil {
 		return nil, nil, phase1Err
 	}
-	scanTables, extraSegments, widenErr := t.completionTables(tsdb, selected, timeRange, tables)
+	scanTables, extraSegments, widenErr := t.completionTables(tsdb, selected, timeRange, tables, nil)
 	if widenErr != nil {
 		return nil, nil, widenErr
 	}
@@ -494,17 +494,19 @@ func (t *trace) buildRequestedScanBatch(
 // traceCompletionWindow on both sides (see widenTablesForTraceCompletion), so a trace whose spans straddle a segment
 // boundary is returned complete. The widened lookup is skipped when the segments already selected (selected) cover the
 // widened range with no gap, since it could not add a table. tsdb may be nil (e.g. in tests that do not exercise
-// widening), in which case there are no other tables. The caller owns the returned segments.
+// widening), in which case there are no other tables. The caller owns the returned segments. reserve, unless it is nil, is
+// asked for room for the segments before the array that returns them is allocated.
 func (t *trace) completionTables(
 	tsdb storage.TSDB[*tsTable, option],
 	selected []storage.Segment[*tsTable, option],
 	timeRange timestamp.TimeRange,
 	tables []*tsTable,
+	reserve func(segments int) error,
 ) ([]*tsTable, []storage.Segment[*tsTable, option], error) {
 	if tsdb == nil || segmentsCover(selected, traceCompletionRange(timeRange)) {
 		return tables, nil, nil
 	}
-	return widenTablesForTraceCompletion(tsdb, timeRange, tables)
+	return widenTablesForTraceCompletion(tsdb, timeRange, tables, reserve)
 }
 
 // traceCompletionRange returns timeRange extended by traceCompletionWindow on
@@ -563,19 +565,28 @@ func rangesCover(ranges []timestamp.TimeRange, target timestamp.TimeRange) bool 
 // candidate segment whose tables are all already known (typically the
 // already-selected segment itself, re-returned by the widened lookup) is
 // released immediately since it contributes nothing new. TTL-expired segments
-// are excluded the same way the original SelectSegments call excludes them.
+// are excluded the same way the original SelectSegments call excludes them. On
+// an error or a panic every candidate is released (see selectCompletionSegments
+// for reserve).
 func widenTablesForTraceCompletion(
 	tsdb storage.TSDB[*tsTable, option],
 	timeRange timestamp.TimeRange,
 	tables []*tsTable,
+	reserve func(segments int) error,
 ) ([]*tsTable, []storage.Segment[*tsTable, option], error) {
-	candidateSegments, err := tsdb.SelectSegments(traceCompletionRange(timeRange), true)
-	if err != nil {
+	candidateSegments, extraSegments, err := selectCompletionSegments(tsdb, timeRange, reserve)
+	if err != nil || len(candidateSegments) == 0 {
 		return tables, nil, err
 	}
-	if len(candidateSegments) == 0 {
-		return tables, nil, nil
-	}
+	// The candidates before settled are among extraSegments, or their release has been called.
+	settled, handedOver := 0, false
+	defer func() {
+		if !handedOver {
+			// The rest is released also when the release of a kept one panics.
+			defer releaseTraceCompletionSegments(candidateSegments[settled:])
+			releaseTraceCompletionSegments(extraSegments)
+		}
+	}()
 
 	known := make(map[*tsTable]struct{}, len(tables))
 	for _, table := range tables {
@@ -583,7 +594,6 @@ func widenTablesForTraceCompletion(
 	}
 
 	combined := tables
-	extraSegments := make([]storage.Segment[*tsTable, option], 0, len(candidateSegments))
 	for _, segment := range candidateSegments {
 		newTables, _ := segment.Tables()
 		added := false
@@ -595,6 +605,8 @@ func widenTablesForTraceCompletion(
 			combined = append(combined, table)
 			added = true
 		}
+		// Counted before the release, so that a release that panics is not called again by the rollback.
+		settled++
 		if added {
 			extraSegments = append(extraSegments, segment)
 			continue
@@ -605,15 +617,52 @@ func widenTablesForTraceCompletion(
 		// than threading a no-op segment through the rest of the query.
 		segment.DecRef()
 	}
+	handedOver = true
 	return combined, extraSegments, nil
 }
 
+// selectCompletionSegments selects the segments that may complete the traces of timeRange, and returns them with an empty
+// array that has room for every one of them. reserve, unless it is nil, is asked for that room before the array is
+// allocated; the array keeps it, however many of the segments turn out to be redundant. The caller owns the selected
+// segments. On an error or a panic they are released here.
+func selectCompletionSegments(
+	tsdb storage.TSDB[*tsTable, option],
+	timeRange timestamp.TimeRange,
+	reserve func(segments int) error,
+) ([]storage.Segment[*tsTable, option], []storage.Segment[*tsTable, option], error) {
+	candidates, err := tsdb.SelectSegments(traceCompletionRange(timeRange), true)
+	if err != nil || len(candidates) == 0 {
+		return nil, nil, err
+	}
+	handedOver := false
+	defer func() {
+		if !handedOver {
+			releaseTraceCompletionSegments(candidates)
+		}
+	}()
+	if reserve != nil {
+		if err = reserve(len(candidates)); err != nil {
+			return nil, nil, err
+		}
+	}
+	kept := make([]storage.Segment[*tsTable, option], 0, len(candidates))
+	handedOver = true
+	return candidates, kept, nil
+}
+
 // releaseTraceCompletionSegments releases every segment widenTablesForTraceCompletion
-// acquired. Used on Phase 2 scan failure, where the caller never gets a chance
-// to fold these segments into the result's own release path.
+// acquired, for a caller that does not fold them into the result's own release path.
+// A release that panics does not keep the others from being released.
 func releaseTraceCompletionSegments(segments []storage.Segment[*tsTable, option]) {
-	for i := range segments {
-		segments[i].DecRef()
+	releaseEvery(segments, storage.Segment[*tsTable, option].DecRef)
+}
+
+// releaseEvery calls release once on each item, also when the release of one of them panics; the panic then goes on to
+// the caller. The items are released from the last to the first, so no caller may depend on their order.
+func releaseEvery[T any](items []T, release func(T)) {
+	for _, item := range items {
+		// Deferred calls run also while an earlier one panics.
+		defer release(item)
 	}
 }
 
