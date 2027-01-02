@@ -20,8 +20,11 @@ package backup
 import (
 	"bytes"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -147,5 +150,52 @@ func TestNewDeleteCmd(t *testing.T) {
 		if _, err := os.Stat(fp); !os.IsNotExist(err) {
 			t.Errorf("Expected file at %s to be deleted, but it exists", fp)
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestRestoreTimeDirListUsesAzureTransport(t *testing.T) {
+	t.Setenv("AZURE_STORAGE_CONNECTION_STRING", "")
+	const listing = `<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>` +
+		`<Blob><Name>backups/2023-10-12/stream/a</Name></Blob>` +
+		`<Blob><Name>backups/2023-10-13/stream/a</Name></Blob>` +
+		`</Blobs><NextMarker /></EnumerationResults>`
+	var requests []string
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests = append(requests, req.Method+" "+req.URL.Host+" "+req.URL.Query().Get("sig"))
+		resp := &http.Response{StatusCode: http.StatusCreated, Header: http.Header{}, Body: http.NoBody, Request: req}
+		if req.Method == http.MethodGet {
+			resp.StatusCode = http.StatusOK
+			resp.Header.Set("Content-Type", "application/xml")
+			resp.Body = io.NopCloser(strings.NewReader(listing))
+		}
+		return resp, nil
+	})
+
+	cmd := NewRestoreCommandWithAzureTransport(transport)
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{
+		"timedir", "list",
+		"--dest", "azure:///mycontainer/backups",
+		"--azure-account-name", "myaccount",
+		"--azure-sas-token", "sig=test",
+	})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("timedir list error: %v", err)
+	}
+	if want := "Remote time directories:\n2023-10-12\n2023-10-13\n"; out.String() != want {
+		t.Errorf("expected output %q, got %q", want, out.String())
+	}
+	wantRequests := []string{
+		"PUT myaccount.blob.core.windows.net test",
+		"GET myaccount.blob.core.windows.net test",
+	}
+	if !slices.Equal(requests, wantRequests) {
+		t.Errorf("expected requests %q, got %q", wantRequests, requests)
 	}
 }

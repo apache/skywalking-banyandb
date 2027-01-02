@@ -23,11 +23,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
@@ -93,6 +96,11 @@ func NewFS(p string, cfg *config.FsConfig) (remote.FS, error) {
 		return nil, err
 	}
 
+	// The SDK only parses the URL when it sends a request, and that error would hold the SAS token.
+	if _, err = url.Parse(client.URL()); err != nil {
+		return nil, fmt.Errorf("invalid Azure endpoint or SAS token: %w", redactQuery(err))
+	}
+
 	verifier, err := checksum.DefaultSHA256Verifier()
 	if err != nil {
 		return nil, err
@@ -111,15 +119,46 @@ func NewFS(p string, cfg *config.FsConfig) (remote.FS, error) {
 	}, nil
 }
 
+// redactPolicy removes the query from the URL of a failed request, because it holds the SAS token.
+type redactPolicy struct{}
+
+// Do implements policy.Policy.
+func (redactPolicy) Do(req *policy.Request) (*http.Response, error) {
+	resp, err := req.Next()
+	return resp, redactQuery(err)
+}
+
+// redactQuery returns err without the query of the URL it reports.
+func redactQuery(err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	address, _, _ := strings.Cut(urlErr.URL, "?")
+	return &url.Error{Op: urlErr.Op, URL: address, Err: urlErr.Err}
+}
+
 func buildClient(cfg *config.FsConfig) (*azblob.Client, error) {
 	azureCfg := cfg.Azure
+	options := &azblob.ClientOptions{}
+	options.PerRetryPolicies = []policy.Policy{redactPolicy{}}
+	if azureCfg.Transport != nil {
+		options.Transport = &http.Client{Transport: azureCfg.Transport}
+	}
 	endpoint := azureCfg.AzureEndpoint
 	if connStr := os.Getenv("AZURE_STORAGE_CONNECTION_STRING"); connStr != "" {
-		return azblob.NewClientFromConnectionString(connStr, nil)
+		return azblob.NewClientFromConnectionString(connStr, options)
+	}
+
+	if endpoint == "" && azureCfg.AzureAccountName != "" {
+		endpoint = fmt.Sprintf("https://%s.blob.core.windows.net/", azureCfg.AzureAccountName)
 	}
 
 	// Prefer SAS token if supplied
 	if azureCfg.AzureSASToken != "" {
+		if endpoint == "" {
+			return nil, errors.New("missing Azure account name or endpoint for SAS authentication")
+		}
 		// Ensure the token starts without leading "?"
 		sas := strings.TrimPrefix(azureCfg.AzureSASToken, "?")
 		var serviceURL string
@@ -128,14 +167,10 @@ func buildClient(cfg *config.FsConfig) (*azblob.Client, error) {
 		} else {
 			serviceURL = endpoint + "?" + sas
 		}
-		return azblob.NewClientWithNoCredential(serviceURL, nil)
+		return azblob.NewClientWithNoCredential(serviceURL, options)
 	}
 
 	if azureCfg.AzureAccountName != "" && azureCfg.AzureAccountKey != "" {
-		endpoint := azureCfg.AzureEndpoint
-		if endpoint == "" {
-			endpoint = fmt.Sprintf("https://%s.blob.core.windows.net/", azureCfg.AzureAccountName)
-		}
 		cred, err := azblob.NewSharedKeyCredential(
 			azureCfg.AzureAccountName,
 			azureCfg.AzureAccountKey,
@@ -143,7 +178,7 @@ func buildClient(cfg *config.FsConfig) (*azblob.Client, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid shared key credential: %w", err)
 		}
-		return azblob.NewClientWithSharedKeyCredential(endpoint, cred, nil)
+		return azblob.NewClientWithSharedKeyCredential(endpoint, cred, options)
 	}
 
 	return nil, errors.New("no Azure credentials found: set AZURE_STORAGE_CONNECTION_STRING, sas_token, or account_name+account_key")
