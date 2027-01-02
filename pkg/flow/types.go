@@ -93,6 +93,8 @@ type AggregationOpFactory func() AggregationOp
 type StreamRecord struct {
 	data interface{}
 	ts   int64
+	// reopening is set by a window, see Reopening.
+	reopening uint64
 }
 
 // NewStreamRecord returns a StreamRecord with data and timestamp.
@@ -125,6 +127,18 @@ func (sr StreamRecord) WithNewData(data interface{}) StreamRecord {
 		ts:   sr.ts,
 		data: data,
 	}
+}
+
+// WithReopening sets the number that Reopening returns.
+func (sr StreamRecord) WithReopening(reopening uint64) StreamRecord {
+	sr.reopening = reopening
+	return sr
+}
+
+// Reopening tells the states of a window apart. It is 0 for a snapshot of its first state. If an element opens the window
+// again after it was evicted, the new state doesn't include the former one and has another number.
+func (sr StreamRecord) Reopening() uint64 {
+	return sr.reopening
 }
 
 // TimestampMillis returns the timestamp in millisecond.

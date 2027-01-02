@@ -34,7 +34,8 @@ import (
 )
 
 // BenchmarkMergeTopNParts merges two parts whose rows all share their series and timestamps, the worst case.
-// "covered" rows have no tags, as the ones of a rule that one liaison ranks. "split" rows have them.
+// "covered" rows have no tags, as the ones of a rule that one liaison ranks. "split" rows have them, and the rows of each
+// part come from another liaison.
 func BenchmarkMergeTopNParts(b *testing.B) {
 	const series, windows = 10, 10
 	for _, entries := range []int{100, 1000} {
@@ -75,7 +76,9 @@ func BenchmarkMergeTopNParts(b *testing.B) {
 func benchTopNPart(b *testing.B, fileSystem fs.FileSystem, root string, partID uint64, series, windows, entries int, withTags bool) *partWrapper {
 	schema := GetTopNSchema(GetTopNSchemaMetadata("g"))
 	locator, _ := partition.ParseIndexRuleLocators(schema.GetEntity(), schema.GetTagFamilies(), nil, false)
-	params := (&TopNParameters{Limit: 1000, FieldType: databasev1.FieldType_FIELD_TYPE_INT}).String()
+	params := (&TopNParameters{
+		Limit: 1000, FieldType: databasev1.FieldType_FIELD_TYPE_INT, Rankings: []TopNRanking{{ID: fmt.Sprintf("10.0.0.%d:17912@1767312000123456789", partID)}},
+	}).String()
 	dest := &dataPointsInTable{}
 	str := func(s string) *modelv1.TagValue {
 		return &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: s}}}

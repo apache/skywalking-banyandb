@@ -132,7 +132,7 @@ func TestBlockCursor_MergeTopNResult(t *testing.T) {
 				},
 			}
 
-			bc.mergeTopNResult(result, storedIndexValue, tt.topN, tt.sort, databasev1.FieldType_FIELD_TYPE_INT)
+			bc.mergeTopNResult(result, storedIndexValue, tt.topN, tt.sort, databasev1.FieldType_FIELD_TYPE_INT, nil)
 
 			tagValue := result.TagFamilies[0].Tags[0].Values[0]
 			require.Equal(t, expectedTagValue, tagValue.GetStr().GetValue())
@@ -314,7 +314,7 @@ func TestBlockCursor_MergeTopNResult_Float64(t *testing.T) {
 				},
 			}
 
-			bc.mergeTopNResult(result, storedIndexValue, tt.topN, tt.sort, databasev1.FieldType_FIELD_TYPE_FLOAT)
+			bc.mergeTopNResult(result, storedIndexValue, tt.topN, tt.sort, databasev1.FieldType_FIELD_TYPE_FLOAT, nil)
 
 			tagValue := result.TagFamilies[0].Tags[0].Values[0]
 			require.Equal(t, expectedTagValue, tagValue.GetStr().GetValue())

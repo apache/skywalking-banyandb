@@ -394,6 +394,8 @@ type topNStreamingProcessor[K streaming.TopSortKey] struct {
 	closed        bool
 	// splitGroups tells that a group can span shards which other liaisons rank.
 	splitGroups bool
+	// startTime tells the rankings of this processor from those of a former one on the same node, which are lost.
+	startTime int64
 }
 
 func newTopNStreamingProcessor[K streaming.TopSortKey](
@@ -422,7 +424,18 @@ func newTopNStreamingProcessor[K streaming.TopSortKey](
 		pipeline:      pipeline,
 		nodeID:        nodeID,
 		shardNum:      shardNum,
+		startTime:     time.Now().UnixNano(),
 	}
+}
+
+// rankingID identifies the window state that a record is a snapshot of. A later snapshot of the same state has all it
+// knows, so it can replace this one. That is not true after the state was lost: on a restart, or if a window is opened again.
+func (t *topNStreamingProcessor[K]) rankingID(record flow.StreamRecord) string {
+	id := t.nodeID + "@" + strconv.FormatInt(t.startTime, 10)
+	if reopening := record.Reopening(); reopening > 0 {
+		id += "#" + strconv.FormatUint(reopening, 10)
+	}
+	return id
 }
 
 func (t *topNStreamingProcessor[K]) In() chan<- flow.StreamRecord {
@@ -590,7 +603,9 @@ func (t *topNStreamingProcessor[K]) writeStreamRecord(record flow.StreamRecord, 
 		// which several liaisons can rank needs that. The others leave them out and don't pay for it.
 		resultTags := &modelv1.TagFamilyForWrite{}
 		if t.splitGroups && shardNum > 1 {
-			resultTags.Tags = entityValues
+			params.Rankings = []TopNRanking{{ID: t.rankingID(record)}}
+			resultTags.Tags = slices.Clone(entityValues)
+			resultTags.Tags[3] = &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: params.String()}}}
 		}
 		buf = buf[:0]
 		if buf, err = topNValue.marshal(buf); err != nil {

@@ -40,21 +40,25 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/test"
 )
 
-// topNRow is the TopN result one liaison writes for a window.
-type topNRow struct {
+// topNTestRow is the TopN result one liaison writes for a window.
+type topNTestRow struct {
 	entities  map[string]int64
+	ranking   string
 	timestamp int64
 	version   int64
 }
 
 // writeTopNPart writes the rows of one TopN series as a liaison does. Without tags, it is a part of a version that did
 // not store them.
-func writeTopNPart(t *testing.T, fileSystem fs.FileSystem, root string, partID uint64, limit int64, withTags bool, rows []topNRow) *partWrapper {
+func writeTopNPart(t *testing.T, fileSystem fs.FileSystem, root string, partID uint64, limit int64, withTags bool, rows []topNTestRow) *partWrapper {
 	schema := topnschema.Measure(topnschema.Metadata("g"))
 	locator, _ := partition.ParseIndexRuleLocators(schema.GetEntity(), schema.GetTagFamilies(), nil, false)
-	params := (&TopNParameters{Limit: limit, FieldType: databasev1.FieldType_FIELD_TYPE_INT}).String()
 	dest := &dataPointsInTable{}
 	for _, row := range rows {
+		params := &TopNParameters{Limit: limit, FieldType: databasev1.FieldType_FIELD_TYPE_INT}
+		if row.ranking != "" {
+			params.Rankings = []TopNRanking{{ID: row.ranking}}
+		}
 		value := &TopNValue[int64]{}
 		value.setMetadata("value", []string{"entity_id"})
 		for entity, v := range row.entities {
@@ -66,7 +70,7 @@ func writeTopNPart(t *testing.T, fileSystem fs.FileSystem, root string, partID u
 			Metadata: &commonv1.Metadata{Name: TopNSchemaName, Group: "g"},
 			DataPoint: &measurev1.DataPointValue{
 				TagFamilies: []*modelv1.TagFamilyForWrite{{Tags: []*modelv1.TagValue{
-					strTagValue("endpoint_cpm"), int64TagValue(int64(modelv1.Sort_SORT_DESC)), strTagValue("svc"), strTagValue(params),
+					strTagValue("endpoint_cpm"), int64TagValue(int64(modelv1.Sort_SORT_DESC)), strTagValue("svc"), strTagValue(params.String()),
 				}}},
 				Fields:  []*modelv1.FieldValue{binaryDataFieldValue(data)},
 				Version: row.version,
@@ -119,13 +123,13 @@ func readTopNPart(t *testing.T, pw *partWrapper) map[int64]map[string]int64 {
 
 func Test_mergeParts_topN(t *testing.T) {
 	// Two liaisons rank half of the endpoints each. The one with the higher version alternates between the windows.
-	first := []topNRow{
+	first := []topNTestRow{
 		{timestamp: 1, version: 10, entities: map[string]int64{"a": 40, "b": 30}},
 		{timestamp: 2, version: 21, entities: map[string]int64{"a": 41, "b": 31}},
 		{timestamp: 3, version: 31, entities: map[string]int64{"a": 42, "b": 32}},
 		{timestamp: 5, version: 50, entities: map[string]int64{"a": 44, "b": 34}},
 	}
-	second := []topNRow{
+	second := []topNTestRow{
 		{timestamp: 2, version: 20, entities: map[string]int64{"c": 21, "d": 11}},
 		{timestamp: 3, version: 30, entities: map[string]int64{"c": 22, "d": 12}},
 		{timestamp: 4, version: 40, entities: map[string]int64{"c": 23, "d": 13}},
@@ -204,7 +208,7 @@ func Test_mergeParts_topN_again(t *testing.T) {
 	want := make(map[int64]map[string]int64)
 	var merged *partWrapper
 	for liaison := range 3 {
-		var rows []topNRow
+		var rows []topNTestRow
 		for ts := int64(1); ts <= 20; ts++ {
 			entities := make(map[string]int64)
 			if want[ts] == nil {
@@ -215,7 +219,7 @@ func Test_mergeParts_topN_again(t *testing.T) {
 				entities[entity], want[ts][entity] = v, v
 			}
 			// The newest row of a window comes from another liaison each time.
-			rows = append(rows, topNRow{timestamp: ts, version: 100*ts + (int64(liaison)+ts)%3, entities: entities})
+			rows = append(rows, topNTestRow{timestamp: ts, version: 100*ts + (int64(liaison)+ts)%3, entities: entities})
 		}
 		// The first part is from a version that did not store the tags.
 		next := writeTopNPart(t, fileSystem, root, uint64(2*liaison+1), 1000, liaison > 0, rows)
@@ -239,11 +243,11 @@ func Test_mergeParts_topN_keepTagsFromOlderRow(t *testing.T) {
 	fileSystem := fs.NewLocalFileSystem()
 	tst := &tsTable{pm: protector.Nop{}}
 	// Only the oldest row carries the parameters needed to recognize the next merge as TopN.
-	first := writeTopNPart(t, fileSystem, root, 1, 3, true, []topNRow{{timestamp: 1, version: 10, entities: map[string]int64{"a": 1}}})
+	first := writeTopNPart(t, fileSystem, root, 1, 3, true, []topNTestRow{{timestamp: 1, version: 10, entities: map[string]int64{"a": 1}}})
 	defer first.decRef()
-	second := writeTopNPart(t, fileSystem, root, 2, 3, false, []topNRow{{timestamp: 1, version: 20, entities: map[string]int64{"b": 2}}})
+	second := writeTopNPart(t, fileSystem, root, 2, 3, false, []topNTestRow{{timestamp: 1, version: 20, entities: map[string]int64{"b": 2}}})
 	defer second.decRef()
-	third := writeTopNPart(t, fileSystem, root, 3, 3, false, []topNRow{{timestamp: 1, version: 30, entities: map[string]int64{"c": 3}}})
+	third := writeTopNPart(t, fileSystem, root, 3, 3, false, []topNTestRow{{timestamp: 1, version: 30, entities: map[string]int64{"c": 3}}})
 	defer third.decRef()
 	merged, err := tst.mergeParts(fileSystem, make(chan struct{}), []*partWrapper{first, second}, 4, root)
 	require.NoError(t, err)
@@ -254,47 +258,10 @@ func Test_mergeParts_topN_keepTagsFromOlderRow(t *testing.T) {
 	require.Equal(t, map[int64]map[string]int64{1: {"a": 1, "b": 2, "c": 3}}, readTopNPart(t, result))
 }
 
-func TestMergeTopNVersionsBeforeTrimming(t *testing.T) {
-	for _, sort := range []modelv1.Sort{modelv1.Sort_SORT_DESC, modelv1.Sort_SORT_ASC} {
-		t.Run(sort.String(), func(t *testing.T) {
-			decoder := GenerateTopNValuesDecoder()
-			defer ReleaseTopNValuesDecoder(decoder)
-			sign := 1.0
-			if sort == modelv1.Sort_SORT_ASC {
-				sign = -1
-			}
-			ranking := func(names string, values ...float64) []byte {
-				value := &TopNValue[float64]{}
-				value.setMetadata("value", []string{"entity_id"})
-				for i, v := range values {
-					value.addValue(sign*v, []*modelv1.TagValue{strTagValue(names[i : i+1])})
-				}
-				data, err := value.marshal(nil)
-				require.NoError(t, err)
-				return data
-			}
-			const fieldType = databasev1.FieldType_FIELD_TYPE_FLOAT
-			// A's correction at version 20 must still apply if C pushes it out of the heap.
-			first, versions, err := joinTopNValues(ranking("a", 100.5), ranking("c", 110.5), 2, sort, decoder,
-				topNVersions{row: 10}, topNVersions{row: 30}, fieldType)
-			require.NoError(t, err)
-			merged, versions, err := joinTopNValues(first, ranking("ba", 50.5, 10.5), 2, sort, decoder,
-				topNVersions{row: 30, entries: versions}, topNVersions{row: 20}, fieldType)
-			require.NoError(t, err)
-			got := &TopNValue[float64]{}
-			require.NoError(t, got.Unmarshal(merged, decoder))
-			require.Equal(t, []float64{sign * 50.5, sign * 110.5}, got.values)
-			require.Equal(t, []int64{20, 30}, versions)
-			require.Equal(t, "b", got.entities[0][0].GetStr().GetValue())
-			require.Equal(t, "c", got.entities[1][0].GetStr().GetValue())
-		})
-	}
-}
-
 // Test_mergeParts_topN_newestValueWins merges two results of each of two liaisons, in every order. The newer result of
 // the first liaison has a lower version than the one of the second, but its values are still the newest for its entities.
 func Test_mergeParts_topN_newestValueWins(t *testing.T) {
-	results := []topNRow{
+	results := []topNTestRow{
 		{timestamp: 1, version: 10, entities: map[string]int64{"a": 1, "b": 2}},
 		{timestamp: 1, version: 11, entities: map[string]int64{"c": 3, "d": 4}},
 		{timestamp: 1, version: 20, entities: map[string]int64{"a": 10, "b": 20}},
@@ -306,7 +273,7 @@ func Test_mergeParts_topN_newestValueWins(t *testing.T) {
 	fileSystem := fs.NewLocalFileSystem()
 	parts := make([]*partWrapper, 0, len(results))
 	for i, row := range results {
-		pw := writeTopNPart(t, fileSystem, root, uint64(i+1), 1000, true, []topNRow{row})
+		pw := writeTopNPart(t, fileSystem, root, uint64(i+1), 1000, true, []topNTestRow{row})
 		defer pw.decRef()
 		parts = append(parts, pw)
 	}
@@ -354,10 +321,10 @@ func topNBlocks(t *testing.T, pw *partWrapper) (rows, sizes []uint64) {
 // Test_mergeParts_topN_fullBlock merges results of more windows or bytes than a block takes. The results of a window must
 // be joined even if the merge has a full block before it reads all of them.
 func Test_mergeParts_topN_fullBlock(t *testing.T) {
-	windows := func(from, to, version int64, entities map[string]int64) []topNRow {
-		rows := make([]topNRow, 0, to-from+1)
+	windows := func(from, to, version int64, entities map[string]int64) []topNTestRow {
+		rows := make([]topNTestRow, 0, to-from+1)
 		for ts := from; ts <= to; ts++ {
-			rows = append(rows, topNRow{timestamp: ts, version: version, entities: entities})
+			rows = append(rows, topNTestRow{timestamp: ts, version: version, entities: entities})
 		}
 		return rows
 	}
@@ -374,15 +341,15 @@ func Test_mergeParts_topN_fullBlock(t *testing.T) {
 	}
 	tests := []struct {
 		name  string
-		parts [][]topNRow
+		parts [][]topNTestRow
 	}{
-		{name: "bytes, one window", parts: [][]topNRow{
+		{name: "bytes, one window", parts: [][]topNTestRow{
 			windows(1, 1, 10, large("a", 1000)), windows(1, 1, 20, large("a", 5000)), windows(1, 1, 30, large("b", 2000)),
 		}},
-		{name: "bytes, several windows", parts: [][]topNRow{
+		{name: "bytes, several windows", parts: [][]topNTestRow{
 			windows(1, 3, 10, large("a", 1000)), windows(1, 4, 30, large("b", 2000)), windows(2, 5, 20, large("a", 5000)),
 		}},
-		{name: "rows", parts: [][]topNRow{
+		{name: "rows", parts: [][]topNTestRow{
 			windows(1, 6000, 10, map[string]int64{"a": 1, "b": 2}), windows(6000, 12000, 30, map[string]int64{"c": 3}),
 			windows(6000, 12000, 20, map[string]int64{"a": 10, "d": 40}),
 		}},

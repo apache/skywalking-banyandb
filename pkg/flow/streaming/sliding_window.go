@@ -103,6 +103,11 @@ type tumblingTimeWindows struct {
 	// awaitedResults counts the results to be taken before the next flush: those of the last flush and the ones before.
 	awaitedResults int
 	timerMu        sync.Mutex
+	// evictedUpTo is the start of the newest window that has been evicted, if hasEvicted.
+	evictedUpTo int64
+	// reopenings counts the windows that were possibly opened before.
+	reopenings uint64
+	hasEvicted bool
 	// flushRequested tells that at least one window is pending.
 	flushRequested bool
 }
@@ -110,6 +115,8 @@ type tumblingTimeWindows struct {
 // windowState is the value of a window in the cache.
 type windowState struct {
 	aggregation flow.AggregationOp
+	// reopening is not 0 if the window was possibly opened before, see flow.StreamRecord.
+	reopening uint64
 	// pending is set when a trigger requests to flush the window. The pending windows are flushed together, at
 	// most once per flushCooldown: elements of several windows can arrive mixed, and then nearly each is a trigger.
 	pending bool
@@ -133,7 +140,8 @@ func (s *tumblingTimeWindows) Setup(_ context.Context) (err error) {
 			for len(s.results) >= s.windowCount {
 				s.sendResult()
 			}
-			flushed := s.flushSnapshot(key.(timeWindow), value.(*windowState).aggregation)
+			flushed := s.flushSnapshot(key.(timeWindow), value.(*windowState))
+			s.evictedUpTo, s.hasEvicted = max(s.evictedUpTo, key.(timeWindow).start), true
 			if s.l != nil {
 				if e := s.l.Debug(); e.Enabled() {
 					e.Stringer("window", key.(timeWindow)).Bool("flushed", flushed).Msg("evict window on lru cache is full")
@@ -151,11 +159,11 @@ func (s *tumblingTimeWindows) Setup(_ context.Context) (err error) {
 	return
 }
 
-func (s *tumblingTimeWindows) flushSnapshot(w timeWindow, snapshot flow.AggregationOp) bool {
-	if !snapshot.Dirty() {
+func (s *tumblingTimeWindows) flushSnapshot(w timeWindow, state *windowState) bool {
+	if !state.aggregation.Dirty() {
 		return false
 	}
-	s.results = append(s.results, flow.NewStreamRecord(snapshot.Snapshot(), w.start))
+	s.results = append(s.results, flow.NewStreamRecord(state.aggregation.Snapshot(), w.start).WithReopening(state.reopening))
 	return true
 }
 
@@ -225,7 +233,7 @@ func (s *tumblingTimeWindows) flushPendingWindows() {
 			continue
 		}
 		state.pending = false
-		flushed := s.flushSnapshot(w, state.aggregation)
+		flushed := s.flushSnapshot(w, state)
 		anyFlushed = anyFlushed || flushed
 		if s.l != nil {
 			if e := s.l.Debug(); e.Enabled() {
@@ -290,6 +298,10 @@ func (s *tumblingTimeWindows) process(elem flow.StreamRecord) {
 		state.aggregation.Add([]flow.StreamRecord{elem})
 	} else {
 		state = &windowState{aggregation: s.aggregationFactory()}
+		if s.hasEvicted && tw.start <= s.evictedUpTo {
+			s.reopenings++
+			state.reopening = s.reopenings
+		}
 		state.aggregation.Add([]flow.StreamRecord{elem})
 		s.snapshots.Add(tw, state)
 		s.newestWindow = s.newestCachedWindow()

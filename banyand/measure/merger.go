@@ -672,6 +672,13 @@ func (b *blockPointer) hasTopNParameters(row int) bool {
 	return isTopNBlock(b) && len(b.tagFamilies[0].columns) >= 4 && len(b.tagFamilies[0].columns[3].values[row]) > 0
 }
 
+func (b *blockPointer) topNRankings(row int) []TopNRanking {
+	if !b.hasTopNParameters(row) {
+		return nil
+	}
+	return parseTopNRankings(b.tagFamilies[0].columns[3].values[row])
+}
+
 func parseTopNMeta(b *blockPointer) (modelv1.Sort, int32, databasev1.FieldType, error) {
 	tf := b.tagFamilies[0]
 
