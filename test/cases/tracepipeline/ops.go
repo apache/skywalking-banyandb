@@ -28,6 +28,8 @@ import (
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	schemav1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/schema/v1"
+	"github.com/apache/skywalking-banyandb/pkg/test/flags"
 )
 
 // RegisterSamplerRuntime writes a TracePipelineConfig onto the named group via
@@ -70,8 +72,21 @@ func applyPipelineConfig(ctx context.Context, conn *grpclib.ClientConn, group st
 
 	updateCtx, updateCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer updateCancel()
-	_, updateErr := client.Update(updateCtx, &databasev1.GroupRegistryServiceUpdateRequest{Group: grp})
+	updateResp, updateErr := client.Update(updateCtx, &databasev1.GroupRegistryServiceUpdateRequest{Group: grp})
 	gm.Expect(updateErr).NotTo(gm.HaveOccurred(), "UpdateGroup %q with pipeline=%v", group, cfg != nil)
+
+	// The data node loads the samplers when it applies the group change, after
+	// Update has returned. A merge that runs before then is not filtered, and the
+	// merged part is not sampled again by a later hot merge, so wait here.
+	awaitCtx, awaitCancel := context.WithTimeout(ctx, flags.EventuallyTimeout)
+	defer awaitCancel()
+	awaitResp, awaitErr := schemav1.NewSchemaBarrierServiceClient(conn).AwaitRevisionApplied(awaitCtx, &schemav1.AwaitRevisionAppliedRequest{
+		MinRevision: updateResp.GetModRevision(),
+		Timeout:     durationpb.New(flags.EventuallyTimeout),
+	})
+	gm.Expect(awaitErr).NotTo(gm.HaveOccurred(), "await revision %d of group %q", updateResp.GetModRevision(), group)
+	gm.Expect(awaitResp.GetApplied()).To(gm.BeTrue(), "group %q revision %d not applied; laggards=%v",
+		group, updateResp.GetModRevision(), awaitResp.GetLaggards())
 }
 
 // Fixture builders.
