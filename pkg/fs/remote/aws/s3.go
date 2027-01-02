@@ -23,27 +23,38 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
 	config2 "github.com/apache/skywalking-banyandb/pkg/fs/remote/config"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
 // todo: Maybe we can bring in minio, oss
 type s3FS struct {
 	client            *s3.Client
+	transferClient    *transfermanager.Client
+	l                 *logger.Logger
 	bucket            string
 	basePath          string
 	checksumAlgorithm types.ChecksumAlgorithm
 	storageClass      types.StorageClass
+	rateLimitMu       sync.Mutex
+	rateLimited       bool
+	quotaExceeded     bool
 }
+
+var _ remote.StatFS = (*s3FS)(nil)
 
 // NewFS creates a new instance of the file system for accessing S3 storage.
 func NewFS(path string, userConfig *config2.FsConfig) (remote.FS, error) {
@@ -68,10 +79,14 @@ func NewFSWithContext(ctx context.Context, path string, userConfig *config2.FsCo
 		return nil, err
 	}
 
+	client := newS3Client(awsCfg, userConfig.S3)
 	fs := &s3FS{
-		client:   newS3Client(awsCfg, userConfig.S3),
-		bucket:   bucket,
-		basePath: basePath,
+		client:            client,
+		transferClient:    newTransferClient(client),
+		l:                 logger.GetLogger("remote", "s3"),
+		bucket:            bucket,
+		basePath:          basePath,
+		checksumAlgorithm: types.ChecksumAlgorithmCrc32c,
 	}
 
 	if userConfig.S3.S3ChecksumAlgorithm != "" {
@@ -99,6 +114,7 @@ func loadAWSConfig(ctx context.Context, s3Cfg *config2.S3Config) (aws.Config, er
 
 func newS3Client(awsCfg aws.Config, s3Cfg *config2.S3Config) *s3.Client {
 	return s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		o.Retryer = newS3Retryer()
 		if s3Cfg.Endpoint != "" {
 			o.BaseEndpoint = aws.String(s3Cfg.Endpoint)
 		}
@@ -147,20 +163,91 @@ func (s *s3FS) getFullPath(p string) string {
 	return path.Join(s.basePath, p)
 }
 
-func (s *s3FS) Upload(ctx context.Context, path string, data io.Reader) error {
+func (s *s3FS) logger() *logger.Logger {
+	if s.l != nil {
+		return s.l
+	}
+	return logger.GetLogger("remote", "s3")
+}
+
+func (s *s3FS) handleError(operation string, err error) error {
+	if err == nil {
+		s.rateLimitMu.Lock()
+		s.rateLimited = false
+		s.quotaExceeded = false
+		s.rateLimitMu.Unlock()
+		return nil
+	}
+	wrapped := wrapS3Error(err)
+	statusCode := httpStatusCode(err)
+	if isQuotaExceeded(err) {
+		s.rateLimitMu.Lock()
+		shouldAlert := !s.quotaExceeded
+		s.quotaExceeded = true
+		s.rateLimitMu.Unlock()
+		if shouldAlert {
+			s.logger().Error().
+				Str("target", s.bucket).
+				Str("operation", operation).
+				Int("status_code", statusCode).
+				Err(wrapped).
+				Msg("remote s3 quota exceeded")
+		}
+		return wrapped
+	}
+	if isRateLimited(err) {
+		s.rateLimitMu.Lock()
+		shouldAlert := !s.rateLimited
+		s.rateLimited = true
+		s.rateLimitMu.Unlock()
+		if shouldAlert {
+			s.logger().Warn().
+				Str("target", s.bucket).
+				Str("operation", operation).
+				Int("status_code", statusCode).
+				Err(wrapped).
+				Msg("remote s3 rate-limited")
+		}
+		return wrapped
+	}
+	return wrapped
+}
+
+// Stat returns object metadata from S3 HeadObject.
+// HeadObject returns a plain base64 ChecksumCRC32C for single-PUT objects (< 16 MiB)
+// and S3's composite "<base64>-<partCount>" for multipart objects (>= 16 MiB), along
+// with PartSize from the recorded x-amz-meta-banyandb-part-size metadata when present.
+// Callers verify pre-pruning durability by checking both Size and ChecksumCRC32C
+// (plain for single PUTs, composite computed with PartSize for multipart objects).
+func (s *s3FS) Stat(ctx context.Context, path string) (remote.ObjectInfo, error) {
 	key := s.getFullPath(path)
 
-	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:            aws.String(s.bucket),
-		Key:               aws.String(key),
-		Body:              data,
-		ChecksumAlgorithm: s.checksumAlgorithm,
-		StorageClass:      s.storageClass,
+	resp, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket:       aws.String(s.bucket),
+		Key:          aws.String(key),
+		ChecksumMode: types.ChecksumModeEnabled,
 	})
 	if err != nil {
-		return err
+		return remote.ObjectInfo{}, s.handleError("Stat", err)
 	}
-	return nil
+	_ = s.handleError("Stat", nil)
+
+	checksum := aws.ToString(resp.ChecksumCRC32C)
+	var partSize int64
+	if strings.Contains(checksum, "-") {
+		if raw, ok := resp.Metadata[partSizeMetadataKey]; ok {
+			if parsed, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil && parsed > 0 {
+				partSize = parsed
+			}
+		}
+	}
+
+	return remote.ObjectInfo{
+		Size:           aws.ToInt64(resp.ContentLength),
+		ETag:           aws.ToString(resp.ETag),
+		ChecksumCRC32C: checksum,
+		PartSize:       partSize,
+	}, nil
 }
 
 func (s *s3FS) Download(ctx context.Context, path string) (io.ReadCloser, error) {
@@ -171,8 +258,9 @@ func (s *s3FS) Download(ctx context.Context, path string) (io.ReadCloser, error)
 		ChecksumMode: types.ChecksumModeEnabled,
 	})
 	if err != nil {
-		return nil, err
+		return nil, s.handleError("Download", err)
 	}
+	_ = s.handleError("Download", nil)
 	return resp.Body, nil
 }
 
@@ -188,7 +276,7 @@ func (s *s3FS) List(ctx context.Context, prefix string) ([]string, error) {
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			return nil, err
+			return nil, s.handleError("List", err)
 		}
 
 		for _, obj := range page.Contents {
@@ -199,6 +287,7 @@ func (s *s3FS) List(ctx context.Context, prefix string) ([]string, error) {
 			files = append(files, key)
 		}
 	}
+	_ = s.handleError("List", nil)
 	return files, nil
 }
 
@@ -208,7 +297,7 @@ func (s *s3FS) Delete(ctx context.Context, path string) error {
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(key),
 	})
-	return err
+	return s.handleError("Delete", err)
 }
 
 func (s *s3FS) Close() error {
