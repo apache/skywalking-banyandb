@@ -95,6 +95,14 @@ func (ttfm *timestampTagFilterMatcher) Match(tags []*modelv1.Tag) (bool, error) 
 	return false, nil
 }
 
+// ScratchBytes is what the delegate takes to match tags beyond the tags themselves.
+func (ttfm *timestampTagFilterMatcher) ScratchBytes(tags []*modelv1.Tag) uint64 {
+	if sizer, ok := ttfm.delegate.(scratchSizer); ok {
+		return sizer.ScratchBytes(tags)
+	}
+	return 0
+}
+
 func (ttfm *timestampTagFilterMatcher) GetDecoder() model.TagValueDecoder {
 	return ttfm.decoder
 }
@@ -893,6 +901,10 @@ func mustDecodeTagValueAndArray(valueType pbv1.ValueType, value []byte, valueArr
 		return binaryDataTagValue(value)
 	case pbv1.ValueTypeInt64Arr:
 		var values []int64
+		// The slices are made at their size, so they take what their rows were priced at and no more.
+		if count := max(len(valueArr), len(value)/8); count > 0 {
+			values = make([]int64, 0, count)
+		}
 		if valueArr != nil {
 			for _, v := range valueArr {
 				values = append(values, convert.BytesToInt64(v))
@@ -905,6 +917,10 @@ func mustDecodeTagValueAndArray(valueType pbv1.ValueType, value []byte, valueArr
 		return int64ArrTagValue(values)
 	case pbv1.ValueTypeStrArr:
 		var values []string
+		// Every element of a stored array ends with a delimiter.
+		if count := max(len(valueArr), bytes.Count(value, []byte{encoding.EntityDelimiter})); count > 0 {
+			values = make([]string, 0, count)
+		}
 		if valueArr != nil {
 			for _, v := range valueArr {
 				values = append(values, string(v))

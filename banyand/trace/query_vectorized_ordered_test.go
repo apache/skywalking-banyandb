@@ -62,7 +62,9 @@ type orderedSpan struct {
 	traceID string
 	spanID  string
 	// body is the content of the span. It is made of the span ID when it is empty.
-	body     string
+	body string
+	// tag is the value of strTag. It is the span ID when it is empty.
+	tag      string
 	series   common.SeriesID
 	duration int64
 }
@@ -121,11 +123,12 @@ func (f *orderedFixture) write(t testing.TB, spans []orderedSpan) {
 			data.timestamps = append(data.timestamps, row.at.UnixNano())
 			data.spanIDs = append(data.spanIDs, row.spanID)
 			data.spans = append(data.spans, []byte(cmp.Or(row.body, "body of "+row.spanID)))
-			data.tags = append(data.tags, []*tagValue{{tag: "strTag", valueType: pbv1.ValueTypeStr, value: []byte(row.spanID)}})
+			strTag := []byte(cmp.Or(row.tag, row.spanID))
+			data.tags = append(data.tags, []*tagValue{{tag: "strTag", valueType: pbv1.ValueTypeStr, value: strTag}})
 			for name, key := range map[string]int64{orderedTimestampIndex: row.at.UnixNano(), orderedDurationIndex: row.duration} {
 				request := sidx.WriteRequest{
 					Data: encodeTraceIDForTest(row.traceID), SeriesID: row.series, Key: key,
-					Tags: []sidx.Tag{{Name: "strTag", Value: []byte(row.spanID), ValueType: pbv1.ValueTypeStr}},
+					Tags: []sidx.Tag{{Name: "strTag", Value: strTag, ValueType: pbv1.ValueTypeStr}},
 				}
 				if name == orderedDurationIndex {
 					request.Tags = append(request.Tags, sidx.Tag{

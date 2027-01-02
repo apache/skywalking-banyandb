@@ -32,10 +32,8 @@ import (
 
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
-	pkgbytes "github.com/apache/skywalking-banyandb/pkg/bytes"
 	"github.com/apache/skywalking-banyandb/pkg/compress/zstd"
 	"github.com/apache/skywalking-banyandb/pkg/encoding"
-	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
@@ -48,9 +46,33 @@ const (
 	defaultSpanBatchRows  = 256
 	defaultSpanBatchBytes = 1 << 20
 	// spanStreamBaseBytes and spanStreamPartBytes reserve the retained metadata of a stream: the block cursor, the decode
-	// buffers' headers, and the primary-block metadata of each part it walks.
+	// buffers' headers, the schema tag types, and the primary-block metadata of each part it walks. Tag types that take more
+	// than the base are charged in full.
 	spanStreamBaseBytes = 16 << 10
 	spanStreamPartBytes = 8 << 10
+	// spanStreamSelectionBytes prices what selecting the parts takes for each part of the view, selected or not: the entries of
+	// the part lists and the room a growing list has spare. spanStreamSchemaTagBytes prices an entry of the schema tag types.
+	// spanStreamTagBytes prices what a projected tag takes in the lists and maps of a block, whether the block has it or not.
+	spanStreamSelectionBytes = 128
+	spanStreamSchemaTagBytes = 64
+	spanStreamTagBytes       = 192
+	// undeclaredPrimaryBytes is the size below which the encoder leaves the content size out of a frame.
+	undeclaredPrimaryBytes = 256
+	// blockMetadataBytes and blockMetadataTagBytes estimate the memory of the metadata of one block, and of each tag of its
+	// part: every entry has maps of the tag types and of the tag blocks, which have room for several tags even when there is one.
+	blockMetadataBytes    = 640
+	blockMetadataTagBytes = 128
+	// spanIDScratchBytes prices what decoding the span IDs of a block takes for a row, apart from what the block keeps: a slice
+	// header, and the length both as it is stored, which takes up to eight bytes, and as it is decoded.
+	spanIDScratchBytes = 40
+	// int64ScratchBytes and float64ScratchBytes price what decoding a numeric tag takes for a row: the value and the arrays it
+	// is decoded through. The stored size tells nothing about them, and the decoder bound does not limit them.
+	int64ScratchBytes   = 16
+	float64ScratchBytes = 24
+	// columnScratchBytes prices, for a row of a stored tag, the length table or the dictionary runs and indices it is decoded
+	// through. bodyScratchBytes prices the length table of the span bodies for a row.
+	columnScratchBytes = 32
+	bodyScratchBytes   = 16
 	// spanCellOverhead estimates the objects a converted tag value needs on top of its content: the TagValue, its oneof wrapper
 	// and the scalar message (120 bytes), the pointer of the column slice and the slice header of the column.
 	spanCellOverhead = 152
@@ -132,7 +154,9 @@ type spanStream struct {
 	// retained is the charge of the row arrays of the decoded block, which keep their capacity until the stream is closed.
 	retained *query.HeldCharge
 	// pending is the batch being filled. The stream owns it until Next returns it, so Close refunds it after a panic.
-	pending    *model.TraceSpanBatch
+	pending *model.TraceSpanBatch
+	// wants reports whether a block with these span IDs holds a row the caller looks at. Nil takes every block.
+	wants      func(spanIDs []string) bool
 	primary    *primaryBlockBudget
 	schemaTags map[string]pbv1.ValueType
 	segments   []storage.Segment[*tsTable, option]
@@ -150,14 +174,27 @@ type spanStream struct {
 }
 
 func (s *spanStream) start(t *trace) error {
-	s.schemaTags = make(map[string]pbv1.ValueType)
-	for _, tag := range t.schema.GetTags() {
+	var partCount int
+	for _, snap := range s.snapshots {
+		partCount += len(snap.parts)
+	}
+	if partCount == 0 {
+		return nil
+	}
+	// The schema tag types, the part lists and what the projection takes are reserved before they are built, and stay charged
+	// until the stream is closed: the walk keeps the selected parts.
+	schema := t.schema.GetTags()
+	schemaBytes, listBytes := uint64(len(schema))*spanStreamSchemaTagBytes, uint64(partCount)*spanStreamSelectionBytes
+	projectionBytes := uint64(len(s.opts.Tags)) * spanStreamTagBytes
+	if err := query.Charge(s.ctx, schemaBytes+listBytes+projectionBytes); err != nil {
+		return fmt.Errorf("reserve the selection of %d parts and %d tags: %w", partCount, len(s.opts.Tags), err)
+	}
+	s.base = query.HoldCharge(s.ctx, schemaBytes+listBytes+projectionBytes)
+	s.schemaTags = make(map[string]pbv1.ValueType, len(schema))
+	for _, tag := range schema {
 		if vt := pbv1.TagValueSpecToValueType(tag.GetType()); vt != pbv1.ValueTypeUnknown {
 			s.schemaTags[tag.GetName()] = vt
 		}
-	}
-	if len(s.snapshots) == 0 {
-		return nil
 	}
 	batch := traceBatch{
 		traceIDs:      map[uint64][]string{0: {s.opts.TraceID}},
@@ -168,12 +205,14 @@ func (s *spanStream) start(t *trace) error {
 	if len(parts) == 0 {
 		return nil
 	}
-	// The metadata the walk retains is reserved before it is allocated.
-	reserve := spanStreamBaseBytes + uint64(len(parts))*spanStreamPartBytes
+	// The metadata the walk retains is reserved before it is allocated. The part lists and what the projection takes, which
+	// stay charged, are a share of it.
+	reserve := spanStreamBaseBytes - min(schemaBytes, spanStreamBaseBytes) + uint64(len(parts))*spanStreamPartBytes
+	reserve -= min(reserve, listBytes+projectionBytes)
 	if err := query.Charge(s.ctx, reserve); err != nil {
 		return err
 	}
-	s.base = query.HoldCharge(s.ctx, reserve)
+	s.base = s.base.Join(query.HoldCharge(s.ctx, reserve))
 	s.bma = generateBlockMetadataArray()
 	s.tstIter = generateTstIter()
 	s.tstIter.init(s.bma, parts, groupedIDs)
@@ -251,18 +290,8 @@ func (s *spanStream) loadNextBlock() (bool, error) {
 		return false, nil
 	}
 	for s.tstIter.nextBlock() {
-		pi := s.tstIter.piPool[s.tstIter.idx]
-		cursor := generateBlockCursor()
-		cursor.init(pi.p, pi.curBlock, queryOptions{
-			TraceQueryOptions: model.TraceQueryOptions{TagProjection: &model.TagProjection{Names: s.opts.Tags}},
-			schemaTagTypes:    s.schemaTags,
-		})
-		cursor.resolveTagProjection()
-		// The stream owns the cursor and the decode unit from here on, so Close releases them even if the read panics.
-		s.cursor, s.row = cursor, 0
-		if decodeErr := s.decodeBlock(cursor); decodeErr != nil {
-			s.dropDecoded()
-			return false, decodeErr
+		if openErr := s.openBlock(s.tstIter.piPool[s.tstIter.idx]); openErr != nil {
+			return false, openErr
 		}
 		if len(s.decoded.spanIDs) == 0 {
 			s.finishBlock()
@@ -276,66 +305,87 @@ func (s *spanStream) loadNextBlock() (bool, error) {
 	return false, nil
 }
 
+// openBlock decodes the block the walk of pi is at.
+func (s *spanStream) openBlock(pi *partIter) error {
+	cursor := generateBlockCursor()
+	cursor.init(pi.p, pi.curBlock, queryOptions{
+		TraceQueryOptions: model.TraceQueryOptions{TagProjection: &model.TagProjection{Names: s.opts.Tags}},
+		schemaTagTypes:    s.schemaTags,
+	})
+	cursor.resolveTagProjection()
+	// The stream owns the cursor and the decode unit from here on, so Close releases them even if the read panics.
+	s.cursor, s.row = cursor, 0
+	if err := s.decodeBlock(cursor); err != nil {
+		s.dropDecoded()
+		return err
+	}
+	return nil
+}
+
 // decodeBlock decodes the block of cursor into s.decoded. The decode unit is reserved from the query lease first by
 // what the block metadata and the projected tag metadata say it needs, and corrected by what was decoded; a unit that does
-// not fit fails the stream. The decoder is bound to what the lease has left, so compressed data that expands beyond it fails
-// before the expansion is allocated.
+// not fit fails the stream. The payload of each compressed block of values is added to the unit before it is decompressed, and
+// the decoder is bound to what the lease has left, so data that expands beyond the lease fails before it is allocated.
 func (s *spanStream) decodeBlock(cursor *blockCursor) error {
-	names := cursor.bm.tagProjection.Names
-	// The tag metadata is read first; it holds the size of the value block of each projected tag.
-	metadataBytes := uint64(1)
-	for _, name := range names {
-		if block, ok := cursor.bm.tags[name]; ok {
-			metadataBytes += block.size
-		}
+	if err := s.decodeUnit(cursor); err != nil {
+		return fmt.Errorf("decode a block of trace %s: %w", s.opts.TraceID, err)
 	}
-	if err := query.Charge(s.ctx, metadataBytes); err != nil {
-		return fmt.Errorf("reserve the decode of a block of trace %s: %w", s.opts.TraceID, err)
+	return nil
+}
+
+func (s *spanStream) decodeUnit(cursor *blockCursor) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
 	}
-	s.unit = query.HoldCharge(s.ctx, metadataBytes)
+	// A stream that takes every block reads its columns for certain, so they are sized and reserved with the rest of the block:
+	// the tag metadata, which holds the size of the value block of each projected tag, is read first. Otherwise the span IDs
+	// tell whether the block is wanted, and so whether its columns have to fit.
+	var (
+		sizes   blockSizes
+		columns int
+		err     error
+	)
+	if s.wants == nil {
+		sizes, err = s.reserveSizing(cursor)
+		columns = len(cursor.bm.tagProjection.Names)
+	} else {
+		err = checkBlockSizes(&cursor.bm)
+	}
+	if err != nil {
+		return err
+	}
 	if s.decoded == nil {
 		// The block is not taken from the pool: its row arrays are charged by their capacity, which a pooled block
 		// would bring from some earlier query.
 		s.decoded = &block{}
 	}
-	// The arrays the decoded block already keeps are charged by s.retained; only their growth is new.
-	estimate := cursor.bm.spans.size + projectedTagValueBytes(cursor) + rowArrayGrowthBytes(s.decoded, cursor.bm.count, len(names))
+	// The arrays the decoded block already keeps are charged by s.retained. An array that is too small is replaced, and is alive
+	// until the new one takes over, so the new one is reserved whole.
+	estimate := cursor.bm.spans.size + rowArrayGrowthBytes(s.decoded, cursor.bm.count, columns) + spanScratchBytes(cursor, s.opts.ExcludeSpan)
+	if s.wants == nil {
+		estimate += columnsScratchBytes(cursor) + sizes.values
+	}
 	if !s.opts.ExcludeSpan {
 		estimate += cursor.bm.uncompressedSpanSizeBytes
 	}
-	if err := query.Charge(s.ctx, estimate); err != nil {
-		return fmt.Errorf("reserve the decode of a block of trace %s: %w", s.opts.TraceID, err)
+	if err = query.Charge(s.ctx, estimate); err != nil {
+		return err
 	}
 	s.unit = s.unit.Join(query.HoldCharge(s.ctx, estimate))
+	// The row arrays are allocated here, at the capacity the estimate priced, so the decoders, which append one row at a
+	// time, fill them without growing them.
+	sizeRowArrays(s.decoded, int(cursor.bm.count), columns)
 	if hook := spanBlockReadHook.Load(); hook != nil {
 		(*hook)(s.blocks)
 	}
 	s.blocks++
-	// The tag arrays are allocated here, at the capacity the estimate priced, so the decoders, which append one row at a
-	// time, fill them without growing them.
-	sizeTagArrays(s.decoded, int(cursor.bm.count), len(names))
-	if headroom := leaseHeadroom(s.ctx); headroom < math.MaxInt/2 {
-		// Half of what is left after the reservations, since the span IDs are copied into strings once they are decoded.
-		cursor.tagValuesDecoder.SetMaxBytes(int(max(headroom/2, 1)))
-	}
-	if err := s.readBlock(cursor); err != nil {
+	if err = s.readBlock(cursor); err != nil {
 		return err
 	}
 	if clock := query.ScanClockFrom(s.ctx); clock != nil {
 		clock.Progress()
 	}
-	arrays := retainedArrayBytes(s.decoded)
-	growth := arrays - min(arrays, s.retained.Size())
-	actual := decodedBlockBytes(s.decoded, s.opts.ExcludeSpan) + growth
-	// Draw settles the reservation against what was decoded: it takes the actual size from the reservation, charges
-	// what is missing and leaves what is over in the reservation, which Release refunds.
-	if err := s.unit.Draw(s.ctx, actual); err != nil {
-		return fmt.Errorf("a decoded block of trace %s needs %d bytes: %w", s.opts.TraceID, actual, err)
-	}
-	s.unit.Release()
-	s.unit = query.HoldCharge(s.ctx, actual)
-	s.unitArrays = growth
-	return nil
+	return s.settleBlock()
 }
 
 // retainedArrayBytes is what the row arrays of b occupy by their capacity: the span IDs, the bodies and the value array of
@@ -349,13 +399,64 @@ func retainedArrayBytes(b *block) uint64 {
 	return n
 }
 
-// rowArrayGrowthBytes is what the row arrays of b grow by when a block of rows rows and tags projected tags is decoded into
-// it: the span-ID and body headers of the rows b has no room for, and a new value array of exactly rows entries for every
-// projected tag whose array is smaller, which sizeTagArrays allocates.
+// spanScratchBytes is what decoding the span IDs and the bodies of the block of cursor takes beyond what is stored and what
+// the row arrays hold.
+func spanScratchBytes(cursor *blockCursor, excludeSpan bool) uint64 {
+	perRow := uint64(spanIDScratchBytes)
+	if !excludeSpan {
+		perRow += bodyScratchBytes
+	}
+	return cursor.bm.count * perRow
+}
+
+// columnsScratchBytes is what decoding the projected columns of the block of cursor takes beyond what is stored and what the
+// row arrays hold.
+func columnsScratchBytes(cursor *blockCursor) uint64 {
+	var perRow uint64
+	for _, name := range cursor.bm.tagProjection.Names {
+		if _, ok := cursor.bm.tags[name]; !ok {
+			continue
+		}
+		perRow += columnScratchBytes
+		switch cursor.bm.tagType[name] {
+		case pbv1.ValueTypeInt64:
+			perRow += int64ScratchBytes
+		case pbv1.ValueTypeFloat64:
+			perRow += float64ScratchBytes
+		case pbv1.ValueTypeUnknown, pbv1.ValueTypeStr, pbv1.ValueTypeBinaryData, pbv1.ValueTypeStrArr, pbv1.ValueTypeInt64Arr,
+			pbv1.ValueTypeTimestamp:
+		}
+	}
+	return cursor.bm.count * perRow
+}
+
+// columnArrayBytes is what decoding the projected columns of the block of cursor takes apart from their stored values, once
+// the span IDs and the bodies have their arrays.
+func (s *spanStream) columnArrayBytes(cursor *blockCursor) uint64 {
+	return rowArrayGrowthBytes(s.decoded, cursor.bm.count, len(cursor.bm.tagProjection.Names)) + columnsScratchBytes(cursor)
+}
+
+// reserveColumnArrays reserves what columnArrayBytes prices and allocates the row arrays of the columns.
+func (s *spanStream) reserveColumnArrays(cursor *blockCursor) error {
+	size := s.columnArrayBytes(cursor)
+	if err := query.Charge(s.ctx, size); err != nil {
+		return err
+	}
+	s.unit = s.unit.Join(query.HoldCharge(s.ctx, size))
+	sizeRowArrays(s.decoded, int(cursor.bm.count), len(cursor.bm.tagProjection.Names))
+	return nil
+}
+
+// rowArrayGrowthBytes is what has to be reserved for the row arrays of b when a block of rows rows and tags projected tags is
+// decoded into it: a new array of exactly rows entries for the span IDs, for the bodies and for every projected tag whose
+// array is smaller, which sizeRowArrays allocates.
 func rowArrayGrowthBytes(b *block, rows uint64, tags int) uint64 {
 	var n uint64
-	if kept := uint64(max(len(b.spanIDs), cap(b.spanIDs), cap(b.spans))); rows > kept {
-		n += (rows - kept) * (spanIDHeaderBytes + spanBodyHeaderBytes)
+	if rows > uint64(cap(b.spanIDs)) {
+		n += rows * spanIDHeaderBytes
+	}
+	if rows > uint64(cap(b.spans)) {
+		n += rows * spanBodyHeaderBytes
 	}
 	kept := b.tags[:cap(b.tags)]
 	for i := 0; i < tags; i++ {
@@ -367,31 +468,21 @@ func rowArrayGrowthBytes(b *block, rows uint64, tags int) uint64 {
 	return n
 }
 
-// sizeTagArrays gives each of the first tags tag arrays of b room for rows values. An array that is too small is replaced
-// by one of exactly rows entries; the decode reuses the arrays, since a reset keeps them.
-func sizeTagArrays(b *block, rows, tags int) {
+// sizeRowArrays gives the span IDs, the bodies and each of the first tags tag arrays of b room for rows values. An array that
+// is too small is replaced by one of exactly rows entries; the decode reuses the arrays, since a reset keeps them.
+func sizeRowArrays(b *block, rows, tags int) {
+	if cap(b.spanIDs) < rows {
+		b.spanIDs = make([]string, 0, rows)
+	}
+	if cap(b.spans) < rows {
+		b.spans = make([][]byte, 0, rows)
+	}
 	b.resizeTags(tags)
 	for i := range b.tags {
 		if cap(b.tags[i].values) < rows {
 			b.tags[i].values = make([][]byte, 0, rows)
 		}
 	}
-}
-
-// readBlock reads the block into s.decoded. The storage readers panic on what they cannot decode; a decode that the decoder
-// bound refuses is a budget failure, and keeps the identity of one.
-func (s *spanStream) readBlock(cursor *blockCursor) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			if strings.Contains(fmt.Sprint(r), zstd.ErrDecompressionLimit.Error()) {
-				err = fmt.Errorf("a block of trace %s expands beyond what the query may hold: %w", s.opts.TraceID, vectorized.ErrMemoryBudgetExceeded)
-				return
-			}
-			panic(r)
-		}
-	}()
-	s.decoded.mustReadFromExcludeSpan(&cursor.tagValuesDecoder, cursor.p, cursor.bm, s.opts.ExcludeSpan)
-	return nil
 }
 
 // leaseHeadroom returns the bytes the lease of ctx can still take, or MaxInt64 when it has no bound.
@@ -401,44 +492,6 @@ func leaseHeadroom(ctx context.Context) uint64 {
 		return math.MaxInt64
 	}
 	return lease.Limit() - min(lease.Used(), lease.Limit())
-}
-
-// projectedTagValueBytes returns the stored size of the value blocks of the projected tags. It reads their tag metadata,
-// which holds the sizes the value reads allocate.
-func projectedTagValueBytes(cursor *blockCursor) uint64 {
-	var total uint64
-	for _, name := range cursor.bm.tagProjection.Names {
-		block, ok := cursor.bm.tags[name]
-		if !ok {
-			continue
-		}
-		buf := bigValuePool.Generate()
-		buf.Buf = pkgbytes.ResizeExact(buf.Buf, int(block.size))
-		fs.MustReadData(cursor.p.tagMetadata[name], int64(block.offset), buf.Buf)
-		tm := generateTagMetadata()
-		err := tm.unmarshal(buf.Buf)
-		total += tm.size
-		releaseTagMetadata(tm)
-		bigValuePool.Release(buf)
-		if err != nil {
-			logger.Panicf("%s: cannot unmarshal tagMetadata: %v", cursor.p.tagMetadata[name].Path(), err)
-		}
-	}
-	return total
-}
-
-func decodedBlockBytes(b *block, excludeSpan bool) uint64 {
-	var n uint64
-	if !excludeSpan {
-		for i := range b.spans {
-			n += uint64(len(b.spans[i]))
-		}
-	}
-	// A span ID is kept twice, in the decoder's buffer and as a string.
-	for _, id := range b.spanIDs {
-		n += uint64(len(id))
-	}
-	return n + spanIDAndTagBytes(b)
 }
 
 // nextBatch copies the next rows of the decoded block into an owned batch. Its memory is charged before it is allocated.
@@ -589,10 +642,12 @@ func (s *spanStream) Close() {
 	}
 	s.retained.Release()
 	s.retained = nil
+	// The base charge pays for the schema tag types, which a caller that keeps the closed stream must not keep alive.
+	s.schemaTags = nil
 	s.base.Release()
 	s.base = nil
 	if s.primary != nil {
-		s.primary.held.Release()
+		s.primary.release()
 		s.primary = nil
 	}
 	for _, snap := range s.snapshots {
@@ -614,6 +669,42 @@ func (s *spanStream) Close() {
 type primaryBlockBudget struct {
 	ctx  context.Context
 	held *query.HeldCharge
+	// entries is the charge of the block metadata unmarshaled from the primary blocks, at its high-water mark.
+	entries *query.HeldCharge
+	// lastPart is the part of the primary block before, and lastEntries what its block metadata takes. The metadata is alive
+	// while that of the next primary block of the same part is built; the walk drops it when it moves to another part.
+	lastPart    *partIter
+	lastEntries uint64
+}
+
+// release gives the charges back.
+func (b *primaryBlockBudget) release() {
+	b.held.Release()
+	b.entries.Release()
+}
+
+// unmarshal reserves the block metadata of the traces pi looks for before it is unmarshaled from the primary block. An entry
+// has a map entry for every tag block it lists, and for every tag of the part, which is far more than its serialized size. One
+// more entry is reserved for the copy that the cursor of a decode takes.
+func (b *primaryBlockBudget) unmarshal(pi *partIter) error {
+	matched, maxTags, err := countBlockMetadata(pi.primaryBuf, pi.tids)
+	if err != nil {
+		return err
+	}
+	need := uint64(matched+1) * (blockMetadataBytes + max(uint64(len(pi.p.tagType)), maxTags)*blockMetadataTagBytes)
+	if b.lastPart != pi {
+		b.lastPart, b.lastEntries = pi, 0
+	}
+	target, have := b.lastEntries+need, b.entries.Size()
+	b.lastEntries = need
+	if target <= have {
+		return nil
+	}
+	if err = query.Charge(b.ctx, target-have); err != nil {
+		return fmt.Errorf("reserve the metadata of %d blocks, %d bytes in all: %w", matched, target, err)
+	}
+	b.entries = b.entries.Join(query.HoldCharge(b.ctx, target-have))
+	return nil
 }
 
 // ensure raises the held charge to at least target bytes.
@@ -637,13 +728,18 @@ func grown(have int, need uint64) uint64 {
 	return 1 << bits.Len64(need-1)
 }
 
-// begin reserves the compressed buffer of the next primary block, on top of the buffers pi retains.
+// begin reserves the compressed buffer of the next primary block, on top of the buffers pi retains. It comes before the read
+// of the block, which a canceled query does not start.
 func (b *primaryBlockBudget) begin(pi *partIter, compressed uint64) error {
+	if err := b.ctx.Err(); err != nil {
+		return err
+	}
 	return b.ensure(grown(cap(pi.compressedPrimaryBuf), compressed) + uint64(cap(pi.primaryBuf)))
 }
 
-// decompress reserves the decoded primary block, and the block metadata unmarshaled from it, before decompressing it. A
-// frame that declares no size is bounded by what the lease has left.
+// decompress reserves the decoded primary block before decompressing it. A frame that declares no size is decoded into a
+// buffer of a guessed size, which is doubled until the block fits; each buffer is reserved before it is allocated, so that
+// readers sharing a lease cannot spend the same credit.
 func (b *primaryBlockBudget) decompress(pi *partIter) ([]byte, error) {
 	src := pi.compressedPrimaryBuf
 	size, declared, err := zstd.FrameContentSize(src)
@@ -654,18 +750,36 @@ func (b *primaryBlockBudget) decompress(pi *partIter) ([]byte, error) {
 		if reserveErr := b.ensure(uint64(cap(src)) + grown(cap(pi.primaryBuf), size) + size); reserveErr != nil {
 			return nil, reserveErr
 		}
-		return zstd.Decompress(pi.primaryBuf[:0], src)
+		// The frame declares only its own size, so the output is bounded by what was reserved, for every frame of the block.
+		dst := pi.primaryBuf[:0]
+		if uint64(cap(dst)) < size {
+			dst = make([]byte, 0, grown(cap(dst), size))
+		}
+		decoded, decodeErr := zstd.DecompressCapped(dst, src)
+		if errors.Is(decodeErr, zstd.ErrDecompressionLimit) {
+			return nil, fmt.Errorf("a primary block is larger than it declares: %w", vectorized.ErrMemoryBudgetExceeded)
+		}
+		return decoded, decodeErr
 	}
-	limit := int(min(leaseHeadroom(b.ctx)/2, math.MaxInt32))
-	decoded, err := zstd.DecompressBounded(src, limit)
-	if errors.Is(err, zstd.ErrDecompressionLimit) {
-		return nil, fmt.Errorf("a primary block expands beyond what the query may hold: %w", vectorized.ErrMemoryBudgetExceeded)
+	dst := pi.primaryBuf[:0]
+	for need := uint64(undeclaredPrimaryBytes); ; need = 2 * uint64(cap(dst)) {
+		if uint64(cap(dst)) < need {
+			capacity := grown(cap(dst), need)
+			// The buffer of the block before is still held while this one is allocated.
+			if reserveErr := b.ensure(uint64(cap(src)) + uint64(cap(pi.primaryBuf)) + capacity); reserveErr != nil {
+				if b.ctx.Err() != nil {
+					return nil, reserveErr
+				}
+				return nil, fmt.Errorf("a primary block expands beyond what the query may hold: %w: %w", vectorized.ErrMemoryBudgetExceeded, reserveErr)
+			}
+			dst = make([]byte, 0, capacity)
+		}
+		decoded, decodeErr := zstd.DecompressCapped(dst, src)
+		if !errors.Is(decodeErr, zstd.ErrDecompressionLimit) {
+			return decoded, decodeErr
+		}
+		if cap(dst) > math.MaxInt32/2 {
+			return nil, fmt.Errorf("a primary block expands beyond what can be held: %w", vectorized.ErrMemoryBudgetExceeded)
+		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	if reserveErr := b.ensure(uint64(cap(src)) + uint64(cap(pi.primaryBuf)) + 2*uint64(len(decoded))); reserveErr != nil {
-		return nil, reserveErr
-	}
-	return append(pi.primaryBuf[:0], decoded...), nil
 }

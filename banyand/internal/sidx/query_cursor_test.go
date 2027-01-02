@@ -314,3 +314,73 @@ func TestQueriesKeepTheFirstRowOfRepeatedData(t *testing.T) {
 		})
 	}
 }
+
+// A failure of the tag filter leaves the rows of its block out, and ends the cursor only when it was asked to report it.
+func TestQueryCursorReportsFilterErrorsOnRequest(t *testing.T) {
+	instance := createTestSIDX(t)
+	defer closeSIDX(t, instance)
+	writeTestData(t, instance, []WriteRequest{createTestWriteRequest(1, 1, "data")}, 44, 1)
+	errFilter := errors.New("the filter cannot match the row")
+	req := createTestQueryRequest(1)
+	req.TagFilter = &mockTagFilterMatcher{decoder: testTagValueDecoder, matchFunc: func([]*modelv1.Tag) (bool, error) {
+		return false, errFilter
+	}}
+	for _, report := range []bool{false, true} {
+		t.Run(fmt.Sprintf("report=%t", report), func(t *testing.T) {
+			lease := &blockLease{}
+			ctx := query.WithBudgetLease(context.Background(), lease)
+			cursor := openTestCursor(ctx, req, instance)
+			defer cursor.Close()
+			if report {
+				cursor.ReportFilterErrors()
+			}
+			for range 2 {
+				_, ok, err := cursor.Next(ctx)
+				require.False(t, ok)
+				if report {
+					require.ErrorIs(t, err, errFilter)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+			cursor.Close()
+			require.Zero(t, lease.Used())
+		})
+	}
+}
+
+// A cursor that was not told to report failures gives the filter no row outside the key range, so a row the filter would fail
+// on there does not take the rows of its block with it.
+func TestQueryCursorFiltersOnlyTheKeyRange(t *testing.T) {
+	instance := createTestSIDX(t)
+	defer closeSIDX(t, instance)
+	writeTestData(t, instance, []WriteRequest{
+		createTestWriteRequest(1, 1, "below", createTestTag("state", "bad")),
+		createTestWriteRequest(1, 2, "low", createTestTag("state", "good")),
+		createTestWriteRequest(1, 3, "high", createTestTag("state", "good")),
+		createTestWriteRequest(1, 4, "above", createTestTag("state", "bad")),
+	}, 44, 1)
+	req := createTestQueryRequest(1)
+	minKey, maxKey := int64(2), int64(3)
+	req.MinKey, req.MaxKey = &minKey, &maxKey
+	req.TagFilter = &mockTagFilterMatcher{decoder: testTagValueDecoder, matchFunc: func(tags []*modelv1.Tag) (bool, error) {
+		for _, tag := range tags {
+			if tag.GetValue().GetStr().GetValue() == "bad" {
+				return false, errors.New("the filter cannot match the row")
+			}
+		}
+		return true, nil
+	}}
+	cursor := openTestCursor(context.Background(), req, instance)
+	defer cursor.Close()
+	var got []string
+	for {
+		row, ok, err := cursor.Next(context.Background())
+		require.NoError(t, err)
+		if !ok {
+			break
+		}
+		got = append(got, string(row.Data))
+	}
+	require.Equal(t, []string{"low", "high"}, got)
+}

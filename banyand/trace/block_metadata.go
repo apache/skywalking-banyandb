@@ -311,35 +311,66 @@ func unmarshalBlockMetadata(dst []blockMetadata, src []byte, tagType map[string]
 // skipBlockMetadataAfterTraceID advances src — positioned immediately after a
 // blockMetadata entry's traceID — past the entry's remaining fields without allocating
 // its tag map. It mirrors the field order of blockMetadata.marshal after the traceID, so
-// it consumes precisely the rest of one entry.
-func skipBlockMetadataAfterTraceID(src []byte) ([]byte, error) {
-	src, _ = encoding.BytesToVarUint64(src) // uncompressedSpanSizeBytes
-	src, _ = encoding.BytesToVarUint64(src) // count
-	src, knownMarker := encoding.BytesToVarUint64(src)
+// it consumes precisely the rest of one entry. It returns the number of tag blocks of
+// the entry, and fails on an entry that is cut short.
+func skipBlockMetadataAfterTraceID(src []byte) ([]byte, uint64, error) {
+	// uncompressedSpanSizeBytes and count.
+	src, err := skipVarUint64s(src, 2)
+	if err != nil {
+		return nil, 0, err
+	}
+	src, knownMarker, err := requiredVarUint64(src)
+	if err != nil {
+		return nil, 0, err
+	}
 	if knownMarker > 1 {
-		return nil, fmt.Errorf("cannot skip timestamp bounds marker: %d", knownMarker)
+		return nil, 0, fmt.Errorf("cannot skip timestamp bounds marker: %d", knownMarker)
 	}
-	var timestampErr error
-	src, _, timestampErr = encoding.BytesToVarInt64(src) // timestamps.min
-	if timestampErr != nil {
-		return nil, fmt.Errorf("cannot skip minimum timestamp: %w", timestampErr)
+	src, _, err = encoding.BytesToVarInt64(src) // timestamps.min
+	if err != nil {
+		return nil, 0, fmt.Errorf("cannot skip minimum timestamp: %w", err)
 	}
-	src, _, timestampErr = encoding.BytesToVarInt64(src) // timestamps.max
-	if timestampErr != nil {
-		return nil, fmt.Errorf("cannot skip maximum timestamp: %w", timestampErr)
+	src, _, err = encoding.BytesToVarInt64(src) // timestamps.max
+	if err != nil {
+		return nil, 0, fmt.Errorf("cannot skip maximum timestamp: %w", err)
 	}
-	src, _ = encoding.BytesToVarUint64(src) // spans.offset
-	src, _ = encoding.BytesToVarUint64(src) // spans.size
-	var tagCount uint64
-	src, tagCount = encoding.BytesToVarUint64(src)
+	// spans.offset and spans.size.
+	if src, err = skipVarUint64s(src, 2); err != nil {
+		return nil, 0, err
+	}
+	src, tagCount, err := requiredVarUint64(src)
+	if err != nil {
+		return nil, 0, err
+	}
 	for i := uint64(0); i < tagCount; i++ {
-		var err error
 		src, _, err = encoding.DecodeBytes(src) // tag name
 		if err != nil {
-			return nil, fmt.Errorf("cannot skip tag name: %w", err)
+			return nil, 0, fmt.Errorf("cannot skip tag name: %w", err)
 		}
-		src, _ = encoding.BytesToVarUint64(src) // dataBlock.offset
-		src, _ = encoding.BytesToVarUint64(src) // dataBlock.size
+		// dataBlock.offset and dataBlock.size.
+		if src, err = skipVarUint64s(src, 2); err != nil {
+			return nil, 0, err
+		}
+	}
+	return src, tagCount, nil
+}
+
+// requiredVarUint64 reads an unsigned field of a block metadata entry, which must be complete.
+func requiredVarUint64(src []byte) ([]byte, uint64, error) {
+	rest, value := encoding.BytesToVarUint64(src)
+	if len(rest) == len(src) {
+		return nil, 0, fmt.Errorf("cannot read a truncated unsigned field of a blockMetadata entry")
+	}
+	return rest, value, nil
+}
+
+// skipVarUint64s advances src past n unsigned fields, each of which must be complete.
+func skipVarUint64s(src []byte, n int) ([]byte, error) {
+	var err error
+	for range n {
+		if src, _, err = requiredVarUint64(src); err != nil {
+			return nil, err
+		}
 	}
 	return src, nil
 }
@@ -386,13 +417,38 @@ func unmarshalBlockMetadataFiltered(dst []blockMetadata, src []byte, tagType map
 			src = tail
 			continue
 		}
-		tail, sErr := skipBlockMetadataAfterTraceID(rest)
+		tail, _, sErr := skipBlockMetadataAfterTraceID(rest)
 		if sErr != nil {
 			return dstOrig, fmt.Errorf("cannot skip blockMetadata entry: %w", sErr)
 		}
 		src = tail
 	}
 	return dst, nil
+}
+
+// countBlockMetadata returns how many entries of src unmarshalBlockMetadataFiltered unmarshals for wanted, and the largest
+// number of tag blocks one of them has.
+func countBlockMetadata(src []byte, wanted []string) (count int, maxTags uint64, err error) {
+	var wantIdx int
+	for len(src) > 0 && wantIdx < len(wanted) {
+		rest, traceID, decodeErr := encoding.DecodeBytes(src)
+		if decodeErr != nil {
+			return 0, 0, fmt.Errorf("cannot unmarshal traceID: %w", decodeErr)
+		}
+		for wantIdx < len(wanted) && bytes.Compare(convert.StringToBytes(wanted[wantIdx]), traceID) < 0 {
+			wantIdx++
+		}
+		matched := wantIdx < len(wanted) && bytes.Equal(convert.StringToBytes(wanted[wantIdx]), traceID)
+		var tags uint64
+		if src, tags, err = skipBlockMetadataAfterTraceID(rest); err != nil {
+			return 0, 0, fmt.Errorf("cannot skip blockMetadata entry: %w", err)
+		}
+		if matched {
+			count++
+			maxTags = max(maxTags, tags)
+		}
+	}
+	return count, maxTags, nil
 }
 
 func validateBlockMetadataOrder(pre, cur *blockMetadata) error {

@@ -351,11 +351,10 @@ func decodeDefaultTagValues(dst [][]byte, decoder *encoding.BytesBlockDecoder, b
 	case encoding.EncodeTypeDictionary:
 		dict := generateDictionary()
 		defer releaseDictionary(dict)
-		limit := decoder.MaxBytes()
-		dst, err = dict.DecodeWithLimit(dst[:0], bb.Buf[1:], count, limit)
-		if err == nil && limit > 0 {
+		dst, err = dict.DecodeWith(decoder, dst[:0], bb.Buf[1:], count)
+		if err == nil {
 			// The limit is one allowance for all the columns of a block, so what this column kept is no longer available.
-			decoder.SetMaxBytes(max(limit-dict.DecodedBytes(), 1))
+			decoder.Debit(dict.DecodedBytes())
 		}
 	case encoding.EncodeTypePlain:
 		dst, err = decoder.Decode(dst[:0], bb.Buf[1:], count)

@@ -20,6 +20,7 @@ package encoding
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/apache/skywalking-banyandb/pkg/bytes"
 	"github.com/apache/skywalking-banyandb/pkg/compress/zstd"
@@ -85,19 +86,36 @@ func EncodeBytesBlock(dst []byte, a [][]byte) []byte {
 // BytesBlockDecoder decodes a block of strings from src.
 // It reuses the underlying buffer for storing the decoded strings.
 type BytesBlockDecoder struct {
+	reserve      func(int) error
 	data         []byte
 	maxBytes     int
 	reserveBytes int
+	// tableBytes bounds the length table of a block. The tables are not part of the payload bytes, so Debit leaves it.
+	tableBytes int
 }
+
+// SetReserve makes the decoder, and the dictionaries that decode through it, ask reserve for the payload bytes of a block
+// before they are decompressed. An error of reserve fails the decode. The payload is bounded by what was reserved.
+func (bbd *BytesBlockDecoder) SetReserve(reserve func(int) error) { bbd.reserve = reserve }
 
 // PreallocateOnDecode bounds the payload and reserves its backing only when a
 // plain block is decoded. Dictionary-only readers need no shared backing.
 func (bbd *BytesBlockDecoder) PreallocateOnDecode(limit int) {
-	bbd.maxBytes, bbd.reserveBytes = limit, limit
+	bbd.maxBytes, bbd.reserveBytes, bbd.tableBytes = limit, limit, limit
 }
 
 // SetMaxBytes bounds decoded payload bytes held by this decoder; zero disables the bound.
-func (bbd *BytesBlockDecoder) SetMaxBytes(limit int) { bbd.maxBytes, bbd.reserveBytes = limit, 0 }
+func (bbd *BytesBlockDecoder) SetMaxBytes(limit int) {
+	bbd.maxBytes, bbd.reserveBytes, bbd.tableBytes = limit, 0, limit
+}
+
+// Debit takes n payload bytes that the caller keeps from the bound of a bounded decoder. A decoder without a bound stays
+// unbounded. It does not lower the bound of the length tables, which are not kept.
+func (bbd *BytesBlockDecoder) Debit(n int) {
+	if bbd.maxBytes > 0 {
+		bbd.maxBytes, bbd.reserveBytes = max(bbd.maxBytes-n, 1), 0
+	}
+}
 
 // DecodedLen returns the payload bytes currently stored in the shared backing.
 func (bbd *BytesBlockDecoder) DecodedLen() int { return len(bbd.data) }
@@ -153,7 +171,7 @@ func (bbd *BytesBlockDecoder) Decode(dst [][]byte, src []byte, itemsCount uint64
 
 	var tail []byte
 	var err error
-	u64List.L, tail, err = decodeUint64BlockLimit(u64List.L[:0], src, itemsCount, bbd.maxBytes)
+	u64List.L, tail, err = decodeUint64BlockLimit(u64List.L[:0], src, itemsCount, lengthTableLimit(itemsCount, bbd.tableBytes))
 	if err != nil {
 		return dst, fmt.Errorf("cannot decode string lengths: %w", err)
 	}
@@ -161,7 +179,11 @@ func (bbd *BytesBlockDecoder) Decode(dst [][]byte, src []byte, itemsCount uint64
 	src = tail
 
 	dataLen := len(bbd.data)
-	bbd.data, tail, err = decompressBlockLimit(bbd.data, src, bbd.maxBytes)
+	limit, err := reservePayload(bbd.reserve, aLens, dataLen, bbd.maxBytes)
+	if err != nil {
+		return dst, err
+	}
+	bbd.data, tail, err = decompressBlockLimit(bbd.data, src, limit)
 	if err != nil {
 		return dst, fmt.Errorf("cannot decode bytes block with strings: %w", err)
 	}
@@ -200,7 +222,7 @@ func (bbd *BytesBlockDecoder) DecodeWithTail(dst [][]byte, src []byte, itemsCoun
 
 	var tail []byte
 	var err error
-	u64List.L, tail, err = decodeUint64BlockLimit(u64List.L[:0], src, itemsCount, bbd.maxBytes)
+	u64List.L, tail, err = decodeUint64BlockLimit(u64List.L[:0], src, itemsCount, lengthTableLimit(itemsCount, bbd.tableBytes))
 	if err != nil {
 		return dst, nil, fmt.Errorf("cannot decode string lengths: %w", err)
 	}
@@ -208,7 +230,11 @@ func (bbd *BytesBlockDecoder) DecodeWithTail(dst [][]byte, src []byte, itemsCoun
 	src = tail
 
 	dataLen := len(bbd.data)
-	bbd.data, tail, err = decompressBlockLimit(bbd.data, src, bbd.maxBytes)
+	limit, err := reservePayload(bbd.reserve, aLens, dataLen, bbd.maxBytes)
+	if err != nil {
+		return dst, nil, err
+	}
+	bbd.data, tail, err = decompressBlockLimit(bbd.data, src, limit)
 	if err != nil {
 		return dst, tail, fmt.Errorf("cannot decode bytes block with strings: %w", err)
 	}
@@ -236,6 +262,43 @@ func (bbd *BytesBlockDecoder) DecodeWithTail(dst [][]byte, src []byte, itemsCoun
 	return dst, tail, nil
 }
 
+// lengthTableLimit returns the bound to decompress the length table of itemsCount lengths under, given the bound of the
+// decoder; zero is no bound. A table takes a type byte and at most eight bytes an item, so a bounded decoder refuses a larger
+// one before it is decompressed.
+func lengthTableLimit(itemsCount uint64, limit int) int {
+	if limit <= 0 || itemsCount >= uint64(limit)/8 {
+		return limit
+	}
+	return min(limit, int(1+8*itemsCount))
+}
+
+// reservePayload asks reserve for the payload bytes of the strings of the lengths aLens, and returns the bound to decompress
+// them under, after the held bytes the destination has: what was reserved, or limit when that is tighter or there is nothing
+// to ask.
+func reservePayload(reserve func(int) error, aLens []uint64, held, limit int) (int, error) {
+	if reserve == nil {
+		return limit, nil
+	}
+	var size uint64
+	for _, sLen := range aLens {
+		// The lengths are offset by one.
+		actualLen := max(sLen, 1) - 1
+		if actualLen > math.MaxInt32 || size+actualLen > math.MaxInt32 {
+			return 0, zstd.ErrDecompressionLimit
+		}
+		size += actualLen
+	}
+	// A limit of zero means unbounded. A payload over the limit fails before it is asked for.
+	bound := max(held+int(size), 1)
+	if limit > 0 && bound > limit {
+		return 0, zstd.ErrDecompressionLimit
+	}
+	if err := reserve(int(size)); err != nil {
+		return 0, err
+	}
+	return bound, nil
+}
+
 // EncodeUint64Block encodes a block of uint64 values into dst.
 func EncodeUint64Block(dst []byte, a []uint64) []byte {
 	bb := bbPool.Generate()
@@ -251,7 +314,13 @@ func DecodeUint64Block(dst []uint64, src []byte, itemsCount uint64) ([]uint64, [
 }
 
 func decodeUint64BlockLimit(dst []uint64, src []byte, itemsCount uint64, limit int) ([]uint64, []byte, error) {
-	bb := bbPool.Generate()
+	// A bounded decode borrows no buffer larger than its bound.
+	var bb *bytes.Buffer
+	if limit > 0 {
+		bb = bbPool.GenerateBounded(limit)
+	} else {
+		bb = bbPool.Generate()
+	}
 	defer bbPool.Release(bb)
 
 	var err error
@@ -318,6 +387,7 @@ func decodeUint64List(dst []uint64, src []byte, itemsCount uint64) ([]uint64, er
 		if err := checkUintBlockLen(len(src), itemsCount, 1); err != nil {
 			return dst, err
 		}
+		dst = slices.Grow(dst, int(itemsCount))
 		for _, v := range src {
 			dst = append(dst, uint64(v))
 		}
@@ -325,6 +395,7 @@ func decodeUint64List(dst []uint64, src []byte, itemsCount uint64) ([]uint64, er
 		if err := checkUintBlockLen(len(src), itemsCount, 2); err != nil {
 			return dst, err
 		}
+		dst = slices.Grow(dst, int(itemsCount))
 		for len(src) > 0 {
 			v := BytesToUint16(src)
 			src = src[2:]
@@ -334,6 +405,7 @@ func decodeUint64List(dst []uint64, src []byte, itemsCount uint64) ([]uint64, er
 		if err := checkUintBlockLen(len(src), itemsCount, 4); err != nil {
 			return dst, err
 		}
+		dst = slices.Grow(dst, int(itemsCount))
 		for len(src) > 0 {
 			v := BytesToUint32(src)
 			src = src[4:]
@@ -343,6 +415,7 @@ func decodeUint64List(dst []uint64, src []byte, itemsCount uint64) ([]uint64, er
 		if err := checkUintBlockLen(len(src), itemsCount, 8); err != nil {
 			return dst, err
 		}
+		dst = slices.Grow(dst, int(itemsCount))
 		for len(src) > 0 {
 			v := BytesToUint64(src)
 			src = src[8:]
