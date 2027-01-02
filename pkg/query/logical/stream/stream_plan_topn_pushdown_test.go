@@ -26,6 +26,7 @@ import (
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query/executor"
 	"github.com/apache/skywalking-banyandb/pkg/query/logical"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
@@ -175,6 +176,7 @@ func newPushdownFilteredPlan(t *testing.T) *localIndexScan {
 		schema:         sch,
 		order:          order,
 		projectionTags: projection,
+		entities:       [][]*modelv1.TagValue{{pbv1.AnyTagValue}},
 		maxElementSize: pushdownMaxElements,
 		metadata:       pushdownStreamSchema().GetMetadata(),
 		ec: &pushdownExecContext{src: &pushdownVecSource{

@@ -59,15 +59,12 @@ func GenerateLayer2() []*TestCase {
 		if qlErr != nil {
 			continue
 		}
-		wantEmpty := (cfg.depth == 3 && cfg.rootOp == modelv1.LogicalExpression_LOGICAL_OP_AND) ||
-			(cfg.depth == 5 && cfg.rootOp == modelv1.LogicalExpression_LOGICAL_OP_OR)
 		cases = append(cases, &TestCase{
-			Name:      fmt.Sprintf("gen_tree_depth%d_%s", cfg.depth, cfg.suffix),
-			Trace:     traceDef,
-			Request:   req,
-			QL:        ql,
-			DisOrder:  cfg.depth > 1,
-			WantEmpty: wantEmpty,
+			Name:     fmt.Sprintf("gen_tree_depth%d_%s", cfg.depth, cfg.suffix),
+			Trace:    traceDef,
+			Request:  req,
+			QL:       ql,
+			DisOrder: cfg.depth > 1,
 		})
 	}
 	return cases
