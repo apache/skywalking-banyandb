@@ -783,3 +783,116 @@ func TestHandoffRecovery_EnqueueWhileReplaying(t *testing.T) {
 	require.Len(t, slices.Compact(client.sent), parts)
 	require.Zero(t, hc.getTotalSize())
 }
+
+func TestHandoffRecovery_SyncOversizedSeriesDoc(t *testing.T) {
+	c := newHandoffCluster(t, map[string]uint32{copiesGroup: 1}, "a", "b")
+	c.onDocs = func(node string) error {
+		if node == "b" {
+			return fmt.Errorf("publish: %w", status.Error(codes.ResourceExhausted, "trying to send message larger than max"))
+		}
+		return nil
+	}
+	tst := c.openQueue(copiesGroup)
+	tst.mustAddTracesWithSegmentID(tracesWithSpans(3), 1, nil, seriesDocs(t, 1, 11<<20))
+	c.waitSynced(tst)
+	require.NoError(t, tst.Close())
+	require.Len(t, c.docs["a"], 1, "a node with a higher limit still gets the document")
+	require.Empty(t, c.docs["b"])
+	for _, node := range []string{"a", "b"} {
+		require.Equal(t, []int{3}, c.received(node))
+	}
+	require.Zero(t, c.hc.getTotalSize())
+}
+
+type rejectedSeriesDocs struct{ publishedFuture }
+
+func (rejectedSeriesDocs) Get() (bus.Message, error) {
+	return bus.Message{}, status.Error(codes.ResourceExhausted, "grpc: received message larger than max")
+}
+
+// limitedDocsClient rejects messages over the node's receive limit when the publisher waits for the response.
+type limitedDocsClient struct {
+	scriptedClient
+	limit int
+}
+
+func (c *limitedDocsClient) Publish(ctx context.Context, topic bus.Topic, messages ...bus.Message) (bus.Future, error) {
+	if len(messages[0].Data().([]byte)) > c.limit {
+		return rejectedSeriesDocs{}, nil
+	}
+	return c.scriptedClient.Publish(ctx, topic, messages...)
+}
+
+func receivedDocIDs(t *testing.T, messages []bus.Message) []uint64 {
+	t.Helper()
+	var ids []uint64
+	for _, message := range messages {
+		tail, _, err := encoding.DecodeBytes(message.Data().([]byte))
+		require.NoError(t, err)
+		var docs index.Documents
+		require.NoError(t, docs.Unmarshal(tail[8:]))
+		for i := range docs {
+			ids = append(ids, docs[i].DocID)
+		}
+	}
+	return ids
+}
+
+func TestHandoffRecovery_ReplayOversizedSeriesDoc(t *testing.T) {
+	tempDir, fileSystem, l := setupHandoffTest(t)
+	client := &limitedDocsClient{limit: 10 << 20}
+	docs, err := index.Documents{{DocID: 1}, {DocID: 2, EntityValues: make([]byte, 11<<20)}, {DocID: 3}}.Marshal()
+	require.NoError(t, err)
+	size := uint64(1000 + len(docs))
+	hc, err := newHandoffController(fileSystem, tempDir, client, []string{testNodeAddrPrimary}, size, l, nil)
+	require.NoError(t, err)
+	defer hc.close()
+	enqueue := func(id uint64, group string, metadata []byte) error {
+		path := partWithDocs(t, fileSystem, tempDir, id, 1000, metadata)
+		return hc.enqueueForNode(testNodeAddrPrimary, id, PartTypeCore, path, group, 0)
+	}
+	require.NoError(t, enqueue(1, "group1", docs))
+	require.ErrorContains(t, enqueue(2, "group2", nil), "handoff queue full")
+
+	// The valid document after the oversized one must still gate delivery on a transient failure.
+	calls := 0
+	client.onPublish = func(context.Context) error {
+		calls++
+		if calls == 2 {
+			return status.Error(codes.ResourceExhausted, "queue depth larger than max")
+		}
+		return nil
+	}
+	replayed, err := hc.replayBatchForNode(context.Background(), testNodeAddrPrimary, 10)
+	require.NoError(t, err)
+	require.Zero(t, replayed)
+	require.Empty(t, client.sent)
+	require.Equal(t, []uint64{1}, pendingPartIDs(t, hc))
+	require.Equal(t, size, hc.getTotalSize())
+
+	client.published = nil
+	replayed, err = hc.replayBatchForNode(context.Background(), testNodeAddrPrimary, 10)
+	require.NoError(t, err)
+	require.Equal(t, 1, replayed)
+	require.Equal(t, []uint64{1, 3}, receivedDocIDs(t, client.published))
+	require.Equal(t, []uint64{1}, client.sent)
+	require.Empty(t, pendingPartIDs(t, hc))
+	require.Zero(t, hc.getTotalSize())
+	require.NoError(t, enqueue(3, "group2", nil))
+	require.Equal(t, uint64(1000), hc.getTotalSize())
+}
+
+func TestPublishSeriesDocs_BatchLimits(t *testing.T) {
+	for _, docs := range [][]byte{nil, seriesDocs(t, 0, 0)} {
+		client := &scriptedClient{}
+		require.NoError(t, publishSeriesDocs(context.Background(), client, "a", "group1", 1, docs))
+		require.Empty(t, client.published)
+	}
+
+	// A node may have a smaller receive limit than the publisher's batch size.
+	docs, err := index.Documents{{DocID: 1}, {DocID: 2, EntityValues: make([]byte, 1024)}, {DocID: 3}}.Marshal()
+	require.NoError(t, err)
+	client := &limitedDocsClient{limit: 512}
+	require.NoError(t, publishSeriesDocs(context.Background(), client, "a", "group1", 1, docs))
+	require.Equal(t, []uint64{1, 3}, receivedDocIDs(t, client.published))
+}
