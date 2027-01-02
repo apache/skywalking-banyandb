@@ -32,6 +32,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/internal/wqueue"
 	"github.com/apache/skywalking-banyandb/banyand/queue"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	"github.com/apache/skywalking-banyandb/pkg/panicdiag"
 	"github.com/apache/skywalking-banyandb/pkg/test/flags"
 )
 
@@ -90,7 +91,8 @@ func TestWriteQueue_PendingPartsSyncAfterRestart(t *testing.T) {
 		"the part queued before the restart was never synced; reopened shards: %d", len(q.SubQueues()))
 }
 
-// A damaged part panics while it is opened. It must not stop the other shards from reopening.
+// A damaged part panics while it is opened. It must not stop the other shards from reopening,
+// nor fire the process-wide abort hook, which would shut the liaison down.
 func TestWriteQueue_DamagedShardDoesNotBlockOthersOnReopen(t *testing.T) {
 	require.NoError(t, logger.Init(logger.Logging{Env: "dev", Level: flags.LogLevel}))
 	location := filepath.Join(t.TempDir(), "group")
@@ -134,7 +136,11 @@ func TestWriteQueue_DamagedShardDoesNotBlockOthersOnReopen(t *testing.T) {
 	require.Len(t, damaged, 1)
 	require.NoError(t, os.Remove(damaged[0]))
 
+	var aborts atomic.Int32
+	panicdiag.SetDefaultAbortFunc(func(context.Context, panicdiag.RecoveryResult) { aborts.Add(1) })
+	defer panicdiag.SetDefaultAbortFunc(nil)
 	require.NotPanics(t, func() { q = open() })
 	defer func() { require.NoError(t, q.Close()) }()
 	require.Len(t, q.SubQueues(), 1, "the healthy shard must be reopened")
+	require.Zero(t, aborts.Load(), "a damaged shard must not abort the process")
 }

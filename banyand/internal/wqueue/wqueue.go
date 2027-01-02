@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,7 +38,6 @@ import (
 	obsservice "github.com/apache/skywalking-banyandb/banyand/observability/services"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
-	"github.com/apache/skywalking-banyandb/pkg/panicdiag"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
@@ -242,15 +242,17 @@ func (q *Queue[S, O]) openExistingShards() {
 
 // reopenShard opens a shard found on disk. A failure, including the panic raised by an unreadable part,
 // is logged instead of blocking the other shards; the next write to the shard tries again.
+// It recovers directly because panicdiag.WithRecovery runs the process-wide abort hook, which would stop the liaison.
 func (q *Queue[S, O]) reopenShard(shardID common.ShardID) {
-	panicdiag.WithRecovery(context.Background(), panicdiag.RecoveryOptions{
-		Component: "wqueue.reopen-shard",
-		Logger:    q.logger,
-	}, nil, func(_ *context.Context) {
-		if _, err := q.GetOrCreateShard(shardID); err != nil {
-			q.logger.Error().Err(err).Uint32("shard_id", uint32(shardID)).Msg("failed to reopen shard")
+	defer func() {
+		if panicVal := recover(); panicVal != nil {
+			q.logger.Error().Uint32("shard_id", uint32(shardID)).Str("panic", fmt.Sprint(panicVal)).
+				Str("stack", string(debug.Stack())).Msg("panicked while reopening shard")
 		}
-	})
+	}()
+	if _, err := q.GetOrCreateShard(shardID); err != nil {
+		q.logger.Error().Err(err).Uint32("shard_id", uint32(shardID)).Msg("failed to reopen shard")
+	}
 }
 
 // GetOrCreateShard gets or creates a shard with the given ShardID.
