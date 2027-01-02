@@ -193,9 +193,12 @@ func (tst *tsTable) syncSnapshot(curSnapshot *snapshot, syncCh chan *syncIntrodu
 	// Collect parts to sync
 	partsToSync, partIDsToSync := tst.collectPartsToSync(curSnapshot)
 
-	// Validate sync preconditions
-	if !tst.needToSync(partsToSync) {
+	if len(partsToSync) == 0 {
 		return nil
+	}
+	// An error makes syncLoop retry: returning nil would record the snapshot as synced.
+	if len(tst.getNodes()) == 0 {
+		return fmt.Errorf("no nodes to sync parts")
 	}
 
 	// Initialize failed parts handler
@@ -233,12 +236,6 @@ func (tst *tsTable) collectPartsToSync(curSnapshot *snapshot) ([]*part, map[uint
 		}
 	}
 	return partsToSync, sidxPartsToSync
-}
-
-// needToSync validates that there are parts to sync and nodes available.
-func (tst *tsTable) needToSync(partsToSync []*part) bool {
-	nodes := tst.getNodes()
-	return len(partsToSync) > 0 && len(nodes) > 0
 }
 
 // syncPartsToNodesHelper syncs given parts to all nodes and returns failed parts.
