@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/apache/skywalking-banyandb/api/common"
@@ -614,7 +613,7 @@ func exactTerm(field index.Field) ([]byte, error) {
 		copy(term, value.Value)
 		return term, nil
 	case *index.FloatTermValue:
-		return []byte(strconv.FormatFloat(value.Value, 'f', -1, 64)), nil
+		return numericPrefix(encoding.Float64ToSortableInt64(value.Value), 0), nil
 	case nil:
 		return nil, nil
 	default:
