@@ -102,16 +102,10 @@ func (w *writeCallback) handle(dst map[string]*tracesInGroup, writeEvent *tracev
 	if !ok {
 		return nil, errTraceNotFound(w.schemaRepo, metadata)
 	}
-	specMap := buildSpecMap(spec)
-	idx, err := getTagIndex(stm, stm.schema.TimestampTagName, specMap)
+	ts, err := rowTimestamp(stm, writeEvent.Request.Tags, spec)
 	if err != nil {
 		return nil, err
 	}
-	t := writeEvent.Request.Tags[idx].GetTimestamp().AsTime().Local()
-	if err = timestamp.Check(t); err != nil {
-		return nil, common.NewRowDropError(common.DropReasonInvalidTimestamp, fmt.Errorf("invalid timestamp: %w", err))
-	}
-	ts := t.UnixNano()
 	eg, err := w.prepareTracesInGroup(dst, metadata, ts)
 	if err != nil {
 		return nil, err
@@ -542,6 +536,25 @@ func buildSpecMap(spec *tracev1.TagSpec) map[string]int {
 		specMap[name] = i
 	}
 	return specMap
+}
+
+// rowTimestamp returns the timestamp of a row in nanoseconds. A tag spec may name the timestamp tag
+// at an index past the tags the row carries.
+func rowTimestamp(stm *trace, tags []*modelv1.TagValue, spec *tracev1.TagSpec) (int64, error) {
+	name := stm.schema.TimestampTagName
+	idx, err := getTagIndex(stm, name, buildSpecMap(spec))
+	if err != nil {
+		return 0, err
+	}
+	if idx >= len(tags) {
+		return 0, common.NewRowDropError(common.DropReasonInvalidTimestamp,
+			fmt.Errorf("timestamp tag %q is at index %d but the row carries %d tags", name, idx, len(tags)))
+	}
+	t := tags[idx].GetTimestamp().AsTime().Local()
+	if err = timestamp.Check(t); err != nil {
+		return 0, common.NewRowDropError(common.DropReasonInvalidTimestamp, fmt.Errorf("invalid timestamp: %w", err))
+	}
+	return t.UnixNano(), nil
 }
 
 func getTagIndex(trace *trace, name string, specMap map[string]int) (int, error) {
