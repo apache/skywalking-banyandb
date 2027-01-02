@@ -174,104 +174,44 @@ func appendConstCell(ctx context.Context, a *data.RecordAppender, c *vectorized.
 	return appendValue(ctx, a, nil, value)
 }
 
-// appendTagValue writes the protobuf encoding of v. Values that can be large are written from where they are; their
-// lengths count only what is written, because proto.Size also counts unknown fields.
 func appendTagValue(ctx context.Context, a *data.RecordAppender, v *modelv1.TagValue) error {
-	switch value := v.GetValue().(type) {
-	case *modelv1.TagValue_Str:
-		if value == nil {
-			return appendValue(ctx, a, nil, nil)
-		}
-		return appendStr(ctx, a, value.Str.GetValue())
-	case *modelv1.TagValue_BinaryData:
-		if value == nil {
-			return appendValue(ctx, a, nil, nil)
-		}
-		return appendValue(ctx, a, appendLenTag(nil, 6, len(value.BinaryData)), value.BinaryData)
-	case *modelv1.TagValue_StrArray:
-		if value == nil {
-			return appendValue(ctx, a, nil, nil)
-		}
-		return appendStrArray(ctx, a, value.StrArray.GetValue())
-	case *modelv1.TagValue_IntArray:
-		if value == nil {
-			return appendValue(ctx, a, nil, nil)
-		}
-		return appendInts(ctx, a, value.IntArray.GetValue())
-	default:
-		return appendMessage(ctx, a, v)
+	tv, err := data.PrepareTagValue(v)
+	if err != nil {
+		return err
 	}
+	var buf [binary.MaxVarintLen64]byte
+	if err = a.Append(ctx, binary.AppendUvarint(buf[:0], uint64(tv.Size())+1)); err != nil {
+		return err
+	}
+	return tv.AppendTo(ctx, a)
 }
 
 func appendFieldValue(ctx context.Context, a *data.RecordAppender, v *modelv1.FieldValue) error {
+	var buf [32]byte
 	switch value := v.GetValue().(type) {
 	case *modelv1.FieldValue_Str:
 		if value == nil {
 			return appendValue(ctx, a, nil, nil)
 		}
-		return appendStr(ctx, a, value.Str.GetValue())
+		return appendStrField(ctx, a, value.Str.GetValue(), buf[:0])
 	case *modelv1.FieldValue_BinaryData:
 		if value == nil {
 			return appendValue(ctx, a, nil, nil)
 		}
-		return appendValue(ctx, a, appendLenTag(nil, 4, len(value.BinaryData)), value.BinaryData)
+		return appendValue(ctx, a, appendLenTag(buf[:0], 4, len(value.BinaryData)), value.BinaryData)
 	default:
 		return appendMessage(ctx, a, v)
 	}
 }
 
-// appendStr writes a string value, which is field 2 of both TagValue and FieldValue.
-func appendStr(ctx context.Context, a *data.RecordAppender, s string) error {
+func appendStrField(ctx context.Context, a *data.RecordAppender, s string, buf []byte) error {
 	if !utf8.ValidString(s) {
 		return errInvalidUTF8
 	}
 	if s == "" {
-		return appendValue(ctx, a, appendLenTag(nil, 2, 0), nil)
+		return appendValue(ctx, a, appendLenTag(buf[:0], 2, 0), nil)
 	}
-	return appendValue(ctx, a, appendLenTag(appendLenTag(nil, 2, lenFieldSize(len(s))), 1, len(s)), convert.StringToBytes(s))
-}
-
-func appendStrArray(ctx context.Context, a *data.RecordAppender, values []string) error {
-	size := 0
-	for _, s := range values {
-		size += lenFieldSize(len(s))
-	}
-	if err := startValue(ctx, a, appendLenTag(nil, 3, size), size); err != nil {
-		return err
-	}
-	for _, s := range values {
-		if !utf8.ValidString(s) {
-			return errInvalidUTF8
-		}
-		if err := appendAll(ctx, a, appendLenTag(nil, 1, len(s)), convert.StringToBytes(s)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func appendInts(ctx context.Context, a *data.RecordAppender, values []int64) error {
-	if len(values) == 0 {
-		return appendValue(ctx, a, appendLenTag(nil, 5, 0), nil)
-	}
-	size := 0
-	for _, n := range values {
-		size += protowire.SizeVarint(uint64(n))
-	}
-	if err := startValue(ctx, a, appendLenTag(appendLenTag(nil, 5, lenFieldSize(size)), 1, size), size); err != nil {
-		return err
-	}
-	out := make([]byte, 0, 4<<10)
-	for _, n := range values {
-		if len(out)+binary.MaxVarintLen64 > cap(out) {
-			if err := a.Append(ctx, out); err != nil {
-				return err
-			}
-			out = out[:0]
-		}
-		out = protowire.AppendVarint(out, uint64(n))
-	}
-	return a.Append(ctx, out)
+	return appendValue(ctx, a, appendLenTag(appendLenTag(buf[:0], 2, lenFieldSize(len(s))), 1, len(s)), convert.StringToBytes(s))
 }
 
 // appendMessage writes a value that is small whatever its type holds.
@@ -295,7 +235,8 @@ func startValue(ctx context.Context, a *data.RecordAppender, head []byte, rest i
 	if size >= math.MaxInt32 {
 		return fmt.Errorf("value of %d bytes is too large", size)
 	}
-	return appendAll(ctx, a, binary.AppendUvarint(nil, uint64(size)+1), head)
+	var buf [binary.MaxVarintLen64]byte
+	return appendAll(ctx, a, binary.AppendUvarint(buf[:0], uint64(size)+1), head)
 }
 
 func appendValue(ctx context.Context, a *data.RecordAppender, head, rest []byte) error {
