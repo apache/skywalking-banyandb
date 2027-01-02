@@ -112,9 +112,9 @@ const (
 	requestOutcomeFailure
 )
 
-// requestAttempt binds one manager-owned callback to the active client,
+// Attempt binds one manager-owned callback or async operation to the active client,
 // breaker state and epoch that admitted it. Pass by pointer only.
-type requestAttempt[C Client] struct {
+type Attempt[C Client] struct {
 	manager  *ConnManager[C]
 	node     *managedNode[C]
 	state    *circuitState
@@ -123,6 +123,9 @@ type requestAttempt[C Client] struct {
 	probe    bool
 	finished bool
 }
+
+// requestAttempt is kept as an alias for existing package-internal tests.
+type requestAttempt[C Client] = Attempt[C]
 
 type breakerFinishEvent struct {
 	opened   bool
@@ -392,7 +395,7 @@ func (m *ConnManager[C]) GetClient(name string) (C, bool) {
 
 // beginRequest atomically admits one manager-owned callback against the current
 // active client incarnation, breaker state and epoch.
-func (m *ConnManager[C]) beginRequest(node string) (*requestAttempt[C], error) {
+func (m *ConnManager[C]) beginRequest(node string) (*Attempt[C], error) {
 	m.mu.RLock()
 	m.cbMu.Lock()
 	if m.stopped {
@@ -423,7 +426,7 @@ func (m *ConnManager[C]) beginRequest(node string) (*requestAttempt[C], error) {
 		cb = &circuitState{state: StateClosed}
 		m.cbStates[node] = cb
 	}
-	attempt := &requestAttempt[C]{
+	attempt := &Attempt[C]{
 		manager: m,
 		name:    node,
 		node:    mn,
@@ -439,8 +442,14 @@ func (m *ConnManager[C]) beginRequest(node string) (*requestAttempt[C], error) {
 	return attempt, nil
 }
 
-func (a *requestAttempt[C]) finish(outcome requestOutcome) {
-	a.manager.logBreakerEvent(a.name, a.applyFinish(outcome))
+func (a *Attempt[C]) finish(outcome requestOutcome) {
+	a.settle(outcome)
+}
+
+func (a *Attempt[C]) settle(outcome requestOutcome) (breakerFinishEvent, bool) {
+	event, accepted := a.applyFinish(outcome)
+	a.manager.logBreakerEvent(a.name, event)
+	return event, accepted
 }
 
 func (m *ConnManager[C]) logBreakerEvent(node string, event breakerFinishEvent) {
@@ -452,37 +461,37 @@ func (m *ConnManager[C]) logBreakerEvent(node string, event breakerFinishEvent) 
 	}
 }
 
-func (a *requestAttempt[C]) applyFinish(outcome requestOutcome) breakerFinishEvent {
+func (a *Attempt[C]) applyFinish(outcome requestOutcome) (breakerFinishEvent, bool) {
 	m := a.manager
 	m.mu.RLock()
 	m.cbMu.Lock()
 	if a.finished {
 		m.cbMu.Unlock()
 		m.mu.RUnlock()
-		return breakerFinishEvent{}
+		return breakerFinishEvent{}, false
 	}
 	a.finished = true
 	if m.stopped || a.node == nil || m.active[a.name] != a.node || a.state == nil || m.cbStates[a.name] != a.state {
 		m.cbMu.Unlock()
 		m.mu.RUnlock()
-		return breakerFinishEvent{}
+		return breakerFinishEvent{}, false
 	}
 	cb := a.state
 	if cb.epoch != a.epoch {
 		m.cbMu.Unlock()
 		m.mu.RUnlock()
-		return breakerFinishEvent{}
+		return breakerFinishEvent{}, false
 	}
 	if a.probe {
 		if cb.state != StateHalfOpen || !cb.halfOpenProbeInFlight || cb.probeOwner != a.epoch {
 			m.cbMu.Unlock()
 			m.mu.RUnlock()
-			return breakerFinishEvent{}
+			return breakerFinishEvent{}, false
 		}
 	} else if cb.state != StateClosed {
 		m.cbMu.Unlock()
 		m.mu.RUnlock()
-		return breakerFinishEvent{}
+		return breakerFinishEvent{}, false
 	}
 	var event breakerFinishEvent
 	switch outcome {
@@ -500,7 +509,7 @@ func (a *requestAttempt[C]) applyFinish(outcome requestOutcome) breakerFinishEve
 	}
 	m.cbMu.Unlock()
 	m.mu.RUnlock()
-	return event
+	return event, true
 }
 
 // installFreshClosedBreaker installs a new closed breaker state for an active publication.
