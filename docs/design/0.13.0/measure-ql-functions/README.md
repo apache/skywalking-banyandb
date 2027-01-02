@@ -399,9 +399,11 @@ Measure bind-time zone loading separately from per-batch execution.
 
 Report ns/active-row, B/op, allocs/op, tracker peak and scalar evaluation counts. Require no full
 vector for a scalar constant, no per-row heap allocation in numeric kernels (including `ROUND` with
-nonzero `digits`) and no per-row zone loads. Compare `BenchmarkQLBPlanReuse` and representative
-distributed queries against the same fixtures on the base revision. Report the cost of local
-grouping separately from kernel throughput.
+nonzero `digits`) and no per-row zone loads. Compare `BenchmarkQLBPlanReuse` with scalar-function
+workloads and report local grouping cost (`BenchmarkGroupExpressions`) separately from kernel
+throughput; end-to-end standalone and distributed execution paths are verified by the shared RPC
+integration suite, while full multi-node `querybench` runs remain in the dedicated distributed
+benchmark harness rather than being duplicated here.
 
 ## 9. Client compatibility
 
