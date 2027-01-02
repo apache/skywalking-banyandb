@@ -309,6 +309,17 @@ class GateTests(unittest.TestCase):
         jobs = set(re.findall(r"^      - (\S+)$", self.result_job(), re.M)) - {"prepare"}
         self.assertEqual(self.gate(self.outputs(**outputs(["README.md"])), skipped=jobs), 0)
 
+    def test_every_job_can_stop_the_run(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        stops = re.findall(r"^  stop-[\w-]+:\n(.*?)(?=^  [\w-]+:\n)", workflow, re.M | re.S)
+        watched = []
+        for job in stops:
+            needs = re.search(r"needs:(.*?)    if:", job, re.S)[1]
+            watched += re.findall(r"[a-z][\w-]+", needs)
+            self.assertNotIn("uses:", job)
+        self.assertEqual(len(watched), len(set(watched)))
+        self.assertEqual(set(watched), set(re.findall(r"^      - (\S+)$", self.result_job(), re.M)) - {"prepare"})
+
     def test_every_output_is_passed_on(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         passed = set(re.findall(r"^      (\w+): \$\{\{ steps\.", workflow[:workflow.index("    steps:")], re.M))

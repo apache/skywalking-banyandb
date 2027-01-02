@@ -76,7 +76,8 @@ jobs:
     # The image job is skipped when the caller built the image.
     if: ${{ !cancelled() && (inputs.matrix != '' || needs.DockerImage.result == 'success') }}
     strategy:
-      fail-fast: false
+      # The merge queue needs only the first failure. Other runs show all of them.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         test: ${{ fromJSON(inputs.matrix || needs.DockerImage.outputs.matrix) }}
     env:
@@ -123,6 +124,17 @@ jobs:
         if: ${{ startsWith(matrix.test.name, 'Lifecycle') }}
         run: |
           bash test/e2e-v2/cases/lifecycle/data-generator/gen.sh
+      # A registry error while the case starts its containers fails the case, so pull the images first, with retries.
+      - name: Pull the images of the case
+        run: |
+          file=$(sed -n 's/^  file: *\(.*docker-compose.*\)$/\1/p' '${{ matrix.test.config }}')
+          [ -n "$file" ] || exit 0 # The case runs in kind.
+          cd "$(dirname '${{ matrix.test.config }}')"
+          for delay in 10 30 0; do
+            docker compose -f "$file" pull --quiet --policy missing --ignore-buildable && exit 0
+            sleep "$delay"
+          done
+          echo "::warning::Could not pull every image; the case pulls the rest"
       - name: ${{ matrix.test.name }}
         uses: apache/skywalking-infra-e2e@7268db19f49b0b88554ba2c255361b9fc1d7d7bc
         with:

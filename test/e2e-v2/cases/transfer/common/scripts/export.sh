@@ -70,7 +70,7 @@ echo "exitCode: $rc"
 check_rc=0
 if [ "$rc" -ne 0 ]; then
   echo "bydbctl data export ${scope[*]} exited $rc:" >&2
-  tail -50 "$work/export.stdout" "$work/export.log" >&2
+  tail -n 50 "$work/export.stdout" "$work/export.log" >&2
 else
   # The checker exits non-zero when a check failed; its yaml still goes to stdout.
   if [ "$FORMAT" = native ] && [ "$mode" != schema-only ]; then

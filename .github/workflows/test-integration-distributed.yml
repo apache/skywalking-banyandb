@@ -44,7 +44,8 @@ jobs:
   test-integration-distributed:
     if: inputs.packages == ''
     strategy:
-      fail-fast: false
+      # The merge queue needs only the first failure. Other runs show all of them.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         tz: ${{ fromJSON(inputs.timezones) }}
         lane: ${{ fromJSON(inputs.lanes) }}
@@ -65,7 +66,8 @@ jobs:
   selected:
     if: inputs.packages != ''
     strategy:
-      fail-fast: false
+      # The merge queue needs only the first failure. Other runs show all of them.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         tz: ${{ fromJSON(inputs.timezones) }}
     uses: ./.github/workflows/test.yml
