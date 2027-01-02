@@ -34,6 +34,7 @@ import (
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	propertyv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/property/v1"
+	schemav1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/schema/v1"
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/banyand/observability"
 	"github.com/apache/skywalking-banyandb/banyand/property/db"
@@ -449,4 +450,29 @@ func TestRepairServiceDataSyncMissingToFull(t *testing.T) {
 	verifyPropertyData(t, node1.srv.db, "entity-0", 1)
 	verifyPropertyData(t, node1.srv.db, "entity-1", 2)
 	verifyPropertyData(t, node1.srv.db, "entity-2", 3)
+}
+
+func TestRepairServiceGossipNotifiesWatchers(t *testing.T) {
+	node0 := setupTestNode(t)
+	node1 := setupTestNode(t)
+	nodes := []*testNode{node0, node1}
+	registerNodes(nodes)
+	ensureShard(t, nodes)
+
+	writeProperty(t, node0.srv.db, "test", "entity-0", 1)
+	watcherID, events := node1.srv.watchers.Subscribe()
+	t.Cleanup(func() { node1.srv.watchers.Unsubscribe(watcherID) })
+
+	nodeIDs := []string{node0.nodeID, node1.nodeID}
+	expectedIDs := []string{schema.SchemaGroup + "/test/entity-0/1"}
+	propagateAndVerify(t, node0.messenger, nodeIDs, func() bool {
+		return queryHasAllIDs(node1.srv.db, expectedIDs)
+	})
+	select {
+	case event := <-events:
+		assert.Equal(t, schemav1.SchemaEventType_SCHEMA_EVENT_TYPE_INSERT, event.GetEventType())
+		assert.Equal(t, "entity-0", event.GetProperty().GetId())
+	case <-time.After(5 * time.Second):
+		assert.Fail(t, "the gossip repair stored the property without notifying the watcher")
+	}
 }

@@ -120,6 +120,9 @@ type IndexConfig struct {
 
 // Config holds the configuration for the property database.
 type Config struct {
+	// OnRepaired, if set, is called after a repair, from an RPC or from gossip, changes the store.
+	// A positive deleteTime means the repaired property is a tombstone. It must not block.
+	OnRepaired             func(property *propertyv1.Property, deleteTime int64)
 	Snapshot               SnapshotConfig
 	Location               string
 	MetricsScopeName       string
@@ -137,6 +140,7 @@ type database struct {
 	nativeLease         *native.FileRootLease
 	logger              *logger.Logger
 	repairScheduler     *repairScheduler
+	onRepaired          func(property *propertyv1.Property, deleteTime int64)
 	groups              sync.Map
 	repairBaseDir       string
 	snapshotDir         string
@@ -187,6 +191,7 @@ func OpenDB(ctx context.Context, cfg Config, omr observability.MetricsRegistry, 
 		metricsScope:        metricsScope,
 		flushInterval:       cfg.FlushInterval,
 		expireDelete:        cfg.ExpireToDeleteDuration,
+		onRepaired:          cfg.OnRepaired,
 		repairTreeSlotCount: cfg.Repair.TreeSlotCount,
 		repairBaseDir:       cfg.Repair.Location,
 		snapshotDir:         cfg.Snapshot.Location,

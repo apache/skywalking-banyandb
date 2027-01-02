@@ -112,8 +112,10 @@ type shard struct {
 	// makes an in-flight read observably slow. See db_lifetime_test.go's own
 	// package doc comment for the full reasoning.
 	testBeforeNativeRead func()
-	location             string
-	group                string
+	// onRepaired is Config.OnRepaired.
+	onRepaired func(property *propertyv1.Property, deleteTime int64)
+	location   string
+	group      string
 	// repairLocks serialize repairs of one entity, striped by entity: repair reads the
 	// entity's revisions and then writes, and two concurrent repairs of the entity would
 	// otherwise both decide from the same read. Update and delete do not take them.
@@ -147,6 +149,7 @@ func (db *database) newShard(
 		l:                  logger.Fetch(ctx, sName),
 		location:           location,
 		expireToDeleteSec:  deleteExpireSec,
+		onRepaired:         db.onRepaired,
 		waitForPersistence: db.indexConfig.WaitForPersistence,
 	}
 	batchWaitSec := db.indexConfig.BatchWaitSec
@@ -351,6 +354,10 @@ func (s *shard) repair(ctx context.Context, id []byte, property *propertyv1.Prop
 		deleteCount        int
 	)
 	defer func() {
+		// Notify under the entity's repair lock, so repairs of one entity are reported in order.
+		if updated && s.onRepaired != nil {
+			s.onRepaired(property, deleteTime)
+		}
 		elapsed := time.Since(start)
 		switch {
 		case err != nil:
