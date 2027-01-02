@@ -214,6 +214,7 @@ In a cluster, several liaisons can rank parts of the same group, see [Group-by t
 - Compaction still has to know which list an entry comes from. A liaison always stores its whole list, so its newer list replaces its older one, and an entity that is no longer in it has left the ranking. The lists of different liaisons are merged instead: each entity keeps its newest value, and then the best `counters_number` entities stay.
 - So a row of such a group has the identity of its ranking in the block, in the `rankings` of its `parameters` tag. It consists of the liaison's node ID and the time at which its processor started, because a restarted liaison has lost its former list and must not replace it. If a window is opened again after it was dropped from memory, a number is added for the same reason.
 - A merged row has the identity, version and number of entries of each ranking in it, so that later compactions can go on in any order.
+- The rankings are not a part of the series. Whoever computes a series or a shard from the tags of a block has to leave them out. A lifecycle migration does so and keeps them in the block. A CSV export has the parameters of the series only.
 
 | Row of one window | `rankings` | Entries |
 |---|---|---|

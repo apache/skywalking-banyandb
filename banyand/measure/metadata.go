@@ -988,7 +988,8 @@ func getKey(metadata *commonv1.Metadata) string {
 // TopNParameters defines the structure for the "parameters" tag value.
 type TopNParameters struct {
 	// Rankings tells which rankings the entries of a row belong to. Only the tag in the block has it. The entity must not:
-	// the results of all liaisons for a group are one series, so that a merge joins them.
+	// the results of all liaisons for a group are one series, so that a merge joins them. topnschema.EntityParameters
+	// removes them.
 	Rankings []TopNRanking `json:"rankings,omitempty"`
 	// Limit defines the number of top items to be kept.
 	Limit int64 `json:"limit"`
