@@ -550,3 +550,40 @@ var _ = Describe("BindParams equivalence with literal queries", func() {
 		// asserts the template fields directly.
 	})
 })
+
+var _ = Describe("Transform: reject aggregate projections on trace and property queries", func() {
+	var transformer *Transformer
+
+	BeforeEach(func() {
+		transformer = newFixtureTransformer(gomock.NewController(GinkgoT()))
+	})
+
+	transformQuery := func(query string) (*TransformResult, error) {
+		grammar, err := ParseQuery(query)
+		Expect(err).NotTo(HaveOccurred(), query)
+		Expect(BindParams(grammar, nil)).To(Succeed(), query)
+		return transformer.Transform(context.Background(), grammar)
+	}
+
+	DescribeTable("returns an error instead of panicking on trace aggregate projections",
+		func(query string) {
+			_, err := transformQuery(query)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("aggregation function not supported in trace query"))
+		},
+		Entry("unqualified aggregate", "SELECT COUNT(duration) FROM TRACE sw_trace IN default TIME > '-30m'"),
+		Entry("field-qualified aggregate", "SELECT COUNT(duration)::FIELD FROM TRACE sw_trace IN default TIME > '-30m'"),
+		Entry("tag-qualified aggregate", "SELECT SUM(duration)::TAG FROM TRACE sw_trace IN default TIME > '-30m'"),
+	)
+
+	DescribeTable("returns an error instead of panicking on property aggregate projections",
+		func(query string) {
+			_, err := transformQuery(query)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("aggregation function not supported in property query"))
+		},
+		Entry("unqualified aggregate", "SELECT COUNT(env) FROM PROPERTY sw_prop IN default"),
+		Entry("field-qualified aggregate", "SELECT COUNT(env)::FIELD FROM PROPERTY sw_prop IN default"),
+		Entry("tag-qualified aggregate", "SELECT SUM(env)::TAG FROM PROPERTY sw_prop IN default"),
+	)
+})
