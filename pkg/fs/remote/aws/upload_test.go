@@ -79,7 +79,6 @@ func TestS3FSUpload(t *testing.T) {
 func testS3FSUploadSinglePutCRC32C(t *testing.T) {
 	payload := []byte("small-segment-meta")
 	wantCRC := crc32cBase64(payload)
-	wantPartSizeMeta := strconv.FormatInt(UploadPartSizeBytes, 10)
 	var gotMethod, gotCRC, gotPartSizeMeta string
 	var sawMPU bool
 
@@ -106,8 +105,19 @@ func testS3FSUploadSinglePutCRC32C(t *testing.T) {
 	if gotCRC != wantCRC {
 		t.Fatalf("X-Amz-Checksum-Crc32c = %q, want %q", gotCRC, wantCRC)
 	}
+	if gotPartSizeMeta != "" {
+		t.Fatalf("seekable single PUT X-Amz-Meta-Banyandb-Part-Size = %q, want empty", gotPartSizeMeta)
+	}
+
+	// Non-seekable stream: total size is unknown upfront, so Upload attaches the
+	// fixed part size metadata in case transfermanager promotes it to multipart.
+	gotPartSizeMeta = ""
+	if err := rfs.Upload(context.Background(), "stream.bin", bytes.NewBuffer(payload)); err != nil {
+		t.Fatalf("streaming Upload failed: %v", err)
+	}
+	wantPartSizeMeta := strconv.FormatInt(UploadPartSizeBytes, 10)
 	if gotPartSizeMeta != wantPartSizeMeta {
-		t.Fatalf("X-Amz-Meta-Banyandb-Part-Size = %q, want %q", gotPartSizeMeta, wantPartSizeMeta)
+		t.Fatalf("streaming X-Amz-Meta-Banyandb-Part-Size = %q, want %q", gotPartSizeMeta, wantPartSizeMeta)
 	}
 }
 

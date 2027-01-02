@@ -27,8 +27,8 @@ import (
 // ChecksumCRC32C is plain base64 for single-PUT objects (< 16 MiB) and S3's
 // composite "<base64>-<partCount>" for multipart objects (>= 16 MiB).
 // PartSize records the fixed multipart chunk size in bytes used during upload
-// (0 if not recorded on the object) so callers can compute the matching local
-// composite CRC32C before pruning local data.
+// for multipart objects (0 for single-PUT objects or when unrecorded) so callers
+// can compute the matching local composite CRC32C before pruning local data.
 type ObjectInfo struct {
 	ETag           string
 	ChecksumCRC32C string

@@ -62,23 +62,29 @@ func partSizeForObjectLength(objectSize int64) int64 {
 	return UploadPartSizeBytes
 }
 
-func effectiveUploadPartSize(data io.Reader) int64 {
+func effectiveUploadPartSize(data io.Reader) (int64, bool, error) {
 	seeker, ok := data.(io.Seeker)
 	if !ok {
-		return UploadPartSizeBytes
+		// Non-seekable stream: total size is unknown upfront, so attach the fixed
+		// part size metadata in case transfermanager promotes it to multipart.
+		return UploadPartSizeBytes, true, nil
 	}
 	cur, err := seeker.Seek(0, io.SeekCurrent)
 	if err != nil {
-		return UploadPartSizeBytes
+		return 0, false, err
 	}
 	end, err := seeker.Seek(0, io.SeekEnd)
 	if err != nil {
-		return UploadPartSizeBytes
+		return 0, false, err
 	}
 	if _, err := seeker.Seek(cur, io.SeekStart); err != nil {
-		return UploadPartSizeBytes
+		return 0, false, err
 	}
-	return partSizeForObjectLength(end - cur)
+	objectSize := end - cur
+	if objectSize < MultipartUploadThreshold {
+		return 0, false, nil
+	}
+	return partSizeForObjectLength(objectSize), true, nil
 }
 
 // Upload streams data to S3 via AWS SDK v2 transfermanager, using a single
@@ -89,9 +95,9 @@ func effectiveUploadPartSize(data io.Reader) int64 {
 // every single PutObject and every multipart UploadPart (S3 rejects wire
 // corruption with 400 BadDigest), commits multipart objects atomically via
 // CompleteMultipartUpload (aborting on failure), and records the exact part size
-// in S3 object metadata (x-amz-meta-banyandb-part-size) so Stat callers can
-// compute and verify the matching plain or composite "<base64>-<partCount>"
-// CRC32C before deleting local data.
+// on multipart uploads in S3 object metadata (x-amz-meta-banyandb-part-size) so
+// Stat callers can compute and verify the matching plain or composite
+// "<base64>-<partCount>" CRC32C before deleting local data.
 func (s *s3FS) Upload(ctx context.Context, path string, data io.Reader) error {
 	key := s.getFullPath(path)
 
@@ -100,17 +106,25 @@ func (s *s3FS) Upload(ctx context.Context, path string, data io.Reader) error {
 		uploader = newTransferClient(s.client)
 	}
 
-	partSize := effectiveUploadPartSize(data)
+	partSize, recordPartSize, err := effectiveUploadPartSize(data)
+	if err != nil {
+		return err
+	}
 
-	_, err := uploader.UploadObject(ctx, &transfermanager.UploadObjectInput{
+	var metadata map[string]string
+	if recordPartSize {
+		metadata = map[string]string{
+			partSizeMetadataKey: strconv.FormatInt(partSize, 10),
+		}
+	}
+
+	_, err = uploader.UploadObject(ctx, &transfermanager.UploadObjectInput{
 		Bucket:            aws.String(s.bucket),
 		Key:               aws.String(key),
 		Body:              data,
 		ChecksumAlgorithm: tmtypes.ChecksumAlgorithm(s.checksumAlgorithm),
 		StorageClass:      tmtypes.StorageClass(s.storageClass),
-		Metadata: map[string]string{
-			partSizeMetadataKey: strconv.FormatInt(partSize, 10),
-		},
+		Metadata:          metadata,
 	})
 	return s.handleError("Upload", err)
 }

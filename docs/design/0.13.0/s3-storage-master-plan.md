@@ -256,10 +256,10 @@ Formal durability verification is established through a deterministic, vendor-co
 2. **Local Pre-Delete CRC32C Computation**: Before deleting a local part (and when auditing checkpointed files in `auto` recovery), the agent computes the local file's expected CRC32C in the exact same format S3 stores:
    - **Single PUT (`< 16 MiB`)**: Plain base64 whole-file `CRC32C`.
    - **Multipart (`>= 16 MiB`)**: S3 composite `<base64>-<partCount>`, computed by splitting the local file into chunks of the recorded part size (`Stat.PartSize`, falling back to the recorded `part_size_bytes` in `cloud_offload_progress.json`), hashing each chunk with CRC32C, concatenating the 4-byte big-endian chunk digests, and base64-encoding the CRC32C of that concatenation with `-<partCount>`.
-3. **Strict Post-Upload `Stat` Gate (`HeadObject`)**: The agent issues a zero-egress `Stat(ctx, path)` (`HeadObject` with `ChecksumMode: ENABLED`) and deletes the local part **only if** both conditions hold:
+3. **Strict Post-Upload `Stat` Gate (`HeadObject`)**: The agent issues a zero-egress `Stat(ctx, path)` (`HeadObject` with `ChecksumMode: ENABLED`) and deletes the local part **only if** all conditions hold:
    - `Stat.Size == localSize`
-   - `Stat.ChecksumCRC32C != ""` and `Stat.ChecksumCRC32C == expectedLocalCRC32C`
-   - If either size or checksum mismatches (for example, a wrong local source of identical byte length was uploaded, or the remote object was overwritten), the agent **keeps the local part and re-uploads it**.
+   - `Stat.ChecksumCRC32C != ""` and `Stat.ChecksumCRC32C == expectedLocalCRC32C` (for multipart objects, a valid recorded part size must be present; never guess an unrecorded part size)
+   - If size, checksum, or recorded part size is missing or mismatches (for example, a wrong local source of identical byte length was uploaded, or the remote object was overwritten), the agent **keeps the local part and re-uploads it**.
 
 Only after **100% of the parts** in the shard pass this verification does the agent commit the snapshot:
 1. **Pre-Manifest Schema Sync**: The agent verifies that the immutable schema snapshot (`schemas/rev-<revision>.json`) is durable in S3 **before** publishing the manifest, eliminating any crash window with un-decodable data.
@@ -377,7 +377,7 @@ lifecycle \
 ```
 
 ##### Mode A: `auto` (Default & Production Baseline)
-1. **File-Level Resume & Remote Durability Verification**: For all part files flagged as completed in `cloud_offload_progress.json`, issues `Stat` calls (`s3.HeadObject`) to verify they exist in S3 with matching byte sizes. Any file that failed mid-upload is cleanly re-uploaded via `fs.Upload()`.
+1. **File-Level Resume & Remote Durability Verification**: For all part files flagged as completed in `cloud_offload_progress.json`, issues `Stat` calls (`s3.HeadObject` with `ChecksumMode: ENABLED`) to verify they exist in S3 with **both** matching byte size (`Stat.Size == localSize`) and matching `CRC32C` (`Stat.ChecksumCRC32C == expectedLocalCRC32C`, plain base64 for `< 16 MiB` single PUTs and composite `<base64>-<partCount>` using the recorded `Stat.PartSize` / `part_size_bytes` for `>= 16 MiB` multipart uploads). Any file that failed mid-upload, lacks a checksum, or mismatches size or CRC32C is kept locally and cleanly re-uploaded from byte 0 via `fs.Upload()`.
 2. **Seamless Resumption**: Skips confirmed part files and resumes uploading only the missing files.
 3. **Commit & Clean**: Swaps `manifests/CURRENT` pointer, verifies 100% segment integrity, unlinks local NVMe files, and deletes `cloud_offload_progress.json`.
 
@@ -553,30 +553,19 @@ The driver directly builds on BanyanDB's existing `type s3FS struct` in `pkg/fs/
   Exposed via CLI flags `--s3-endpoint` and `--s3-use-path-style=true`. Enables seamless compatibility with MinIO, Ceph Object Gateway, and Cloudflare R2 without custom forks.
 
 #### Step 2: Encapsulated Dual-Strategy Uploader (`s3FS.Upload`)
-Instead of exposing granular MPU primitives (`CreateMultipart`, `UploadPart`, etc.) to callers, `s3FS.Upload()` internally encapsulates the dual upload strategy using the official AWS SDK v2 manager (`github.com/aws/aws-sdk-go-v2/feature/s3/manager`):
+Instead of exposing granular MPU primitives (`CreateMultipart`, `UploadPart`, etc.) to callers, `s3FS.Upload()` internally encapsulates the dual upload strategy using AWS SDK v2 `transfermanager` (`github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager`):
 - **Unified Caller Contract**: Callers (`banyand/backup` and `banyand/backup/lifecycle`) strictly invoke `fs.Upload(ctx, remotePath, reader)`. Callers do not manage upload IDs, part numbers, or chunk buffers.
-- **Driver-Internal Decision Engine**:
+- **Fixed Part Size & Recorded Metadata**:
   ```go
-  func (s *s3FS) Upload(ctx context.Context, path string, data io.Reader) error {
-      key := s.getFullPath(path)
-      uploader := manager.NewUploader(s.client, func(u *manager.Uploader) {
-          u.PartSize = 8 * 1024 * 1024 // 8 MB chunks
-          u.Concurrency = 4            // Bounded concurrency (prevents memory exhaustion)
-      })
-
-      _, err := uploader.Upload(ctx, &s3.PutObjectInput{
-          Bucket:            aws.String(s.bucket),
-          Key:               aws.String(key),
-          Body:              data,
-          ChecksumAlgorithm: s.checksumAlgorithm,
-          StorageClass:      s.storageClass,
-      })
-      return err
-  }
+  const (
+      UploadPartSizeBytes      = 8 * 1024 * 1024  // fixed 8 MiB multipart chunks
+      MultipartUploadThreshold = 16 * 1024 * 1024 // < 16 MiB single PutObject; >= 16 MiB multipart
+  )
   ```
+  `s3FS.Upload` uses fixed `UploadPartSizeBytes` (`8 MiB`, scaling only if an object reaches S3's 10,000-part limit at `>= 80,000 MiB`), attaches `ChecksumAlgorithm: CRC32C`, and records the effective part size on multipart uploads in S3 object metadata (`x-amz-meta-banyandb-part-size`) so `Stat` returns `ObjectInfo.PartSize`.
 - **Transparent Execution**:
-  - Files < 16 MB: The uploader automatically executes a single, fast `PutObject` call in memory.
-  - Files ≥ 16 MB: The uploader automatically initiates a Multipart Upload, streaming 8 MB chunks concurrently with bounded memory buffers (`PartSize: 8MB`, `Concurrency: 4`, `LeavePartsOnError: false`), attempting best-effort abort on in-process errors or context cancellation; scheduled cleanup handles failed aborts as described in Subsystem 3.
+  - Files `< 16 MiB`: Single `PutObject` with in-flight `CRC32C` (plain base64 checksum in `Stat`).
+  - Files `>= 16 MiB`: Concurrent multipart upload streaming fixed `8 MiB` chunks (`Concurrency: 4`, abort on error/cancellation with bounded `FailTimeout`; scheduled cleanup handles failed aborts as described in Subsystem 3), returning composite `<base64>-<partCount>` and `PartSize` in `Stat`.
 
 #### Step 3: Capability Sub-Interface Extensions on `remote.FS`
 To keep `remote.FS` minimal while supporting verification, query Range-GETs, and post-crash orphan Multipart Upload cleanup, targeted optional capability sub-interfaces are introduced:
@@ -601,7 +590,7 @@ type IncompleteUploadCleaner interface {
     AbortIncompleteUploads(ctx context.Context, prefix string, olderThan time.Duration) error
 }
 ```
-- **`StatFS` Implementation**: Implemented in `s3FS` via `s3.HeadObjectInput`. Enables the lifecycle offloader to verify remote byte size against local NVMe files before executing safe pruning (`os.RemoveAll`).
+- **`StatFS` Implementation**: Implemented in `s3FS` via `s3.HeadObjectInput` with `ChecksumMode: ENABLED`. Returns `Size`, `ETag`, `ChecksumCRC32C`, and `PartSize` (from `x-amz-meta-banyandb-part-size` on multipart objects) so the lifecycle offloader verifies both exact byte size and matching plain/composite CRC32C against local NVMe files before pruning (`os.RemoveAll`).
 - **`RangeReaderFS` Implementation**: Implemented in `s3FS` via `s3.GetObjectInput{Range: aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))}`. Enables the query engine to stream columnar blocks without full segment staging.
 - **`IncompleteUploadCleaner` Implementation**: Implemented only by backends that retain uncommitted Multipart Uploads indefinitely (`s3FS`, via paginated `s3.ListMultipartUploads`, `s3.AbortMultipartUpload`, and bounded `s3.ListParts` verification/retry, with `NoSuchUpload` handled idempotently). Non-S3 backends (`local`, `gcp`, `azure`) omit it rather than implementing no-op stubs.
 - **`MultipartFS` Omission**: Explicitly omitted from caller interfaces because normal Multipart Upload lifecycle management (`CreateMultipart`, `UploadPart`, `CompleteMultipart`) stays fully encapsulated within `s3FS.Upload()`.

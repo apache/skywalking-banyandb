@@ -212,6 +212,7 @@ var _ = ginkgo.Describe("I-0 Cloud Storage Transport & Semantics", func() {
 		info, err := statFS.Stat(ctx, key)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(info.Size).To(gomega.Equal(int64(len(payload))))
+		gomega.Expect(info.PartSize).To(gomega.Equal(int64(0)))
 		gomega.Expect(info.ETag).NotTo(gomega.BeEmpty())
 		gomega.Expect(info.ChecksumCRC32C).To(gomega.Equal(wantCRC))
 

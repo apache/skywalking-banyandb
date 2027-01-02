@@ -312,175 +312,181 @@ func TestS3FSStat(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "test-ak")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-sk")
 
-	t.Run("returns_size_etag_and_crc32c", func(t *testing.T) {
-		wantCRC := crc32cBase64([]byte("verified-part"))
-		var gotMethod, gotMode string
+	t.Run("returns_size_etag_and_crc32c", testS3FSStatSinglePut)
+	t.Run("multipart_composite_crc32c_and_part_size_verify_content_not_just_length", testS3FSStatMultipartCompositeCRC32C)
+	t.Run("truncated_remote_object_size_mismatch_detected", testS3FSStatTruncatedObject)
+	t.Run("pins_404_and_403_errors", testS3FSStatHTTPStatusErrors)
+}
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			gotMethod = r.Method
-			gotMode = r.Header.Get("X-Amz-Checksum-Mode")
-			w.Header().Set("Content-Length", "4096")
-			w.Header().Set("ETag", `"etag-meta"`)
-			w.Header().Set("X-Amz-Checksum-Crc32c", wantCRC)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
+func testS3FSStatSinglePut(t *testing.T) {
+	wantCRC := crc32cBase64([]byte("verified-part"))
+	var gotMethod, gotMode string
 
-		fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
-			S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
-		})
-		if err != nil {
-			t.Fatalf("NewFSWithContext failed: %v", err)
-		}
-		statFS, ok := fs.(remote.StatFS)
-		if !ok {
-			t.Fatal("s3FS does not implement remote.StatFS")
-		}
-		info, err := statFS.Stat(context.Background(), "meta.bin")
-		if err != nil {
-			t.Fatalf("Stat failed: %v", err)
-		}
-		if gotMethod != http.MethodHead || gotMode != "ENABLED" {
-			t.Fatalf("HEAD request = (method=%q, mode=%q), want (HEAD, ENABLED)", gotMethod, gotMode)
-		}
-		if info.Size != 4096 || info.ETag != `"etag-meta"` || info.ChecksumCRC32C != wantCRC {
-			t.Fatalf("Stat = %+v, want Size=4096 ETag=%q CRC32C=%q", info, `"etag-meta"`, wantCRC)
-		}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotMode = r.Header.Get("X-Amz-Checksum-Mode")
+		w.Header().Set("Content-Length", "4096")
+		w.Header().Set("ETag", `"etag-meta"`)
+		w.Header().Set("X-Amz-Checksum-Crc32c", wantCRC)
+		w.Header().Set("X-Amz-Meta-Banyandb-Part-Size", strconv.Itoa(UploadPartSizeBytes))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
+		S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
 	})
+	if err != nil {
+		t.Fatalf("NewFSWithContext failed: %v", err)
+	}
+	statFS, ok := fs.(remote.StatFS)
+	if !ok {
+		t.Fatal("s3FS does not implement remote.StatFS")
+	}
+	info, err := statFS.Stat(context.Background(), "meta.bin")
+	if err != nil {
+		t.Fatalf("Stat failed: %v", err)
+	}
+	if gotMethod != http.MethodHead || gotMode != "ENABLED" {
+		t.Fatalf("HEAD request = (method=%q, mode=%q), want (HEAD, ENABLED)", gotMethod, gotMode)
+	}
+	if info.Size != 4096 || info.ETag != `"etag-meta"` || info.ChecksumCRC32C != wantCRC || info.PartSize != 0 {
+		t.Fatalf("Stat = %+v, want Size=4096 ETag=%q CRC32C=%q PartSize=0", info, `"etag-meta"`, wantCRC)
+	}
+}
 
-	t.Run("multipart_composite_crc32c_and_part_size_verify_content_not_just_length", func(t *testing.T) {
-		const (
-			partSize    = UploadPartSizeBytes
-			payloadSize = 17 * 1024 * 1024
-		)
-		localGood := bytes.Repeat([]byte("m"), payloadSize)
-		wrongSameSize := bytes.Repeat([]byte("w"), payloadSize)
+func testS3FSStatMultipartCompositeCRC32C(t *testing.T) {
+	const (
+		partSize    = UploadPartSizeBytes
+		payloadSize = 17 * 1024 * 1024
+	)
+	localGood := bytes.Repeat([]byte("m"), payloadSize)
+	wrongSameSize := bytes.Repeat([]byte("w"), payloadSize)
 
-		computeComposite := func(data []byte, chunkSize int) string {
-			table := crc32.MakeTable(crc32.Castagnoli)
-			var partDigests []byte
-			partCount := 0
-			for offset := 0; offset < len(data); offset += chunkSize {
-				end := offset + chunkSize
-				if end > len(data) {
-					end = len(data)
-				}
-				var raw [4]byte
-				binary.BigEndian.PutUint32(raw[:], crc32.Checksum(data[offset:end], table))
-				partDigests = append(partDigests, raw[:]...)
-				partCount++
+	computeComposite := func(data []byte, chunkSize int) string {
+		table := crc32.MakeTable(crc32.Castagnoli)
+		var partDigests []byte
+		partCount := 0
+		for offset := 0; offset < len(data); offset += chunkSize {
+			end := offset + chunkSize
+			if end > len(data) {
+				end = len(data)
 			}
-			return crc32cBase64(partDigests) + "-" + strconv.Itoa(partCount)
+			var raw [4]byte
+			binary.BigEndian.PutUint32(raw[:], crc32.Checksum(data[offset:end], table))
+			partDigests = append(partDigests, raw[:]...)
+			partCount++
 		}
+		return crc32cBase64(partDigests) + "-" + strconv.Itoa(partCount)
+	}
 
-		goodCompositeCRC := computeComposite(localGood, partSize)
-		wrongCompositeCRC := computeComposite(wrongSameSize, partSize)
+	goodCompositeCRC := computeComposite(localGood, partSize)
+	wrongCompositeCRC := computeComposite(wrongSameSize, partSize)
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodHead {
-				w.WriteHeader(http.StatusMethodNotAllowed)
-				return
-			}
-			w.Header().Set("Content-Length", strconv.Itoa(payloadSize))
-			w.Header().Set("ETag", `"multipart-etag-3"`)
-			w.Header().Set("X-Amz-Checksum-Crc32c", goodCompositeCRC)
-			w.Header().Set("X-Amz-Meta-Banyandb-Part-Size", strconv.Itoa(partSize))
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(payloadSize))
+		w.Header().Set("ETag", `"multipart-etag-3"`)
+		w.Header().Set("X-Amz-Checksum-Crc32c", goodCompositeCRC)
+		w.Header().Set("X-Amz-Meta-Banyandb-Part-Size", strconv.Itoa(partSize))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
 
-		fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
-			S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
-		})
-		if err != nil {
-			t.Fatalf("NewFSWithContext failed: %v", err)
-		}
-		info, err := fs.(remote.StatFS).Stat(context.Background(), "timestamps.bin")
-		if err != nil {
-			t.Fatalf("Stat failed: %v", err)
-		}
-		if info.Size != payloadSize {
-			t.Fatalf("Stat.Size = %d, want %d", info.Size, payloadSize)
-		}
-		if info.PartSize != partSize {
-			t.Fatalf("Stat.PartSize = %d, want %d", info.PartSize, partSize)
-		}
-		if info.ChecksumCRC32C != goodCompositeCRC {
-			t.Fatalf("Stat.ChecksumCRC32C = %q, want composite %q", info.ChecksumCRC32C, goodCompositeCRC)
-		}
-		if info.ChecksumCRC32C == wrongCompositeCRC {
-			t.Fatalf("same-size wrong payload composite CRC32C %q unexpectedly matched good %q", wrongCompositeCRC, info.ChecksumCRC32C)
-		}
+	fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
+		S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
 	})
+	if err != nil {
+		t.Fatalf("NewFSWithContext failed: %v", err)
+	}
+	info, err := fs.(remote.StatFS).Stat(context.Background(), "timestamps.bin")
+	if err != nil {
+		t.Fatalf("Stat failed: %v", err)
+	}
+	if info.Size != payloadSize {
+		t.Fatalf("Stat.Size = %d, want %d", info.Size, payloadSize)
+	}
+	if info.PartSize != partSize {
+		t.Fatalf("Stat.PartSize = %d, want %d", info.PartSize, partSize)
+	}
+	if info.ChecksumCRC32C != goodCompositeCRC {
+		t.Fatalf("Stat.ChecksumCRC32C = %q, want composite %q", info.ChecksumCRC32C, goodCompositeCRC)
+	}
+	if info.ChecksumCRC32C == wrongCompositeCRC {
+		t.Fatalf("same-size wrong payload composite CRC32C %q unexpectedly matched good %q", wrongCompositeCRC, info.ChecksumCRC32C)
+	}
+}
 
-	t.Run("truncated_remote_object_size_mismatch_detected", func(t *testing.T) {
-		const (
-			expectedLocalSize   int64 = 17 * 1024 * 1024
-			truncatedRemoteSize int64 = expectedLocalSize - 4096
-		)
+func testS3FSStatTruncatedObject(t *testing.T) {
+	const (
+		expectedLocalSize   int64 = 17 * 1024 * 1024
+		truncatedRemoteSize int64 = expectedLocalSize - 4096
+	)
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodHead {
-				w.WriteHeader(http.StatusMethodNotAllowed)
-				return
-			}
-			w.Header().Set("Content-Length", strconv.FormatInt(truncatedRemoteSize, 10))
-			w.Header().Set("ETag", `"truncated-etag"`)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.FormatInt(truncatedRemoteSize, 10))
+		w.Header().Set("ETag", `"truncated-etag"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
 
-		fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
-			S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
-		})
-		if err != nil {
-			t.Fatalf("NewFSWithContext failed: %v", err)
-		}
-		info, err := fs.(remote.StatFS).Stat(context.Background(), "timestamps.bin")
-		if err != nil {
-			t.Fatalf("Stat failed: %v", err)
-		}
-		if info.Size != truncatedRemoteSize {
-			t.Fatalf("Stat.Size = %d, want truncated %d", info.Size, truncatedRemoteSize)
-		}
-		if info.Size == expectedLocalSize {
-			t.Fatalf("Stat.Size = %d unexpectedly matched expectedLocalSize %d", info.Size, expectedLocalSize)
-		}
+	fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
+		S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
 	})
+	if err != nil {
+		t.Fatalf("NewFSWithContext failed: %v", err)
+	}
+	info, err := fs.(remote.StatFS).Stat(context.Background(), "timestamps.bin")
+	if err != nil {
+		t.Fatalf("Stat failed: %v", err)
+	}
+	if info.Size != truncatedRemoteSize {
+		t.Fatalf("Stat.Size = %d, want truncated %d", info.Size, truncatedRemoteSize)
+	}
+	if info.Size == expectedLocalSize {
+		t.Fatalf("Stat.Size = %d unexpectedly matched expectedLocalSize %d", info.Size, expectedLocalSize)
+	}
+}
 
-	t.Run("pins_404_and_403_errors", func(t *testing.T) {
-		cases := []struct {
-			name   string
-			status int
-		}{
-			{name: "not_found_404", status: http.StatusNotFound},
-			{name: "access_denied_403", status: http.StatusForbidden},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					w.WriteHeader(tc.status)
-				}))
-				defer srv.Close()
+func testS3FSStatHTTPStatusErrors(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+	}{
+		{name: "not_found_404", status: http.StatusNotFound},
+		{name: "access_denied_403", status: http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
 
-				fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
-					S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
-				})
-				if err != nil {
-					t.Fatalf("NewFSWithContext failed: %v", err)
-				}
-				_, err = fs.(remote.StatFS).Stat(context.Background(), "missing.bin")
-				if err == nil {
-					t.Fatalf("Stat returned nil error, want HTTP %d error", tc.status)
-				}
-				var respErr *smithyhttp.ResponseError
-				if !errors.As(err, &respErr) || respErr.HTTPStatusCode() != tc.status {
-					t.Fatalf("Stat err = %v, want HTTP status %d", err, tc.status)
-				}
-				if errors.Is(err, remote.ErrQuotaExceeded) || errors.Is(err, remote.ErrAlreadyExists) {
-					t.Fatalf("Stat err = %v should not match quota or already-exists sentinels", err)
-				}
+			fs, err := NewFSWithContext(context.Background(), "my-bucket/seg-1", &config2.FsConfig{
+				S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
 			})
-		}
-	})
+			if err != nil {
+				t.Fatalf("NewFSWithContext failed: %v", err)
+			}
+			_, err = fs.(remote.StatFS).Stat(context.Background(), "missing.bin")
+			if err == nil {
+				t.Fatalf("Stat returned nil error, want HTTP %d error", tc.status)
+			}
+			var respErr *smithyhttp.ResponseError
+			if !errors.As(err, &respErr) || respErr.HTTPStatusCode() != tc.status {
+				t.Fatalf("Stat err = %v, want HTTP status %d", err, tc.status)
+			}
+			if errors.Is(err, remote.ErrQuotaExceeded) || errors.Is(err, remote.ErrAlreadyExists) {
+				t.Fatalf("Stat err = %v should not match quota or already-exists sentinels", err)
+			}
+		})
+	}
 }

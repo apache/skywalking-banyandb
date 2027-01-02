@@ -232,17 +232,20 @@ func (s *s3FS) Stat(ctx context.Context, path string) (remote.ObjectInfo, error)
 	}
 	_ = s.handleError("Stat", nil)
 
+	checksum := aws.ToString(resp.ChecksumCRC32C)
 	var partSize int64
-	if raw, ok := resp.Metadata[partSizeMetadataKey]; ok {
-		if parsed, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil && parsed > 0 {
-			partSize = parsed
+	if strings.Contains(checksum, "-") {
+		if raw, ok := resp.Metadata[partSizeMetadataKey]; ok {
+			if parsed, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil && parsed > 0 {
+				partSize = parsed
+			}
 		}
 	}
 
 	return remote.ObjectInfo{
 		Size:           aws.ToInt64(resp.ContentLength),
 		ETag:           aws.ToString(resp.ETag),
-		ChecksumCRC32C: aws.ToString(resp.ChecksumCRC32C),
+		ChecksumCRC32C: checksum,
 		PartSize:       partSize,
 	}, nil
 }
