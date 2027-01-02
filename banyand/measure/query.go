@@ -330,6 +330,7 @@ func applyMeasureQueryOrdering(mqo model.MeasureQueryOptions, result *queryResul
 		result.ascTS = true
 	}
 	result.orderByTS = mqo.Order.Type == index.OrderByTypeTime
+	result.aggregatesSeries = mqo.Agg != nil && mqo.Order.Type == index.OrderByTypeSeries
 }
 
 func applyTopNOptions(mqo model.MeasureQueryOptions, result *queryResult) {
@@ -907,6 +908,7 @@ type queryResult struct {
 	admitted         bool
 	orderByTS        bool
 	ascTS            bool
+	aggregatesSeries bool
 }
 
 // admitWhole runs the one-shot admission of the whole result, which the paths that

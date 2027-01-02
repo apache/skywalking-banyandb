@@ -188,6 +188,8 @@ type BatchAggregation struct {
 	closed               bool
 	// ranked prepares the groups for a Top: they remember their scan order and are charged at their real size.
 	ranked bool
+	// timeRanked emits the groups in the order a time-ordered scan creates them, whatever the order of the scan.
+	timeRanked bool
 }
 
 // aggGroup carries one group's reduction state plus a copy of every
@@ -212,7 +214,8 @@ type aggGroup struct {
 	rank      groupRank
 }
 
-// groupRank is the first scan that has the group, and where in that scan.
+// groupRank is the first scan that has the group, and where in that scan. A time-ranked group has the timestamp and
+// the series of its first row instead.
 type groupRank struct {
 	scan int64
 	row  int64
@@ -571,6 +574,9 @@ func (a *BatchAggregation) consumeSpan(b *vectorized.RecordBatch, active []uint1
 // returned, so partial-batch state stays consistent.
 func (a *BatchAggregation) groupFor(b *vectorized.RecordBatch, rowIdx int, keyBuf []byte) (group *aggGroup, created bool, err error) {
 	if last := a.lastGroup; last != nil && last.key == string(keyBuf) {
+		if a.timeRanked {
+			a.claimTimeRank(last, b, rowIdx, false)
+		}
 		return last, false, nil
 	}
 	group, exists := a.groups[string(keyBuf)]
@@ -592,6 +598,9 @@ func (a *BatchAggregation) groupFor(b *vectorized.RecordBatch, rowIdx int, keyBu
 		a.groups[key] = newGroup
 		a.insertion = append(a.insertion, newGroup)
 		group = newGroup
+	}
+	if a.timeRanked {
+		a.claimTimeRank(group, b, rowIdx, !exists)
 	}
 	a.lastGroup = group
 	return group, !exists, nil
@@ -671,12 +680,15 @@ func spanBulkCounterOf(slot *aggSlot) (spanBulkCounter, bool) {
 	return nil, false
 }
 
-// Finalize is a no-op for AggModeAll, AggModeMap, and AggModeReduce —
-// Consume eagerly maintains every group's accumulator state (Map or
-// Reduce), so there is no batched flush step.
+// Finalize only orders the groups of a time-ranked aggregation: Consume
+// eagerly maintains every group's accumulator state (Map or Reduce), so
+// there is no batched flush step.
 func (a *BatchAggregation) Finalize(_ context.Context) error {
 	if a.mode != AggModeAll && a.mode != AggModeMap && a.mode != AggModeReduce {
 		return ErrAggModeNotImplemented
+	}
+	if a.timeRanked {
+		a.sortByRank()
 	}
 	return nil
 }

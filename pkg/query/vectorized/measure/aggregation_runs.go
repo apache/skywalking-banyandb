@@ -89,6 +89,13 @@ func (a *BatchAggregation) consumeRuns(b *vectorized.RecordBatch) (bool, error) 
 	if !ok {
 		return false, nil
 	}
+	if a.timeRanked {
+		// Only the first row of a run is ranked, and only within a series is that the earliest.
+		if !b.Hints.SeriesKnown {
+			return false, nil
+		}
+		series = true
+	}
 	changes := shardChanges(b, a.shardKey)
 	cuts := changes
 	if series {

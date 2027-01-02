@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sync/atomic"
 
 	"github.com/pkg/errors"
@@ -153,6 +154,11 @@ func dispatchBatches(ctx context.Context, req *measurev1.QueryRequest, metadata 
 	p, scan, opts, hidden := prepared.plan, prepared.scan, prepared.options, prepared.hidden
 	if seriesOrder {
 		opts.Order = &index.OrderBy{Type: index.OrderByTypeSeries, Sort: modelv1.Sort_SORT_ASC}
+	}
+	// Without refunds a block is charged for good, so its order saves nothing.
+	if agg := locateGroupByAgg(p); agg != nil && vectorized.QueryMemoryTracker(ctx, 0).Refunds() && aggregatesInAnyOrder(req, measureSchema, scan.BatchSchema) {
+		opts.Order = &index.OrderBy{Type: index.OrderByTypeSeries, Sort: modelv1.Sort_SORT_ASC}
+		agg.RankByTime = true
 	}
 	scan.Params.PatternRequests = patterns
 	opts.PatternRequests = patterns
@@ -386,6 +392,34 @@ func prepareBatchDispatch(req *measurev1.QueryRequest, metadata *commonv1.Metada
 	return dispatchPreparation{plan: p, scan: scan, options: opts, hidden: hidden}, nil
 }
 
+// aggregatesInAnyOrder reports whether an aggregation can scan one series after the other. A time-ordered scan holds a
+// block of every series whose time ranges overlap. A projected tag that is not a group key takes its value from the
+// first row, so it needs the time order.
+func aggregatesInAnyOrder(req *measurev1.QueryRequest, measureSchema *databasev1.Measure, input *vectorized.BatchSchema) bool {
+	if req.GetAgg() == nil || req.GetOrderBy() != nil || req.GetGroupBy().GetTimeBucket() != nil || measureSchema.GetIndexMode() {
+		return false
+	}
+	// The sum of decimals depends on the order they are added in, and the mean of a tag is one.
+	if req.GetAgg().GetTagName() != "" && req.GetAgg().GetFunction() == modelv1.AggregationFunction_AGGREGATION_FUNCTION_MEAN {
+		return false
+	}
+	for _, col := range input.Columns {
+		// Different arrays share a group, which shows the first one.
+		if col.Type == vectorized.ColumnTypeFloat64 || !measure.KeyComponentSupported(col.Type) {
+			return false
+		}
+	}
+	keyFamily, keys := distributedGroupByTagKey(req.GetGroupBy())
+	for _, family := range req.GetTagProjection().GetTagFamilies() {
+		for _, tag := range family.GetTags() {
+			if family.GetName() != keyFamily || !slices.Contains(keys, tag) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // scanLimit returns how many rows the plan can use from the scan, offset plus limit, when only the Limit operator follows
 // the scan and the order lets the storage stop early: a single group and no group-by, aggregation or top-N that could need
 // rows beyond the limit. An index-mode scan qualifies with any order or none: any rows serve a limit, and storage picks
@@ -444,6 +478,18 @@ func locateScan(p VecPlan) *Scan {
 	for _, c := range p.Children() {
 		if s := locateScan(c); s != nil {
 			return s
+		}
+	}
+	return nil
+}
+
+func locateGroupByAgg(p VecPlan) *GroupByAgg {
+	if g, ok := p.(*GroupByAgg); ok {
+		return g
+	}
+	for _, c := range p.Children() {
+		if g := locateGroupByAgg(c); g != nil {
+			return g
 		}
 	}
 	return nil

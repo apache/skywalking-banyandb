@@ -50,6 +50,8 @@ type GroupByAgg struct {
 	Agg         *model.MeasureAgg
 	outputCache *vectorized.BatchSchema
 	Mode        vmeasure.AggMode
+	// RankByTime keeps the groups in time order over a scan in series order.
+	RankByTime bool
 }
 
 // NewGroupByAgg constructs a GroupByAgg node wrapping child. At least one
@@ -147,6 +149,9 @@ func (g *GroupByAgg) Build(ctx context.Context, bc *BuildContext) error {
 	}
 	if len(ops) != 1 {
 		return fmt.Errorf("plan.GroupByAgg.Build: expected 1 operator, got %d", len(ops))
+	}
+	if agg, ok := ops[0].(*vmeasure.BatchAggregation); ok && g.RankByTime {
+		agg.RankByTime()
 	}
 	bc.Builder.Break(ops[0])
 	// Cache for subsequent Schema() queries — saves re-running the planner.

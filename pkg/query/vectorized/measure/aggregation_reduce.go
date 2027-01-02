@@ -20,6 +20,7 @@ package measure
 import (
 	"cmp"
 	"encoding/binary"
+	"math"
 	"slices"
 
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
@@ -159,11 +160,39 @@ func (a *BatchAggregation) claimRank(group *aggGroup) {
 	}
 }
 
+// RankByTime makes the aggregation emit its groups in the order a time-ordered scan creates them. The scan must then
+// give the rows of each series in time order, but may give the series in any order.
+func (a *BatchAggregation) RankByTime() { a.timeRanked = true }
+
+// claimTimeRank gives group the place of row rowIdx, unless it has an earlier one.
+func (a *BatchAggregation) claimTimeRank(group *aggGroup, b *vectorized.RecordBatch, rowIdx int, created bool) {
+	ts := b.Columns[b.Schema.TimestampIndex()].(*vectorized.TypedColumn[int64]).Data()[rowIdx]
+	if !created && ts > group.rank.scan {
+		return
+	}
+	sid := b.Columns[b.Schema.SeriesIDIndex()].(*vectorized.TypedColumn[int64]).Data()[rowIdx]
+	// Series ids are unsigned: flipping the sign bit keeps their order in an int64.
+	rank := groupRank{scan: ts, row: sid ^ math.MinInt64}
+	if !created && rank.compare(group.rank) >= 0 {
+		return
+	}
+	group.rank = rank
+	for i, tIdx := range a.tagIndices {
+		// Null shares its key with the zero value; the group shows the one of its first row.
+		if col := b.Columns[tIdx]; !created && group.tagCols[i].IsNull(0) != col.IsNull(rowIdx) {
+			group.tagCols[i] = vectorized.NewColumnForType(a.inputSchema.Columns[tIdx].Type, 1)
+			cloneOneValue(group.tagCols[i], col, rowIdx)
+		}
+	}
+}
+
+func (r groupRank) compare(o groupRank) int {
+	return cmp.Or(cmp.Compare(r.scan, o.scan), cmp.Compare(r.row, o.row))
+}
+
 // sortByRank puts the groups in the order a reduction of one scan after the other creates them.
 func (a *BatchAggregation) sortByRank() {
-	slices.SortFunc(a.insertion, func(x, y *aggGroup) int {
-		return cmp.Or(cmp.Compare(x.rank.scan, y.rank.scan), cmp.Compare(x.rank.row, y.rank.row))
-	})
+	slices.SortFunc(a.insertion, func(x, y *aggGroup) int { return x.rank.compare(y.rank) })
 }
 
 // combinePartial reads one input row's Partial state into the slot's

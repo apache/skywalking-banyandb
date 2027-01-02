@@ -156,3 +156,67 @@ func ExpectFitsAndExceeds(conn *grpc.ClientConn, baseTime time.Time) {
 			"a query over its memory allowance must be reported as RESOURCE_EXHAUSTED, got: %v", err)
 	}, flags.EventuallyTimeout).Should(gomega.Succeed())
 }
+
+const (
+	aggregatedEntities = 500
+	aggregatedPoints   = 32
+	aggregatedOffset   = -30 * time.Minute
+)
+
+// WriteEntities stores aggregatedPoints data points, one second apart, in each of aggregatedEntities series.
+func WriteEntities(conn *grpc.ClientConn, baseTime time.Time) {
+	str := func(v string) *modelv1.TagValue {
+		return &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: v}}}
+	}
+	writeClient, err := measurev1.NewMeasureServiceClient(conn).Write(context.Background())
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	for i := range aggregatedEntities * aggregatedPoints {
+		gomega.Expect(writeClient.Send(&measurev1.WriteRequest{
+			Metadata:  &commonv1.Metadata{Name: measureName, Group: groupName},
+			MessageId: uint64(i + 1),
+			DataPoint: &measurev1.DataPointValue{
+				Timestamp:   timestamppb.New(baseTime.Add(aggregatedOffset + time.Duration(i/aggregatedEntities)*time.Second)),
+				TagFamilies: []*modelv1.TagFamilyForWrite{{Tags: []*modelv1.TagValue{str("id"), str(fmt.Sprintf("aggregated-%d", i%aggregatedEntities))}}},
+				Fields: []*modelv1.FieldValue{
+					{Value: &modelv1.FieldValue_Int{Int: &modelv1.Int{Value: int64(i)}}},
+					{Value: &modelv1.FieldValue_Int{Int: &modelv1.Int{Value: 1}}},
+				},
+			},
+		})).To(gomega.Succeed())
+	}
+	gomega.Expect(writeClient.CloseSend()).To(gomega.Succeed())
+	for {
+		ack, recvErr := writeClient.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			return
+		}
+		gomega.Expect(recvErr).NotTo(gomega.HaveOccurred())
+		gomega.Expect(ack.GetStatus()).To(gomega.Equal(modelv1.Status_STATUS_SUCCEED.String()))
+	}
+}
+
+// ExpectAggregatesEveryEntity asserts that a group-by over many series fits the allowance, over all of their points and
+// over one of each: it must not hold a block of each of them at once.
+func ExpectAggregatesEveryEntity(conn *grpc.ClientConn, baseTime time.Time) {
+	expectAggregates(conn, baseTime, aggregatedPoints)
+	expectAggregates(conn, baseTime, 1)
+}
+
+func expectAggregates(conn *grpc.ClientConn, baseTime time.Time, points int) {
+	entity := &modelv1.TagProjection{TagFamilies: []*modelv1.TagProjection_TagFamily{{Name: "default", Tags: []string{"entity_id"}}}}
+	req := query(baseTime.Add(aggregatedOffset), time.Duration(points-1)*time.Second)
+	req.TagProjection = entity
+	req.GroupBy = &measurev1.QueryRequest_GroupBy{TagProjection: entity, FieldName: "total"}
+	req.Agg = &measurev1.QueryRequest_Aggregation{Function: modelv1.AggregationFunction_AGGREGATION_FUNCTION_COUNT, FieldName: "total"}
+	req.Limit = 2 * aggregatedEntities
+	gomega.Eventually(func(innerGm gomega.Gomega) {
+		ctx, cancel := context.WithTimeout(context.Background(), flags.EventuallyTimeout)
+		defer cancel()
+		resp, err := measurev1.NewMeasureServiceClient(conn).Query(ctx, req)
+		innerGm.Expect(err).NotTo(gomega.HaveOccurred())
+		innerGm.Expect(resp.GetDataPoints()).To(gomega.HaveLen(aggregatedEntities))
+		for _, point := range resp.GetDataPoints() {
+			innerGm.Expect(point.GetFields()[0].GetValue().GetInt().GetValue()).To(gomega.BeEquivalentTo(points))
+		}
+	}, flags.EventuallyTimeout).Should(gomega.Succeed())
+}
