@@ -440,13 +440,15 @@ func TestTraceCandidatesStopOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(query.WithBudgetLease(context.Background(), lease))
 	defer cancel()
 	source, release := openCandidateSource(ctx, t, fixture, orderedQuery{index: orderedTimestampIndex, timeRange: timeRange, filter: filter}, 0, 1)
+	view := lease.Used()
 	require.NoError(t, source.selectTraces(ctx, candidatesPerDay/2))
 	cancel()
 	require.ErrorIs(t, source.selectTraces(ctx, candidatesPerDay), context.Canceled)
-	require.Zero(t, lease.Used())
+	require.Equal(t, view, lease.Used(), "only the view stays charged")
 	require.ErrorIs(t, source.selectTraces(context.WithoutCancel(ctx), candidatesPerDay), context.Canceled, "the failure stays")
 	require.Equal(t, candidatesPerDay, filter.rows)
 	release()
+	require.Zero(t, lease.Used())
 	requireReleased(t)
 }
 
@@ -461,13 +463,15 @@ func TestTraceCandidatesReportIndexFailures(t *testing.T) {
 	lease := &countingLease{limit: 1 << 30}
 	ctx := query.WithBudgetLease(context.Background(), lease)
 	source, release := openCandidateSource(ctx, t, fixture, orderedQuery{index: orderedTimestampIndex, timeRange: timeRange}, 0, 1)
+	view := lease.Used()
 	require.NoError(t, source.selectTraces(ctx, candidatesPerDay))
 	memory.available = 1
 	for range 2 {
 		require.ErrorContains(t, source.selectTraces(ctx, 2*candidatesPerDay), "quota")
-		require.Zero(t, lease.Used())
+		require.Equal(t, view, lease.Used(), "only the view stays charged")
 	}
 	release()
+	require.Zero(t, lease.Used())
 	requireReleased(t)
 }
 
@@ -482,6 +486,7 @@ func TestTraceCandidatesHoldOnlyOneWindow(t *testing.T) {
 			lease := &countingLease{limit: 1 << 30}
 			ctx := query.WithBudgetLease(context.Background(), lease)
 			source, release := openCandidateSource(ctx, t, fixture, orderedQuery{index: orderedTimestampIndex, timeRange: timeRange}, 0, 1)
+			view := lease.Used()
 			source.window = candidatesPerDay
 			traces := 0
 			for !source.done {
@@ -497,7 +502,7 @@ func TestTraceCandidatesHoldOnlyOneWindow(t *testing.T) {
 			require.LessOrEqual(t, source.seen.slots, 2*candidatesPerDay)
 			require.LessOrEqual(t, cap(source.seen.ends), 4*candidatesPerDay)
 			require.Equal(t, seenTracesCharge(source.seen), source.seen.charged)
-			require.Equal(t, source.seen.charged, lease.Used(), "no consumed candidate stays charged")
+			require.Equal(t, view+source.seen.charged, lease.Used(), "no consumed candidate stays charged")
 			release()
 			require.Zero(t, lease.Used())
 			requireReleased(t)
@@ -520,7 +525,8 @@ func (l *refusingLease) Charge(bytes uint64) error {
 
 func (l *refusingLease) Owner() any { return l }
 
-// A refused charge for a candidate or for the duplicate state fails the selection for good and leaves nothing charged.
+// A refused charge for a candidate or for the duplicate state fails the selection for good. Only the view stays charged, until
+// the source is released.
 func TestTraceCandidatesFailWithoutBudget(t *testing.T) {
 	fixture := newOrderedFixture(t)
 	defer fixture.cleanup()
@@ -540,12 +546,15 @@ func TestTraceCandidatesFailWithoutBudget(t *testing.T) {
 			}}
 			ctx := query.WithBudgetLease(context.Background(), lease)
 			source, release := openCandidateSource(ctx, t, fixture, orderedQuery{index: orderedTimestampIndex, timeRange: timeRange}, 0, 1)
+			view := lease.Used()
 			defer release()
 			for range 2 {
 				require.ErrorContains(t, source.selectTraces(ctx, candidatesPerDay), "refused")
-				require.Zero(t, lease.Used())
+				require.Equal(t, view, lease.Used(), "only the view stays charged")
 				require.Empty(t, source.pending)
 			}
+			release()
+			require.Zero(t, lease.Used())
 		})
 	}
 	requireReleased(t)

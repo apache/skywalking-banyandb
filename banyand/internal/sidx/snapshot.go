@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
@@ -60,6 +61,12 @@ func newSnapshot(parts []*partWrapper) *Snapshot {
 	}
 
 	return s
+}
+
+// RetainedBytes is the memory of the snapshot itself: its descriptor and its array of part references, not the parts,
+// which other snapshots share. It does not change while the caller holds a reference.
+func (s *Snapshot) RetainedBytes() uint64 {
+	return uint64(unsafe.Sizeof(*s)) + uint64(cap(s.parts))*uint64(unsafe.Sizeof((*partWrapper)(nil)))
 }
 
 // IncRef increments the snapshot reference count.

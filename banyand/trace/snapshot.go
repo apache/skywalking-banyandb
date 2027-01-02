@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"sort" // added for sorting parts
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/pkg/errors"
 
@@ -86,6 +87,12 @@ func (s *snapshot) getParts(dst []*part, minTimestamp int64, maxTimestamp int64,
 		count++
 	}
 	return dst, count
+}
+
+// retainedBytes is the memory of the snapshot itself: its descriptor and its array of part references, not the parts,
+// which other snapshots share. It does not change while the caller holds a reference.
+func (s *snapshot) retainedBytes() uint64 {
+	return uint64(unsafe.Sizeof(*s)) + uint64(cap(s.parts))*uint64(unsafe.Sizeof((*partWrapper)(nil)))
 }
 
 // IncRef increments the snapshot reference count.

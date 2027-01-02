@@ -48,18 +48,16 @@ const (
 
 // orderedTraceSource selects the traces of an ordered query from the secondary index, a window at a time, and finds their
 // blocks. The snapshots of the index and of the core data, also that which only completes traces (see
-// traceCompletionWindow), are taken together, behind the publication fence, so every window reads the same view. The fence
-// is open again before the first read.
+// traceCompletionWindow), are taken together, behind the publication fence, so every window reads the same view (see
+// traceView). The fence is open again before the first read.
 //
 // For a consumer that collects the whole result, one window selects all the traces.
 type orderedTraceSource struct {
 	t *trace
 	// traceCandidates select the traces. Its pending traces are not looked up yet.
 	*traceCandidates
-	snapshots []*snapshot
-	// completion are the segments that only complete traces. The query owns the others.
-	completion []storage.Segment[*tsTable, option]
-	qo         queryOptions
+	view *traceView
+	qo   queryOptions
 	// remaining is how many traces may still be selected.
 	remaining int
 	// window is the most traces of the next window.
@@ -86,12 +84,23 @@ func (t *trace) newOrderedTraceSource(
 	if err := req.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid trace index query: %w", err)
 	}
-	tables, completion, err := t.completionTables(tsdb, selected, timeRange, tables)
+	view, err := t.pinTraceView(ctx, sidxInstances, tables, tsdb, selected, timeRange)
 	if err != nil {
 		return nil, err
 	}
+	// The source owns the view, and its cursor the indexes it borrows, once the source is returned. Until then a panic must
+	// not strand them.
+	var borrowed []*sidx.Snapshot
+	handedOver := false
+	defer func() {
+		if handedOver {
+			return
+		}
+		defer view.release(ctx)
+		releaseEvery(borrowed, (*sidx.Snapshot).DecRef) //nolint:contextcheck // reference counting cleanup does not require context.
+	}()
 	s := &orderedTraceSource{
-		t: t, qo: qo, completion: completion,
+		t: t, qo: qo, view: view,
 		remaining: math.MaxInt, window: math.MaxInt, traceBytes: firstTraceBytes,
 	}
 	if maxTraces > 0 {
@@ -100,22 +109,11 @@ func (t *trace) newOrderedTraceSource(
 	if qo.incremental {
 		s.window = firstTraceWindow
 	}
-	var indexes []*sidx.Snapshot
-	indexes, s.snapshots = pinTraceView(sidxInstances, tables)
-	s.traceCandidates = newTraceCandidates(ctx, req, indexes, t.orderedByTimestamp(qo), t.pm, t.l)
+	byTimestamp := t.orderedByTimestamp(qo)
+	borrowed = view.lendIndexes()
+	s.traceCandidates = newTraceCandidates(ctx, req, borrowed, byTimestamp, t.pm, t.l)
+	handedOver = true
 	return s, nil
-}
-
-// pinTraceView takes references to the current snapshots of the indexes and the tables, all of the same publication.
-func pinTraceView(sidxInstances []sidx.SIDX, tables []*tsTable) ([]*sidx.Snapshot, []*snapshot) {
-	defer acquireSnapshotPublicationView(tables)()
-	indexes := make([]*sidx.Snapshot, 0, len(sidxInstances))
-	for _, instance := range sidxInstances {
-		if index := instance.CurrentSnapshot(); index != nil {
-			indexes = append(indexes, index)
-		}
-	}
-	return indexes, currentSnapshots(tables)
 }
 
 func currentSnapshots(tables []*tsTable) []*snapshot {
@@ -138,7 +136,7 @@ func (t *trace) orderedByTimestamp(qo queryOptions) bool {
 }
 
 // next selects the next window of traces and returns the cursors of their blocks. The window is empty only when no trace is
-// left. The source keeps the snapshots the cursors read.
+// left. The view of the source keeps the snapshots the cursors read.
 func (s *orderedTraceSource) next(ctx context.Context) (*scanBatch, error) {
 	size := s.windowTraces(ctx)
 	if err := s.selectTraces(ctx, size); err != nil {
@@ -151,7 +149,7 @@ func (s *orderedTraceSource) next(ctx context.Context) (*scanBatch, error) {
 			s.done = true
 			return &scanBatch{traceBatch: window}, nil
 		}
-		cursors, primaryBlocks, err := s.t.scanTraceWindow(ctx, s.snapshots, s.qo, window)
+		cursors, primaryBlocks, err := s.t.scanTraceWindow(ctx, s.view.tables, s.qo, window)
 		if err != nil {
 			return nil, err
 		}
@@ -227,11 +225,15 @@ func newTraceWindow(selected []selectedTrace) traceBatch {
 // query.
 func (s *orderedTraceSource) selectTraces(ctx context.Context, size int) error {
 	if _, err := s.peek(ctx, min(size, s.remaining)); err != nil {
+		s.view.releaseIndexes() //nolint:contextcheck // reference counting cleanup does not require context.
 		return err
 	}
 	if len(s.pending) >= s.remaining {
 		// The rest of the query reads core data only.
 		s.finish() //nolint:contextcheck // reference counting cleanup does not require context.
+	}
+	if s.exhausted {
+		s.view.releaseIndexes() //nolint:contextcheck // reference counting cleanup does not require context.
 	}
 	return nil
 }
@@ -239,13 +241,9 @@ func (s *orderedTraceSource) selectTraces(ctx context.Context, size int) error {
 // release gives up everything the source holds.
 func (s *orderedTraceSource) release(ctx context.Context) {
 	s.done = true
+	// The cursor of the index finishes before the view is released, which happens also when the candidates panic.
+	defer s.view.release(ctx)
 	s.close(ctx)
-	for _, snapshot := range s.snapshots {
-		snapshot.decRef()
-	}
-	s.snapshots = nil
-	releaseTraceCompletionSegments(s.completion)
-	s.completion = nil
 }
 
 const (

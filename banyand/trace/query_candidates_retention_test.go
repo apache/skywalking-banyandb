@@ -36,17 +36,19 @@ func TestTraceCandidatesChargeTheRetainedBuffer(t *testing.T) {
 	requireReleased := fixture.settle(t, timeRange)
 	lease := &countingLease{limit: 1 << 30}
 	ctx := query.WithBudgetLease(context.Background(), lease)
-	// The limit ends the index once all traces are buffered, so only the candidates and the duplicate state stay charged.
+	// The limit ends the index once all traces are buffered, so only the view, the candidates and the duplicate state stay
+	// charged.
 	source, release := openCandidateSource(ctx, t, fixture,
 		orderedQuery{index: orderedTimestampIndex, timeRange: timeRange, limit: len(written)}, 0, 1)
 	defer release()
+	view := lease.Used()
 	require.NoError(t, source.selectTraces(ctx, len(written)))
 	require.Len(t, source.pending, len(written))
 
 	source.consume(ctx, len(written)-1)
 	require.Len(t, source.pending, 1)
 	retained := uint64(cap(source.pending)) * uint64(unsafe.Sizeof(selectedTrace{}))
-	require.GreaterOrEqual(t, lease.Used()-source.seen.charged, retained, "the retained buffer stays charged")
+	require.GreaterOrEqual(t, lease.Used(), view+source.seen.charged+retained, "the retained buffer stays charged")
 	id := source.pending[0].id
 	require.Same(t, unsafe.StringData(source.seen.id(id)), unsafe.StringData(id), "the buffered ID is the owned copy")
 	require.Equal(t, seenTracesCharge(source.seen), source.seen.charged, "the owned IDs stay charged")

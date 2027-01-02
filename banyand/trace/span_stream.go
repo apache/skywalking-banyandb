@@ -101,7 +101,7 @@ func (t *trace) QuerySpans(ctx context.Context, opts model.TraceSpanQueryOptions
 	if len(segments) > 0 {
 		var extra []storage.Segment[*tsTable, option]
 		var scanTables []*tsTable
-		scanTables, extra, err = t.completionTables(tsdb, segments, *opts.TimeRange, collectTables(segments))
+		scanTables, extra, err = t.completionTables(tsdb, segments, *opts.TimeRange, collectTables(segments), nil)
 		if err != nil {
 			stream.Close()
 			return nil, err
