@@ -20,6 +20,7 @@ package aws
 import (
 	"context"
 	"io"
+	"strconv"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -31,34 +32,66 @@ import (
 )
 
 const (
-	defaultUploadPartSizeBytes      = 8 * 1024 * 1024  // 8 MiB multipart chunks
-	defaultMultipartUploadThreshold = 16 * 1024 * 1024 // < 16 MiB uses single PutObject
-	defaultUploadConcurrency        = 4
-	defaultUploadFailTimeout        = 10 * time.Second
+	// UploadPartSizeBytes is the fixed multipart upload chunk size (8 MiB).
+	UploadPartSizeBytes = 8 * 1024 * 1024
+	// MultipartUploadThreshold is the payload size threshold (16 MiB) at or above
+	// which Upload switches from a single PutObject to a multipart upload.
+	MultipartUploadThreshold = 16 * 1024 * 1024
+
+	maxUploadParts           = 10000
+	defaultUploadConcurrency = 4
+	defaultUploadFailTimeout = 10 * time.Second
+	partSizeMetadataKey      = "banyandb-part-size"
 )
 
 var _ remote.ConditionalUploader = (*s3FS)(nil)
 
 func newTransferClient(client *s3.Client) *transfermanager.Client {
 	return transfermanager.New(client, func(o *transfermanager.Options) {
-		o.PartSizeBytes = defaultUploadPartSizeBytes
-		o.MultipartUploadThreshold = defaultMultipartUploadThreshold
+		o.PartSizeBytes = UploadPartSizeBytes
+		o.MultipartUploadThreshold = MultipartUploadThreshold
 		o.Concurrency = defaultUploadConcurrency
 		o.FailTimeout = defaultUploadFailTimeout
 	})
 }
 
+func partSizeForObjectLength(objectSize int64) int64 {
+	if objectSize > 0 && objectSize/UploadPartSizeBytes >= maxUploadParts {
+		return objectSize/maxUploadParts + 1
+	}
+	return UploadPartSizeBytes
+}
+
+func effectiveUploadPartSize(data io.Reader) int64 {
+	seeker, ok := data.(io.Seeker)
+	if !ok {
+		return UploadPartSizeBytes
+	}
+	cur, err := seeker.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return UploadPartSizeBytes
+	}
+	end, err := seeker.Seek(0, io.SeekEnd)
+	if err != nil {
+		return UploadPartSizeBytes
+	}
+	if _, err := seeker.Seek(cur, io.SeekStart); err != nil {
+		return UploadPartSizeBytes
+	}
+	return partSizeForObjectLength(end - cur)
+}
+
 // Upload streams data to S3 via AWS SDK v2 transfermanager, using a single
-// PutObject below 16 MiB and concurrent 8 MiB multipart uploads at or above 16 MiB.
+// PutObject below MultipartUploadThreshold (16 MiB) and concurrent fixed-size
+// UploadPartSizeBytes (8 MiB) multipart uploads at or above 16 MiB.
 //
 // Integrity contract: transfermanager attaches hardware-accelerated CRC32C to
 // every single PutObject and every multipart UploadPart (S3 rejects wire
-// corruption with 400 BadDigest), and commits multipart objects atomically via
-// CompleteMultipartUpload (aborting on any part or completion failure so partial
-// or corrupt objects never become visible). Because S3 returns a part-size-dependent
-// composite ChecksumCRC32C ("<base64>-<partCount>") for multipart objects rather
-// than a whole-file CRC32C, post-upload verification uses exact Stat.Size match
-// instead of whole-file ChecksumCRC32C equality.
+// corruption with 400 BadDigest), commits multipart objects atomically via
+// CompleteMultipartUpload (aborting on failure), and records the exact part size
+// in S3 object metadata (x-amz-meta-banyandb-part-size) so Stat callers can
+// compute and verify the matching plain or composite "<base64>-<partCount>"
+// CRC32C before deleting local data.
 func (s *s3FS) Upload(ctx context.Context, path string, data io.Reader) error {
 	key := s.getFullPath(path)
 
@@ -67,12 +100,17 @@ func (s *s3FS) Upload(ctx context.Context, path string, data io.Reader) error {
 		uploader = newTransferClient(s.client)
 	}
 
+	partSize := effectiveUploadPartSize(data)
+
 	_, err := uploader.UploadObject(ctx, &transfermanager.UploadObjectInput{
 		Bucket:            aws.String(s.bucket),
 		Key:               aws.String(key),
 		Body:              data,
 		ChecksumAlgorithm: tmtypes.ChecksumAlgorithm(s.checksumAlgorithm),
 		StorageClass:      tmtypes.StorageClass(s.storageClass),
+		Metadata: map[string]string{
+			partSizeMetadataKey: strconv.FormatInt(partSize, 10),
+		},
 	})
 	return s.handleError("Upload", err)
 }

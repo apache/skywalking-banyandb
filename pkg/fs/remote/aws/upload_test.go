@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,6 +67,7 @@ func TestS3FSUpload(t *testing.T) {
 
 	t.Run("small_object_single_put_with_crc32c", testS3FSUploadSinglePutCRC32C)
 	t.Run("large_object_multipart_8mib_chunks_with_crc32c", testS3FSUploadMultipart8MiBCRC32C)
+	t.Run("part_size_fixed_and_scales_past_max_parts", testPartSizeForObjectLength)
 	t.Run("quota_507_not_retried_and_wrapped", testS3FSUploadQuota507NotRetried)
 	t.Run("multipart_completion_conflict_surfaces_error_and_aborts", testS3FSUploadMultipartCompletionConflict)
 	t.Run("multipart_cancellation_aborts_on_fresh_context", testS3FSUploadMultipartCancellation)
@@ -77,7 +79,8 @@ func TestS3FSUpload(t *testing.T) {
 func testS3FSUploadSinglePutCRC32C(t *testing.T) {
 	payload := []byte("small-segment-meta")
 	wantCRC := crc32cBase64(payload)
-	var gotMethod, gotCRC string
+	wantPartSizeMeta := strconv.FormatInt(UploadPartSizeBytes, 10)
+	var gotMethod, gotCRC, gotPartSizeMeta string
 	var sawMPU bool
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -86,6 +89,7 @@ func testS3FSUploadSinglePutCRC32C(t *testing.T) {
 		}
 		gotMethod = r.Method
 		gotCRC = r.Header.Get("X-Amz-Checksum-Crc32c")
+		gotPartSizeMeta = r.Header.Get("X-Amz-Meta-Banyandb-Part-Size")
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("ETag", `"small-etag"`)
 		w.WriteHeader(http.StatusOK)
@@ -102,16 +106,21 @@ func testS3FSUploadSinglePutCRC32C(t *testing.T) {
 	if gotCRC != wantCRC {
 		t.Fatalf("X-Amz-Checksum-Crc32c = %q, want %q", gotCRC, wantCRC)
 	}
+	if gotPartSizeMeta != wantPartSizeMeta {
+		t.Fatalf("X-Amz-Meta-Banyandb-Part-Size = %q, want %q", gotPartSizeMeta, wantPartSizeMeta)
+	}
 }
 
 func testS3FSUploadMultipart8MiBCRC32C(t *testing.T) {
-	payload := bytes.Repeat([]byte("a"), defaultMultipartUploadThreshold+1024)
+	payload := bytes.Repeat([]byte("a"), MultipartUploadThreshold+1024)
+	wantPartSizeMeta := strconv.FormatInt(UploadPartSizeBytes, 10)
 	var (
-		mu        sync.Mutex
-		partSizes = make(map[string]int64)
-		partCRCs  = make(map[string]string)
-		initiated bool
-		completed bool
+		mu              sync.Mutex
+		partSizes       = make(map[string]int64)
+		partCRCs        = make(map[string]string)
+		gotPartSizeMeta string
+		initiated       bool
+		completed       bool
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -120,6 +129,7 @@ func testS3FSUploadMultipart8MiBCRC32C(t *testing.T) {
 		case r.Method == http.MethodPost && q.Has("uploads"):
 			mu.Lock()
 			initiated = true
+			gotPartSizeMeta = r.Header.Get("X-Amz-Meta-Banyandb-Part-Size")
 			mu.Unlock()
 			writeInitiateMultipartResponse(w, "seg-1/big.bin", "u-1")
 		case r.Method == http.MethodPut && q.Get("uploadId") == "u-1":
@@ -155,13 +165,38 @@ func testS3FSUploadMultipart8MiBCRC32C(t *testing.T) {
 	if !initiated || !completed {
 		t.Fatalf("multipart lifecycle incomplete: initiated=%v completed=%v", initiated, completed)
 	}
-	if len(partSizes) != 3 || partSizes["1"] != defaultUploadPartSizeBytes || partSizes["2"] != defaultUploadPartSizeBytes || partSizes["3"] != 1024 {
+	if gotPartSizeMeta != wantPartSizeMeta {
+		t.Fatalf("CreateMultipartUpload X-Amz-Meta-Banyandb-Part-Size = %q, want %q", gotPartSizeMeta, wantPartSizeMeta)
+	}
+	if len(partSizes) != 3 || partSizes["1"] != UploadPartSizeBytes || partSizes["2"] != UploadPartSizeBytes || partSizes["3"] != 1024 {
 		t.Fatalf("unexpected part sizes: %v", partSizes)
 	}
 	for partNum, crc := range partCRCs {
 		if crc == "" {
 			t.Fatalf("part %s missing X-Amz-Checksum-Crc32c header", partNum)
 		}
+	}
+}
+
+func testPartSizeForObjectLength(t *testing.T) {
+	const threshold = int64(maxUploadParts) * UploadPartSizeBytes
+	cases := []struct {
+		name string
+		size int64
+		want int64
+	}{
+		{name: "small_object", size: 1024, want: UploadPartSizeBytes},
+		{name: "typical_multipart", size: 20 * 1024 * 1024, want: UploadPartSizeBytes},
+		{name: "below_max_parts_cap", size: threshold - 1, want: UploadPartSizeBytes},
+		{name: "at_max_parts_cap", size: threshold, want: threshold/maxUploadParts + 1},
+		{name: "above_max_parts_cap", size: 100 * 1024 * 1024 * 1024, want: (100*1024*1024*1024)/maxUploadParts + 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := partSizeForObjectLength(tc.size); got != tc.want {
+				t.Fatalf("partSizeForObjectLength(%d) = %d, want %d", tc.size, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -187,7 +222,7 @@ func testS3FSUploadQuota507NotRetried(t *testing.T) {
 }
 
 func testS3FSUploadMultipartCompletionConflict(t *testing.T) {
-	payload := bytes.Repeat([]byte("c"), defaultMultipartUploadThreshold+1024)
+	payload := bytes.Repeat([]byte("c"), MultipartUploadThreshold+1024)
 	var aborted atomic.Bool
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -227,7 +262,7 @@ func testS3FSUploadMultipartCompletionConflict(t *testing.T) {
 }
 
 func testS3FSUploadMultipartCancellation(t *testing.T) {
-	payload := bytes.Repeat([]byte("x"), defaultMultipartUploadThreshold+1024)
+	payload := bytes.Repeat([]byte("x"), MultipartUploadThreshold+1024)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -269,7 +304,7 @@ func testS3FSUploadMultipartCancellation(t *testing.T) {
 }
 
 func testS3FSUploadMultipartPartBadDigest(t *testing.T) {
-	payload := bytes.Repeat([]byte("b"), defaultMultipartUploadThreshold+1024)
+	payload := bytes.Repeat([]byte("b"), MultipartUploadThreshold+1024)
 	var aborted, completed atomic.Bool
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -322,7 +357,7 @@ func testS3FSUploadMultipartPartBadDigest(t *testing.T) {
 }
 
 func testS3FSUploadMultipartCompleteBadDigest(t *testing.T) {
-	payload := bytes.Repeat([]byte("d"), defaultMultipartUploadThreshold+1024)
+	payload := bytes.Repeat([]byte("d"), MultipartUploadThreshold+1024)
 	var aborted atomic.Bool
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -366,7 +401,7 @@ func testS3FSUploadMultipartCompleteBadDigest(t *testing.T) {
 }
 
 func testS3FSUploadMultipartFailedAbort(t *testing.T) {
-	payload := bytes.Repeat([]byte("z"), defaultMultipartUploadThreshold+1024)
+	payload := bytes.Repeat([]byte("z"), MultipartUploadThreshold+1024)
 	var abortAttempted atomic.Bool
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

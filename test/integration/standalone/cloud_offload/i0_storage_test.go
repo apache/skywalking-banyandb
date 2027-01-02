@@ -222,7 +222,7 @@ var _ = ginkgo.Describe("I-0 Cloud Storage Transport & Semantics", func() {
 		gomega.Expect(got).To(gomega.Equal(payload))
 	})
 
-	ginkgo.It("uploads payloads at or above 16 MiB via 8 MiB multipart chunks and verifies Stat length", func() {
+	ginkgo.It("uploads payloads at or above 16 MiB via 8 MiB multipart chunks and verifies Stat PartSize and composite CRC32C", func() {
 		payload := deterministicPayload(largePayloadSize, 2)
 		wantSHA := sha256.Sum256(payload)
 
@@ -273,12 +273,13 @@ var _ = ginkgo.Describe("I-0 Cloud Storage Transport & Semantics", func() {
 		info, err := statFS.Stat(ctx, key)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(info.Size).To(gomega.Equal(int64(len(payload))))
+		gomega.Expect(info.PartSize).To(gomega.Equal(int64(expectedPartSize)))
 		gomega.Expect(info.ETag).NotTo(gomega.BeEmpty())
 		gomega.Expect(info.ChecksumCRC32C).To(gomega.Equal(wantCompositeCRC))
 		gomega.Expect(info.ChecksumCRC32C).NotTo(gomega.Equal(crc32cBase64(payload)),
 			"multipart Stat returns composite CRC32C rather than whole-file CRC32C")
-		ginkgo.GinkgoWriter.Printf("MinIO multipart Stat observed: Size=%d ETag=%s ChecksumCRC32C=%q\n",
-			info.Size, info.ETag, info.ChecksumCRC32C)
+		ginkgo.GinkgoWriter.Printf("MinIO multipart Stat observed: Size=%d PartSize=%d ETag=%s ChecksumCRC32C=%q\n",
+			info.Size, info.PartSize, info.ETag, info.ChecksumCRC32C)
 
 		rc, err := directFS.Download(ctx, key)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -350,17 +351,30 @@ var _ = ginkgo.Describe("I-0 Cloud Storage Transport & Semantics", func() {
 			"rejected CompleteMultipartUpload must not commit object in MinIO, got statErr=%v", statErr)
 	})
 
-	ginkgo.It("detects a truncated multipart object via Stat.Size without whole-file CRC coupling", func() {
-		payload := deterministicPayload(largePayloadSize, 6)
-		truncated := payload[:len(payload)-4096]
+	ginkgo.It("detects a same-size wrong multipart object via recorded PartSize and composite CRC32C mismatch", func() {
+		localGood := deterministicPayload(largePayloadSize, 6)
+		wrongSameSize := deterministicPayload(largePayloadSize, 7)
 
-		const key = "segments/seg-0007/truncated.bin"
-		gomega.Expect(fs.Upload(ctx, key, bytes.NewReader(truncated))).To(gomega.Succeed())
+		const key = "segments/seg-0007/wrong-same-size.bin"
+		gomega.Expect(fs.Upload(ctx, key, bytes.NewReader(wrongSameSize))).To(gomega.Succeed())
 
 		info, err := directFS.(remote.StatFS).Stat(ctx, key)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		gomega.Expect(info.Size).To(gomega.Equal(int64(len(truncated))))
-		gomega.Expect(info.Size).NotTo(gomega.Equal(int64(len(payload))))
+		gomega.Expect(info.Size).To(gomega.Equal(int64(len(localGood))))
+		gomega.Expect(info.PartSize).To(gomega.Equal(int64(expectedPartSize)))
+
+		localExpectedCRC := compositeCRC32CBase64(
+			localGood[:info.PartSize],
+			localGood[info.PartSize:2*info.PartSize],
+			localGood[2*info.PartSize:],
+		)
+		remoteExpectedCRC := compositeCRC32CBase64(
+			wrongSameSize[:info.PartSize],
+			wrongSameSize[info.PartSize:2*info.PartSize],
+			wrongSameSize[2*info.PartSize:],
+		)
+		gomega.Expect(info.ChecksumCRC32C).To(gomega.Equal(remoteExpectedCRC))
+		gomega.Expect(info.ChecksumCRC32C).NotTo(gomega.Equal(localExpectedCRC))
 	})
 
 	ginkgo.It("enforces UploadIfNotExists atomicity on .snp manifests and preserves original bytes", func() {

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -214,10 +215,10 @@ func (s *s3FS) handleError(operation string, err error) error {
 
 // Stat returns object metadata from S3 HeadObject.
 // HeadObject returns a plain base64 ChecksumCRC32C for single-PUT objects (< 16 MiB)
-// and S3's composite "<base64>-<partCount>" for multipart objects (>= 16 MiB).
-// Because multipart uploads already enforce per-part CRC32C (BadDigest on corruption)
-// and atomic CompleteMultipartUpload, callers verify pre-pruning durability via Size
-// match rather than whole-file ChecksumCRC32C equality on multipart objects.
+// and S3's composite "<base64>-<partCount>" for multipart objects (>= 16 MiB), along
+// with PartSize from the recorded x-amz-meta-banyandb-part-size metadata when present.
+// Callers verify pre-pruning durability by checking both Size and ChecksumCRC32C
+// (plain for single PUTs, composite computed with PartSize for multipart objects).
 func (s *s3FS) Stat(ctx context.Context, path string) (remote.ObjectInfo, error) {
 	key := s.getFullPath(path)
 
@@ -231,10 +232,18 @@ func (s *s3FS) Stat(ctx context.Context, path string) (remote.ObjectInfo, error)
 	}
 	_ = s.handleError("Stat", nil)
 
+	var partSize int64
+	if raw, ok := resp.Metadata[partSizeMetadataKey]; ok {
+		if parsed, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil && parsed > 0 {
+			partSize = parsed
+		}
+	}
+
 	return remote.ObjectInfo{
 		Size:           aws.ToInt64(resp.ContentLength),
 		ETag:           aws.ToString(resp.ETag),
 		ChecksumCRC32C: aws.ToString(resp.ChecksumCRC32C),
+		PartSize:       partSize,
 	}, nil
 }
 

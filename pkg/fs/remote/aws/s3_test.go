@@ -348,27 +348,33 @@ func TestS3FSStat(t *testing.T) {
 		}
 	})
 
-	t.Run("multipart_composite_crc32c_differs_from_whole_file_crc_but_size_matches", func(t *testing.T) {
+	t.Run("multipart_composite_crc32c_and_part_size_verify_content_not_just_length", func(t *testing.T) {
 		const (
-			partSize    = defaultUploadPartSizeBytes
+			partSize    = UploadPartSizeBytes
 			payloadSize = 17 * 1024 * 1024
 		)
-		payload := bytes.Repeat([]byte("m"), payloadSize)
-		wholeFileCRC := crc32cBase64(payload)
+		localGood := bytes.Repeat([]byte("m"), payloadSize)
+		wrongSameSize := bytes.Repeat([]byte("w"), payloadSize)
 
-		// Compute S3-style composite CRC32C across the 3 multipart chunks (8 MiB, 8 MiB, 1 MiB).
-		table := crc32.MakeTable(crc32.Castagnoli)
-		var partDigests []byte
-		for offset := 0; offset < len(payload); offset += partSize {
-			end := offset + partSize
-			if end > len(payload) {
-				end = len(payload)
+		computeComposite := func(data []byte, chunkSize int) string {
+			table := crc32.MakeTable(crc32.Castagnoli)
+			var partDigests []byte
+			partCount := 0
+			for offset := 0; offset < len(data); offset += chunkSize {
+				end := offset + chunkSize
+				if end > len(data) {
+					end = len(data)
+				}
+				var raw [4]byte
+				binary.BigEndian.PutUint32(raw[:], crc32.Checksum(data[offset:end], table))
+				partDigests = append(partDigests, raw[:]...)
+				partCount++
 			}
-			var raw [4]byte
-			binary.BigEndian.PutUint32(raw[:], crc32.Checksum(payload[offset:end], table))
-			partDigests = append(partDigests, raw[:]...)
+			return crc32cBase64(partDigests) + "-" + strconv.Itoa(partCount)
 		}
-		compositeCRC := crc32cBase64(partDigests) + "-3"
+
+		goodCompositeCRC := computeComposite(localGood, partSize)
+		wrongCompositeCRC := computeComposite(wrongSameSize, partSize)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodHead {
@@ -377,7 +383,8 @@ func TestS3FSStat(t *testing.T) {
 			}
 			w.Header().Set("Content-Length", strconv.Itoa(payloadSize))
 			w.Header().Set("ETag", `"multipart-etag-3"`)
-			w.Header().Set("X-Amz-Checksum-Crc32c", compositeCRC)
+			w.Header().Set("X-Amz-Checksum-Crc32c", goodCompositeCRC)
+			w.Header().Set("X-Amz-Meta-Banyandb-Part-Size", strconv.Itoa(partSize))
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer srv.Close()
@@ -395,11 +402,14 @@ func TestS3FSStat(t *testing.T) {
 		if info.Size != payloadSize {
 			t.Fatalf("Stat.Size = %d, want %d", info.Size, payloadSize)
 		}
-		if info.ChecksumCRC32C != compositeCRC {
-			t.Fatalf("Stat.ChecksumCRC32C = %q, want composite %q", info.ChecksumCRC32C, compositeCRC)
+		if info.PartSize != partSize {
+			t.Fatalf("Stat.PartSize = %d, want %d", info.PartSize, partSize)
 		}
-		if info.ChecksumCRC32C == wholeFileCRC {
-			t.Fatalf("multipart composite CRC32C %q unexpectedly matched whole-file CRC32C %q", info.ChecksumCRC32C, wholeFileCRC)
+		if info.ChecksumCRC32C != goodCompositeCRC {
+			t.Fatalf("Stat.ChecksumCRC32C = %q, want composite %q", info.ChecksumCRC32C, goodCompositeCRC)
+		}
+		if info.ChecksumCRC32C == wrongCompositeCRC {
+			t.Fatalf("same-size wrong payload composite CRC32C %q unexpectedly matched good %q", wrongCompositeCRC, info.ChecksumCRC32C)
 		}
 	})
 
