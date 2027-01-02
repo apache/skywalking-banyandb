@@ -441,8 +441,8 @@ func (p *pub) broadcast(ctx context.Context, timeout time.Duration, topic bus.To
 		wg.Add(1)
 		go func(n string) {
 			defer wg.Done()
-			f, err := p.publishContext(ctx, timeout, topic, bus.NewMessageWithNodeAndGroup(messages.ID(), n, messages.Group(), messages.Data()))
-			futureCh <- publishResult{n: n, f: f, e: err}
+			f, err, failoverEligible := p.publishContextOutcome(ctx, timeout, topic, bus.NewMessageWithNodeAndGroup(messages.ID(), n, messages.Group(), messages.Data()))
+			futureCh <- publishResult{n: n, f: f, e: err, failoverEligible: failoverEligible}
 		}(n)
 	}
 	go func() {
@@ -454,7 +454,7 @@ func (p *pub) broadcast(ctx context.Context, timeout time.Duration, topic bus.To
 	for f := range futureCh {
 		if f.e != nil {
 			errs = multierr.Append(errs, pkgerrors.Wrapf(f.e, "failed to publish message to %s", f.n))
-			if grpchelper.IsFailoverError(f.e) {
+			if f.failoverEligible {
 				if p.closer.AddRunning() {
 					//nolint:contextcheck // Failover outlives the query and must not inherit query admission or authentication state.
 					run.Go(context.Background(), "pub-failover", p.log, func(ctx context.Context) {
@@ -482,9 +482,10 @@ func (p *pub) broadcast(ctx context.Context, timeout time.Duration, topic bus.To
 }
 
 type publishResult struct {
-	f bus.Future
-	e error
-	n string
+	f                bus.Future
+	e                error
+	n                string
+	failoverEligible bool
 }
 
 func (p *pub) publish(timeout time.Duration, topic bus.Topic, messages ...bus.Message) (bus.Future, error) {
@@ -499,17 +500,24 @@ func nativeReceiveCallOptions(ctx context.Context) []grpc.CallOption {
 }
 
 func (p *pub) publishContext(parent context.Context, timeout time.Duration, topic bus.Topic, messages ...bus.Message) (bus.Future, error) {
+	f, err, _ := p.publishContextOutcome(parent, timeout, topic, messages...)
+	return f, err
+}
+
+func (p *pub) publishContextOutcome(parent context.Context, timeout time.Duration, topic bus.Topic, messages ...bus.Message) (bus.Future, error, bool) {
 	var err error
+	failoverEligible := false
 	_, receiveGuarded := parent.Value(nativeReceiveLimitKey{}).(int)
 	f := &future{
 		receiveGuarded: receiveGuarded,
 		log:            p.log,
 		metrics:        p.metrics,
 	}
-	handleMessage := func(m bus.Message, err error) error {
+	for _, m := range messages {
 		r, errSend := messageToRequest(topic, m)
 		if errSend != nil {
-			return multierr.Append(err, fmt.Errorf("failed to marshal message[%d]: %w", m.ID(), errSend))
+			err = multierr.Append(err, fmt.Errorf("failed to marshal message[%d]: %w", m.ID(), errSend))
+			continue
 		}
 		// Stamp sender identity so the receiver can label query/control queue
 		// metrics by sender (topology). publish opens one stream per message, so
@@ -520,59 +528,90 @@ func (p *pub) publishContext(parent context.Context, timeout time.Duration, topi
 		node := m.Node()
 		group := m.Group()
 		info := p.getNodeInfo(node)
-		execErr := p.connMgr.Execute(node, func(c *client) error {
-			ctx, cancel := context.WithTimeout(parent, timeout)
-			f.cancelFn = append(f.cancelFn, cancel)
-			streamClient := c.client
-			if receiveGuarded {
-				var queryClientErr error
-				streamClient, queryClientErr = p.nativeQueryClient(c)
-				if queryClientErr != nil {
-					return queryClientErr
+		attempt, admitErr := p.connMgr.BeginAttempt(node)
+		if admitErr != nil {
+			err = multierr.Append(err, admitErr)
+			continue
+		}
+		transferred := false
+		func() {
+			defer func() {
+				if !transferred {
+					attempt.Release()
 				}
+			}()
+			ctx, cancel := context.WithTimeoutCause(parent, timeout, errFutureTimeout)
+			streamClient := attempt.Client().client
+			if receiveGuarded {
+				queryStream, queryErr := p.nativeQueryClient(attempt.Client())
+				if queryErr != nil {
+					cancel()
+					attempt.Finish(parent.Err(), queryErr)
+					err = multierr.Append(err, queryErr)
+					return
+				}
+				streamClient = queryStream
 			}
 			stream, errCreateStream := streamClient.Send(ctx, nativeReceiveCallOptions(parent)...)
 			if errCreateStream != nil {
-				// Record failure for circuit breaker (only for transient/internal errors)
+				cancel()
 				if p.metrics != nil {
 					p.metrics.totalErr.Inc(1, apidata.OperationOf(topic), group, node, info.role, info.tier, sendErrReasonSendError)
 				}
-				return fmt.Errorf("failed to get stream for node %s: %w", node, errCreateStream)
+				wrapped := fmt.Errorf("failed to get stream for node %s: %w", node, errCreateStream)
+				outcome := attempt.Finish(parent.Err(), errCreateStream)
+				if outcome == grpchelper.AttemptOutcomeFailure && grpchelper.IsFailoverError(errCreateStream) {
+					failoverEligible = true
+				}
+				err = multierr.Append(err, wrapped)
+				return
 			}
 			if sendErr := stream.Send(r); sendErr != nil {
+				cancel()
 				if p.metrics != nil {
 					p.metrics.totalErr.Inc(1, apidata.OperationOf(topic), group, node, info.role, info.tier, sendErrReasonSendError)
 				}
-				return fmt.Errorf("failed to send message to node %s: %w", node, sendErr)
+				wrapped := fmt.Errorf("failed to send message to node %s: %w", node, sendErr)
+				outcome := attempt.Finish(parent.Err(), sendErr)
+				if outcome == grpchelper.AttemptOutcomeFailure && grpchelper.IsFailoverError(sendErr) {
+					failoverEligible = true
+				}
+				err = multierr.Append(err, wrapped)
+				return
 			}
+			slot := &futureSlot{
+				attempt:   attempt,
+				callerCtx: parent,
+				childCtx:  ctx,
+				cancel:    cancel,
+				state:     slotUnread,
+			}
+			f.mu.Lock()
 			f.clients = append(f.clients, stream)
+			f.cancelFn = append(f.cancelFn, cancel)
+			f.slots = append(f.slots, slot)
 			f.topics = append(f.topics, topic)
 			f.nodes = append(f.nodes, node)
 			f.groups = append(f.groups, group)
 			f.roles = append(f.roles, info.role)
 			f.tiers = append(f.tiers, info.tier)
 			f.starts = append(f.starts, time.Now())
+			f.mu.Unlock()
 			// Started is recorded here (one stream per message); the matching
 			// finished/latency is observed when the response is read in Get.
 			if p.metrics != nil {
 				p.metrics.totalStarted.Inc(1, apidata.OperationOf(topic), group, node, info.role, info.tier)
 			}
-			return nil
-		})
-		if execErr != nil {
-			err = multierr.Append(err, execErr)
-		}
-		return err
-	}
-	for _, m := range messages {
-		err = handleMessage(m, err)
+			transferred = true
+			slot.expiryStop = context.AfterFunc(ctx, func() { f.expireSlot(slot) })
+		}()
 	}
 	if err != nil {
 		if _, guarded := parent.Value(nativeReceiveLimitKey{}).(int); guarded {
 			err = multierr.Append(err, f.Close())
 		}
 	}
-	return f, err
+	return f, err, failoverEligible
 }
 
 func (p *pub) Publish(_ context.Context, topic bus.Topic, messages ...bus.Message) (bus.Future, error) {
@@ -721,6 +760,37 @@ func messageToRequest(topic bus.Topic, m bus.Message) (*clusterv1.SendRequest, e
 	return r, nil
 }
 
+var errFutureTimeout = errors.New("publish response deadline exceeded")
+
+type futureSlotState int
+
+const (
+	slotUnread futureSlotState = iota
+	slotReading
+	slotSettled
+)
+
+type futureSlot struct {
+	attempt       *grpchelper.Attempt[*client]
+	callerCtx     context.Context
+	childCtx      context.Context
+	cancel        context.CancelFunc
+	expiryStop    func() bool
+	terminalErr   error
+	state         futureSlotState
+	expired       bool
+	settled       bool
+	closeSendOnce sync.Once
+	closeSendErr  error
+}
+
+func (s *futureSlot) closeSend(c clusterv1.Service_SendClient) error {
+	s.closeSendOnce.Do(func() {
+		s.closeSendErr = c.CloseSend()
+	})
+	return s.closeSendErr
+}
+
 type future struct {
 	log            *logger.Logger
 	metrics        *pubMetrics
@@ -732,11 +802,103 @@ type future struct {
 	roles          []string
 	tiers          []string
 	starts         []time.Time
+	slots          []*futureSlot
 	receiveGuarded bool
+	mu             sync.Mutex
+	readMu         sync.Mutex
+	closed         bool
+	readers        sync.WaitGroup
+}
+
+func (l *future) slotAtLocked(i int) *futureSlot {
+	if i >= 0 && i < len(l.slots) {
+		return l.slots[i]
+	}
+	return nil
+}
+
+func (l *future) pendingLen() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.clients)
+}
+
+func (l *future) settleSlot(slot *futureSlot, neutral bool, callerErr, healthErr error) {
+	if slot == nil {
+		return
+	}
+	l.mu.Lock()
+	if slot.settled {
+		l.mu.Unlock()
+		return
+	}
+	slot.settled = true
+	l.mu.Unlock()
+	if neutral {
+		slot.attempt.Release()
+	} else {
+		slot.attempt.Finish(callerErr, healthErr)
+	}
+}
+
+func (l *future) expireSlot(slot *futureSlot) {
+	l.mu.Lock()
+	if l.closed || slot == nil || slot.state != slotUnread {
+		l.mu.Unlock()
+		return
+	}
+	slot.state = slotSettled
+	slot.expired = true
+	slot.terminalErr = status.Error(codes.DeadlineExceeded, errFutureTimeout.Error())
+	release := false
+	if !slot.settled {
+		slot.settled = true
+		release = true
+	}
+	l.mu.Unlock()
+	if release {
+		slot.attempt.Release()
+	}
+	slot.cancel()
+}
+
+func (l *future) popFrontLocked(slot *futureSlot) {
+	if len(l.clients) > 0 {
+		l.clients = l.clients[1:]
+	}
+	if len(l.topics) > 0 {
+		l.topics = l.topics[1:]
+	}
+	if len(l.nodes) > 0 {
+		l.nodes = l.nodes[1:]
+	}
+	if len(l.groups) > 0 {
+		l.groups = l.groups[1:]
+	}
+	if len(l.roles) > 0 {
+		l.roles = l.roles[1:]
+	}
+	if len(l.tiers) > 0 {
+		l.tiers = l.tiers[1:]
+	}
+	if len(l.starts) > 0 {
+		l.starts = l.starts[1:]
+	}
+	if len(l.cancelFn) > 0 {
+		l.cancelFn = l.cancelFn[1:]
+	}
+	if len(l.slots) > 0 && slot != nil && l.slots[0] == slot {
+		l.slots = l.slots[1:]
+	}
 }
 
 func (l *future) Get() (msg bus.Message, err error) {
-	if len(l.clients) < 1 {
+	l.readMu.Lock()
+	defer l.readMu.Unlock()
+
+	l.mu.Lock()
+	if l.closed || len(l.clients) < 1 {
+		l.mu.Unlock()
 		return bus.Message{}, io.EOF
 	}
 
@@ -747,22 +909,53 @@ func (l *future) Get() (msg bus.Message, err error) {
 	role := l.roles[0]
 	tier := l.tiers[0]
 	start := l.starts[0]
+	slot := l.slotAtLocked(0)
+	var cancel func()
+	if len(l.cancelFn) > 0 {
+		cancel = l.cancelFn[0]
+	}
+	expired := false
+	var storedErr error
+	activeReader := false
+	if slot != nil {
+		if slot.state == slotSettled && slot.expired {
+			expired = true
+			storedErr = slot.terminalErr
+		} else {
+			if slot.state == slotUnread {
+				slot.state = slotReading
+			}
+			activeReader = true
+			l.readers.Add(1)
+		}
+	}
+	l.mu.Unlock()
+	if activeReader {
+		defer l.readers.Done()
+	}
 
 	errReason := sendErrReasonRecvError
 	defer func() {
-		if closeErr := c.CloseSend(); closeErr != nil {
-			l.log.Error().Err(closeErr).Msg("failed to close send stream")
+		if slot != nil {
+			if closeErr := slot.closeSend(c); closeErr != nil {
+				l.log.Error().Err(closeErr).Msg("failed to close send stream")
+			}
+			slot.cancel()
+			if slot.expiryStop != nil {
+				slot.expiryStop()
+			}
+		} else {
+			if closeErr := c.CloseSend(); closeErr != nil {
+				l.log.Error().Err(closeErr).Msg("failed to close send stream")
+			}
+			if cancel != nil {
+				cancel()
+			}
 		}
 
-		l.clients = l.clients[1:]
-		l.topics = l.topics[1:]
-		l.cancelFn[0]()
-		l.cancelFn = l.cancelFn[1:]
-		l.nodes = l.nodes[1:]
-		l.groups = l.groups[1:]
-		l.roles = l.roles[1:]
-		l.tiers = l.tiers[1:]
-		l.starts = l.starts[1:]
+		l.mu.Lock()
+		l.popFrontLocked(slot)
+		l.mu.Unlock()
 
 		// The non-batched publish path (query/control) records its finished and
 		// latency here, when the response is read; errors are split by reason.
@@ -776,12 +969,35 @@ func (l *future) Get() (msg bus.Message, err error) {
 			l.metrics.totalLatency.Observe(time.Since(start).Seconds(), operation, group, n, role, tier)
 		}
 	}()
-	resp, err := c.Recv()
-	if err != nil {
-		return bus.Message{}, err
+	if expired {
+		return bus.Message{}, storedErr
+	}
+	resp, recvErr := c.Recv()
+	if recvErr != nil {
+		if slot != nil {
+			callerErr := slot.callerCtx.Err()
+			switch {
+			case l.receiveGuarded && status.Code(recvErr) == codes.ResourceExhausted:
+				l.settleSlot(slot, true, nil, nil)
+			case callerErr == nil && (errors.Is(recvErr, context.DeadlineExceeded) || status.Code(recvErr) == codes.DeadlineExceeded):
+				healthErr := status.Error(codes.DeadlineExceeded, recvErr.Error())
+				l.settleSlot(slot, false, nil, healthErr)
+			default:
+				l.settleSlot(slot, false, callerErr, recvErr)
+			}
+		}
+		return bus.Message{}, recvErr
 	}
 	if resp.Error != "" {
 		errReason = sendErrReasonServerRejected
+		if slot != nil {
+			if resp.Status == modelv1.Status_STATUS_DISK_FULL {
+				healthErr := common.NewErrorWithStatus(modelv1.Status_STATUS_INTERNAL_ERROR, resp.Error)
+				l.settleSlot(slot, false, nil, healthErr)
+			} else {
+				l.settleSlot(slot, true, nil, nil)
+			}
+		}
 		remoteErr := remoteError(resp.Status, resp.Error)
 		if l.receiveGuarded {
 			remoteErr = guardedNativeReceiveError(remoteErr)
@@ -789,14 +1005,17 @@ func (l *future) Get() (msg bus.Message, err error) {
 		return bus.Message{}, &RemoteResponseError{Err: remoteErr}
 	}
 	if resp.Body == nil {
+		l.settleSlot(slot, false, nil, nil)
 		return bus.NewMessageWithNode(bus.MessageID(resp.MessageId), n, nil), nil
 	}
 	if codec, ok := apidata.TopicResponseMap[t]; ok {
 		m, decodeErr := codec.Unmarshal(resp.Body)
 		if decodeErr != nil {
 			errReason = sendErrReasonDecodeError
+			l.settleSlot(slot, true, nil, nil)
 			return bus.Message{}, decodeErr
 		}
+		l.settleSlot(slot, false, nil, nil)
 		return bus.NewMessageWithNode(
 			bus.MessageID(resp.MessageId),
 			n,
@@ -804,6 +1023,7 @@ func (l *future) Get() (msg bus.Message, err error) {
 		), nil
 	}
 	errReason = sendErrReasonInvalidTopic
+	l.settleSlot(slot, true, nil, nil)
 	return bus.Message{}, fmt.Errorf("invalid topic %s", t)
 }
 
@@ -859,15 +1079,77 @@ func guardedNativeReceiveError(err error) error {
 
 // Close cancels every remaining stream, including unpublished and unread responses.
 func (l *future) Close() error {
-	var err error
-	for _, cancel := range l.cancelFn {
-		cancel()
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
 	}
-	for _, client := range l.clients {
-		err = multierr.Append(err, client.CloseSend())
+	l.closed = true
+	cancels := append([]func(){}, l.cancelFn...)
+	clientsCopy := append([]clusterv1.Service_SendClient{}, l.clients...)
+	slotsCopy := append([]*futureSlot{}, l.slots...)
+	type closeSendEntry struct {
+		client clusterv1.Service_SendClient
+		slot   *futureSlot
+	}
+	var (
+		toRelease   []*futureSlot
+		toCloseSend []closeSendEntry
+		stopHooks   []func() bool
+	)
+	for _, slot := range slotsCopy {
+		if slot != nil && slot.expiryStop != nil {
+			stopHooks = append(stopHooks, slot.expiryStop)
+		}
+	}
+	for i, client := range clientsCopy {
+		var slot *futureSlot
+		if i < len(slotsCopy) {
+			slot = slotsCopy[i]
+		}
+		if slot == nil {
+			toCloseSend = append(toCloseSend, closeSendEntry{client: client})
+			continue
+		}
+		if slot.state == slotReading {
+			// The active reader owns settlement and CloseSend; Close only cancels it and waits.
+			continue
+		}
+		if !slot.settled {
+			slot.settled = true
+			toRelease = append(toRelease, slot)
+		}
+		toCloseSend = append(toCloseSend, closeSendEntry{client: client, slot: slot})
 	}
 	l.clients = nil
 	l.cancelFn = nil
+	l.slots = nil
+	l.topics = nil
+	l.nodes = nil
+	l.groups = nil
+	l.roles = nil
+	l.tiers = nil
+	l.starts = nil
+	l.mu.Unlock()
+
+	var err error
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, stop := range stopHooks {
+		stop()
+	}
+	for _, slot := range toRelease {
+		slot.attempt.Release()
+	}
+	for _, entry := range toCloseSend {
+		if entry.slot != nil {
+			err = multierr.Append(err, entry.slot.closeSend(entry.client))
+		} else {
+			err = multierr.Append(err, entry.client.CloseSend())
+		}
+	}
+	l.readers.Wait()
 	return err
 }
 
@@ -877,7 +1159,7 @@ func (l *future) GetAll() ([]bus.Message, error) {
 		defer func() { _ = l.Close() }()
 	}
 	var globalErr error
-	ret := make([]bus.Message, 0, len(l.clients))
+	ret := make([]bus.Message, 0, l.pendingLen())
 	for {
 		m, err := l.Get()
 		if errors.Is(err, io.EOF) {
