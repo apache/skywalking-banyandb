@@ -946,7 +946,7 @@ func (sc *segmentController[T, O]) format(tm time.Time) string {
 func parseSegmentTime(value string, unit IntervalUnit) (time.Time, error) {
 	switch unit {
 	case HOUR:
-		return time.ParseInLocation(hourFormat, value, time.Local)
+		return timestamp.ParseFirstInLocation(hourFormat, value, time.Local)
 	case DAY:
 		return time.ParseInLocation(dayFormat, value, time.Local)
 	}
@@ -1029,27 +1029,33 @@ func (sc *segmentController[T, O]) open(ctx context.Context) error {
 	return err
 }
 
+// isEmptyHourSegment returns whether the range of s is [start, start), which the former hour alignment could persist.
+// Queries still read such a segment, but it must not take writes, although Contains is true for its start.
+func (sc *segmentController[T, O]) isEmptyHourSegment(s *segment[T, O]) bool {
+	return !s.End.After(s.Start) && sc.getSegmentInterval().Unit == HOUR
+}
+
 // findContaining returns the segment that contains start, or nil, under the shared lock.
 func (sc *segmentController[T, O]) findContaining(start time.Time) *segment[T, O] {
 	sc.RLock()
 	defer sc.RUnlock()
 	for i := len(sc.lst) - 1; i >= 0; i-- {
-		if sc.lst[i].Contains(start.UnixNano()) {
+		if sc.lst[i].Contains(start.UnixNano()) && !sc.isEmptyHourSegment(sc.lst[i]) {
 			return sc.lst[i]
 		}
 	}
 	return nil
 }
 
-func (sc *segmentController[T, O]) create(ctx context.Context, start time.Time) (*segment[T, O], error) {
+func (sc *segmentController[T, O]) create(ctx context.Context, ts time.Time) (*segment[T, O], error) {
 	// Reject epoch/near-epoch timestamps caused by zero MinTimestamp flowing through sync paths.
 	// BanyanDB is an APM database -- no legitimate data predates the year 2000.
-	if start.UnixNano() <= 0 {
+	if ts.UnixNano() <= 0 {
 		return nil, ErrInvalidSegmentTimestamp
 	}
 	// Fast path: an existing segment is the common case on every write, so look under the
 	// shared lock and never queue behind a writer lock (or a reader doing slow I/O).
-	if s := sc.findContaining(start); s != nil {
+	if s := sc.findContaining(ts); s != nil {
 		return s, nil
 	}
 	sc.Lock()
@@ -1060,7 +1066,7 @@ func (sc *segmentController[T, O]) create(ctx context.Context, start time.Time) 
 	last := len(sc.lst) - 1
 	for i := range sc.lst {
 		s := sc.lst[last-i]
-		if s.Contains(start.UnixNano()) {
+		if s.Contains(ts.UnixNano()) && !sc.isEmptyHourSegment(s) {
 			return s, nil
 		}
 	}
@@ -1068,20 +1074,19 @@ func (sc *segmentController[T, O]) create(ctx context.Context, start time.Time) 
 	// Anchor stdEnd to the aligned start before any bump so end stays on the
 	// global grid even when start is bumped past a legacy off-grid neighbor;
 	// subsequent segments then self-heal back to the grid.
-	alignedStart := options.SegmentInterval.Standard(start)
+	alignedStart := options.SegmentInterval.Standard(ts)
 	stdEnd := options.SegmentInterval.NextTime(alignedStart)
-	start = alignedStart
-	// sc.lst is sorted ascending by start time with non-overlapping ranges;
-	// a single pass bumps start past every legacy segment that swallows it
-	// (each next segment.Start >= previous.End).
+	start := alignedStart
+	// sc.lst is sorted ascending by start time, and none of its segments takes ts. A segment that does not start after ts
+	// therefore ends at or before it, so the new segment fills the gap around ts between the last such end and next.
 	var next *segment[T, O]
 	for _, s := range sc.lst {
-		if s.Contains(start.UnixNano()) {
-			start = s.End
-			continue
-		}
-		if next == nil && s.Start.After(start) {
+		if s.Start.After(ts) {
 			next = s
+			break
+		}
+		if s.End.After(start) {
+			start = s.End
 		}
 	}
 	var end time.Time
@@ -1101,6 +1106,13 @@ func (sc *segmentController[T, O]) create(ctx context.Context, start time.Time) 
 		end = stdEnd
 	}
 	segPath := path.Join(sc.location, fmt.Sprintf(segTemplate, sc.format(start)))
+	// The former hour alignment could persist a segment that is empty or ends inside a repeated hour, so that its end has
+	// the directory name of its start. Keep that segment. Creating its directory again would panic.
+	for _, s := range sc.lst {
+		if s.location == segPath {
+			return nil, fmt.Errorf("cannot create segment over invalid range [%s, %s) at %s", s.Start, s.End, s.location)
+		}
+	}
 	// A removed segment keeps its directory until its last reference is released.
 	// Creating over it would hit an existing directory, so ask the caller to retry.
 	if old, ok := sc.deleting[segPath]; ok {

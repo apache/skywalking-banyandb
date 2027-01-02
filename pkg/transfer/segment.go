@@ -22,6 +22,7 @@ import (
 	"time"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
+	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
 // Segment suffix layouts, as the storage layer names segment directories
@@ -34,11 +35,10 @@ const (
 // ParseSegmentSuffix parses a segment suffix in loc: an hour layout for an hourly interval unit,
 // a day layout otherwise.
 func ParseSegmentSuffix(suffix string, unit commonv1.IntervalRule_Unit, loc *time.Location) (time.Time, error) {
-	layout := segmentDayLayout
 	if unit == commonv1.IntervalRule_UNIT_HOUR {
-		layout = segmentHourLayout
+		return timestamp.ParseFirstInLocation(segmentHourLayout, suffix, loc)
 	}
-	return time.ParseInLocation(layout, suffix, loc)
+	return time.ParseInLocation(segmentDayLayout, suffix, loc)
 }
 
 // locations caches time.LoadLocation by zone name, nil for a name that does not load: loading
