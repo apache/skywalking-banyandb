@@ -66,8 +66,12 @@ cannot stream the query answers with an error. A command that fails after it pri
 			cmd.SilenceUsage = true
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()
+			client, err := newClient(enableTLS, insecure, cert)
+			if err != nil {
+				return err
+			}
 			for i, request := range requests {
-				if err = streamQuery(ctx, cmd.OutOrStdout(), cmd.ErrOrStderr(), i, request.data, output); err != nil {
+				if err = streamQuery(ctx, client, cmd.OutOrStdout(), cmd.ErrOrStderr(), i, request.data, output); err != nil {
 					return err
 				}
 			}

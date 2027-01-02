@@ -28,6 +28,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/go-resty/resty/v2"
 	"google.golang.org/grpc/codes"
 	"sigs.k8s.io/yaml"
 
@@ -109,16 +110,12 @@ var (
 )
 
 // streamQuery runs one request and prints its rows while they arrive. It returns nil only for a complete result.
-func streamQuery(ctx context.Context, w, errW io.Writer, index int, query []byte, output string) error {
+func streamQuery(ctx context.Context, client *resty.Client, w, errW io.Writer, index int, query []byte, output string) error {
 	body, err := json.Marshal(map[string]json.RawMessage{"query": query})
 	if err != nil {
 		return err
 	}
-	req, err := newRequest(enableTLS, insecure, cert)
-	if err != nil {
-		return err
-	}
-	resp, err := req.SetContext(ctx).SetDoNotParseResponse(true).
+	resp, err := client.R().SetContext(ctx).SetDoNotParseResponse(true).
 		SetHeader("Content-Type", "application/json").SetBody(body).Post(getPath(bydbqlStreamQueryPath))
 	if err != nil {
 		if ctx.Err() != nil {
