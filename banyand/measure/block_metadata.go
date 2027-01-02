@@ -86,6 +86,8 @@ func (bm *blockMetadata) copyFrom(src *blockMetadata) {
 		}
 		bm.tagType.copyFrom(src.tagType)
 	}
+	// The destination is reused across blocks, so drop the families src does not have.
+	clear(bm.tagFamilies)
 	for k, db := range src.tagFamilies {
 		if bm.tagFamilies == nil {
 			bm.tagFamilies = make(map[string]*dataBlock)
