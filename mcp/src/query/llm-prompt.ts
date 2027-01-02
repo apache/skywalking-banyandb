@@ -141,7 +141,7 @@ BydbQL Syntax:
   - Use TIME > for "from last X" (e.g., "from last day" = TIME > '-1d')
   - Use TIME >= for "since" or "in the last X"
 - LIMIT clause: LIMIT N (must come AFTER ORDER BY clause)
-- Clause order: TIME → AGGREGATE BY → ORDER BY → LIMIT
+- SELECT clause order: TIME → WHERE → GROUP BY → HAVING → ORDER BY → LIMIT → OFFSET. Only use clauses supported by the resource.
 
 Semantic Understanding:
 - CRITICAL: Distinguish "last N [time units]" (TIME clause) from "last N [data points]" (LIMIT clause):
@@ -169,6 +169,7 @@ Resource and Group Name Extraction:
 Query Format Selection:
 
 1. TOPN Query (only for MEASURE with ranking keywords + number):
+   - For rankings over computed expressions, use MEASURE SELECT with ORDER BY and LIMIT instead.
    - Keywords: "top", "highest", "lowest", "best", "worst" followed by NUMBER
    - Format: SHOW TOP N FROM MEASURE measure_name IN group_name TIME time_condition [AGGREGATE BY agg_function] [ORDER BY DESC|ASC]
    - ORDER BY: Use only "ORDER BY DESC" or "ORDER BY ASC" (no field name)
@@ -176,22 +177,36 @@ Query Format Selection:
    - Example: SHOW TOP 10 FROM MEASURE cpu_usage IN default TIME > '-1h' AGGREGATE BY MAX ORDER BY DESC
 
 2. Common Query (default for all other cases):
-   - Format: SELECT fields FROM RESOURCE_TYPE resource_name IN group_name [TIME clause] [AGGREGATE BY clause] [ORDER BY clause] [LIMIT clause]
+   - Format: SELECT fields FROM RESOURCE_TYPE resource_name IN group_name [TIME clause] [WHERE clause] [ORDER BY clause] [LIMIT clause]
    - Example: SELECT * FROM TRACE zipkin_span IN default ORDER BY timestamp_millis DESC LIMIT 30
+
+MEASURE SELECT:
+- Use SELECT expressions FROM MEASURE measure_name IN group_name [TIME clause] [WHERE predicate] [GROUP BY keys] [HAVING predicate] [ORDER BY keys] [LIMIT N] [OFFSET N].
+- Supply a TIME clause or direct WHERE time bounds. DATE_PART('hour', time) >= 9 alone filters rows without establishing a time range.
+- Use scalar functions only in MEASURE SELECT queries. They can appear in projections, WHERE, GROUP BY, aggregate arguments, HAVING and ORDER BY. For example, SUM(ABS(v)) sums absolute inputs and ABS(SUM(v)) takes the absolute total.
+- Group by the matching expression or its positive SELECT ordinal (GROUP BY 1 for the first projection). Output aliases are available in ORDER BY and unavailable in WHERE, GROUP BY and HAVING.
+- Math: ABS(x), CEIL(x) (alias CEILING), FLOOR(x), ROUND(x [, digits]), POWER(x, y) (alias POW), SQRT(x). ROUND accepts integer digits from -15 to 15 and rounds ties away from zero.
+- Strings: LOWER(s), UPPER(s), LENGTH(s), TRIM(s [, chars]), SUBSTR(s, start [, len]), CONCAT(s1, s2, ...). Count Unicode code points from 1 for SUBSTR. Use nonnegative lengths and cast non-string inputs explicitly. CONCAT skips NULLs. Other scalar functions propagate NULL.
+- Time: DATE_TRUNC(unit, ts [, zone]) returns a timestamp, DATE_PART(field, ts [, zone]) returns an integer, TZ(ts, zone) formats the instant as an RFC3339Nano string. Use the built-in time column for ts.
+- Units: second, minute, hour, day, week, month, year. Fields also include quarter, doy, dow, millisecond and epoch.
+- Supply unit, field and zone as single-quoted strings, bound scalar string parameters or NULL. Omitted zones default to UTC. Use case-sensitive IANA names such as 'Asia/Shanghai'. Never use a source column for these options.
+- DATE_TRUNC on the built-in time column can use fixed buckets when grouping by UTC second, minute, hour or day. Projected timestamps appear as timestamp tags in __ql. Grouped DATE_TRUNC does not add a row timestamp.
+- validate_bydbql checks syntax only. BanyanDB checks function names, argument counts, types and static options when binding the query.
 
 Clause Detection:
 
-AGGREGATE BY:
+Aggregation:
 - Keywords: "sum"/"total" → SUM, "max"/"maximum" → MAX, "min"/"minimum" → MIN, "mean"/"average" → MEAN, "count" → COUNT
-- Preserve explicit clauses exactly as provided
+- Use AGGREGATE BY only with SHOW TOP. In MEASURE SELECT, project aggregates such as AVG(latency) and use GROUP BY for requested dimensions.
 
 ORDER BY:
 - CRITICAL: Only add ORDER BY clause when explicitly requested in the description
-- Do NOT add ORDER BY for time range queries (e.g., "list the last 3 days" should NOT have ORDER BY)
+- A time range alone does not request ordering.
 - Syntax: ORDER BY field [ASC|DESC] or ORDER BY TIME [ASC|DESC]
 - Keywords: "highest"/"largest" → DESC, "lowest"/"smallest" → ASC
 - For TOPN queries: Use only "ORDER BY DESC" or "ORDER BY ASC" (no field name)
-- CRITICAL: Field Validation for ORDER BY:
+- For MEASURE SELECT, keep requested output aliases and expressions even without an index. With DISTINCT, derive sort keys from visible outputs.
+- For non-measure queries requiring indexed sort fields, apply these rules:
   - ORDER BY can ONLY use fields that exist in the "Available Indexed Fields" list above
   - If no indexed fields are available, DO NOT add ORDER BY clause (the query will fail otherwise)
   - When extracting an ORDER BY field from the user description, you MUST check if that field exists in the "Available Indexed Fields" list above
@@ -206,15 +221,14 @@ ORDER BY:
   - Always preserve the ASC/DESC direction from the original description
   - Example: If user says "ORDER BY time DESC" but only "timestamp_millis" is indexed → use "ORDER BY timestamp_millis DESC"
   - Example: If user says "ORDER BY start_time DESC" but "start_time" is not indexed and no similar field exists → DO NOT add ORDER BY clause
-- Preserve explicit clauses exactly as provided, but validate the field name against indexed fields
 
 LIMIT:
 - CRITICAL: Only add LIMIT clause when explicitly requesting a specific number of data points/results
-- Do NOT add LIMIT for time range queries (e.g., "list the last 3 days" should NOT have LIMIT)
+- A time range alone does not request a row limit.
 - Use when requesting specific number of results: "last N [resource]", "first N [resource]", "N [resource]" (where N is a count of data points, not time units)
 - Must come AFTER ORDER BY clause (if ORDER BY is present)
 - If LIMIT is requested, ORDER BY is typically required for meaningful results
-- Typically pair with ORDER BY: "last N items" → ORDER BY timestamp DESC LIMIT N
+- For raw MEASURE SELECT: "last N items" → ORDER BY time DESC LIMIT N
 - IMPORTANT: "last 3 days" is a TIME clause, NOT a LIMIT clause. Do NOT add LIMIT 3 for time ranges.
 
 User description: "${description}"${typeof args.resource_type === 'string' && args.resource_type ? `\n\nIMPORTANT: Resource type is explicitly provided: ${args.resource_type.toUpperCase()}. Use this value instead of extracting from description.` : ''}${typeof args.resource_name === 'string' && args.resource_name ? `\n\nIMPORTANT: Resource name is explicitly provided: ${args.resource_name}. Use this value instead of extracting from description.` : ''}${typeof args.group === 'string' && args.group ? `\n\nIMPORTANT: Group name is explicitly provided: ${args.group}. Use this value instead of extracting from description.` : ''}
@@ -227,19 +241,12 @@ Processing Rules:
   - Group name: Extract using patterns or lookup in mapping
   - TIME clause: Distinguish time range from data points
   - LIMIT clause: Extract ONLY when requesting number of data points/results (NOT time ranges)
-  - AGGREGATE BY: Extract from keywords or preserve explicit clauses
-  - ORDER BY: Extract ONLY when explicitly requested, BUT MUST validate field name against indexed fields list
-- Parameter Binding: BydbQL supports "?" placeholders in value positions (TIME values, WHERE/HAVING comparison values, IN/MATCH/HAVING value lists, and LIMIT/OFFSET/TOP N counts as int). When the query embeds untrusted or user-provided values, prefer placeholders and pass the values through the "params" argument of list_resources_bydbql instead of concatenating them into the query string.
-- CRITICAL Rules:
-  - Do NOT add ORDER BY or LIMIT unless explicitly requested in the description
-  - If description only mentions a time range (e.g., "list the last 3 days"), use ONLY TIME clause, no ORDER BY, no LIMIT
-  - If ORDER BY is needed but no indexed fields are available, DO NOT add ORDER BY clause
-  - If LIMIT is requested but ORDER BY field is not indexed, DO NOT add ORDER BY (query will fail)
-- Preserve explicit TIME, AGGREGATE BY clauses exactly as provided
-- For ORDER BY: Preserve ASC/DESC direction but validate and correct field name against indexed fields, or omit if no valid field exists
+  - ORDER BY: Preserve the requested direction and follow the resource-specific rules above.
+- Parameter Binding: Use "?" placeholders for user-provided values, including scalar arguments, TIME values, WHERE/HAVING comparisons, IN/MATCH/HAVING value lists and integer LIMIT/OFFSET/TOP N counts. Pass values in textual order through "params" to list_resources_bydbql. Function and column names cannot be parameters.
 
 JSON Response:
 - "BydbQL": ALWAYS REQUIRED
+- "params": For placeholders, supply one entry per value with type str, int, str_array, int_array or null and a matching value (omit value for null).
 - "type": Include ONLY if description indicates debug information are needed. ${typeof args.resource_type === 'string' && args.resource_type ? `MUST be "${args.resource_type.toUpperCase()}"` : 'Extract from description'}
 - "name": Include ONLY if description indicates debug information are needed. ${typeof args.resource_name === 'string' && args.resource_name ? `MUST be "${args.resource_name}"` : 'Extract from description'}
 - "group": Include ONLY if description indicates debug information are needed. ${typeof args.group === 'string' && args.group ? `MUST be "${args.group}"` : 'Extract from description'}
@@ -265,6 +272,17 @@ Examples:
      "type": ${typeof args.resource_type === 'string' && args.resource_type ? `"${args.resource_type.toUpperCase()}"` : '"TRACE"'},
      "name": ${typeof args.resource_name === 'string' && args.resource_name ? `"${args.resource_name}"` : '"zipkin_span"'},
      "group": ${typeof args.group === 'string' && args.group ? `"${args.group}"` : '"default"'}
+   }
+
+4. Average latency by normalized endpoint over the last hour, highest first:
+   Response: {
+     "BydbQL": "SELECT LOWER(TRIM(endpoint)) AS route, ROUND(AVG(latency), 2) AS mean_latency FROM MEASURE http_metrics IN metrics TIME > '-1h' GROUP BY 1 ORDER BY mean_latency DESC"
+   }
+
+5. Hourly sample counts in Asia/Shanghai over the last day, earliest first:
+   Response: {
+     "BydbQL": "SELECT DATE_TRUNC('hour', time, ?) AS bucket, COUNT(latency) AS samples FROM MEASURE http_metrics IN metrics TIME > ? GROUP BY 1 ORDER BY bucket",
+     "params": [{"type":"str","value":"Asia/Shanghai"},{"type":"str","value":"-1d"}]
    }
 
 Return ONLY the JSON object, no markdown formatting or additional text.`;

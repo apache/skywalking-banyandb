@@ -213,6 +213,7 @@ Placeholders are accepted in *value* positions only. The complete list, with the
 | Measure WHERE expression | `WHERE value::FIELD > CAST(? AS DOUBLE)` | Same value types as SELECT expressions; see section 5.10 |
 | Scalar comparison value (`=`, `!=`, `>`, `>=`, `<`, `<=`) | `WHERE service_id = ?` | `str`, `int`, `null` |
 | `IN` / `NOT IN` value list | `IN (?, ?)`, `IN (?)`, `IN ('a', ?)` | `str`, `int`, `null`, `str_array`, `int_array` |
+| Measure scalar function argument | `ROUND(value, ?)`, `DATE_TRUNC(?, time, ?)` | One value per argument, without array expansion. Static date and time options accept `str` or `null` (section 5.16). |
 | Measure pattern | `tag LIKE ?`, `tag ILIKE ?` | scalar `str`, `null`; section 5.15 |
 | `MATCH` value list | `MATCH(?)`, `MATCH(?, 'analyzer')` | `str`, `int`, `null`, `str_array`, `int_array` |
 | `HAVING` / `NOT HAVING` values | `HAVING ?`, `HAVING (?)` | `str`, `int`, `null`, `str_array`, `int_array` |
@@ -234,8 +235,8 @@ Placeholders in any position that determines the query *structure* rather than a
 | Category | Positions | Example (all syntax errors) |
 |---|---|---|
 | Resource identifiers | resource name, group name, stage name | `FROM STREAM ?`, `IN ?`, `ON ? STAGES` |
-| Column identifiers | column names, legacy condition left-hand side, `GROUP BY` columns, aggregate function arguments; non-measure `ORDER BY` columns | `GROUP BY ?`, `SUM(?)`, stream `ORDER BY ?` |
-| Function options | `MATCH` analyzer and operator options | `MATCH('x', ?)` |
+| Column identifiers | column names, legacy condition left-hand side, bare `GROUP BY` placeholders and non-measure `ORDER BY` columns | `GROUP BY ?`, stream `ORDER BY ?` |
+| Function names and syntax | Function names, `MATCH` analyzer and operator options | `?(value)`, `MATCH('x', ?)` |
 | Structure | operators, `ASC`/`DESC`, keywords, doubled placeholders | `= ??` |
 
 In measure ORDER BY expressions, a bound parameter is a value. `ORDER BY ?` is a constant key; a string parameter cannot select a column, and an integer parameter cannot select an ordinal. Other resource types retain their existing ORDER BY syntax.
@@ -548,7 +549,9 @@ projection        ::= ["DISTINCT"] column_list | top_clause
 top_clause        ::= "TOP" count identifier ["ASC" | "DESC"] ["," column_list]
 column_list       ::= column ("," column)*
 column            ::= (("time" | identifier_path | agg_function "(" ["DISTINCT"] expression ")") ["::TAG" | "::FIELD"] | expression) ["AS" identifier_path]
-	/* expression syntax and current composition limits are in section 5.9 */
+	/* expressions include scalar_call (sections 5.9 and 5.16) */
+scalar_call       ::= function_name "(" [expression ("," expression)*] ")"
+function_name     ::= [a-zA-Z_][a-zA-Z0-9_]*
 stage_list        ::= identifier ("," identifier)*
 agg_function      ::= "SUM" | "MEAN" | "AVG" | "COUNT" | "MAX" | "MIN"
 	/* inside an aggregate call, "DISTINCT" is only valid with COUNT */
@@ -783,6 +786,10 @@ Unquoted `time` is the stored data-point timestamp. Every returned DataPoint ret
 
 #### Time predicates and binding
 
+Use a direct time comparison or TIME clause to bound the scan. A condition such as
+`DATE_PART('hour', time) >= 9` filters hours across dates and cannot supply the time
+bound required by the bydbctl semantic validator (section 5.16).
+
 `WHERE time` supports `=`, `!=`, `>`, `>=`, `<`, and `<=`. Its right-hand side accepts an RFC3339/RFC3339Nano string, a string or timestamp parameter, or `now()`, optionally followed by `+ INTERVAL 'duration'` or `- INTERVAL 'duration'`.
 
 ```sql
@@ -921,9 +928,12 @@ The secondary key gives deterministic ordering for a fixed input. Separate page 
 
 #### Native aggregate execution
 
+For scalar functions (section 5.16), `SUM(ABS(value))` requires local aggregation over
+raw input. `ABS(SUM(value))` runs after the merge and can retain an eligible native reduction.
+
 The planner can execute eligible calls through the existing native aggregate operators and combine their batch results by the complete grouping tuple. For example, `SUM(f)`, `COUNT(f)`, and repeated `AVG(f)` outputs over a floating-point field share two native requests: SUM and COUNT. QL computes AVG from their sum and non-null count; it does not use the legacy native MEAN result. Integer MIN, MAX, and COUNT use their matching native requests, sharing the auxiliary COUNT needed to distinguish all-null groups.
 
-This optimization currently requires one measure group in normal storage mode, one exact time interval, and a single provable lifecycle stage. Grouping keys must be entity tags from one tag family, constrained to non-null values by equality or IN predicates. Each remaining entity tag must be bound to one value, so every SQL group identifies one full entity. A scalar aggregate requires one bound full entity too. This also bounds COUNT by the number of possible stored millisecond timestamps, preserving its exact int64 result even when a native floating-point COUNT is returned.
+This optimization currently requires one measure group in normal storage mode, one exact time interval, and a single provable lifecycle stage. Apart from a fixed time bucket (sections 5.13 and 5.16), grouping keys must be entity tags from one tag family, constrained to non-null values by equality or IN predicates. Each remaining entity tag must be bound to one value, so every SQL group identifies one full entity. A scalar aggregate requires one bound full entity too. This also bounds COUNT by the number of possible stored millisecond timestamps, preserving its exact int64 result even when a native floating-point COUNT is returned.
 
 Other supported queries use one complete raw scan and local SQL aggregation. These include residual field/float expressions, nullable or non-entity keys, disjoint time ranges, multiple measure groups or stages, tag aggregates, floating-point MIN/MAX, and integer SUM/AVG spanning more than one possible timestamp. A residual filter prevents native aggregate pushdown so every aggregate sees only rows that pass. The fallback preserves checked integer overflow and SQL null/average semantics. Predicate conjunctions over entity IN lists are normalized before either execution path; expansion is limited to 512 entity tuples.
 
@@ -951,6 +961,7 @@ Supply the numeric string for the first parameter, followed by the two time boun
 | Comparison | `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `IS NULL`, `IS NOT NULL`, `IN (...)`, `NOT IN (...)` |
 | Logic | `NOT`, `AND`, `OR` with SQL three-valued null semantics |
 | Casts | `CAST(expression AS type)` and `expression::type` |
+| Scalar calls | `name(expression, ...)` (section 5.16) |
 | Conditionals | `CASE WHEN condition THEN value ... [ELSE value] END`, `CASE expression WHEN value THEN result ... [ELSE result] END`, `COALESCE(value, ...)` |
 
 Multiplication, division and remainder bind more tightly than addition/subtraction; comparisons bind more tightly than AND, which binds more tightly than OR. Parentheses make grouping explicit. Legacy identifiers can contain `-` and `*`: `metric-value` and `a*b` remain column names. Write whitespace around these arithmetic operators, as in `value - 2` and `value * 2`. `::TAG` and `::FIELD` still select a column kind. Double quotes select identifiers; within an expression, single quotes produce strings. A standalone legacy quoted column continues to resolve as a column when present; use `CAST('text' AS STRING)` to make a string literal unambiguous.
@@ -963,13 +974,13 @@ Timestamp casts accept RFC3339Nano strings or signed int64 **Unix nanoseconds**,
 
 Ordinary arithmetic and comparisons propagate null. A nonempty IN list with no match and a null operand/member produces null; empty `IN ()` is false and empty `NOT IN ()` is true, including for a null left operand. Array parameters expand inside expression IN lists. CASE treats a null condition as false, omitting ELSE produces a typed null, and COALESCE returns the first non-null value. Only needed CASE/COALESCE branches and AND/OR operands evaluate. For example, the zero branch in `CASE WHEN value = 0 THEN 0 ELSE 8 / value END` avoids division by zero. Types are checked even for unreachable branches; their value conversions and arithmetic are skipped.
 
-Computed int/double/string/bytes outputs become named fields. Computed timestamps and integer/string arrays use existing TagValue variants in the `__ql` family. An unnamed computed expression is `expr_1`, `expr_2`, etc., by its SELECT position; aliases are recommended. Direct columns retain their existing containers. All DataPoints retain their raw timestamp/SID/version, and hidden expression inputs are omitted. Duplicate names within a container are rejected.
+Computed int/double/string/bytes outputs become named fields. Computed timestamps and integer/string arrays use existing TagValue variants in the `__ql` family. An unnamed computed expression is `expr_1`, `expr_2`, etc., by its SELECT position; aliases are recommended. Direct columns retain their existing containers. Raw rows retain their original timestamp/SID/version, and hidden expression inputs are omitted. Duplicate names within a container are rejected.
 
 SELECT expressions apply to raw measure queries and to computed grouping keys described in section 5.13. When a SELECT expression contains an aggregate result, it may combine that result with grouping keys and constants. Other grouped SELECT expressions must match a grouping expression. Scalar expressions may also be used as aggregate arguments. Combining computed SELECT outputs with SELECT TOP is rejected. The same expression evaluator supports raw-input WHERE and post-aggregation HAVING, as described below. General ordering by computed aliases is described in section 5.14. Query memory limits still apply; disk spilling is not implemented.
 
 ### 5.10. Field and expression filters
 
-Measure WHERE accepts the arithmetic, casts, comparisons, null tests, IN lists, CASE, COALESCE and boolean operations from section 5.9. The result must be boolean: only TRUE passes; FALSE and NULL (SQL UNKNOWN) drop the row. A bare `WHERE NULL` drops every row. Numbers and strings do not become booleans implicitly; use an explicit cast where needed.
+Measure WHERE accepts scalar calls (section 5.16), arithmetic, casts, comparisons, null tests, IN lists, CASE, COALESCE and boolean operations from section 5.9. The result must be boolean: only TRUE passes; FALSE and NULL (SQL UNKNOWN) drop the row. A bare `WHERE NULL` drops every row. Numbers and strings do not become booleans implicitly; use an explicit cast where needed.
 
 ```sql
 SELECT host AS node, SUM(value)::FIELD AS total, COUNT(value)::FIELD AS samples
@@ -1010,7 +1021,7 @@ HAVING SUM(value::FIELD) > ?
 LIMIT 10
 ```
 
-HAVING supports arithmetic, casts, comparisons, boolean expressions, IN, CASE and COALESCE over grouped source columns and named COUNT/SUM/MIN/MAX/AVG/MEAN calls. A query can select only `host` while filtering `HAVING SUM(value::FIELD) > ?`: the hidden aggregate is not returned. Repeated calls share aggregation state and native branches. SELECT aliases are outside HAVING scope: refer to `host` and `SUM(value::FIELD)`, not `node` and `total`. Nested aggregate calls and nongrouped source references are rejected before dispatch. Scalar aggregation retains its SQL empty-input row; HAVING can then remove it. Group-only queries with HAVING are supported too.
+HAVING supports scalar calls (section 5.16), arithmetic, casts, comparisons, boolean expressions, IN, CASE and COALESCE over grouped source columns and named COUNT/SUM/MIN/MAX/AVG/MEAN calls. A query can select only `host` while filtering `HAVING SUM(value::FIELD) > ?`: the hidden aggregate is not returned. Repeated calls share aggregation state and native branches. SELECT aliases are outside HAVING scope: refer to `host` and `SUM(value::FIELD)`, not `node` and `total`. Nested aggregate calls and nongrouped source references are rejected before dispatch. Scalar aggregation retains its SQL empty-input row; HAVING can then remove it. Group-only queries with HAVING are supported too.
 
 For scaled integer fields, `SUM(DECIMAL_FROM_SCALED(cost_scaled, 10))` accumulates the integer coefficients exactly. The scale must be an integer literal from 0 through 18. The signed coefficient is limited to 38 decimal digits (absolute value at most 10^38 - 1); exceeding this bound fails the query. Negative values and NULL follow SUM semantics, including NULL for empty or all-NULL input. Results use the existing string field value, formatted with exactly the declared number of fractional digits, including trailing zeros. Ordinary integer SUM remains checked int64.
 
@@ -1044,7 +1055,7 @@ FROM metrics.service_cpm
 WHERE time >= ? AND time < ?
 ```
 
-DISTINCT runs after raw filtering, aggregation, HAVING and visible projection, and before final OFFSET/LIMIT. Projected arithmetic, casts and CASE expressions use their evaluated values as keys. Hidden calls used only by HAVING are removed before deduplication. Omitting LIMIT does not impose the native default of 100 rows; LIMIT 0 skips data execution.
+DISTINCT runs after raw filtering, aggregation, HAVING and visible projection, and before final OFFSET/LIMIT. Projected scalar calls (section 5.16), arithmetic, casts and CASE expressions use their evaluated values as keys. Hidden calls used only by HAVING are removed before deduplication. Omitting LIMIT does not impose the native default of 100 rows; LIMIT 0 skips data execution.
 
 Integer, double, string, binary and timestamp values can be keys. NULL values compare equal for deduplication, but remain distinct from zero, an empty string or empty bytes. Positive and negative floating zero share a key, and all NaN representations share a key. Array keys are rejected during binding, including arrays selected by `*`. SELECT DISTINCT cannot be combined with SELECT TOP. It is separate from COUNT(DISTINCT), whose extended behavior is described in section 5.8.
 
@@ -1056,7 +1067,7 @@ The liaison reuses the SQL grouping table without aggregate states. It stores un
 
 ### 5.13. Computed grouping, ordinal references and time buckets
 
-GROUP BY accepts multiple scalar keys, including arithmetic, casts, CASE and COALESCE. Each non-aggregate SELECT expression must match a grouping expression after column and type resolution. Keys may be omitted from SELECT. Aliases name output values; they do not replace source names in GROUP BY.
+GROUP BY accepts multiple scalar keys, including arithmetic, casts, CASE, COALESCE and scalar calls. See section 5.16 for UTC DATE_TRUNC grouping and its response fields. Each non-aggregate SELECT expression must match a grouping expression after column and type resolution. Keys may be omitted from SELECT. Aliases name output values; they do not replace source names in GROUP BY.
 
 ```sql
 SELECT CASE WHEN value >= 4 THEN 'high' ELSE 'low' END AS band,
@@ -1088,7 +1099,7 @@ Computed keys run after WHERE and before local aggregation. HAVING follows compl
 
 ### 5.14. Ordering and final pagination
 
-Measure ORDER BY accepts multiple scalar keys, each with its own direction and NULL placement. Output aliases take precedence over source names; ambiguous output names require qualification. Keys can use SELECT expressions, grouped expressions and named aggregate calls. Integer, double, string, binary and timestamp keys are supported; boolean and array keys are rejected.
+Measure ORDER BY accepts multiple scalar keys, each with its own direction and NULL placement. Output aliases take precedence over source names; ambiguous output names require qualification. Keys can use SELECT expressions, grouped expressions, scalar calls (section 5.16) and named aggregate calls. Integer, double, string, binary and timestamp keys are supported; boolean and array keys are rejected.
 
 ```sql
 SELECT host AS node, SUM(value::FIELD) AS total, MAX(value::FIELD) AS peak
@@ -1184,6 +1195,193 @@ The external QL RPC and protobuf definitions are unchanged. Distributed pattern 
 a versioned internal request envelope. All participating query nodes must support
 it; an older node rejects the request and fails the query. Existing MATCH token
 search and native protobuf queries keep their current semantics.
+
+### 5.16. Scalar functions
+
+Measure SELECT supports the following functions on a liaison that recognizes this syntax.
+An unquoted function name is ASCII case-insensitive and only names a function before
+`(`. In `LOWER(lower)`, the argument still names a column. CEILING and POW resolve to
+CEIL and POWER respectively, including when matching grouping and sorting keys.
+Nested calls count toward the limits of 64 levels and 4,096 nodes per expression.
+
+#### Math
+
+| Call | Result | Behavior |
+|---|---|---|
+| `ABS(x)` | Same type as x | Absolute value. The minimum INT overflows. |
+| `CEIL(x)`, `CEILING(x)` | Same type as x | Round toward positive infinity. INT is unchanged. |
+| `FLOOR(x)` | Same type as x | Round toward negative infinity. INT is unchanged. |
+| `ROUND(x [, digits])` | Same type as x | Round to the nearest decimal position, with ties away from zero. The default is 0. |
+| `POWER(x, y)`, `POW(x, y)` | DOUBLE | Raise x to the power y. |
+| `SQRT(x)` | DOUBLE | Square root. |
+
+Numeric arguments accept INT and DOUBLE. POWER and SQRT promote INT to DOUBLE.
+`digits` must be an INT from -15 through 15. Negative positions round to the left of
+the decimal point, so `ROUND(-125, -1)` returns -130. INT rounding checks for overflow
+and preserves the input for nonnegative positions. DOUBLE rounding uses the shortest
+decimal representation for nonzero positions, so `ROUND(1.005, 2)` returns 1.01.
+The result still has binary floating-point precision. IEEE-754 behavior includes
+`SQRT(-1)` returning NaN, `SQRT(-0.0)` preserving negative zero and `POWER(0, -1)`
+returning positive infinity.
+
+The examples use a measure with an INT field `value`, a DOUBLE field `latency`
+and a STRING entity tag `host`. Supply the lower and upper time bounds in order.
+
+```sql
+SELECT ABS(value) AS magnitude, CEIL(latency) AS upper_bound,
+       FLOOR(latency) AS lower_bound, ROUND(latency, 2) AS rounded,
+       POWER(latency, 2) AS squared, SQRT(ABS(value)) AS root
+FROM metrics.service_cpm
+WHERE time >= ? AND time < ?
+LIMIT 20
+```
+
+```sql
+SELECT CEILING(latency) AS band, ROUND(AVG(latency), 2) AS mean_latency
+FROM metrics.service_cpm
+WHERE time >= ? AND time < ?
+GROUP BY CEIL(latency)
+HAVING POW(AVG(latency), 2) > 100
+ORDER BY mean_latency DESC
+LIMIT 20
+```
+
+#### Strings
+
+| Call | Result | Behavior |
+|---|---|---|
+| `LOWER(s)`, `UPPER(s)` | STRING | Apply Unicode case mappings without locale-specific rules. |
+| `LENGTH(s)` | INT | Count Unicode code points. `LENGTH('Aé😀')` returns 3. |
+| `TRIM(s [, chars])` | STRING | Remove Unicode whitespace from both ends by default. An explicit set of code points replaces that default. An empty set leaves s unchanged. |
+| `SUBSTR(s, start [, len])` | STRING | Take a substring by 1-based code point position. Both start and len are INT. |
+| `CONCAT(s1, s2, ...)` | STRING | Join at least two strings in order, skipping NULLs. All-NULL arguments give the empty string. |
+
+Text inputs require valid UTF-8. Each combining mark counts separately. Functions do
+not normalize text or segment grapheme clusters. Use CAST to convert other types to STRING.
+
+SUBSTR returns the part of the requested window that overlaps the string.
+`SUBSTR('abcdef', 0, 3)` returns `'ab'`. Omitting the length takes the suffix from
+`max(start, 1)`. A zero length or a start past the end gives `''`. A negative length is invalid.
+
+```sql
+SELECT LOWER(TRIM(host)) AS node, LENGTH(host) AS size,
+       CONCAT(UPPER(SUBSTR(host, 1, 2)), NULL, '/', CAST(value AS STRING)) AS label
+FROM metrics.service_cpm
+WHERE time >= ? AND time < ? AND LENGTH(host) > 0
+ORDER BY node
+LIMIT 20
+```
+
+#### Dates and times
+
+| Call | Result | Behavior |
+|---|---|---|
+| `DATE_TRUNC(unit, ts [, zone])` | TIMESTAMP | Return the start of the calendar period containing ts in the given zone. |
+| `DATE_PART(field, ts [, zone])` | INT | Return a calendar component or whole Unix seconds. |
+| `TZ(ts, zone)` | STRING | Display the same instant in the given zone as RFC3339Nano with an offset. |
+
+`ts` must be a TIMESTAMP. DATE_TRUNC and DATE_PART default to UTC. Units and fields
+ignore case. Zone names are case-sensitive and accept `UTC` and IANA locations.
+An empty name, `Local` or an unknown zone fails at bind time. TZ requires a zone
+and rejects historical offsets with seconds that RFC3339 cannot represent. Its
+STRING result cannot be used as the timestamp input to the other two functions.
+
+- DATE_TRUNC accepts `second`, `minute`, `hour`, `day`, `week`, `month` and `year`.
+  Weeks start on Monday. Sub-day truncation preserves the offset during a repeated
+  hour. For larger periods, a skipped local midnight uses the transition instant
+  and a repeated midnight uses the earlier occurrence. Boundaries must fit in
+  signed 64-bit Unix nanoseconds.
+- DATE_PART accepts `year`, `quarter` (1–4), `month` (1–12), `week` (ISO week 1–53),
+  `day` (1–31), `doy` (1–366), `dow` (Sunday 0 through Saturday 6), `hour` (0–23),
+  `minute` (0–59), `second` (0–59), `millisecond` (0–59999, including whole seconds
+  within the minute) and `epoch`. Epoch counts whole Unix seconds, rounding down
+  even before 1970. A supplied zone is still validated even though it cannot
+  change the epoch value.
+
+```sql
+SELECT TZ(time, 'Asia/Shanghai') AS local_time, DATE_PART('hour', time) AS utc_hour
+FROM metrics.service_cpm
+WHERE time >= ? AND time < ? AND DATE_PART('hour', time, 'Asia/Shanghai') >= 9
+LIMIT 20
+```
+
+#### Binding, NULLs and evaluation
+
+The planner resolves names, arity and types before scanning, including on an empty range.
+Use column names in WHERE and HAVING. Output aliases are available in ORDER BY.
+Functions in WHERE are evaluated on raw rows, while HAVING sees completed groups.
+Except for CONCAT, a NULL argument yields a typed NULL. An omitted optional argument
+selects its default. An explicit NULL does not. All argument types must still be valid.
+
+- Supply `unit`, `field` and `zone` as single-quoted STRING literals, bound scalar STRING
+  parameters or NULL. Columns, casts and computed expressions are invalid in these
+  positions. The planner checks each non-NULL option at bind time, even in a skipped branch.
+- `digits`, `chars`, `start` and `len` may vary per row. The planner checks the bounds
+  of ROUND digits and SUBSTR length for integer literals and bound parameters, including
+  unary signs. It checks other expressions only on rows that reach the call. For example,
+  `ROUND(latency, 16)` fails at bind time, while the range check for
+  `ROUND(latency, 8 + 8)` runs when evaluated.
+- Use CASE or COALESCE to guard value errors. A NULL argument alone does not guarantee
+  that other arguments are skipped. Invalid calls and value errors return `InvalidArgument`.
+  Exceeding the query memory budget returns `ResourceExhausted`.
+
+#### Grouping and response fields
+
+An ordinary computed key such as a calendar month uses complete raw input on the liaison.
+Here the first two parameters supply the unit and zone (for example, `month` and
+`Asia/Shanghai`), followed by the time bounds. Each `?` has its own identity.
+`GROUP BY 1` reuses the first projection without introducing new parameters.
+
+```sql
+SELECT DATE_TRUNC(?, time, ?) AS period_start, COUNT(value) AS samples
+FROM metrics.service_cpm
+WHERE time >= ? AND time < ?
+GROUP BY 1
+ORDER BY period_start
+LIMIT 12
+```
+
+A direct DATE_TRUNC grouping key on the built-in `time` column can use an
+epoch-aligned TIME_BUCKET, including for instants before the epoch. The zone must
+be omitted or exactly `'UTC'`. After binding, `second`, `minute`, `hour` and `day`
+map to `1s`, `1m`, `1h` and `1d`, respectively. Only the first eligible key can
+use the bucket, and an explicit TIME_BUCKET takes precedence. Other keys remain
+computed locally. This optimization preserves eligibility for native aggregation
+under the conditions in section 5.8.
+
+```sql
+SELECT DATE_TRUNC('minute', time, 'UTC') AS bucket, COUNT(value) AS samples
+FROM metrics.service_cpm
+WHERE host = 'api' AND time >= ? AND time < ?
+GROUP BY 1
+ORDER BY bucket
+LIMIT 60
+```
+
+Weeks, months, years, other zones, other timestamp expressions, raw projections and
+filters use ordinary scalar evaluation. The optimization never changes the response.
+
+| Selected value | Output container | DataPoint timestamp |
+|---|---|---|
+| Computed number or string, including TZ | Named field | Original timestamp on raw rows. Grouped rows use the grouping rules below. |
+| Computed timestamp on a raw row | Timestamp tag in `__ql` | Original timestamp |
+| Grouped DATE_TRUNC, with or without bucket optimization | Timestamp tag in `__ql` | Absent, including with DISTINCT |
+| Explicit direct TIME_BUCKET grouping key projected as an alias | Timestamp tag in `__ql` | Bucket start (section 5.13) |
+
+#### PostgreSQL compatibility
+
+PostgreSQL is the dialect baseline. These six differences are deliberate.
+
+| Area | Measure QL behavior |
+|---|---|
+| Numeric result types | ABS, CEIL, FLOOR and ROUND preserve INT inputs. ROUND accepts a DOUBLE and digits directly without a NUMERIC cast. |
+| Floating-point ties | ROUND rounds ties away from zero, so `ROUND(2.5)` gives 3.0 even on platforms where PostgreSQL rounds floating ties to even. |
+| Trimming syntax | Use `TRIM(s, chars)` in place of `TRIM(BOTH chars FROM s)`. |
+| Date parts | DATE_PART returns whole units as INT instead of double precision. |
+| Concatenation | CONCAT requires STRING arguments with explicit conversion of other types. |
+| Time zone display | TZ returns a display string. Use the zone argument for calendar calculations. There is no AT TIME ZONE operator or TIMESTAMPTZ type. |
+
+Regex functions and the standard `EXTRACT(field FROM ts)` syntax are not supported.
 
 ## 6. BydbQL for Top-N
 
@@ -1622,6 +1820,7 @@ LIMIT 100;
 | **Groups Clause**   | **Required** `IN groups` (parentheses optional) | `IN groups` or single group in shorthand | **Required** `IN groups` (parentheses optional) | **Required** `IN groups` (parentheses optional) | **Required** `IN groups` (parentheses optional) |
 | **Time Clause**     | **Required** `TIME ...`                         | Optional `TIME` and/or raw `WHERE time` | **Required** `TIME ...`                         | Not applicable                                  | **Required** `TIME ...`                         |
 | **Projection**      | Tags by family                                  | Tags, fields, aliases, timestamps and typed raw expressions | Implicit (entity, value)                        | Flat list of tags                               | Tags by specification                           |
+| **Scalar functions** | No | Math, strings, dates and times (section 5.16) | No | No | No |
 | **Aggregation**     | No                                              | Yes (`SUM`, `MEAN`, etc.)                       | Yes (optional)                                  | No                                              | No                                              |
 | **Grouping**        | No                                              | Yes (`GROUP BY`)                                | No                                              | No                                              | No                                              |
 | **Filtering**       | Full `WHERE` clause                             | Full `WHERE` clause                             | Simple equality `WHERE`                         | `WHERE` by ID or tags                           | Full `WHERE` clause                             |

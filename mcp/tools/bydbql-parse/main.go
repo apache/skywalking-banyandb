@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package main validates BydbQL syntax for the MCP server.
 package main
 
 import (
@@ -28,11 +29,11 @@ type validateRequest struct {
 }
 
 type validateResponse struct {
-	Valid      bool     `json:"valid"`
 	Message    string   `json:"message"`
 	QueryType  string   `json:"queryType,omitempty"`
-	SyntaxOnly bool     `json:"syntaxOnly"`
 	Warnings   []string `json:"warnings,omitempty"`
+	Valid      bool     `json:"valid"`
+	SyntaxOnly bool     `json:"syntaxOnly"`
 }
 
 func main() {
@@ -70,6 +71,7 @@ func validate(query string) validateResponse {
 		SyntaxOnly: true,
 		Warnings: []string{
 			"parse-only validation does not verify group, resource, tag, field, or index-rule existence",
+			"the liaison resolves scalar function names, signatures and static options before execution",
 		},
 	}
 }

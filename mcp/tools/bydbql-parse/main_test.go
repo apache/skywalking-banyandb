@@ -27,11 +27,15 @@ func TestValidateContract(t *testing.T) {
 	tests := []struct {
 		name          string
 		query         string
-		wantValid     bool
 		wantQueryType string
+		wantValid     bool
 	}{
 		{name: "select stream", query: "SELECT * FROM STREAM sw IN default TIME > '-30m'", wantValid: true, wantQueryType: "STREAM"},
 		{name: "select measure", query: "SELECT service, MEAN(latency) FROM MEASURE m IN g TIME > '-30m' GROUP BY service", wantValid: true, wantQueryType: "MEASURE"},
+		{name: "scalar expressions", query: "SELECT ROUND(ABS(v), ?), LOWER(s), DATE_PART('hour', time, ?) FROM g.m TIME > ?", wantValid: true, wantQueryType: "MEASURE"},
+		{name: "defer arity to binding", query: "SELECT ABS() FROM g.m TIME > '-1h'", wantValid: true, wantQueryType: "MEASURE"},
+		{name: "defer zone to binding", query: "SELECT TZ(time, 'Invalid/Zone') FROM g.m TIME > '-1h'", wantValid: true, wantQueryType: "MEASURE"},
+		{name: "reject malformed call", query: "SELECT ROUND(v,) FROM g.m"},
 		{name: "select trace", query: "SELECT () FROM TRACE sw_trace IN default TIME > '-30m'", wantValid: true, wantQueryType: "TRACE"},
 		{name: "select property", query: "SELECT * FROM PROPERTY server_metadata IN datacenter-1 WHERE ID = 'server-1'", wantValid: true, wantQueryType: "PROPERTY"},
 		{name: "show top", query: "SHOW TOP 10 FROM MEASURE m IN g TIME > '-30m' AGGREGATE BY MEAN ORDER BY DESC", wantValid: true, wantQueryType: "TOPN"},

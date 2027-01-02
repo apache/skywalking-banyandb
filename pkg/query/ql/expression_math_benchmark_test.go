@@ -66,6 +66,8 @@ func expressionMathBenchFixtures(size int) []expressionBenchFixture {
 	power := mathBenchFixture("math_power_mixed", callExpr("POWER", f, expressionInt(2)), squares, ExpressionFloat, 5.0625, 16, 39.0625, 0.0625)
 	power.scalars = 1 // The bound exponent is promoted to DOUBLE once.
 	return []expressionBenchFixture{
+		mathBenchFixture("math_ceil", callExpr("CEIL", x), values, ExpressionFloat, 2, 3, -3, -4),
+		mathBenchFixture("math_floor", callExpr("FLOOR", x), values, ExpressionFloat, 1, 2, -4, -5),
 		mathBenchFixture("math_abs_int", callExpr("ABS", i), ints, ExpressionInt, 125, 125, 124, 124),
 		mathBenchFixture("math_round_int_negative", callExpr("ROUND", i, expressionInt(-1)), ints, ExpressionInt, -130, 130, 120, -120),
 		mathBenchFixture("math_round_double_zero", callExpr("ROUND", x, expressionInt(0)), values, ExpressionFloat, 1, 3, -3, -4),
@@ -130,7 +132,15 @@ func evalBenchFunction(expr *Expression, batch *vectorized.RecordBatch, row int)
 	if value.null {
 		return value
 	}
+	return evalBenchMath(value, expr, batch, row)
+}
+
+func evalBenchMath(value expressionBenchCell, expr *Expression, batch *vectorized.RecordBatch, row int) expressionBenchCell {
 	switch expr.Function {
+	case "CEIL":
+		value.floating = math.Ceil(value.floating)
+	case "FLOOR":
+		value.floating = math.Floor(value.floating)
 	case "ABS":
 		if value.integer < 0 {
 			value.integer = -value.integer

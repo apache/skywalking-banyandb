@@ -122,6 +122,7 @@ fields:
 			verifyQLBatchCallers(strings.Replace(query, "IN replicated_group", "IN replicated_group, sw_metric", 1), multiple, expected)
 			verifyQLBatchCallers(query, request, want)
 		})
+		registerQLScalarFunctions(&base)
 	})
 }
 

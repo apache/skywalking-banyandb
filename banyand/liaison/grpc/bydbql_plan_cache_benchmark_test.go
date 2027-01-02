@@ -35,7 +35,7 @@ import (
 // BenchmarkQLBPlanReuse measures fresh parameter binding and native-request construction.
 func BenchmarkQLBPlanReuse(b *testing.B) {
 	b.Run("T05", func(b *testing.B) {
-		for _, shape := range []string{"legacy_simple", "typed_wide"} {
+		for _, shape := range []string{"legacy_simple", "typed_wide", "math_string", "date_trunc"} {
 			b.Run(shape, func(b *testing.B) {
 				for _, enabled := range []bool{false, true} {
 					name := "cache_off"
@@ -112,6 +112,21 @@ func qlbT05PlanningService() (*bydbQLService, *entityRepoSchemaSource) {
 }
 
 func qlbT05PlanningQuery(shape string) (string, [][]*modelv1.TagValue) {
+	const source = " FROM sw_metric.service_cpm_minute WHERE entity_id = 'svc0'" +
+		" AND time >= '2026-01-01T00:00:00Z' AND time < '2026-01-01T01:00:00Z'"
+	switch shape {
+	case "math_string":
+		return "SELECT ROUND(ABS(value), ?) AS rounded, CONCAT(LOWER(id), ?) AS label" + source, [][]*modelv1.TagValue{
+			{bydbqlIntParam(-1), bydbqlStrParam("/api")},
+			{bydbqlIntParam(-2), bydbqlStrParam("/web")},
+		}
+	case "date_trunc":
+		// Alternate a native bucket and a computed key without measuring IANA zone loading.
+		return "SELECT DATE_TRUNC(?, time, ?) AS bucket, COUNT(value) AS samples" + source + " GROUP BY 1", [][]*modelv1.TagValue{
+			{bydbqlStrParam("minute"), bydbqlStrParam("UTC")},
+			{bydbqlStrParam("month"), bydbqlStrParam("UTC")},
+		}
+	}
 	query := "SELECT id, value::FIELD FROM MEASURE service_cpm_minute IN sw_metric TIME BETWEEN ? AND ? WHERE id = ? LIMIT 1024"
 	if shape == "typed_wide" {
 		columns := []string{"id AS node", "entity_id AS entity"}

@@ -33,6 +33,9 @@ func stringBenchFixtures(size int) []expressionBenchFixture {
 	growth := stringBenchBatch(size, []string{"ɐɐɐɐ", "ɐbcɐ"})
 	spaces := stringBenchBatch(size, []string{"  API\t", "\u3000Écho\u00a0"})
 	dynamic := stringBenchBatch(size, []string{"-xAPIx-", "😀服务😀", "x", "abc"}, []string{"x-", "😀", "x", "a"})
+	prefix := strings.Repeat("ab", 32)
+	suffix := strings.Repeat("界", 32)
+	parts := stringBenchBatch(size, []string{prefix, suffix}, []string{suffix, prefix})
 	concat := stringBenchBatch(size, []string{"api", "ignored", "GET", "ignored"}, []string{"/v1", "😀", "ignored", "ignored"})
 	for row := range size {
 		if row%3 != 2 {
@@ -78,6 +81,12 @@ func stringBenchFixtures(size int) []expressionBenchFixture {
 		{
 			kind: "string_substr_multibyte", expression: callExpr("SUBSTR", v, expressionInt(2), expressionInt(2)), batch: multi,
 			resultType: ExpressionString, want: []expressionBenchCell{{text: "é😀"}, {text: "服务"}},
+		},
+		{
+			kind: "string_concat_growth", expression: callExpr("CONCAT", v, option, v, option), batch: parts,
+			resultType: ExpressionString, want: []expressionBenchCell{
+				{text: strings.Repeat(prefix+suffix, 2)}, {text: strings.Repeat(suffix+prefix, 2)},
+			},
 		},
 		{
 			kind: "string_concat_nulls", expression: callExpr("CONCAT", v, callNull(), option), batch: concat,

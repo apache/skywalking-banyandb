@@ -1,14 +1,17 @@
 # Measure QL: Remaining Gaps and Order of Work
 
-Status: **design** — not implemented.
+This historical gap analysis records the original comparison with InfluxDB 3.0 SQL
+and the proposed order of work. See the [BydbQL guide](../../../interacting/bydbql.md#5-bydbql-for-measures)
+for current query support.
 
-This document lists what the measure query language still lacks compared with InfluxDB 3.0 SQL,
-and the order in which to close those gaps.
+Measure SELECT now supports [math, string and date/time functions](../../0.13.0/measure-ql-functions/README.md).
+The planner validates static time options and bounds on literal or bound ROUND digits
+and SUBSTR lengths before scanning, including signed integer arguments. Bounds on
+compound expressions are checked only on rows that reach the call.
 
 Two things are deliberately absent from the list:
 
-- **Time bucketing, tag aggregation and `COUNT(DISTINCT tag)`** are already supported on `main`
-  (#1365, #1366): `GROUP BY TIME_BUCKET(...)`, aggregates over a tag, and `COUNT(DISTINCT ...)`.
+- **Time bucketing, tag aggregation and `COUNT(DISTINCT tag)`** are supported.
 - **Window functions and gap filling** (`OVER`, `lag`, `rank`, `date_bin_gapfill`, `locf`,
   `interpolate`) are out of scope.
 
@@ -32,7 +35,7 @@ language over existing RPCs.
 | B8 | Filtering on **fields**, and float literals | Filter on the liaison first; later push it down to data nodes |
 | B9 | `GROUP BY` an expression or column number (`GROUP BY 1`) | Grammar and planner |
 | **C. Functions** |||
-| C1 | Scalar functions: math, string, regex, date/time (`date_trunc`, `extract`, `tz`) | Function registry |
+| Scalar functions | Remaining features include regex functions and standard `EXTRACT(field FROM ts)` syntax | Regex resource limits and dedicated extraction syntax |
 | C2 | Statistical and approximate aggregates (`stddev`, `percentile`, `approx_distinct`) | Engine or liaison |
 | C3 | Selectors returning a value with its timestamp (`selector_max(v, time)`) | Liaison, plus struct-valued results |
 | **D. Combining queries** |||
@@ -72,8 +75,8 @@ These prove the foundation works end to end:
 
 ## After that
 
-3. **B4, B5, B6, B7, B9** — post-aggregation operators and expressions. Build **C1** alongside B7,
-   since both need the same function and expression evaluation.
+3. **Post-aggregation operators and expressions.** Scalar calls share the typed
+   expression evaluator used for grouping, ordering and filtering.
 4. **B8** — field filters and float literals. Filter on the liaison first, then push the filter down
    to data nodes, which is an engine change.
 5. **C2, C3** — added as they are needed.
@@ -90,9 +93,8 @@ DDL does not need the plan layer. Each statement maps to one registry call (or t
    Today the BydbQL `Query` RPC is authorized once, as `data:read`
    (`banyand/liaison/grpc/methodpolicy.go:275`). DDL needs `schema:write`, so permission must be
    decided per statement after parsing, or DDL gets its own RPC. Read-only clients must also keep
-   rejecting DDL: the bydbctl/MCP guard `IsReadOnly`
-   (`bydbctl/internal/tui/bydbql/read_only.go`) currently does this by keyword matching and should
-   decide from the parsed statement instead.
+   rejecting DDL. The bydbctl guard `IsReadOnly` checks the parsed statement. MCP restricts
+   input to SELECT and SHOW TOP before syntax validation.
 3. **S2, then S3.** `ALTER` is a read-modify-write through the registry's `Update` RPC. It must
    reject the write if the schema changed in the meantime (compare revisions), and it stays subject
    to the registry's existing compatibility checks — for example, on changing a tag's type.

@@ -18,6 +18,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BanyanDBClient } from './index.js';
+import type { QueryResponse } from './types.js';
+import { log } from '../utils/logger.js';
 
 describe('BanyanDBClient base URL', () => {
   const fetchMock = vi.fn<typeof fetch>();
@@ -54,5 +56,38 @@ describe('BanyanDBClient base URL', () => {
 
   it.each(['http://::1:17913', '::1'])('rejects unbracketed IPv6 address %s', (address) => {
     expect(() => new BanyanDBClient(address)).toThrow(/^Invalid BANYANDB_ADDRESS /);
+  });
+});
+
+describe('BanyanDBClient measure scalar queries', () => {
+  const client = new BanyanDBClient('localhost:17900');
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('preserves the projected timestamp tag and computed fields without inventing a row timestamp', async () => {
+    const point = {
+      tagFamilies: [{ name: '__ql', tags: [{ key: 'bucket', value: { timestamp: '2026-01-01T00:00:00Z' } }] }],
+      fields: [{ name: 'mean_latency', value: { float: { value: 2.75 } } }],
+    };
+    const response: QueryResponse = { measureResult: { dataPoints: [point] } };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(response)));
+    const result = await client.query(
+      "SELECT DATE_TRUNC('hour', time) AS bucket, ROUND(AVG(latency), 2) AS mean_latency FROM g.m TIME > '-1d' GROUP BY 1",
+    );
+    expect(JSON.parse(result.slice(result.indexOf('[')))).toEqual([point]);
+  });
+
+  it('reports the binding error from the HTTP API', async () => {
+    vi.spyOn(log, 'error').mockImplementation(() => {});
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(Response.json({ code: 3, message: 'invalid zone' }, { status: 400 })),
+    );
+    await expect(client.query("SELECT TZ(time, 'Invalid/Zone') FROM g.m TIME > '-1h'")).rejects.toThrow(
+      /400[\s\S]*invalid zone/,
+    );
   });
 });

@@ -18,6 +18,7 @@
  */
 
 interface TagValue {
+  timestamp?: string;
   str?: { value: string };
   int?: { value: number };
   float?: { value: number };
@@ -30,6 +31,7 @@ interface Tag {
 }
 
 interface TagFamily {
+  name?: string;
   tags?: Tag[];
 }
 

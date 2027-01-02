@@ -64,9 +64,10 @@ This compiles TypeScript to JavaScript in the `dist/` directory.
 
 ### 2b. Build the BydbQL validator binary
 
-The `validate_bydbql` tool runs the prebuilt Go validator at `tools/bin/bydbql-parse`.
-Build it (requires the Go toolchain) so the tool does not depend on `go run` at
-runtime:
+The `validate_bydbql` tool runs the prebuilt Go validator at `tools/bin/bydbql-parse`
+(`.exe` on Windows). In a fresh checkout, run `make generate` from the repository
+root to prepare the Go dependencies. Rebuild the validator from `mcp/` whenever
+the BydbQL parser changes. Only the build requires the Go toolchain.
 
 ```bash
 npm run build:validator

@@ -103,12 +103,63 @@ func docExamples(doc string) []docExample {
 	return examples
 }
 
+func collectDocCalls(expr *GrammarExpression, seen map[string]bool) {
+	if expr == nil {
+		return
+	}
+	if expr.Op == "call" {
+		seen[string(expr.Function)] = true
+	}
+	for _, child := range expr.Args {
+		collectDocCalls(child, seen)
+	}
+}
+
+func collectDocSelectCalls(stmt *GrammarSelectStatement, seen map[string]bool) {
+	for _, column := range stmt.Projection.Columns {
+		collectDocCalls(column.Expression, seen)
+	}
+	if stmt.Where != nil {
+		collectDocCalls(stmt.Where.Expression, seen)
+	}
+	if stmt.GroupBy != nil {
+		for _, key := range stmt.GroupBy.Columns {
+			collectDocCalls(key.Expression, seen)
+		}
+	}
+	if stmt.Having != nil {
+		collectDocCalls(stmt.Having.Expression, seen)
+	}
+	if stmt.OrderBy != nil {
+		for _, key := range stmt.OrderBy.Keys {
+			collectDocCalls(key.Expression, seen)
+		}
+	}
+}
+
 var _ = Describe("BydbQL doc examples", func() {
 	doc, readErr := os.ReadFile(bydbqlDocPath)
 
 	It("reads the doc", func() {
 		Expect(readErr).NotTo(HaveOccurred())
 		Expect(docExamples(string(doc))).NotTo(BeEmpty())
+	})
+
+	It("demonstrates every measure scalar function and alias in parsed SQL", func() {
+		seen := make(map[string]bool)
+		for _, ex := range docExamples(string(doc)) {
+			grammar, err := ParseQuery(ex.query)
+			Expect(err).NotTo(HaveOccurred(), "bydbql.md:%d", ex.line)
+			if grammar.Select != nil && strings.EqualFold(grammar.Select.From.ResourceType, "MEASURE") {
+				collectDocSelectCalls(grammar.Select, seen)
+			}
+		}
+		for _, name := range []string{
+			"ABS", "CEIL", "CEILING", "FLOOR", "ROUND", "POWER", "POW", "SQRT",
+			"LOWER", "UPPER", "LENGTH", "TRIM", "SUBSTR", "CONCAT", "DATE_TRUNC", "DATE_PART", "TZ",
+		} {
+			Expect(seen).To(HaveKey(name), "missing %s call in BydbQL examples", name)
+		}
 	})
 
 	for _, ex := range docExamples(string(doc)) {
