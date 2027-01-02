@@ -366,6 +366,10 @@ func decodeAndConvertTagValues(td *tagData, decoder *pkgencoding.BytesBlockDecod
 		return err
 	}
 
+	return convertTagRows(td, valueType)
+}
+
+func convertTagRows(td *tagData, valueType pbv1.ValueType) error {
 	var err error
 	for i, encodedValue := range td.tmpBytes {
 		if encodedValue == nil {

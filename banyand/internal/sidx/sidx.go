@@ -397,17 +397,18 @@ type blockCursor struct {
 	filterErr error
 	// admit is asked before the tag filter is given the tags of a row. An error of it stops the filtering and is kept in
 	// stopErr; otherwise release is called once the row is matched. It may be nil.
-	admit    func(tags []*modelv1.Tag) (release func(), err error)
-	stopErr  error
-	p        *part
-	bm       *blockMetadata
-	tags     map[string][]Tag
-	userKeys []int64
-	data     [][]byte
-	request  QueryRequest
-	charged  uint64
-	seriesID common.SeriesID
-	idx      int
+	admit        func(tags []*modelv1.Tag) (release func(), err error)
+	stopErr      error
+	reserveArray func(uint64) error
+	p            *part
+	bm           *blockMetadata
+	tags         map[string][]Tag
+	userKeys     []int64
+	data         [][]byte
+	request      QueryRequest
+	charged      uint64
+	seriesID     common.SeriesID
+	idx          int
 }
 
 // shrinkCharge gives back what the cursor's block was charged beyond bytes.
@@ -682,7 +683,9 @@ func loadBlockCursor(l *logger.Logger, bc *blockCursor, tmpBlock *block, bs bloc
 	}
 
 	// Load the block data
+	qr.reserveArray = bc.reserveArray
 	if !qr.loadBlockData(tmpBlock, bs.p, &bs.bm) {
+		bc.stopErr = qr.err
 		return false
 	}
 
@@ -1039,7 +1042,7 @@ func releaseBlockCursor(bc *blockCursor) {
 		bc.lease.Refund(bc.charged)
 	}
 	bc.lease, bc.charged = nil, 0
-	bc.filterErr, bc.admit, bc.stopErr = nil, nil, nil
+	bc.filterErr, bc.admit, bc.stopErr, bc.reserveArray = nil, nil, nil, nil
 	bc.p = nil
 	bc.bm = nil
 	bc.userKeys = bc.userKeys[:0]

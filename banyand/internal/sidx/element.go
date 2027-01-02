@@ -53,6 +53,36 @@ func (t *tag) reset() {
 	t.valueType = pbv1.ValueTypeUnknown
 }
 
+// reserveArrayRows accounts for the element slices and the matcher's typed values
+// before either is built. The decoded rows themselves are covered by the block charge.
+func reserveArrayRows(td *tagData, reserve func(uint64) error) error {
+	if td.valueType != pbv1.ValueTypeStrArr && td.valueType != pbv1.ValueTypeInt64Arr {
+		return nil
+	}
+	for i, src := range td.tmpBytes {
+		if len(src) == 0 {
+			continue
+		}
+		// Each []byte header occupies 24 bytes and each converted int64 occupies 8.
+		count := len(src) / 8
+		size := uint64(count) * (24 + 8)
+		if td.valueType == pbv1.ValueTypeStrArr {
+			// Escaped delimiters make this a conservative upper bound. Include the
+			// string headers and copied text, plus the unescape buffer when needed.
+			count = bytes.Count(src, []byte{encoding.EntityDelimiter})
+			size = uint64(count)*(24+16) + uint64(len(src))
+			if bytes.IndexByte(src, encoding.Escape) >= 0 {
+				size += uint64(len(src))
+			}
+		}
+		if err := reserve(size); err != nil {
+			return err
+		}
+		td.values[i].valueArr = make([][]byte, 0, count)
+	}
+	return nil
+}
+
 func unmarshalTag(dest [][]byte, src []byte, valueType pbv1.ValueType) ([][]byte, error) {
 	if valueType == pbv1.ValueTypeInt64Arr {
 		for i := 0; i < len(src); i += 8 {

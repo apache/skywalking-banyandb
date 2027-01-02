@@ -102,6 +102,10 @@ func (s *orderedTraceSource) qualifiedTraces(spanIDs, tags []string) func(contex
 }
 
 func (q *traceQualifier) next(ctx context.Context) (selected selectedTrace, found bool, err error) {
+	// A failed pull released its lookup. Do not reserve it again and risk masking the terminal error.
+	if q.source.err != nil {
+		return selectedTrace{}, false, q.source.err
+	}
 	var traceID string
 	defer func() {
 		if r := recover(); r != nil {

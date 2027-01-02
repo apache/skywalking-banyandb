@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
 	"github.com/apache/skywalking-banyandb/pkg/query"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
@@ -81,4 +82,45 @@ func TestQualificationReservesTheStringArrayItBuilds(t *testing.T) {
 	require.True(t, found)
 	require.Positive(t, allocated)
 	require.LessOrEqual(t, allocated, charged+64<<10, "the conversion allocated more than was charged for the row")
+}
+
+// The encoded index row fits the smaller lease, but its slice headers alone do not.
+func TestQualificationReservesIndexArrayExpansion(t *testing.T) {
+	for name, typ := range map[string]pbv1.ValueType{"strings": pbv1.ValueTypeStrArr, "integers": pbv1.ValueTypeInt64Arr} {
+		t.Run(name, func(t *testing.T) {
+			f := newOrderedFixture(t)
+			defer f.cleanup()
+			at := f.boundary.Add(time.Hour)
+			values := make([][]byte, 65536)
+			value := []byte("a")
+			if typ == pbv1.ValueTypeInt64Arr {
+				value = make([]byte, 8)
+			}
+			for i := range values {
+				values[i] = value
+			}
+			addRowWithIndexTags(t, f, "big", at, []sidx.Tag{{Name: "arr", ValueArr: values, ValueType: typ}})
+			tr := timestamp.NewInclusiveTimeRange(f.boundary, f.boundary.Add(23*time.Hour))
+			checkReleased := f.settle(t, tr)
+			for _, limit := range []uint64{1 << 20, 8 << 20} {
+				lease := &countingLease{limit: limit}
+				ctx := query.WithBudgetLease(context.Background(), lease)
+				filter := &repro57Matcher{keys: make(map[string]int)}
+				source, release := openCandidateSource(ctx, t, f, orderedQuery{index: orderedTimestampIndex, timeRange: tr, filter: filter}, 0, 1)
+				_, found, err := qualification(t, source, nil, []string{"arr"})(ctx)
+				release()
+				require.Zero(t, lease.Used())
+				if limit == 1<<20 {
+					require.ErrorContains(t, err, "over the limit")
+					require.False(t, found)
+					require.Empty(t, filter.keys)
+				} else {
+					require.NoError(t, err)
+					require.True(t, found)
+					require.Equal(t, 1, filter.keys["arr"])
+				}
+			}
+			checkReleased(t)
+		})
+	}
 }

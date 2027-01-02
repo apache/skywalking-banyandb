@@ -33,8 +33,7 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
-// A null value of an analyzed tag fails the filter on its index row. The existing query leaves that block out and goes on,
-// and so does the qualification.
+// A null analyzed value must not discard matches elsewhere in the same index block.
 func TestQualificationGoesOnAfterANullAnalyzedIndexTag(t *testing.T) {
 	fixture := newOrderedFixture(t)
 	defer fixture.cleanup()
@@ -45,12 +44,26 @@ func TestQualificationGoesOnAfterANullAnalyzedIndexTag(t *testing.T) {
 		{Metadata: &commonv1.Metadata{Name: orderedDurationIndex}, Tags: []string{"duration"}},
 		{Metadata: &commonv1.Metadata{Name: "strTag"}, Tags: []string{"strTag"}, Analyzer: index.AnalyzerSimple},
 	})
-	addRowWithIndexTags(t, fixture, "old", fixture.boundary.Add(time.Hour), []sidx.Tag{{Name: "strTag", ValueType: pbv1.ValueTypeStr}})
-	addRowWithIndexTags(t, fixture, "new", fixture.boundary.Add(25*time.Hour),
-		[]sidx.Tag{{Name: "strTag", Value: []byte("error"), ValueType: pbv1.ValueTypeStr}}, strTagColumn([]byte("error")))
+	at := fixture.boundary.Add(time.Hour)
+	later := at.Add(time.Minute)
+	data := &traces{}
+	appendSpan(data, "old", "old-a", at)
+	appendSpan(data, "new", "new-a", later, strTagColumn([]byte("error")))
+	addIndexRows(t, fixture, at, data, []sidx.WriteRequest{
+		{
+			Data: encodeTraceIDForTest("old"), SeriesID: 1, Key: at.UnixNano(),
+			Tags: []sidx.Tag{{Name: "strTag", ValueType: pbv1.ValueTypeStr}},
+		},
+		{
+			Data: encodeTraceIDForTest("new"), SeriesID: 1, Key: later.UnixNano(),
+			Tags: []sidx.Tag{{Name: "strTag", Value: []byte("error"), ValueType: pbv1.ValueTypeStr}},
+		},
+	})
 	timeRange := timestamp.NewInclusiveTimeRange(fixture.boundary, fixture.boundary.Add(47*time.Hour))
 	requireReleased := fixture.settle(t, timeRange)
 	criteria := condition("strTag", modelv1.Condition_BINARY_OP_MATCH, strTagValue("error"))
-	require.Equal(t, []string{"new"}, qualify(t, fixture, criteria, nil, []string{"strTag"}, false, timeRange))
+	for _, desc := range []bool{false, true} {
+		require.Equal(t, []string{"new"}, qualify(t, fixture, criteria, nil, []string{"strTag"}, desc, timeRange))
+	}
 	requireReleased(t)
 }

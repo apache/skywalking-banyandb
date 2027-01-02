@@ -43,10 +43,14 @@ func TestQualificationReportsTheIndexMatcherError(t *testing.T) {
 	defer release()
 	// Without a span-ID residual, only the index evaluates the matcher.
 	next := qualification(t, source, nil, []string{"strTag"})
-	for pull := 1; pull <= 2; pull++ {
-		_, found, err := next(ctx)
-		require.ErrorIs(t, err, matchErr, "pull %d must report the index matcher failure", pull)
+	// Neither cancellation nor a smaller budget on later pulls may mask the original failure.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	for pull, pullCtx := range []context.Context{ctx, canceled, ctx} {
+		_, found, err := next(pullCtx)
+		require.ErrorIs(t, err, matchErr, "pull %d must report the index matcher failure", pull+1)
 		require.False(t, found)
 		require.Zero(t, lease.Used())
+		lease.limit = 0
 	}
 }

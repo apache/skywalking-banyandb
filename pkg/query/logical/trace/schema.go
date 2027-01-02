@@ -66,6 +66,9 @@ type schema struct {
 	children []logical.Schema
 }
 
+// NullTextIsNonMatch lets other spans in the same trace or index block satisfy MATCH.
+func (*schema) NullTextIsNonMatch() bool { return true }
+
 func (s *schema) FindTagSpecByName(name string) *logical.TagSpec {
 	return s.common.FindTagSpecByName(name)
 }

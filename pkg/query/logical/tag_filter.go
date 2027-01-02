@@ -544,6 +544,12 @@ func tagExpr(accessor TagValueIndexAccessor, registry TagSpecRegistry, tagName s
 	if tagSpec != nil {
 		tagVal := accessor.GetTagValue(tagSpec.TagFamilyIdx, tagSpec.TagIdx)
 		if tagVal != nil {
+			// Trace treats a null text cell as a non-match. Other models can require a type error.
+			if _, null := tagVal.Value.(*modelv1.TagValue_Null); null && analyzerName != "" {
+				if policy, ok := registry.(interface{ NullTextIsNonMatch() bool }); ok && policy.NullTextIsNonMatch() {
+					return nullLiteralExpr, nil
+				}
+			}
 			return parseExpr(tagVal, analyzerName)
 		}
 		return nil, errors.WithMessagef(ErrTagNotDefined, "tag value is nil for tag %q, tagSpec: %+v", tagName, tagSpec)

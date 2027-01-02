@@ -36,6 +36,13 @@ func addRowWithIndexTags(t *testing.T, f *orderedFixture, traceID string, at tim
 	t.Helper()
 	data := &traces{}
 	appendSpan(data, traceID, traceID+"-a", at, columns...)
+	addIndexRows(t, f, at, data, []sidx.WriteRequest{
+		{Data: encodeTraceIDForTest(traceID), SeriesID: 1, Key: at.UnixNano(), Tags: indexTags},
+	})
+}
+
+func addIndexRows(t *testing.T, f *orderedFixture, at time.Time, data *traces, rows []sidx.WriteRequest) {
+	t.Helper()
 	seg, err := f.tsdb.CreateSegmentIfNotExist(at)
 	require.NoError(t, err)
 	defer seg.DecRef()
@@ -45,9 +52,7 @@ func addRowWithIndexTags(t *testing.T, f *orderedFixture, traceID string, at tim
 	require.NoError(t, err)
 	segmentRange := seg.GetTimeRange()
 	minTS, maxTS := segmentRange.Start.UnixNano(), segmentRange.End.UnixNano()
-	indexPart, err := instance.ConvertToMemPart([]sidx.WriteRequest{
-		{Data: encodeTraceIDForTest(traceID), SeriesID: 1, Key: at.UnixNano(), Tags: indexTags},
-	}, minTS, &minTS, &maxTS)
+	indexPart, err := instance.ConvertToMemPart(rows, minTS, &minTS, &maxTS)
 	require.NoError(t, err)
 	tst.mustAddMemPart(memPartOfTraces(data), map[string]*sidx.MemPart{orderedTimestampIndex: indexPart})
 }

@@ -286,6 +286,17 @@ func (c *QueryCursor) readBlock(ctx context.Context) error {
 	}()
 	bc.init(p, bm, effectiveReq)
 	bc.holdCharge(ctx, reserved)
+	if c.reserveScratch && bc.lease != nil {
+		// Array lengths are only known after decoding the stored rows. Keep their expansion
+		// charged through filtering. shrinkCharge or releaseBlockCursor refunds it.
+		bc.reserveArray = func(size uint64) error {
+			if err := query.Charge(ctx, size); err != nil {
+				return fmt.Errorf("reserve %d bytes for index array: %w", size, err)
+			}
+			bc.charged += size
+			return nil
+		}
+	}
 	if effectiveReq.TagFilter != nil {
 		bc.admit = c.admitRows(ctx, effectiveReq.TagFilter)
 	}
@@ -294,7 +305,7 @@ func (c *QueryCursor) readBlock(ctx context.Context) error {
 	loaded := loadBlockCursor(c.l, bc, tmpBlock, blockScanResult{p: p, bm: *bm}, tagsToLoad, effectiveReq, c.pm, c.metrics)
 	// The iterator reuses the metadata.
 	bc.bm = nil
-	bc.admit = nil
+	bc.admit, bc.reserveArray = nil, nil
 	if bc.stopErr != nil {
 		return bc.stopErr
 	}

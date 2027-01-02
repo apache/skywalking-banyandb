@@ -125,7 +125,7 @@ func existingQuery(t *testing.T, f *orderedFixture, criteria *modelv1.Criteria, 
 
 // qualificationSource opens the ordered source of the options of a plan. The returned function releases the source and its
 // segments.
-func qualificationSource(ctx context.Context, t *testing.T, f *orderedFixture, options model.TraceQueryOptions) (*orderedTraceSource, func()) {
+func qualificationSource(ctx context.Context, t testing.TB, f *orderedFixture, options model.TraceQueryOptions) (*orderedTraceSource, func()) {
 	t.Helper()
 	segments, err := f.tsdb.SelectSegments(*options.TimeRange, true)
 	require.NoError(t, err)

@@ -30,10 +30,12 @@ import (
 
 // queryResult is used internally for processing logic only.
 type queryResult struct {
-	pm         protector.Memory
-	l          *logger.Logger
-	tagsToLoad map[string]struct{}
-	request    QueryRequest
+	reserveArray func(uint64) error
+	err          error
+	pm           protector.Memory
+	l            *logger.Logger
+	tagsToLoad   map[string]struct{}
+	request      QueryRequest
 }
 
 // loadBlockData loads block data from part using block metadata.
@@ -120,6 +122,9 @@ func (qr *queryResult) loadBlockData(tmpBlock *block, p *part, bm *blockMetadata
 		tagBlockInfo, exists := bm.tagsBlocks[tagName]
 		if exists {
 			qr.loadTagData(tmpBlock, p, tagName, &tagBlockInfo, int(bm.count), decoder)
+			if qr.err != nil {
+				return false
+			}
 			continue
 		}
 		schemaType, hasSchemaType := qr.request.SchemaTagTypes[tagName]
@@ -138,6 +143,9 @@ func (qr *queryResult) loadBlockData(tmpBlock *block, p *part, bm *blockMetadata
 				td.name = tagName
 				tmpBlock.tags[tagName] = td
 				delete(tmpBlock.tags, typedTag)
+			}
+			if qr.err != nil {
+				return false
 			}
 			break
 		}
@@ -198,7 +206,19 @@ func (qr *queryResult) loadTagData(tmpBlock *block, p *part, tagName string, tag
 	td.valueType = tm.valueType
 
 	// Decode and convert tag values using common helper
-	if err := decodeAndConvertTagValues(td, decoder, bb2, tm.valueType, count); err != nil {
+	if err := decodeTagRows(td, decoder, bb2, tm.valueType, count); err != nil {
+		releaseTagData(td)
+		logger.Panicf("cannot decode tag values: %v", err)
+		return false
+	}
+	if qr.reserveArray != nil {
+		if qr.err = reserveArrayRows(td, qr.reserveArray); qr.err != nil {
+			releaseTagData(td)
+			return false
+		}
+	}
+	if err := convertTagRows(td, tm.valueType); err != nil {
+		releaseTagData(td)
 		logger.Panicf("cannot decode tag values: %v", err)
 		return false
 	}
