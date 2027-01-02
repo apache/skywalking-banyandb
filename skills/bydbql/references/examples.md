@@ -8,6 +8,11 @@ These examples map natural language to single read-only BydbQL statements.
 ```
 
 ```text
+"Show hourly sample counts in Asia/Shanghai for the last day, earliest first"
+=> SELECT DATE_TRUNC('hour', time, 'Asia/Shanghai') AS bucket, COUNT(latency) AS samples FROM MEASURE http_metrics IN metrics TIME > '-1d' GROUP BY 1 ORDER BY bucket
+```
+
+```text
 "Find logs where service is frontend in the last 30 minutes"
 => SELECT * FROM STREAM <stream_name> IN <group> TIME > '-30m' WHERE service = 'frontend'
 ```

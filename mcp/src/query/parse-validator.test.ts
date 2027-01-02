@@ -16,7 +16,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -46,6 +46,40 @@ const binaryAvailable = ensureValidatorBinary();
 const describeIntegration = binaryAvailable ? describe : describe.skip;
 
 describeIntegration('validateBydbQLSyntax (spawn integration)', () => {
+  for (const [file, valid] of [
+    ['valid.txt', true],
+    ['invalid.txt', false],
+  ] as const) {
+    const queries = readFileSync(path.join(mcpRoot, 'tools', 'bydbql-parse', 'testdata', file), 'utf8')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith('#'));
+
+    it.each(queries)(
+      `matches the Go parser corpus (${file}): %s`,
+      async (query) => {
+        const result = await validateBydbQLSyntax(query);
+        expect(result).toMatchObject({ valid, syntaxOnly: true });
+        expect(result.message).toBeTruthy();
+        if (valid) {
+          expect(result.warnings?.length).toBeGreaterThan(0);
+          expect(result.queryType).toBeTruthy();
+        }
+      },
+      integrationTimeoutMs,
+    );
+  }
+
+  it(
+    'identifies scalar calls as measure syntax without binding their options',
+    async () => {
+      const result = await validateBydbQLSyntax("SELECT DATE_PART('unknown', time) FROM g.m TIME > '-1h'");
+      expect(result).toMatchObject({ valid: true, syntaxOnly: true, queryType: 'MEASURE' });
+      expect(result.warnings?.join(' ')).toContain('scalar function');
+    },
+    integrationTimeoutMs,
+  );
+
   it(
     'round-trips a valid query through the built binary',
     async () => {

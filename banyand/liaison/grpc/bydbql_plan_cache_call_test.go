@@ -70,6 +70,81 @@ func TestCompiledPlanCacheScalarCall(t *testing.T) {
 	require.Zero(t, cache.snapshot().InFlight)
 }
 
+func TestCompiledPlanCacheMathString(t *testing.T) {
+	invalid := []*modelv1.TagValue{bydbqlIntParam(16), bydbqlStrParam("/invalid")}
+	checkScalarPlanReuse(t, "math_string", invalid, func(plan *ql.RawPlan, params []*modelv1.TagValue) {
+		require.NotNil(t, plan.Expressions)
+		require.Len(t, plan.Expressions.Outputs, 2)
+		rounded := plan.Expressions.Outputs[0].Expr
+		require.Equal(t, ql.FunctionID("ROUND"), rounded.Function)
+		require.Equal(t, ql.FunctionID("ABS"), rounded.Args[0].Function)
+		require.Equal(t, params[0].GetInt().GetValue(), rounded.Args[1].Literal.Int64)
+		label := plan.Expressions.Outputs[1].Expr
+		require.Equal(t, ql.FunctionID("CONCAT"), label.Function)
+		require.Equal(t, ql.FunctionID("LOWER"), label.Args[0].Function)
+		require.Equal(t, params[1].GetStr().GetValue(), label.Args[1].Literal.String)
+	})
+}
+
+func TestCompiledPlanCacheDateTrunc(t *testing.T) {
+	invalid := []*modelv1.TagValue{bydbqlStrParam("minute"), bydbqlStrParam("Local")}
+	checkScalarPlanReuse(t, "date_trunc", invalid, func(plan *ql.RawPlan, params []*modelv1.TagValue) {
+		require.NotNil(t, plan.Aggregate)
+		require.NotNil(t, plan.Aggregate.GroupExpressions)
+		require.Len(t, plan.Aggregate.GroupExpressions.Outputs, 1)
+		key := plan.Aggregate.GroupExpressions.Outputs[0].Expr
+		unit := params[0].GetStr().GetValue()
+		if unit == "minute" {
+			require.Equal(t, "time_bucket", key.Op)
+			require.True(t, plan.Aggregate.SuppressBucketTimestamp)
+			require.NotNil(t, plan.NativeAggregate)
+			require.Len(t, plan.NativeAggregate.Leaves, 1)
+			require.Equal(t, "1m", plan.NativeAggregate.Leaves[0].Request.GetGroupBy().GetTimeBucket().GetWidth())
+			return
+		}
+		require.Equal(t, ql.FunctionID("DATE_TRUNC"), key.Function)
+		require.Equal(t, unit, key.Args[0].Literal.String)
+		require.Equal(t, params[1].GetStr().GetValue(), key.Args[2].Literal.String)
+		require.Empty(t, plan.Aggregate.TimeBucketWidth)
+		require.False(t, plan.Aggregate.SuppressBucketTimestamp)
+		require.Nil(t, plan.NativeAggregate)
+	})
+}
+
+func checkScalarPlanReuse(t *testing.T, shape string, invalid []*modelv1.TagValue, verify func(*ql.RawPlan, []*modelv1.TagValue)) {
+	t.Helper()
+	service, source := qlbT05PlanningService()
+	service.planCache = newCompiledPlanCache(defaultPlanCacheConfig(nil), source, service.transformer, nil)
+	t.Cleanup(service.planCache.Close)
+	query, bindings := qlbT05PlanningQuery(shape)
+	statement, err := bydbql.Prepare(query)
+	require.NoError(t, err)
+	check := func(params []*modelv1.TagValue, want string) *bydbql.MeasureTemplate {
+		t.Helper()
+		bound, bindErr := statement.Bind(params)
+		require.NoError(t, bindErr)
+		_, plan, handle, outcome, planErr := service.planQueryWithCache(t.Context(), statement, bound)
+		require.NoError(t, planErr)
+		defer handle.Release()
+		require.Equal(t, want, outcome)
+		verify(plan, params)
+		return handle.template
+	}
+	first := check(bindings[0], "miss")
+	size := first.EstimatedSize()
+	bad, err := statement.Bind(invalid)
+	require.NoError(t, err)
+	_, _, handle, outcome, err := service.planQueryWithCache(t.Context(), statement, bad)
+	require.ErrorIs(t, err, ql.ErrInvalidExpression)
+	require.Nil(t, handle)
+	require.Equal(t, "hit", outcome)
+	require.Same(t, first, check(bindings[1], "hit"))
+	require.Same(t, first, check(bindings[0], "hit"))
+	require.Equal(t, size, first.EstimatedSize())
+	require.Equal(t, uint64(1), service.planCache.snapshot().Compiles)
+	require.Zero(t, service.planCache.snapshot().InFlight)
+}
+
 func TestCompiledPlanCacheRejectsMissingUncachedTemplate(t *testing.T) {
 	source := &entityRepoSchemaSource{measures: newEmptyEntityRepo()}
 	transformer := bydbql.NewTransformerWithSource(nil, source)

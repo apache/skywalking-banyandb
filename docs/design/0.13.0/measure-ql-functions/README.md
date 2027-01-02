@@ -1,12 +1,14 @@
-# Measure QL Catalog C1: Scalar Functions
+# Measure QL scalar functions
 
-Status: **design** — not implemented. Targets 0.13.0.
+**Implemented.** Measure SELECT supports 15 scalar functions and two aliases through a
+shared registry, typed vector kernels and execution-specific binding. See the
+[BydbQL guide](../../../interacting/bydbql.md#516-scalar-functions) for examples.
 
 ## 1. Motivation
 
 Grouping endpoints by a normalized name, rounding an average and counting samples by calendar
-month all need scalar expressions. [Catalog C1](../../0.12.0/measure-ql-gaps/README.md#remaining-gaps)
-adds a function registry to the typed measure expression engine. The liaison evaluates a call
+month all need scalar expressions. The typed measure expression engine resolves calls
+through a function registry. The liaison evaluates a call
 on eligible rows. Each operator evaluates a constant subtree at most once.
 
 ```sql
@@ -28,17 +30,17 @@ within the query's shared memory budget.
 
 - Add one call syntax, one signature resolver and typed vector kernels for 15 functions and two
   aliases. Each call produces one scalar value per input row and preserves row selection.
-- Reuse [Catalog B execution order](../../0.12.0/measure-ql-core-sql/README.md#4-planning-and-execution-order),
+- Reuse [measure execution order](../../0.12.0/measure-ql-core-sql/README.md#4-planning-and-execution-order),
   parameter binding, constant evaluation, query memory accounting and result encoding.
 - Keep calls local to measure SELECT. Existing stream, trace, property and TopN syntax stays intact.
 
-Regex functions remain part of C1 and are **out of scope for the initial PRs**. Pattern compilation,
+Regex functions remain unsupported. Pattern compilation,
 capture limits and replacement growth need a separate resource contract. Indexed `LIKE` and `ILIKE`
 keep their current source-tag restrictions.
 
-Other exclusions are runtime registration, user-defined functions, statistical aggregates (C2),
-selectors (C3), relational operators, new decimal or time types, standard `EXTRACT(field FROM ts)`
-syntax (reserved for a follow-up), calendar rollups and new data-node pushdown rules.
+Other exclusions are runtime registration, user-defined functions, statistical aggregates,
+selectors, relational operators, new decimal or time types, standard `EXTRACT(field FROM ts)`
+syntax (reserved), calendar rollups and new data-node pushdown rules.
 
 ## 3. Language contract
 
@@ -107,8 +109,13 @@ Argument variability is fixed per parameter:
 | Parameter class | Allowed expressions | Validation stage |
 | --- | --- | --- |
 | Primary value inputs (`x`, `y`, `s`, `s1..sn`, `ts`) | Any matching-type expression (per-row) | Type at bind; value errors on reached rows. |
-| Dynamic option inputs (`ROUND` `digits`, `TRIM` `chars`, `SUBSTR` `start` and `len`) | Any matching-type expression (per-row) | Type at bind; constant/parameter bounds (such as `digits` range or negative `len`) checked at bind; per-row bounds checked on reached rows. |
+| Dynamic option inputs (`ROUND` `digits`, `TRIM` `chars`, `SUBSTR` `start` and `len`) | Any matching-type expression (per-row) | Check types at bind. Check bounds as described below. |
 | Static date/time options (`DATE_TRUNC` `unit` and `zone`, `DATE_PART` `field` and `zone`, `TZ` `zone`) | STRING literal, bound scalar STRING parameter, or NULL only | Shape, type, option name and IANA zone validated at bind time before scanning. |
+
+For ROUND digits and SUBSTR length, check integer literals and bound parameters at bind
+time, including unary signs. Check other expressions only on rows that reach the call.
+This includes constant expressions such as `8 + 8` or `CAST('-1' AS INT)`. An unchosen
+CASE branch skips their evaluation but cannot hide an invalid literal or static option.
 
 Reject unknown names, wrong arity, illegal argument shapes, incompatible types and invalid static
 options before scanning, so queries over empty time ranges still fail immediately. Evaluate
@@ -121,10 +128,9 @@ Propagate cancellation and deadline errors unchanged.
 
 ### 3.4 Dialect baseline
 
-Catalog C1 adopts **PostgreSQL** as its SQL dialect baseline so subsequent function batches stay
-consistent. Deliberate deviations from PostgreSQL are limited to the following:
+Measure QL uses **PostgreSQL** as the dialect baseline for scalar functions. Deliberate deviations from PostgreSQL are limited to the following:
 
-| Area | PostgreSQL behavior | Catalog C1 contract and reason |
+| Area | PostgreSQL behavior | Measure QL contract and reason |
 | --- | --- | --- |
 | `ABS`, `CEIL`, `FLOOR`, `ROUND` return type | `CEIL`/`FLOOR`/`ROUND` often return `numeric` or `double precision`; `ROUND(x, digits)` requires `numeric`. | Preserve `INT` for `INT` inputs and allow `ROUND(DOUBLE, digits)` directly. Measure QL has no general `NUMERIC` type and preserves 64-bit integer precision. |
 | `ROUND(DOUBLE)` tie-breaking | `round(float8)` rounds ties to even (`round(2.5::float8) = 2`). | Rounds ties away from zero (`ROUND(2.5) = 3.0`), matching `ROUND(INT, digits)` and Go `math.Round`. |
@@ -168,7 +174,7 @@ values agree. Use `GROUP BY 1` to reuse a parameterized first SELECT expression.
 
 `compileMeasureExpressionRecipe` resolves leaves in the current scope. At binding,
 `ResolveExpression` resolves children first and dispatches calls through the registry, validating
-argument types, constant numeric bounds (`ROUND` `digits`, constant negative `SUBSTR` `len`),
+argument types, literal and bound parameter limits for ROUND and SUBSTR (§3.3),
 static date/time option names (`unit`, `field`) and IANA zone names before any scan starts.
 `ResolvePredicate` accepts BOOLEAN and coerces untyped NULL to BOOLEAN NULL. Resolution is
 idempotent because operators validate their inputs again; it never evaluates row-dependent
@@ -209,7 +215,7 @@ change between batches and cannot establish a query constant.
 | `SQRT(x)` | DOUBLE | Promote the numeric input to DOUBLE and apply Go `math.Sqrt`. |
 
 `digits` is an INT in `[-15, 15]`, defaulting to zero, and may vary per row. Reject out-of-range
-values at bind time when `digits` is a constant or bound parameter, and on reached rows otherwise.
+values at bind time for literal or bound `digits` with optional unary signs, and on reached rows otherwise.
 Negative positions round to the left of the decimal point: `ROUND(-125, -1)` returns -130 and
 `ROUND(2.5)` returns 3.0. For INT, nonnegative positions preserve the input; use checked integer
 operations for negative positions, including `MinInt64`, and reject overflow of the rounded result.
@@ -226,7 +232,7 @@ without exact decimal arithmetic guarantees.
 Follow Go's IEEE-754 behavior for DOUBLE. `ABS(-0.0)` gives positive zero, `SQRT(-0.0)` preserves
 negative zero, and `CEIL`, `FLOOR` and `ROUND` preserve NaN and both infinities. `ABS(-Inf)` gives
 `+Inf`. `SQRT(-Inf)`, `SQRT(-1)` and `POWER(-2, 0.5)` give NaN. `POWER(0, 0)` gives 1.0.
-`POWER(0, -1)` and `POWER(2, 1024)` give `+Inf`. Keep Catalog B comparison, ordering, grouping
+`POWER(0, -1)` and `POWER(2, 1024)` give `+Inf`. Keep existing comparison, ordering, grouping
 and DISTINCT rules for NaN and signed zero.
 
 ### 5.2 Strings
@@ -245,7 +251,7 @@ inputs or non-Protobuf fixtures. Count Go runes, including each combining mark, 
 normalization or grapheme segmentation. Use explicit `CAST` for non-STRING types.
 
 `SUBSTR` follows PostgreSQL `substr(text, int [, int])`. Positions are 1-based in code points.
-Reject a negative `len` (at bind time when constant or bound parameter, and on reached rows
+Reject a negative `len` (at bind time for literals and bound parameters with optional unary signs, and on reached rows
 otherwise) and return `''` for `len == 0`. When `start < 1`, the requested half-open window
 `[start, start + len)` starts before position 1 and returns only its overlap with `[1, runeLen]`;
 when `len` is omitted, extraction begins at `max(start, 1)` through the end of `s`. Compute
@@ -301,7 +307,7 @@ GROUP BY 1
 ORDER BY month_start
 LIMIT 12
 
--- Fixed UTC day grouping (lowers to TIME_BUCKET('1d') and retains native aggregation pushdown):
+-- UTC day grouping can use TIME_BUCKET('1d') when the aggregate is eligible for pushdown.
 SELECT DATE_TRUNC('day', time) AS day_start, COUNT(v) AS samples
 FROM metrics.service
 WHERE time >= ? AND time < ?
@@ -369,15 +375,16 @@ authorization checks, frame versions and persisted formats unchanged. Computed n
 use named fields. Computed timestamps use timestamp tags in `__ql`. Preserve duplicate-name checks,
 hidden slot removal and raw-row metadata. Clients must target a liaison that supports the new syntax.
 
-The bydbctl measure name checker already walks `Args`. Keep function names and literal options
-out of column resolution. `DATE_PART('hour', time) >= 9` alone does not satisfy the client's time
-bound check. Update the MCP parser binary and query prompt together with the BydbQL user guide.
+The bydbctl measure name checker walks `Args`. Only column references participate in
+name resolution. `DATE_PART('hour', time) >= 9` alone does not satisfy the client's time
+bound check. The MCP validator uses the shared Go parser and checks syntax only. The liaison
+resolves function signatures and validates bound values.
 
 ## 8. Verification and benchmarks
 
 | Layer | Required evidence |
 | --- | --- |
-| Parser and binder | Same-name columns, aliases, nesting limits, wrong arity, unknown calls, parameter order in both binders, unchanged special forms, bind-time rejection of invalid `unit`/`field`/`zone` and out-of-range constant `digits` or negative `SUBSTR` `len` even on empty ranges. |
+| Parser and binder | Same-name columns, aliases, nesting limits, wrong arity, unknown calls, parameter order in both binders, unchanged special forms, bind-time rejection of invalid `unit`/`field`/`zone` and invalid literal or bound `digits` or `len` even on empty ranges. Check compound expressions only on reached rows. |
 | Kernels | Exact types, values and NULLs on dense and selected rows. Cover numeric extremes, `ROUND` tie and near-tie oracles (`ROUND(2.5)=3.0`, `ROUND(-2.5)=-3.0`, `ROUND(0.125, 2)=0.13`, `ROUND(-0.125, 2)=-0.13`, `ROUND(1.005, 2)=1.01`, `ROUND(0.145, 2)=0.15`, `ROUND(math.Nextafter(1.005, 0), 2)=1.00`, `ROUND(-0.1, 0)=-0.0`, `ROUND(1e308, 2)=1e308`), per-row `digits`/`chars`/`start`/`len`, PostgreSQL `SUBSTR` `start <= 0` overlap, `CONCAT` NULL skipping and all-NULL `''`, Unicode, leap days, pre-epoch values, `DATE_PART` (`doy`/`quarter`/`week`/`millisecond`, UTC and zoned, plus bind-time zone validation on `epoch`), `DATE_TRUNC(..., zone)` across DST gaps/overlaps and non-hour offsets, and invalid zones. |
 | Planner | Assert scan projections, residual filters, group slots, UTC `DATE_TRUNC` lowering to `TIME_BUCKET` for `second`/`minute`/`hour`/`day` (including parameterized units and first-only lowering when multiple lowerable keys appear in `GROUP BY`), identical `__ql` timestamp-tag response shape without `DataPoint.timestamp` between lowered and non-lowered `DATE_TRUNC`, non-lowering for `week`/`month`/`year`/non-UTC `zone`, aggregate input reuse, eligible native leaves and DISTINCT ordering restrictions. |
 | Cache | Compare cold, warm and bypassed plans. Run concurrent bindings with different types, units and zones under the race detector. Check schema invalidation and stable template sizes. |
@@ -392,19 +399,16 @@ Measure bind-time zone loading separately from per-batch execution.
 
 Report ns/active-row, B/op, allocs/op, tracker peak and scalar evaluation counts. Require no full
 vector for a scalar constant, no per-row heap allocation in numeric kernels (including `ROUND` with
-nonzero `digits`) and no per-row zone loads. Compare `BenchmarkQLBPlanReuse` and representative
-distributed queries against the same fixtures on the base revision. Report the cost of local
-grouping separately from kernel throughput.
+nonzero `digits`) and no per-row zone loads. Compare `BenchmarkQLBPlanReuse` with scalar-function
+workloads and report local grouping cost (`BenchmarkGroupExpressions`) separately from kernel
+throughput; end-to-end standalone and distributed execution paths are verified by the shared RPC
+integration suite, while full multi-node `querybench` runs remain in the dedicated distributed
+benchmark harness rather than being duplicated here.
 
-## 9. Rollout phases
+## 9. Client compatibility
 
-Submit each phase as a separate PR. Phases 2 through 4 can proceed independently.
-
-| Phase | Deliverable | Depends on |
-| --- | --- | --- |
-| 0 | Design, function contracts and indexes | — |
-| 1 | Registry, call syntax, binding, vector execution, ownership tests and baseline benchmarks | 0 |
-| 2 | Math kernels, aliases and numeric boundary tests | 1 |
-| 3 | String kernels, payload accounting and budget tests | 1 |
-| 4 | Date and time kernels, `DATE_TRUNC` lowering, zone reuse and calendar boundary tests | 1 |
-| 5 | User guide, bydbctl and MCP coverage, integration results and benchmark comparison | 2, 3, 4 |
+Rebuild the MCP validator with the same BydbQL grammar used by the target liaison.
+The [MCP tools](../../../operation/mcp/inspector.md) describe validation and execution
+separately. A successful syntax check does not guarantee that a call will bind against
+the selected measure. Clients should read computed timestamp tags even when the grouped
+result has no data-point timestamp.

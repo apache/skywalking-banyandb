@@ -65,6 +65,40 @@ func TestCompileBuildsTypedMeasureQuery(t *testing.T) {
 	}
 }
 
+func TestCompileMeasureScalarNames(t *testing.T) {
+	schema := goldenMeasureSchema()
+	schema.Columns = append(schema.Columns, session.SchemaColumn{Name: "lower", Kind: session.SchemaColumnTag, Type: session.SchemaValueTypeString})
+	resource := Resource{Type: schema.Type, Name: schema.Name, Groups: schema.Groups}
+	compiled, err := Compile(QueryPlan{Resource: resource, Projection: []Projection{{Column: "lower"}}}, schema)
+	if err != nil || !strings.HasPrefix(compiled.Query, "SELECT lower FROM ") {
+		t.Fatalf("expected the column named lower, got %q, err=%v", compiled.Query, err)
+	}
+
+	cases := []struct {
+		name, message string
+		plan          QueryPlan
+	}{
+		{"projection", "invalid column name", QueryPlan{Projection: []Projection{{Column: "LOWER(lower)"}}}},
+		{"aggregate argument", "invalid column name", QueryPlan{Aggregate: &Aggregate{Function: AggregateSum, Column: "ABS(latency)"}}},
+		{"aggregate name", "unsupported aggregation", QueryPlan{Aggregate: &Aggregate{Function: "ROUND", Column: "latency"}}},
+		{"filter", "invalid column name", QueryPlan{Filter: &Predicate{Column: "DATE_PART('hour', time)", Operator: OperatorGreaterEqual, Value: 9}}},
+		{"group", "invalid column name", QueryPlan{
+			GroupBy: []string{"DATE_TRUNC('day', time)"}, Aggregate: &Aggregate{Function: AggregateCount, Column: "latency"},
+		}},
+		{"order", "requires TIME", QueryPlan{OrderBy: &Order{IndexRule: "ROUND(latency, 2)", Direction: OrderDescending}}},
+	}
+	for i := range cases {
+		tc := &cases[i]
+		t.Run(tc.name, func(t *testing.T) {
+			tc.plan.Resource = resource
+			result, compileErr := Compile(tc.plan, schema)
+			if compileErr == nil || !strings.Contains(compileErr.Error(), tc.message) || result.Query != "" {
+				t.Fatalf("expected rejection containing %q, got query %q, err=%v", tc.message, result.Query, compileErr)
+			}
+		})
+	}
+}
+
 func TestCompileRejectsTypedFilterWithoutSchemaMetadata(t *testing.T) {
 	plan := QueryPlan{
 		Resource:  Resource{Type: session.ResourceTypeMeasure, Name: "service_latency", Groups: []string{"production"}},

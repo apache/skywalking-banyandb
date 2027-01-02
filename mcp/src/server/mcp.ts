@@ -79,7 +79,8 @@ function buildListToolsResponse() {
       },
       {
         name: 'list_resources_bydbql',
-        description: 'Fetch streams, measures, traces, or properties from BanyanDB using a BydbQL query.',
+        description:
+          'Execute a read-only BydbQL query. Measure SELECT supports scalar functions. BanyanDB checks function signatures, options and column types when binding the query.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -91,7 +92,7 @@ function buildListToolsResponse() {
             params: {
               type: 'array',
               description:
-                'Positional parameters bound to `?` placeholders in the query, in order of appearance. ' +
+                'Positional parameters bound to `?` placeholders in order of appearance, including scalar arguments such as date units and time zones. ' +
                 'Always pass untrusted or user-provided values here instead of concatenating them into the query string.',
               items: {
                 type: 'object',
@@ -129,7 +130,7 @@ function buildListToolsResponse() {
       {
         name: 'get_generate_bydbql_prompt',
         description:
-          'Return the full prompt text used by generate_BydbQL, including live BanyanDB schema hints. This lets external projects retrieve the prompt text directly.',
+          'Return the full generate_BydbQL prompt, including live BanyanDB schema hints and the Measure SELECT scalar function catalog.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -158,7 +159,7 @@ function buildListToolsResponse() {
       {
         name: 'validate_bydbql',
         description:
-          'Validate a BydbQL query with read-only safety checks and parse-only syntax validation. This does not execute the query or verify live BanyanDB schema existence.',
+          'Check read-only BydbQL syntax without executing the query. With syntaxOnly=true, valid syntax does not verify the live schema, scalar function names, argument counts, types or option values.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -361,7 +362,7 @@ export function createMcpServer(banyandbClient: BanyanDBClient): McpServer {
     'generate_BydbQL',
     {
       description:
-        'Generate the prompt/context needed to derive correct BydbQL from natural language and BanyanDB schema hints. Use list_groups_schemas first to discover available resources.',
+        'Provide a prompt for generating BydbQL using schema hints and Measure SELECT scalar functions. Use list_groups_schemas first to discover available resources.',
       argsSchema: generateBydbQLPromptSchema,
     },
     async (args) => {

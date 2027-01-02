@@ -97,6 +97,10 @@ func TestSemanticValidatorQueryBounds(t *testing.T) {
 		{metrics, measure + recent + "LIMIT ?", ""},
 		{metrics, measure + "WHERE time >= ? LIMIT ?", ""},
 		{metrics, measure + "WHERE time >= ? AND latency::FIELD > 1 LIMIT ?", ""},
+		{metrics, measure + "WHERE DATE_PART('hour', time) >= 9 LIMIT 10", wantTime},
+		{metrics, measure + "WHERE DATE_PART('hour', time) >= 9 AND time >= ? AND time < ? LIMIT 10", ""},
+		{metrics, measure + recent + "WHERE DATE_PART('hour', time) >= 9 LIMIT 10", ""},
+		{metrics, measure + recent + "WHERE DATE_PART('hour', time) >= 9", wantLimit},
 		{metrics, measure + recent + "WHERE service_id = 'LIMIT 10'", wantLimit},
 		{metrics, measure + recent + "LIMIT 0", ""},
 		{metrics, measure + recent + "OFFSET ?", wantLimit},
@@ -275,6 +279,63 @@ func TestMeasureCoreSQL(t *testing.T) {
 			}
 			if tc.wantError != "" && (report.Valid || !strings.Contains(report.Message, tc.wantError)) {
 				t.Fatalf("valid=%t, message=%q, want error containing %q", report.Valid, report.Message, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestMeasureScalarCalls(t *testing.T) {
+	schema := &session.SchemaSnapshot{
+		Type:   session.ResourceTypeMeasure,
+		Tags:   []string{"endpoint", "chars", "lower"},
+		Fields: []string{"latency", "digits", "pos", "size"},
+	}
+	validator := NewSemanticValidator()
+	for _, expr := range []string{
+		"ABS(latency)", "CEIL(latency)", "CeIlInG(latency)", "FLOOR(latency)", "ROUND(latency, digits)",
+		"POWER(latency, 2)", "pow(latency, 2)", "SQRT(latency)",
+		"LoWeR(lower)", "UPPER(endpoint)", "LENGTH(endpoint)", "TRIM(endpoint, chars)",
+		"SUBSTR(endpoint, pos, size)", "CONCAT('route:', LOWER(TRIM(endpoint)))",
+		"DATE_TRUNC('hour', time, 'Asia/Shanghai')", "DATE_PART('dow', time, 'UTC')", "TZ(time, 'Asia/Kolkata')",
+		"DATE_TRUNC(?, time, ?)", "DATE_PART(NULL, time)", "TZ(time, ?)",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			query := "SELECT " + expr + " AS result FROM g.m WHERE time >= ? LIMIT 10"
+			report, err := validator.Validate(t.Context(), query, schema)
+			if err != nil || !report.Valid {
+				t.Fatalf("Validate(%q): %v, %s", query, err, report.Message)
+			}
+			if !IsReadOnly(query) {
+				t.Fatalf("expected a read-only query: %s", query)
+			}
+		})
+	}
+}
+
+func TestMeasureScalarCallIdentifiers(t *testing.T) {
+	schema := &session.SchemaSnapshot{Type: session.ResourceTypeMeasure, Tags: []string{"endpoint"}, Fields: []string{"latency"}}
+	validator := NewSemanticValidator()
+	const source = " FROM g.m TIME > '-30m' "
+	const unknown = "SELECT identifier \"missing_col\" is not in schema tags or fields"
+	for _, tc := range []struct{ query, message string }{
+		{"SELECT ABS(missing_col)" + source, unknown},
+		{"SELECT ROUND(missing_col, 2)" + source, unknown},
+		{"SELECT DATE_TRUNC('hour', missing_col)" + source, unknown},
+		{"SELECT ROUND(latency, missing_col)" + source, unknown},
+		{"SELECT TRIM(endpoint, missing_col)" + source, unknown},
+		{"SELECT SUBSTR(endpoint, missing_col, 3)" + source, unknown},
+		{"SELECT UPPER(SUBSTR(endpoint, 1, missing_col))" + source, unknown},
+		{"SELECT LOWER(lower)" + source, "SELECT identifier \"lower\" is not in schema tags or fields"},
+		{"SELECT LOWER(endpoint)" + source, ""},
+		{"SELECT SUM(ABS(missing_col))" + source, "SUM identifier \"missing_col\" is not in schema tags or fields"},
+		{"SELECT latency" + source + "WHERE ABS(missing_col) > 0", "WHERE identifier \"missing_col\" is not in schema tags or fields"},
+		{"SELECT LOWER(endpoint) AS route, ROUND(AVG(latency), 2) AS avg_latency" + source +
+			"GROUP BY LOWER(endpoint) HAVING ABS(AVG(latency)) > 0 ORDER BY avg_latency", ""},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			report, err := validator.Validate(t.Context(), tc.query+" LIMIT 10", schema)
+			if err != nil || report.Valid != (tc.message == "") || !report.Valid && report.Message != tc.message {
+				t.Fatalf("expected %q, got valid=%t message=%q err=%v", tc.message, report.Valid, report.Message, err)
 			}
 		})
 	}

@@ -49,9 +49,10 @@ This will:
 
 1. **View Available Tools**: The UI shows all available MCP tools:
    - `list_groups_schemas` — discover groups, streams, measures, traces, and properties
+   - `validate_bydbql` — check read-only syntax with the [prebuilt validator](build.md#2b-build-the-bydbql-validator-binary)
    - `list_resources_bydbql` — execute a BydbQL query against BanyanDB
    - `get_generate_bydbql_prompt` — get the full prompt text for BydbQL generation (useful for external integrations)
-2. **Test Queries**: Use `get_generate_bydbql_prompt` to generate BydbQL from a natural language description, then pass the result to `list_resources_bydbql`
+2. **Test Queries**: Use the prompt from `get_generate_bydbql_prompt` to generate BydbQL, check it with `validate_bydbql`, then execute it with `list_resources_bydbql`.
 3. **View Results**: See the query results returned from BanyanDB
 4. **Debug**: Check logs and error messages in the Inspector console
 
@@ -88,6 +89,13 @@ Discover resources in BanyanDB. Use this before querying to find available group
 | `resource_type` | Yes | `groups`, `streams`, `measures`, `traces`, or `properties` |
 | `group` | Conditional | Required for all types except `groups` |
 
+### `validate_bydbql`
+
+Pass a single query string as `BydbQL`. The tool checks read-only syntax without
+executing the query. A result with `valid=true` and `syntaxOnly=true` can still
+fail at execution. For example, the parser accepts `SELECT ABS() FROM g.m TIME > '-1h'`,
+but the server rejects the missing argument when binding the query.
+
 ### `list_resources_bydbql`
 
 Execute a BydbQL query against BanyanDB and return the results.
@@ -95,6 +103,7 @@ Execute a BydbQL query against BanyanDB and return the results.
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `BydbQL` | Yes | BydbQL query string to execute |
+| `params` | No | Values for `?` placeholders in textual order, including scalar function arguments |
 | `resource_type` | No | Hint: `stream`, `measure`, `trace`, or `property` |
 | `resource_name` | No | Resource name hint |
 | `group` | No | Group name hint |
@@ -120,7 +129,8 @@ The MCP server provides BydbQL query generation from natural language. The typic
 
 1. Use `list_groups_schemas` to discover available resources
 2. Use `get_generate_bydbql_prompt` (or the `generate_BydbQL` prompt) to obtain a BydbQL query from a natural language description
-3. Use `list_resources_bydbql` to execute the BydbQL query
+3. Check the query with `validate_bydbql`.
+4. Use `list_resources_bydbql` to execute the BydbQL query.
 
 ### Example 1: Measure Query
 

@@ -22,6 +22,7 @@ import "testing"
 func TestIsReadOnly(t *testing.T) {
 	const selectQuery = "SELECT endpoint FROM MEASURE service_latency IN production TIME > '-30m'"
 	const filter = selectQuery + " WHERE endpoint = "
+	const scalar = "SELECT CONCAT('DELETE; ', LOWER(endpoint)) AS label FROM production.service_latency WHERE time >= ? LIMIT 10"
 	const topN = "SHOW TOP 10 FROM MEASURE endpoint_latency IN sw_metrics TIME > '-30m'"
 
 	tests := []struct {
@@ -30,6 +31,9 @@ func TestIsReadOnly(t *testing.T) {
 		want  bool
 	}{
 		{"select", selectQuery + " LIMIT 10", true},
+		{"scalar with quoted separators", scalar, true},
+		{"scalar with appended write", scalar + "; DROP MEASURE foo IN production", false},
+		{"incomplete scalar", "SELECT LOWER(endpoint FROM production.service_latency", false},
 		{"show top", topN + " ORDER BY DESC", true},
 		{"create in literal", filter + "'failed to CREATE USER'", true},
 		{"update in literal", filter + "'retry UPDATE request'", true},

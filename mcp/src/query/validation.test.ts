@@ -33,6 +33,14 @@ describe('validateBydbQL (read-only first gate)', () => {
   });
 
   it.each([
+    "SELECT ROUND(ABS(v), ?), LOWER(TRIM(s)), DATE_PART('hour', time, ?) FROM g.m TIME > ?",
+    "SELECT DATE_TRUNC('day', time) AS bucket, COUNT(v) FROM g.m TIME > '-7d' GROUP BY 1 ORDER BY bucket",
+  ])('keeps measure scalar expressions and placeholders intact: %s', (query) => {
+    expect(validateBydbQL(query)).toBe(query);
+  });
+
+  it.each([
+    "SELECT CONCAT(s, ';--/*ok*/') FROM g.m TIME > '-1h'",
     "SELECT latency FROM sw_metric.endpoint_cpm TIME > '-30m' WHERE endpoint = '/api/v1/a--b' LIMIT 10",
     "SELECT * FROM STREAM sw IN default WHERE path = 'a;b'",
     "SELECT endpoint FROM g.m WHERE endpoint LIKE 'foo/*bar'",
@@ -51,6 +59,10 @@ describe('validateBydbQL (read-only first gate)', () => {
       'BydbQL must be a read-only SELECT or SHOW TOP query',
     );
     expect(() => validateBydbQL('DROP STREAM sw')).toThrow('BydbQL must be a read-only SELECT or SHOW TOP query');
+  });
+
+  it('rejects a second statement after a scalar query', () => {
+    expect(() => validateBydbQL("SELECT CONCAT(s, ';') FROM g.m; DELETE FROM g.m")).toThrow('multi-statement');
   });
 
   it.each([
