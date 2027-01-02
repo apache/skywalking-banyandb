@@ -23,11 +23,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math"
 	"time"
-	"unicode/utf8"
-
-	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/apache/skywalking-banyandb/api/data"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
@@ -86,11 +82,11 @@ func AppendPublicElementFromBatch(
 
 func validatePublicProjection(b *vectorized.RecordBatch, projectionTags []model.TagProjection, row int) error {
 	for _, proj := range projectionTags {
-		if err := validateProjectionName("tag_family", proj.Family); err != nil {
+		if err := data.ValidateStreamElementString("tag_family", proj.Family); err != nil {
 			return err
 		}
 		for _, name := range proj.Names {
-			if err := validateProjectionName("tag", name); err != nil {
+			if err := data.ValidateStreamElementString("tag", name); err != nil {
 				return err
 			}
 			colIdx, ok := b.Schema.TagIndex(proj.Family, name)
@@ -120,16 +116,6 @@ func validatePublicTagColumn(def vectorized.ColumnDef, col vectorized.Column, ro
 	if _, ok := col.(*vectorized.TypedColumn[*modelv1.TagValue]); !ok {
 		return fmt.Errorf("%w: tag column %q has unsupported storage %T",
 			baseframe.ErrUnsupportedColumnType, def.Name, col)
-	}
-	return nil
-}
-
-func validateProjectionName(field, s string) error {
-	if len(s) >= math.MaxInt32 || uint64(protowire.SizeTag(1))+uint64(protowire.SizeVarint(uint64(len(s))))+uint64(len(s)) >= math.MaxInt32 {
-		return fmt.Errorf("public element: %s of %d bytes is too large", field, len(s))
-	}
-	if !utf8.ValidString(s) {
-		return fmt.Errorf("public element: %s contains invalid UTF-8", field)
 	}
 	return nil
 }

@@ -125,11 +125,11 @@ func prepareStrTagValue(v *modelv1.TagValue, value *modelv1.TagValue_Str) (Prepa
 	}
 	inner, ok := protoBytesFieldSize(1, len(s))
 	if !ok {
-		return PreparedTagValue{}, fmt.Errorf("value of %d bytes is too large", len(s))
+		return PreparedTagValue{}, errValueTooLarge(protoBytesFieldTotal(1, len(s)))
 	}
 	size, ok := protoBytesFieldSize(2, inner)
 	if !ok {
-		return PreparedTagValue{}, fmt.Errorf("value of %d bytes is too large", len(s))
+		return PreparedTagValue{}, errValueTooLarge(protoBytesFieldTotal(2, inner))
 	}
 	if !utf8.ValidString(s) {
 		return PreparedTagValue{}, errInvalidUTF8
@@ -146,15 +146,17 @@ func prepareStrArrayTagValue(v *modelv1.TagValue, value *modelv1.TagValue_StrArr
 	for _, s := range values {
 		add, ok := protoBytesFieldSize(1, len(s))
 		if !ok {
-			return PreparedTagValue{}, fmt.Errorf("value of %d bytes is too large", len(s))
+			return PreparedTagValue{}, errValueTooLarge(protoBytesFieldTotal(1, len(s)))
 		}
-		if inner, ok = protoAddSize(inner, add); !ok {
-			return PreparedTagValue{}, fmt.Errorf("value of %d bytes is too large", uint64(inner)+uint64(add))
+		next, ok := protoAddSize(inner, add)
+		if !ok {
+			return PreparedTagValue{}, errValueTooLarge(uint64(inner) + uint64(add))
 		}
+		inner = next
 	}
 	size, ok := protoBytesFieldSize(3, inner)
 	if !ok {
-		return PreparedTagValue{}, fmt.Errorf("value of %d bytes is too large", inner)
+		return PreparedTagValue{}, errValueTooLarge(protoBytesFieldTotal(3, inner))
 	}
 	for _, s := range values {
 		if !utf8.ValidString(s) {
@@ -188,18 +190,19 @@ func prepareIntArrayTagValue(v *modelv1.TagValue, value *modelv1.TagValue_IntArr
 	inner := 0
 	for _, n := range values {
 		add := protowire.SizeVarint(uint64(n))
-		var ok bool
-		if inner, ok = protoAddSize(inner, add); !ok {
-			return PreparedTagValue{}, fmt.Errorf("value of %d bytes is too large", uint64(inner)+uint64(add))
+		next, ok := protoAddSize(inner, add)
+		if !ok {
+			return PreparedTagValue{}, errValueTooLarge(uint64(inner) + uint64(add))
 		}
+		inner = next
 	}
 	body, ok := protoBytesFieldSize(1, inner)
 	if !ok {
-		return PreparedTagValue{}, fmt.Errorf("value of %d bytes is too large", inner)
+		return PreparedTagValue{}, errValueTooLarge(protoBytesFieldTotal(1, inner))
 	}
 	size, ok := protoBytesFieldSize(5, body)
 	if !ok {
-		return PreparedTagValue{}, fmt.Errorf("value of %d bytes is too large", body)
+		return PreparedTagValue{}, errValueTooLarge(protoBytesFieldTotal(5, body))
 	}
 	return PreparedTagValue{value: v, size: size, inner: inner}, nil
 }
@@ -210,7 +213,7 @@ func prepareBinaryTagValue(v *modelv1.TagValue, value *modelv1.TagValue_BinaryDa
 	}
 	size, ok := protoBytesFieldSize(6, len(value.BinaryData))
 	if !ok {
-		return PreparedTagValue{}, fmt.Errorf("value of %d bytes is too large", len(value.BinaryData))
+		return PreparedTagValue{}, errValueTooLarge(protoBytesFieldTotal(6, len(value.BinaryData)))
 	}
 	return PreparedTagValue{value: v, size: size}, nil
 }
@@ -297,11 +300,19 @@ func appendTimestampBody(out []byte, sec int64, nanos int32) []byte {
 
 func lenFieldSize(n int) int { return protowire.SizeTag(1) + protowire.SizeBytes(n) }
 
+func errValueTooLarge(size uint64) error {
+	return fmt.Errorf("value of %d bytes is too large", size)
+}
+
+func protoBytesFieldTotal(field protowire.Number, n int) uint64 {
+	return uint64(protowire.SizeTag(field)) + uint64(protowire.SizeVarint(uint64(n))) + uint64(n)
+}
+
 func protoBytesFieldSize(field protowire.Number, n int) (int, bool) {
 	if n < 0 || n >= math.MaxInt32 {
 		return 0, false
 	}
-	total := uint64(protowire.SizeTag(field)) + uint64(protowire.SizeVarint(uint64(n))) + uint64(n)
+	total := protoBytesFieldTotal(field, n)
 	if total >= math.MaxInt32 {
 		return 0, false
 	}

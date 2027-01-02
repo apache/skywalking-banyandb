@@ -469,15 +469,20 @@ func TestAppendStreamElementErrorsAndLifecycle(t *testing.T) {
 	hugeArr := &modelv1.TagValue{Value: &modelv1.TagValue_StrArray{StrArray: &modelv1.StrArray{
 		Value: slices.Repeat([]string{strings.Repeat("x", 1<<20)}, 2048),
 	}}}
-	for name, elem := range map[string]*streamv1.Element{
-		"invalid str value":   {TagFamilies: []*modelv1.TagFamily{{Name: "f", Tags: []*modelv1.Tag{{Key: "k", Value: badStr}}}}},
-		"invalid str array":   {TagFamilies: []*modelv1.TagFamily{{Name: "f", Tags: []*modelv1.Tag{{Key: "k", Value: badArr}}}}},
-		"oversized str array": {TagFamilies: []*modelv1.TagFamily{{Name: "f", Tags: []*modelv1.Tag{{Key: "k", Value: hugeArr}}}}},
+	for name, tc := range map[string]struct {
+		val     *modelv1.TagValue
+		wantErr string
+	}{
+		"invalid str value":   {val: badStr, wantErr: "invalid UTF-8"},
+		"invalid str array":   {val: badArr, wantErr: "invalid UTF-8"},
+		"oversized str array": {val: hugeArr, wantErr: "value of 2147491840 bytes is too large"},
 	} {
 		t.Run("payload "+name, func(t *testing.T) {
-			require.Error(t, sendStreamElem(t, t.Context(), newStreamElemWriter(t), func(ctx context.Context, a *RecordAppender) error {
+			elem := &streamv1.Element{TagFamilies: []*modelv1.TagFamily{{Name: "f", Tags: []*modelv1.Tag{{Key: "k", Value: tc.val}}}}}
+			err := sendStreamElem(t, t.Context(), newStreamElemWriter(t), func(ctx context.Context, a *RecordAppender) error {
 				return AppendStreamElement(ctx, a, elem)
-			}, func(RecordFragment) error { return nil }))
+			}, func(RecordFragment) error { return nil })
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 

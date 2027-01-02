@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -33,8 +32,6 @@ import (
 	"github.com/apache/skywalking-banyandb/pkg/convert"
 	"github.com/apache/skywalking-banyandb/pkg/query/vectorized"
 )
-
-var errInvalidUTF8 = errors.New("string value contains invalid UTF-8")
 
 // ValidateRow checks that b has a consistent schema and contains physical row.
 func ValidateRow(b *vectorized.RecordBatch, row int) error {
@@ -193,7 +190,8 @@ func appendFieldValue(ctx context.Context, a *data.RecordAppender, v *modelv1.Fi
 		if value == nil {
 			return appendValue(ctx, a, nil, nil)
 		}
-		return appendStrField(ctx, a, value.Str.GetValue(), buf[:0])
+		// Str is field 2 in both FieldValue and TagValue, so both share the TagValue string wire format.
+		return appendTagValue(ctx, a, &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: value.Str}})
 	case *modelv1.FieldValue_BinaryData:
 		if value == nil {
 			return appendValue(ctx, a, nil, nil)
@@ -204,16 +202,6 @@ func appendFieldValue(ctx context.Context, a *data.RecordAppender, v *modelv1.Fi
 	}
 }
 
-func appendStrField(ctx context.Context, a *data.RecordAppender, s string, buf []byte) error {
-	if !utf8.ValidString(s) {
-		return errInvalidUTF8
-	}
-	if s == "" {
-		return appendValue(ctx, a, appendLenTag(buf[:0], 2, 0), nil)
-	}
-	return appendValue(ctx, a, appendLenTag(appendLenTag(buf[:0], 2, lenFieldSize(len(s))), 1, len(s)), convert.StringToBytes(s))
-}
-
 // appendMessage writes a value that is small whatever its type holds.
 func appendMessage(ctx context.Context, a *data.RecordAppender, m proto.Message) error {
 	value, err := proto.Marshal(m)
@@ -222,8 +210,6 @@ func appendMessage(ctx context.Context, a *data.RecordAppender, m proto.Message)
 	}
 	return appendValue(ctx, a, nil, value)
 }
-
-func lenFieldSize(n int) int { return protowire.SizeTag(1) + protowire.SizeBytes(n) }
 
 func appendLenTag(out []byte, field protowire.Number, size int) []byte {
 	return protowire.AppendVarint(protowire.AppendTag(out, field, protowire.BytesType), uint64(size))

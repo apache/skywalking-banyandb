@@ -91,7 +91,7 @@ func validateBeginPrefix(a *RecordAppender, elementID string, validateID, hasTS 
 		return 0, 0, err
 	}
 	if validateID {
-		if err = validateElementString("element_id", elementID); err != nil {
+		if err = ValidateStreamElementString("element_id", elementID); err != nil {
 			return 0, 0, err
 		}
 	}
@@ -167,7 +167,7 @@ func (e *StreamElementEncoder) checkFamilyPreconditions(
 		return err
 	}
 	if validateStrings {
-		return validateElementString("tag_family", name)
+		return ValidateStreamElementString("tag_family", name)
 	}
 	return nil
 }
@@ -283,21 +283,21 @@ func appendProtoTagFamily(ctx context.Context, enc *StreamElementEncoder, tf *mo
 }
 
 func validateStreamElementMetadata(elem *streamv1.Element) error {
-	if err := validateElementString("element_id", elem.ElementId); err != nil {
+	if err := ValidateStreamElementString("element_id", elem.ElementId); err != nil {
 		return err
 	}
 	for _, tf := range elem.TagFamilies {
 		if tf == nil {
 			continue
 		}
-		if err := validateElementString("tag_family", tf.Name); err != nil {
+		if err := ValidateStreamElementString("tag_family", tf.Name); err != nil {
 			return err
 		}
 		for _, tag := range tf.Tags {
 			if tag == nil {
 				continue
 			}
-			if err := validateElementString("tag", tag.Key); err != nil {
+			if err := ValidateStreamElementString("tag", tag.Key); err != nil {
 				return err
 			}
 		}
@@ -315,7 +315,7 @@ func prepareStreamTagEntry(
 		return preparedStreamTag{}, err
 	}
 	if validateKey {
-		if err = validateElementString("tag", key); err != nil {
+		if err = ValidateStreamElementString("tag", key); err != nil {
 			return preparedStreamTag{}, err
 		}
 	}
@@ -352,7 +352,8 @@ func appendPreparedStreamTag(ctx context.Context, a *RecordAppender, pt *prepare
 	return pt.value.AppendTo(ctx, a)
 }
 
-func validateElementString(field, s string) error {
+// ValidateStreamElementString checks that s fits in a protobuf field-1 string and is valid UTF-8.
+func ValidateStreamElementString(field, s string) error {
 	if _, ok := protoBytesFieldSize(1, len(s)); !ok {
 		return fmt.Errorf("stream element: %s of %d bytes is too large", field, len(s))
 	}
