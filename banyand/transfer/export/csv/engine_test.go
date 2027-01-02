@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -196,13 +197,16 @@ func unitWarnings(units []*producedUnit) []string {
 // internal _top_n_result measure.
 func topNPoint(base time.Time, name string, version int64, value string) *measurev1.InternalWriteRequest {
 	topNTags := []*modelv1.TagValue{StrTV(name), IntTV(1), StrTV(engMeasureGroup), StrTV("{}")}
+	// The block also has the rankings of each row, which its series doesn't have.
+	stored := slices.Clone(topNTags)
+	stored[3] = StrTV(fmt.Sprintf(`{"rankings":[{"id":"liaison-%d"}]}`, version))
 	return &measurev1.InternalWriteRequest{
 		EntityValues: topNTags,
 		Request: &measurev1.WriteRequest{
 			Metadata: &commonv1.Metadata{Name: csvfmt.TopNResultMeasure, Group: engMeasureGroup},
 			DataPoint: &measurev1.DataPointValue{
 				Timestamp:   timestamppb.New(base),
-				TagFamilies: []*modelv1.TagFamilyForWrite{{Tags: topNTags}},
+				TagFamilies: []*modelv1.TagFamilyForWrite{{Tags: stored}},
 				Fields:      []*modelv1.FieldValue{{Value: &modelv1.FieldValue_BinaryData{BinaryData: []byte(value)}}},
 				Version:     version,
 			},
