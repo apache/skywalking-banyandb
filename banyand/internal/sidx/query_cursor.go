@@ -22,17 +22,36 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/dustin/go-humanize"
 
 	"github.com/apache/skywalking-banyandb/api/common"
+	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/banyand/protector"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/query"
+	"github.com/apache/skywalking-banyandb/pkg/query/model"
 )
 
 var errReadPanicked = errors.New("reading a block of the query panicked")
+
+const (
+	// cursorKeptRowBytes prices what a row of a loaded block takes besides its stored bytes: its key and the header of its
+	// payload.
+	cursorKeptRowBytes = 8 + 24
+	// cursorSeenRowBytes prices the entry of a row in the table of the rows already seen, which lives while its block is loaded.
+	cursorSeenRowBytes = 112
+	// cursorTagRowBytes prices what a loaded tag takes for a row while its block is loaded: the headers of its value and the
+	// value it is converted into.
+	cursorTagRowBytes = 64
+)
+
+// filterScratchSizer is a tag filter that can tell what matching takes beyond the tags it is given.
+type filterScratchSizer interface {
+	ScratchBytes(tags []*modelv1.Tag) uint64
+}
 
 // QueryRow is one row of a QueryCursor.
 type QueryRow struct {
@@ -61,9 +80,14 @@ type QueryCursor struct {
 	metrics    *batchMetrics
 	snapshots  []*Snapshot
 	finishers  []func(error)
-	req        QueryRequest
-	blockBytes uint64
-	exhausted  bool
+	// toleratedFilterErrors are the failures of the tag filter that do not end the cursor.
+	toleratedFilterErrors []error
+	req                   QueryRequest
+	blockBytes            uint64
+	exhausted             bool
+	// reportFilterErrors is set by ReportFilterErrors, and reserveScratch by ReserveLoadScratch.
+	reportFilterErrors bool
+	reserveScratch     bool
 }
 
 // NewQueryCursor starts a query over snapshots. It takes over the references to them, which Close releases. The request
@@ -125,6 +149,60 @@ func newQueryCursor(ctx context.Context, req QueryRequest, snapshots []*Snapshot
 	return c
 }
 
+// ReportFilterErrors makes a failure of the tag filter on a row end the cursor with that failure. Without it the failure is
+// logged, and the rows of the block are left out, which stays so for a failure that is one of tolerated. It applies to the
+// blocks that are read from then on.
+func (c *QueryCursor) ReportFilterErrors(tolerated ...error) {
+	c.reportFilterErrors, c.toleratedFilterErrors = true, tolerated
+}
+
+// LoadOnly restricts the tags the cursor reads to those the tag filter reads, which filterTags names. It applies to the
+// blocks that are read from then on.
+func (c *QueryCursor) LoadOnly(filterTags []string) {
+	names := filterTags
+	// An empty set of names loads every tag, and the exact time filter of a part needs the timestamp only.
+	if len(names) == 0 && c.req.TimeTagName != "" {
+		names = []string{c.req.TimeTagName}
+	}
+	c.req.TagProjection = []model.TagProjection{{Names: names}}
+	c.req.FilterTagNames = nil
+	c.tagsToLoad = determineTagsToLoad(c.req)
+}
+
+// ReserveLoadScratch makes the cursor also reserve, from the query budget, what loading a block takes only for a while: the
+// table of the rows already seen and the loaded tags before the block is loaded, and what the tag filter says matching a row
+// takes before it matches the row. A filter that cannot tell is not charged for. It applies to the blocks that are read from
+// then on.
+func (c *QueryCursor) ReserveLoadScratch() {
+	c.reserveScratch = true
+}
+
+// admitRows returns what is asked before a row of a block is matched against filter: a canceled query matches no more rows,
+// and what matching takes is reserved when the cursor was told to.
+func (c *QueryCursor) admitRows(ctx context.Context, filter model.TagFilterMatcher) func([]*modelv1.Tag) (func(), error) {
+	sizer, sized := filter.(filterScratchSizer)
+	sized = sized && c.reserveScratch
+	return func(tags []*modelv1.Tag) (func(), error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !sized {
+			return func() {}, nil
+		}
+		scratch := sizer.ScratchBytes(tags)
+		if err := query.Charge(ctx, scratch); err != nil {
+			return nil, fmt.Errorf("reserve %d bytes to filter a row: %w", scratch, err)
+		}
+		return func() { query.Refund(ctx, scratch) }, nil
+	}
+}
+
+// reports says whether the failure of the tag filter ends the cursor.
+func (c *QueryCursor) reports(filterErr error) bool {
+	return c.reportFilterErrors && filterErr != nil &&
+		!slices.ContainsFunc(c.toleratedFilterErrors, func(tolerated error) bool { return errors.Is(filterErr, tolerated) })
+}
+
 // Next returns the next row, and false once there is none left. An error ends the cursor.
 func (c *QueryCursor) Next(ctx context.Context) (QueryRow, bool, error) {
 	for c.err == nil {
@@ -182,10 +260,23 @@ func (c *QueryCursor) readBlock(ctx context.Context) error {
 	if quota := c.pm.AvailableBytes(); quota >= 0 && size > uint64(quota) {
 		return fmt.Errorf("sidx block scan quota exceeded: block size %s, quota is %s", humanize.Bytes(size), humanize.Bytes(uint64(quota)))
 	}
-	if err := query.Charge(ctx, size); err != nil {
+	effectiveReq, tagsToLoad := requestForPart(c.req, c.tagsToLoad, p)
+	// The stored bytes of the rows and the row arrays, which are kept with the block, are reserved before it is loaded.
+	kept := size + bm.count*cursorKeptRowBytes
+	reserved := kept
+	if c.reserveScratch {
+		var loadedTags uint64
+		if !effectiveReq.omitTags || effectiveReq.TagFilter != nil {
+			loadedTags = uint64(len(bm.tagsBlocks))
+			if len(tagsToLoad) > 0 {
+				loadedTags = min(loadedTags, uint64(len(tagsToLoad)))
+			}
+		}
+		reserved += bm.count * (cursorSeenRowBytes + loadedTags*cursorTagRowBytes)
+	}
+	if err := query.Charge(ctx, reserved); err != nil {
 		return err
 	}
-	effectiveReq, tagsToLoad := requestForPart(c.req, c.tagsToLoad, p)
 	bc := generateBlockCursor()
 	defer func() {
 		// The heap did not take it: the block has no row for the query, or loading it panicked.
@@ -194,12 +285,23 @@ func (c *QueryCursor) readBlock(ctx context.Context) error {
 		}
 	}()
 	bc.init(p, bm, effectiveReq)
-	bc.holdCharge(ctx, size)
+	bc.holdCharge(ctx, reserved)
+	if effectiveReq.TagFilter != nil {
+		bc.admit = c.admitRows(ctx, effectiveReq.TagFilter)
+	}
 	tmpBlock := generateBlock()
 	defer releaseBlock(tmpBlock)
 	loaded := loadBlockCursor(c.l, bc, tmpBlock, blockScanResult{p: p, bm: *bm}, tagsToLoad, effectiveReq, c.pm, c.metrics)
 	// The iterator reuses the metadata.
 	bc.bm = nil
+	bc.admit = nil
+	if bc.stopErr != nil {
+		return bc.stopErr
+	}
+	bc.shrinkCharge(kept)
+	if c.reports(bc.filterErr) {
+		return fmt.Errorf("cannot filter the rows of a block: %w", bc.filterErr)
+	}
 	c.blockBytes += size
 	query.ScanClockFrom(ctx).Progress()
 	if c.metrics != nil {

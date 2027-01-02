@@ -392,7 +392,13 @@ func (s *sidx) PrepareSynced(partIDsToSync map[uint64]struct{}) func(cur *Snapsh
 
 // blockCursor represents a cursor for iterating through a loaded block, similar to query_by_ts.go.
 type blockCursor struct {
-	lease    query.BudgetLease
+	lease query.BudgetLease
+	// filterErr is the failure of the tag filter on a row of the block.
+	filterErr error
+	// admit is asked before the tag filter is given the tags of a row. An error of it stops the filtering and is kept in
+	// stopErr; otherwise release is called once the row is matched. It may be nil.
+	admit    func(tags []*modelv1.Tag) (release func(), err error)
+	stopErr  error
 	p        *part
 	bm       *blockMetadata
 	tags     map[string][]Tag
@@ -402,6 +408,15 @@ type blockCursor struct {
 	charged  uint64
 	seriesID common.SeriesID
 	idx      int
+}
+
+// shrinkCharge gives back what the cursor's block was charged beyond bytes.
+func (bc *blockCursor) shrinkCharge(bytes uint64) {
+	if bc.lease == nil || bytes >= bc.charged {
+		return
+	}
+	bc.lease.Refund(bc.charged - bytes)
+	bc.charged = bytes
 }
 
 // holdCharge records that bytes were charged to the query lease for this cursor's block, so releasing the cursor gives them
@@ -461,13 +476,17 @@ func (b *blockCursorBuilder) processWithFilter(req QueryRequest, log *logger.Log
 		i := b.row(n)
 		dataBytes := b.block.data[i]
 		hash, duplicate := b.checkDuplicate(dataBytes, true)
-		if duplicate {
+		// A row outside the key range is not part of the result, so the filter must not see it, let alone fail on it.
+		if duplicate || !b.keyInRange(b.block.userKeys[i]) {
 			continue
 		}
 
 		tags = b.collectTagsForFilter(tags, decoder, i, orderedTagNames)
 
-		matched, err := req.TagFilter.Match(tags)
+		matched, err := b.match(req.TagFilter, tags)
+		if b.bc.stopErr != nil {
+			return b.bc.stopErr
+		}
 		if err != nil {
 			log.Error().Err(err).Msg("tag filter match error")
 			return err
@@ -480,6 +499,20 @@ func (b *blockCursorBuilder) processWithFilter(req QueryRequest, log *logger.Log
 	}
 
 	return nil
+}
+
+// match gives the tag filter the tags of a row, once the cursor admits it.
+func (b *blockCursorBuilder) match(filter model.TagFilterMatcher, tags []*modelv1.Tag) (bool, error) {
+	if b.bc.admit == nil {
+		return filter.Match(tags)
+	}
+	release, err := b.bc.admit(tags)
+	if err != nil {
+		b.bc.stopErr = err
+		return false, nil
+	}
+	defer release()
+	return filter.Match(tags)
 }
 
 func (b *blockCursorBuilder) processWithoutFilter() {
@@ -702,6 +735,7 @@ func loadBlockCursor(l *logger.Logger, bc *blockCursor, tmpBlock *block, bs bloc
 
 	if req.TagFilter != nil {
 		if err := builder.processWithFilter(req, l); err != nil {
+			bc.filterErr = err
 			return false
 		}
 	} else {
@@ -1005,6 +1039,7 @@ func releaseBlockCursor(bc *blockCursor) {
 		bc.lease.Refund(bc.charged)
 	}
 	bc.lease, bc.charged = nil, 0
+	bc.filterErr, bc.admit, bc.stopErr = nil, nil, nil
 	bc.p = nil
 	bc.bm = nil
 	bc.userKeys = bc.userKeys[:0]

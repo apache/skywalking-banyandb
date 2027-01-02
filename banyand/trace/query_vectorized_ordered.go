@@ -57,6 +57,8 @@ type orderedTraceSource struct {
 	// traceCandidates select the traces. Its pending traces are not looked up yet.
 	*traceCandidates
 	snapshots []*snapshot
+	// qualifier is the qualification step over the candidates, nil when none was asked for (see qualifiedTraces).
+	qualifier *traceQualifier
 	// completion are the segments that only complete traces. The query owns the others.
 	completion []storage.Segment[*tsTable, option]
 	qo         queryOptions
@@ -240,6 +242,9 @@ func (s *orderedTraceSource) selectTraces(ctx context.Context, size int) error {
 func (s *orderedTraceSource) release(ctx context.Context) {
 	s.done = true
 	s.close(ctx)
+	if s.qualifier != nil {
+		s.qualifier.close()
+	}
 	for _, snapshot := range s.snapshots {
 		snapshot.decRef()
 	}

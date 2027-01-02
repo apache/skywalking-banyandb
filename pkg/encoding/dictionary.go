@@ -107,6 +107,17 @@ func (d *Dictionary) Decode(dst [][]byte, src []byte, itemsCount uint64) ([][]by
 
 // DecodeWithLimit bounds dictionary payload bytes; zero preserves unlimited decoding.
 func (d *Dictionary) DecodeWithLimit(dst [][]byte, src []byte, itemsCount uint64, limit int) ([][]byte, error) {
+	return d.decodeWithReserve(dst, src, itemsCount, limit, limit, nil)
+}
+
+// DecodeWith is DecodeWithLimit under the bound of decoder, which also reserves the payload bytes when it is set to.
+func (d *Dictionary) DecodeWith(decoder *BytesBlockDecoder, dst [][]byte, src []byte, itemsCount uint64) ([][]byte, error) {
+	return d.decodeWithReserve(dst, src, itemsCount, decoder.maxBytes, decoder.tableBytes, decoder.reserve)
+}
+
+func (d *Dictionary) decodeWithReserve(dst [][]byte, src []byte, itemsCount uint64, limit, tableBytes int,
+	reserve func(int) error,
+) ([][]byte, error) {
 	d.Reset()
 	src, count, err := decodeUniqueCount(src, itemsCount)
 	if err != nil {
@@ -116,7 +127,7 @@ func (d *Dictionary) DecodeWithLimit(dst [][]byte, src []byte, itemsCount uint64
 		return dst, nil
 	}
 
-	values, src, err := d.decodeBytesBlockWithTail(src, count, limit)
+	values, src, err := d.decodeBytesBlockWithTail(src, count, limit, tableBytes, reserve)
 	if err != nil {
 		return nil, err
 	}
@@ -199,21 +210,27 @@ func (d *Dictionary) DecodedBytes() int {
 	return n
 }
 
-func (d *Dictionary) decodeBytesBlockWithTail(src []byte, itemsCount uint64, limit int) ([][]byte, []byte, error) {
+func (d *Dictionary) decodeBytesBlockWithTail(src []byte, itemsCount uint64, limit, tableBytes int,
+	reserve func(int) error,
+) ([][]byte, []byte, error) {
 	u64List := generateBoundedUint64List()
 	defer ReleaseUint64List(u64List)
 
 	var tail []byte
 	var err error
-	u64List.L, tail, err = decodeUint64BlockLimit(u64List.L[:0], src, itemsCount, limit)
+	u64List.L, tail, err = decodeUint64BlockLimit(u64List.L[:0], src, itemsCount, lengthTableLimit(itemsCount, tableBytes))
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot decode string lengths: %w", err)
 	}
 	aLens := u64List.L
 	src = tail
 
+	bound, err := reservePayload(reserve, aLens, 0, limit)
+	if err != nil {
+		return nil, nil, err
+	}
 	var decompressedData []byte
-	decompressedData, tail, err = decompressBlockLimit(nil, src, limit)
+	decompressedData, tail, err = decompressBlockLimit(nil, src, bound)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot decode bytes block with strings: %w", err)
 	}
@@ -383,7 +400,7 @@ func DecodeDictionaryValues(src []byte) ([][]byte, error) {
 	}
 
 	var d Dictionary
-	values, _, err := d.decodeBytesBlockWithTail(src, count, 0)
+	values, _, err := d.decodeBytesBlockWithTail(src, count, 0, 0, nil)
 	if err != nil {
 		return nil, err
 	}

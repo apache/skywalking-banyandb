@@ -141,6 +141,14 @@ func DecompressBounded(src []byte, limit int) ([]byte, error) {
 		}
 		return decoded, readErr
 	}
+	if header.HasFCS {
+		// A decoder of its own would allocate its buffers for every block, on top of the bytes the caller asked for.
+		decoded, err := DecompressCapped(make([]byte, 0, header.FrameContentSize), src)
+		if err != nil {
+			return nil, err
+		}
+		return decoded, nil
+	}
 	// EncodeAll omits SingleSegment for inputs <= 1024 B (and omits FrameContentSize
 	// below 256 B), so small frames advertise the encoder's window (256 KiB or 8 MiB)
 	// even though DecodeAll writes directly into dst without a window buffer.
@@ -150,22 +158,36 @@ func DecompressBounded(src []byte, limit int) ([]byte, error) {
 		return nil, err
 	}
 	defer bounded.Close()
-	allocCap := limit
-	if header.HasFCS {
-		allocCap = int(header.FrameContentSize)
-	}
-	decoded, err := bounded.DecodeAll(src, make([]byte, 0, allocCap))
+	decoded, err := bounded.DecodeAll(src, make([]byte, 0, limit))
 	if errors.Is(err, zstd.ErrDecoderSizeExceeded) {
 		return nil, ErrDecompressionLimit
 	}
 	if err != nil {
 		return nil, err
 	}
-	if !header.HasFCS && cap(decoded) > len(decoded) && cap(decoded) > 1024 {
+	if cap(decoded) > len(decoded) && cap(decoded) > 1024 {
 		decoded = append(make([]byte, 0, len(decoded)), decoded...)
 	}
 	return decoded, nil
 }
+
+// DecompressCapped appends the decoded src to dst within the capacity dst has. It never grows dst: src that does not fit,
+// counting every frame it holds, fails with ErrDecompressionLimit.
+func DecompressCapped(dst, src []byte) ([]byte, error) {
+	d, err := cappedDecoder()
+	if err != nil {
+		return nil, err
+	}
+	decoded, err := d.DecodeAll(src, dst)
+	if errors.Is(err, zstd.ErrDecoderSizeExceeded) {
+		return nil, ErrDecompressionLimit
+	}
+	return decoded, err
+}
+
+var cappedDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
+	return zstd.NewReader(nil, zstd.WithDecodeAllCapLimit(true))
+})
 
 // FrameContentSize returns the decoded size that the zstd frame at the start of src declares. It reports false when the
 // frame does not declare one.

@@ -240,6 +240,11 @@ func (pi *partIter) readPrimaryBlock(bms []blockMetadata, mr *primaryBlockMetada
 	if err != nil {
 		return nil, fmt.Errorf("cannot decompress index block: %w", err)
 	}
+	if pi.budget != nil {
+		if err = pi.budget.unmarshal(pi); err != nil {
+			return nil, err
+		}
+	}
 	bms, err = unmarshalBlockMetadataFiltered(bms, pi.primaryBuf, pi.p.tagType, pi.tids)
 	if err != nil {
 		return nil, fmt.Errorf("cannot unmarshal index block: %w", err)

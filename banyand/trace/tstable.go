@@ -662,6 +662,8 @@ func (ti *tstIter) reset() {
 	for i := range ti.piPool {
 		ti.piPool[i].reset()
 	}
+	// A pooled iterator must not keep the part iterators, with the buffers and the budget of the query that ran them.
+	clear(ti.piPool[:cap(ti.piPool)])
 	ti.piPool = ti.piPool[:0]
 
 	ti.err = nil

@@ -19,6 +19,7 @@ package logical
 
 import (
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/pkg/index"
 	"github.com/apache/skywalking-banyandb/pkg/query/model"
 )
 
@@ -63,6 +64,51 @@ func (tfa *tagFilterAdapter) Match(tags []*modelv1.Tag) (bool, error) {
 		values[tagValueIndex{family: tagSpec.TagFamilyIdx, tag: tagSpec.TagIdx}] = tag.GetValue()
 	}
 	return tfa.filter.Match(values, tfa.registry)
+}
+
+// textAnalysisBytesPerByte is what tokenizing one byte of a text value allocates at the most: its share of a token and of
+// the growing list of tokens. The keyword analyzer makes keywordBytesPerByte copies of the value.
+const (
+	textAnalysisBytesPerByte = 64
+	keywordBytesPerByte      = 2
+)
+
+// ScratchBytes estimates the most memory that a Match of tags holds apart from the tags: what analyzing their text for a
+// MATCH condition takes. The conditions are evaluated one after the other, so it is the largest of theirs.
+func (tfa *tagFilterAdapter) ScratchBytes(tags []*modelv1.Tag) uint64 {
+	return analysisBytes(tfa.filter, tags)
+}
+
+func analysisBytes(filter TagFilter, tags []*modelv1.Tag) uint64 {
+	var nodes []TagFilter
+	switch f := filter.(type) {
+	case *andLogicalNode:
+		nodes = f.SubNodes
+	case *orLogicalNode:
+		nodes = f.SubNodes
+	case *notTag:
+		return analysisBytes(f.Inner, tags)
+	case *matchTag:
+		_, indexRule := f.indexChecker.IndexRuleDefined(f.Name)
+		analyzer := indexRule.GetAnalyzer()
+		if _, analyzed := textAnalyzers[analyzer]; !analyzed {
+			return 0
+		}
+		perByte := uint64(textAnalysisBytesPerByte)
+		if analyzer == index.AnalyzerKeyword {
+			perByte = keywordBytesPerByte
+		}
+		for _, tag := range tags {
+			if tag.GetKey() == f.Name {
+				return uint64(len(tag.GetValue().GetStr().GetValue())) * perByte
+			}
+		}
+	}
+	var largest uint64
+	for _, node := range nodes {
+		largest = max(largest, analysisBytes(node, tags))
+	}
+	return largest
 }
 
 func (tfa *tagFilterAdapter) GetDecoder() model.TagValueDecoder {
