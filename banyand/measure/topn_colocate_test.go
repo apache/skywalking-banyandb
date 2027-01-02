@@ -19,6 +19,7 @@ package measure
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -140,13 +141,21 @@ func TestTopNResultTagsOnlyForSplitGroups(t *testing.T) {
 				&databasev1.Measure{Entity: &databasev1.Entity{TagNames: []string{"service_id"}}},
 				logger.GetLogger("topn-tags-test"), time.Minute,
 				&databasev1.TopNAggregation{Metadata: &commonv1.Metadata{Name: "topn", Group: "g"}, FieldName: "value", CountersNumber: 10},
-				modelv1.Sort_SORT_DESC, nil, nil, &captureClient{publisher: publisher}, "", func(string) uint32 { return tt.shardNum },
+				modelv1.Sort_SORT_DESC, nil, nil, &captureClient{publisher: publisher}, "liaison-0", func(string) uint32 { return tt.shardNum },
 			)
 			proc.splitGroups = tt.splitGroups
 			require.NoError(t, proc.writeStreamRecord(flow.NewStreamRecord(map[string][]*streaming.Tuple2[int64]{"g": {topNTuple("e0", 10)}}, 0), nil))
 			require.Len(t, publisher.rows, 1)
 			row := publisher.rows[0]
 			assert.Len(t, row.GetEntityValues(), len(TopNTagNames), "the series identity doesn't depend on the tags")
+			params, err := ParseTopNParameters(row.GetEntityValues()[3].GetStr().GetValue())
+			require.NoError(t, err)
+			assert.Empty(t, params.Rankings, "the results of all liaisons are one series")
+			if tags := row.GetRequest().GetDataPoint().GetTagFamilies()[0].GetTags(); len(tags) > 0 {
+				params, err = ParseTopNParameters(tags[3].GetStr().GetValue())
+				require.NoError(t, err)
+				assert.Equal(t, []TopNRanking{{ID: fmt.Sprintf("liaison-0@%d", proc.startTime)}}, params.Rankings)
+			}
 
 			schema := topnschema.Measure(topnschema.Metadata("g"))
 			locator, _ := partition.ParseIndexRuleLocators(schema.GetEntity(), schema.GetTagFamilies(), nil, false)

@@ -231,6 +231,10 @@ func (m *measure) queryRound(ctx context.Context, mqo model.MeasureQueryOptions,
 		}
 	}()
 	mqo.TagProjection = newTagProjection
+	if mqo.Name == TopNSchemaName {
+		// The blocks tell which rankings the rows belong to. The result takes the tag from the series index.
+		mqo.TagProjection = []model.TagProjection{{Family: TopNTagFamily, Names: []string{topNParametersTag}}}
+	}
 
 	schemaTagTypes, schemaFieldTypes := schemaValueTypes(m.schema)
 
@@ -1112,6 +1116,7 @@ func (qr *queryResult) merge(storedIndexValue map[common.SeriesID]map[string]*mo
 	var topNLimit int32
 	var topNSort modelv1.Sort
 	var topNFieldType databasev1.FieldType
+	var topNRankings []TopNRanking
 
 	if qr.topNQueryOptions != nil {
 		isTopN = true
@@ -1130,13 +1135,16 @@ func (qr *queryResult) merge(storedIndexValue map[common.SeriesID]map[string]*mo
 		if len(result.Timestamps) > 0 &&
 			topBC.timestamps[topBC.idx] == result.Timestamps[len(result.Timestamps)-1] {
 			if isTopN {
-				topBC.mergeTopNResult(result, storedIndexValue, topNLimit, topNSort, topNFieldType)
+				topNRankings = topBC.mergeTopNResult(result, storedIndexValue, topNLimit, topNSort, topNFieldType, topNRankings)
 			} else if topBC.versions[topBC.idx] > lastVersion {
 				topBC.replace(result, storedIndexValue)
 			}
 		} else {
 			topBC.copyTo(result, storedIndexValue, tagProjection)
 			lastVersion = topBC.versions[topBC.idx]
+			if isTopN {
+				topNRankings = topBC.topNRankings()
+			}
 		}
 
 		topBC.idx += step

@@ -748,9 +748,27 @@ func (bc *blockCursor) copyTo(r *model.MeasureResult, storedIndexValue map[commo
 	}
 }
 
+// topNRankings returns the rankings of the current row of a TopN result, which only its block has: the series index has
+// the parameters all the rows share.
+func (bc *blockCursor) topNRankings() []TopNRanking {
+	for i := range bc.tagFamilies {
+		if bc.tagFamilies[i].name != TopNTagFamily {
+			continue
+		}
+		for _, c := range bc.tagFamilies[i].columns {
+			if c.name == topNParametersTag {
+				return parseTopNRankings(c.values[bc.idx])
+			}
+		}
+	}
+	return nil
+}
+
+// mergeTopNResult merges the current row into the last one of r. rankings are the ones of that row, and it returns the
+// ones of the merged row.
 func (bc *blockCursor) mergeTopNResult(r *model.MeasureResult, storedIndexValue map[common.SeriesID]map[string]*modelv1.TagValue,
-	topN int32, sort modelv1.Sort, fieldType databasev1.FieldType,
-) {
+	topN int32, sort modelv1.Sort, fieldType databasev1.FieldType, rankings []TopNRanking,
+) []TopNRanking {
 	r.SID = bc.bm.seriesID
 	var indexValue map[string]*modelv1.TagValue
 	if storedIndexValue != nil {
@@ -791,22 +809,25 @@ func (bc *blockCursor) mergeTopNResult(r *model.MeasureResult, storedIndexValue 
 	defer ReleaseTopNValuesDecoder(decoder)
 
 	uTimestamps := uint64(bc.timestamps[bc.idx])
+	oldVersion, newVersion := r.Versions[len(r.Versions)-1], bc.versions[bc.idx]
+	newRankings := bc.topNRankings()
 
 	for i, c := range bc.fields.columns {
 		srcFieldValue := r.Fields[i].Values[len(r.Fields[i].Values)-1]
 		destFieldValue := mustDecodeFieldValue(c.valueType, c.values[bc.idx])
 
-		merged, mergeErr := MergeTopNBinaryValues(
-			srcFieldValue.GetBinaryData(),
-			destFieldValue.GetBinaryData(),
-			topN,
-			sort,
-			decoder,
-			uTimestamps,
-			r.Versions[len(r.Versions)-1],
-			bc.versions[bc.idx],
-			fieldType,
-		)
+		var merged []byte
+		var mergeErr error
+		if len(rankings) > 0 || len(newRankings) > 0 {
+			merged, rankings, mergeErr = joinTopNValues(
+				topNRow{data: srcFieldValue.GetBinaryData(), version: oldVersion, rankings: rankings},
+				topNRow{data: destFieldValue.GetBinaryData(), version: newVersion, rankings: newRankings},
+				topN, sort, decoder, fieldType,
+			)
+		} else {
+			merged, mergeErr = MergeTopNBinaryValues(srcFieldValue.GetBinaryData(), destFieldValue.GetBinaryData(), topN, sort, decoder,
+				uTimestamps, oldVersion, newVersion, fieldType)
+		}
 		if mergeErr != nil {
 			log.Error().Err(mergeErr).Msg("failed to merge topN values, skip current batch")
 			continue
@@ -819,9 +840,8 @@ func (bc *blockCursor) mergeTopNResult(r *model.MeasureResult, storedIndexValue 
 		}
 	}
 
-	if bc.versions[bc.idx] > r.Versions[len(r.Versions)-1] {
-		r.Versions[len(r.Versions)-1] = bc.versions[bc.idx]
-	}
+	r.Versions[len(r.Versions)-1] = max(oldVersion, newVersion)
+	return rankings
 }
 
 func (bc *blockCursor) replace(r *model.MeasureResult, storedIndexValue map[common.SeriesID]map[string]*modelv1.TagValue) {
@@ -1123,19 +1143,9 @@ func poisonValues(values [][]byte) {
 }
 
 type blockPointer struct {
-	// topNVersions has the version of each entry of the TopN results that the running merge has merged, by timestamp.
-	// The row has only the highest one, which must not make the entries of the older row look newer than they are.
-	topNVersions map[int64][]int64
 	block
 	bm  blockMetadata
 	idx int
-}
-
-func (bi *blockPointer) setTopNVersions(timestamp int64, versions []int64) {
-	if bi.topNVersions == nil {
-		bi.topNVersions = make(map[int64][]int64)
-	}
-	bi.topNVersions[timestamp] = versions
 }
 
 func (bi *blockPointer) updateMetadata() {
@@ -1220,14 +1230,6 @@ func (bi *blockPointer) append(b *blockPointer, offset int) {
 	bi.timestamps = append(bi.timestamps, b.timestamps[b.idx:offset]...)
 	assertIdxAndOffset("versions", len(b.versions), bi.idx, offset)
 	bi.versions = append(bi.versions, b.versions[b.idx:offset]...)
-	if len(b.topNVersions) == 0 {
-		return
-	}
-	for _, ts := range b.timestamps[b.idx:offset] {
-		if versions, ok := b.topNVersions[ts]; ok {
-			bi.setTopNVersions(ts, versions)
-		}
-	}
 }
 
 func fastTagAppend(bi, b *blockPointer, offset int) error {
@@ -1417,8 +1419,8 @@ func (bi *blockPointer) mergeAndAppendTopN(
 	defer ReleaseTopNValuesDecoder(decoder)
 
 	leftVer, rightVer := left.versions[leftIdx], right.versions[rightIdx]
-	leftVersions := topNVersions{row: leftVer, entries: left.topNVersions[left.timestamps[leftIdx]]}
-	rightVersions := topNVersions{row: rightVer, entries: right.topNVersions[right.timestamps[rightIdx]]}
+	leftRankings, rightRankings := left.topNRankings(leftIdx), right.topNRankings(rightIdx)
+	var rankings []TopNRanking
 
 	if len(bi.field.columns) == 0 {
 		for _, c := range right.field.columns {
@@ -1431,14 +1433,13 @@ func (bi *blockPointer) mergeAndAppendTopN(
 	}
 
 	for idx := range right.field.columns {
-		merged, versions, mergeErr := joinTopNValues(
-			left.field.columns[idx].values[leftIdx],
-			right.field.columns[idx].values[rightIdx],
+		// A TopN result has one field.
+		merged, joinedRankings, mergeErr := joinTopNValues(
+			topNRow{data: left.field.columns[idx].values[leftIdx], version: leftVer, rankings: leftRankings},
+			topNRow{data: right.field.columns[idx].values[rightIdx], version: rightVer, rankings: rightRankings},
 			topN,
 			sort,
 			decoder,
-			leftVersions,
-			rightVersions,
 			fieldType,
 		)
 		if mergeErr != nil {
@@ -1448,10 +1449,7 @@ func (bi *blockPointer) mergeAndAppendTopN(
 		}
 
 		bi.field.columns[idx].values = append(bi.field.columns[idx].values, merged)
-		// A TopN result has one field.
-		if len(versions) > 0 {
-			bi.setTopNVersions(right.timestamps[rightIdx], versions)
-		}
+		rankings = joinedRankings
 	}
 
 	// A newer legacy row has no tags. Keep the series parameters for the next merge.
@@ -1459,6 +1457,11 @@ func (bi *blockPointer) mergeAndAppendTopN(
 		bi.appendTagFamilies(right, rightIdx+1)
 	} else {
 		bi.appendTagFamilies(left, leftIdx+1)
+	}
+	if len(rankings) > 0 && (left.hasTopNParameters(leftIdx) || right.hasTopNParameters(rightIdx)) {
+		params := TopNParameters{Limit: int64(topN), FieldType: fieldType, Rankings: rankings}
+		stored := bi.tagFamilies[0].columns[3].values
+		stored[len(stored)-1] = []byte(params.String())
 	}
 	bi.versions = append(bi.versions, max(leftVer, rightVer))
 	bi.timestamps = append(bi.timestamps, right.timestamps[rightIdx])
@@ -1514,7 +1517,6 @@ func (bi *blockPointer) topNRowSizeBytes(row int) uint64 {
 
 func (bi *blockPointer) reset() {
 	bi.idx = 0
-	bi.topNVersions = nil
 	bi.block.reset()
 	bi.bm.reset()
 }

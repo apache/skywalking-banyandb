@@ -185,7 +185,7 @@ Tags in `group_by_tag_names` are used as dimensions. These tags can be searched 
 
 `counters_number` denotes the number of entity cardinality. As the above example shows, calculating the Top 100 among 10 thousands is easier than among 10 millions.
 
-The pre-calculated ranking is approximate. A window is stored several times while its data arrives, and each stored result holds at most `counters_number` entities per direction and group. An entity that falls out of the ranking is dropped and not stored again, so a query can still return the value an earlier result of the window holds for it. This happens mainly in groups with far more entities than `counters_number` whose values change much within a window, such as an average that settles while more calls arrive.
+The pre-calculated ranking is approximate. A window is stored several times while its data arrives, and each stored result holds at most `counters_number` entities per direction and group. An entity that falls out of the ranking is dropped and not stored again, so a query can still return the value an earlier result of the window holds for it until compaction replaces that result. This happens mainly in groups with far more entities than `counters_number` whose values change much within a window, such as an average that settles while more calls arrive.
 
 To get a more accurate ranking, raise `counters_number`: the more entities a result holds, the more of them have their latest value in it. If `counters_number` is not smaller than the number of entities in the group, no entity is pushed out, and no old value remains for this reason. The price is more memory and larger stored results. BanyanDB doesn't store the entities that have left the ranking to correct their earlier values, because the size of a result would then depend on how often the ranking changes and no longer on `counters_number`.
 
@@ -196,7 +196,7 @@ To get a more accurate ranking, raise `counters_number`: the more entities a res
 The liaison which ranks a data point is chosen by the shard of that data point, and the shard comes from the source measure's `sharding_key`, or from its `entity` if the measure has no `sharding_key`. So `group_by_tag_names` decides how many liaisons rank a group:
 
 - If it contains all of these tags, all data points of a group are on one shard, and one liaison ranks the whole group.
-- Otherwise, a group spans shards, and several liaisons can each rank a part of it. They store their results for a window under the same series and timestamp, and compaction joins them: it keeps the newest value of each entity, then the best `counters_number` entities.
+- Otherwise, a group spans shards, and several liaisons can each rank a part of it. They store their results for a window under the same series and timestamp, and compaction joins them: a newer result of a liaison replaces its older one, and among different liaisons it keeps the newest value of each entity, then the best `counters_number` entities.
 
 For a measure with the entity `(service_id, entity_id)`:
 
@@ -209,9 +209,10 @@ For a measure with the entity `(service_id, entity_id)`:
 
 Both kinds are valid. The second one takes more CPU on the data nodes, because joining two results means to decode, sort and encode them, so prefer the first one if it answers the same question. BanyanDB logs a message for the second kind when the aggregation is created or updated, and when an update of the source measure changes its sharding key. A group with a single shard doesn't need to join results.
 
-There are two limits:
+There are three limits:
 
-- Results are joined with the version of each entity only within one compaction. If a later compaction joins the outcome with an older result that was not part of it, an entity can keep an outdated value for that window.
+- Compaction keeps the best `counters_number` entities after each join. So entities near the cut-off are approximate: one can be missing, depending on the order of the joins. Set `counters_number` well above the number of entities you query.
+- When a liaison restarts, joins or leaves during a window, another one can go on with its entities. If such an entity then falls out of the ranking, the former liaison's result can still show an outdated value of it for that window.
 - If one liaison ranks a whole group, compaction keeps the newest result instead of joining. A window may then miss entries when a liaison restarts, joins or leaves during the window. This case is possible but hasn't been tested.
 
 A TopN query with an aggregation function (`AGGREGATE BY` in BydbQL) aggregates every stored value of an entity in the time range, then ranks the entities by the aggregated value. It can only aggregate what the windows retained: `COUNT`, for example, counts the windows in which an entity made the stored list. In a cluster, a query aggregates within one TopN group: all the windows of one group-by value in one lifecycle stage are stored on one shard. When a query reads one lifecycle stage of one group and its conditions pin every tag in `group_by_tag_names` (or the TopN has no `group_by_tag_names`), each data node aggregates its shards and returns its local top N, which the liaison merges into the exact result. Any other query spreads an entity's windows over several shards: a query spanning several lifecycle stages (or groups) finds each group-by value on one shard per stage, and a query without conditions reads every group-by value, each on its own shard, while an entity can be reported under several of them. Each shard then returns its best `counters_number` entities with their partial aggregates, and the merged result is exact as long as no shard holds more entities than that in the range, approximate otherwise. TopN result rows written before 0.12.0 were placed on the shard of a window's last-ranked entity, so these guarantees hold only for TopN data written by 0.12.0 or later.
