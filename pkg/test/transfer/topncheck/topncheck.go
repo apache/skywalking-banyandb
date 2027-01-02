@@ -37,9 +37,11 @@ import (
 // RowDiff merges and renders Top-N results in the engine encoding for rowdiff.Options.TopN.
 type RowDiff struct{}
 
-// MergeTopNResults merges two stored values of one data point the way a query does.
+// MergeTopNResults merges two exported values of one data point the way a query does. An artifact
+// does not have the rankings of its values.
 func (RowDiff) MergeTopNResults(entity []*modelv1.TagValue, timestamp, leftVersion, rightVersion int64, left, right []byte) ([]byte, error) {
-	return measure.MergeTopNResults(entity, timestamp, leftVersion, rightVersion, left, right)
+	merged, _, err := measure.MergeTopNResults(entity, timestamp, leftVersion, rightVersion, left, right, nil, nil)
+	return merged, err
 }
 
 // RenderTopNResult renders a stored value with its items sorted.

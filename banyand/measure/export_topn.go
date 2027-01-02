@@ -30,23 +30,72 @@ import (
 // MergeTopNResults combines two stored field values of one data point of the Top-N result
 // measure the way a query and a part merge do. entity holds the data point's entity values
 // in the order of TopNTagNames.
-func MergeTopNResults(entity []*modelv1.TagValue, timestamp, leftVersion, rightVersion int64, left, right []byte) ([]byte, error) {
+//
+// leftParameters and rightParameters are the parameters stored in the blocks of the two values,
+// which tell the rankings of their entries; they are empty if these are not known. The returned
+// parameters do so for the merged value and belong to its next merge. They must not leave the
+// storage.
+//
+// As in a query, a merged value with rankings has all the entries, up to MaxTopNValuesCount: a
+// later merge can still replace some of them. CutTopNResult cuts it after the last one. A value
+// without parameters is already cut.
+func MergeTopNResults(
+	entity []*modelv1.TagValue, timestamp, leftVersion, rightVersion int64, left, right, leftParameters, rightParameters []byte,
+) (value, parameters []byte, err error) {
+	if err = checkTopNEntity(entity); err != nil {
+		return nil, nil, err
+	}
+	leftRankings, rightRankings := parseTopNRankings(leftParameters), parseTopNRankings(rightParameters)
+	// Merging a value with an identical copy of itself (a replayed import) yields that value;
+	// returning it as is avoids a decode/encode round trip that can rewrite empty entity values.
+	// It is only a copy if it also has the same rankings: others have to replace their own older values.
+	if bytes.Equal(left, right) && slices.Equal(leftRankings, rightRankings) && (len(leftRankings) == 0 || leftVersion == rightVersion) {
+		if len(leftRankings) == 0 {
+			return left, nil, nil
+		}
+		return left, leftParameters, nil
+	}
+	params, err := ParseTopNParameters(entity[3].GetStr().GetValue())
+	if err != nil {
+		return nil, nil, err
+	}
+	sort := modelv1.Sort(entity[1].GetInt().GetValue())
+	decoder := GenerateTopNValuesDecoder()
+	defer ReleaseTopNValuesDecoder(decoder)
+	if len(leftRankings) == 0 && len(rightRankings) == 0 {
+		value, err = MergeTopNBinaryValues(left, right, int32(params.Limit), sort, decoder, uint64(timestamp), leftVersion, rightVersion, params.FieldType)
+		return value, nil, err
+	}
+	value, params.Rankings, err = joinTopNValues(
+		topNRow{data: left, version: leftVersion, rankings: leftRankings},
+		topNRow{data: right, version: rightVersion, rankings: rightRankings},
+		MaxTopNValuesCount, sort, decoder, params.FieldType,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return value, []byte(params.String()), nil
+}
+
+// CutTopNResult returns the best entries of a value that MergeTopNResults has merged, as many as
+// a stored one can have. entity holds the data point's entity values in the order of TopNTagNames.
+func CutTopNResult(entity []*modelv1.TagValue, value []byte) ([]byte, error) {
 	if err := checkTopNEntity(entity); err != nil {
 		return nil, err
 	}
-	// Merging a value with an identical copy of itself (a replayed import) yields that value;
-	// returning it as is avoids a decode/encode round trip that can rewrite empty entity values.
-	if bytes.Equal(left, right) {
-		return left, nil
+	// None of the merged values could be read.
+	if len(value) == 0 {
+		return value, nil
 	}
 	params, err := ParseTopNParameters(entity[3].GetStr().GetValue())
 	if err != nil {
 		return nil, err
 	}
-	decoder := GenerateTopNValuesDecoder()
-	defer ReleaseTopNValuesDecoder(decoder)
-	return MergeTopNBinaryValues(left, right, int32(params.Limit), modelv1.Sort(entity[1].GetInt().GetValue()), decoder,
-		uint64(timestamp), leftVersion, rightVersion, params.FieldType)
+	limit, sort := max(int(params.Limit), 1), modelv1.Sort(entity[1].GetInt().GetValue())
+	if params.FieldType == databasev1.FieldType_FIELD_TYPE_FLOAT {
+		return cutTopNValue(topNJoinerFloatPool, value, limit, sort)
+	}
+	return cutTopNValue(topNJoinerIntPool, value, limit, sort)
 }
 
 // RenderTopNResult renders a stored field value of one data point of the Top-N result
@@ -95,11 +144,25 @@ func renderTopNValue[K int64 | float64](value []byte) (string, error) {
 }
 
 // MergeTopNResults lets the export service merge Top-N result versions without importing this package.
-func (s *standalone) MergeTopNResults(entity []*modelv1.TagValue, timestamp, leftVersion, rightVersion int64, left, right []byte) ([]byte, error) {
-	return MergeTopNResults(entity, timestamp, leftVersion, rightVersion, left, right)
+func (s *standalone) MergeTopNResults(
+	entity []*modelv1.TagValue, timestamp, leftVersion, rightVersion int64, left, right, leftParameters, rightParameters []byte,
+) (value, parameters []byte, err error) {
+	return MergeTopNResults(entity, timestamp, leftVersion, rightVersion, left, right, leftParameters, rightParameters)
+}
+
+// CutTopNResult lets the export service cut a merged Top-N result without importing this package.
+func (s *standalone) CutTopNResult(entity []*modelv1.TagValue, value []byte) ([]byte, error) {
+	return CutTopNResult(entity, value)
 }
 
 // MergeTopNResults is the data node counterpart of (*standalone).MergeTopNResults.
-func (s *dataSVC) MergeTopNResults(entity []*modelv1.TagValue, timestamp, leftVersion, rightVersion int64, left, right []byte) ([]byte, error) {
-	return MergeTopNResults(entity, timestamp, leftVersion, rightVersion, left, right)
+func (s *dataSVC) MergeTopNResults(
+	entity []*modelv1.TagValue, timestamp, leftVersion, rightVersion int64, left, right, leftParameters, rightParameters []byte,
+) (value, parameters []byte, err error) {
+	return MergeTopNResults(entity, timestamp, leftVersion, rightVersion, left, right, leftParameters, rightParameters)
+}
+
+// CutTopNResult is the data node counterpart of (*standalone).CutTopNResult.
+func (s *dataSVC) CutTopNResult(entity []*modelv1.TagValue, value []byte) ([]byte, error) {
+	return CutTopNResult(entity, value)
 }

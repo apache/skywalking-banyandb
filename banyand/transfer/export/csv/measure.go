@@ -40,6 +40,7 @@ import (
 	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/banyand/transfer/export/snapshot"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
+	"github.com/apache/skywalking-banyandb/pkg/schema/topnschema"
 	"github.com/apache/skywalking-banyandb/pkg/transfer"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/format/artifactpath"
 	"github.com/apache/skywalking-banyandb/pkg/transfer/format/csvfmt"
@@ -49,14 +50,23 @@ import (
 // TopNMerger is implemented by the measure backend. A query and a part merge combine the
 // versions of one data point of the internal Top-N result measure instead of keeping the
 // latest one; MergeTopNResults combines two stored field values of such a data point, whose
-// entity values are entity. Like IndexModeReader, it lives behind an interface; the backend
+// entity values are entity. leftParameters and rightParameters are the parameters stored in
+// their blocks, which can have more in them than the entity: the rankings a value was merged
+// from. The returned ones belong to the next merge of the value and must not be exported. If
+// there are any, the value may still have more entries than a stored one, and CutTopNResult
+// cuts it after the last merge. Like IndexModeReader, it lives behind an interface; the backend
 // asserts both in banyand/measure/export_part_reader_test.go.
 type TopNMerger interface {
-	MergeTopNResults(entity []*modelv1.TagValue, timestamp, leftVersion, rightVersion int64, left, right []byte) ([]byte, error)
+	MergeTopNResults(entity []*modelv1.TagValue, timestamp, leftVersion, rightVersion int64, left, right, leftParameters, rightParameters []byte,
+	) (value, parameters []byte, err error)
+	CutTopNResult(entity []*modelv1.TagValue, value []byte) ([]byte, error)
 }
 
 // topNFieldName is the only field of the internal Top-N result measure.
 const topNFieldName = "value"
+
+// topNParametersColumn is the stored column of the parameters of a Top-N result.
+var topNParametersColumn = topnschema.TagFamily + "." + topnschema.TagNames[3]
 
 type measureResource struct {
 	tags    map[string]int
@@ -316,7 +326,7 @@ func writeMeasureShard(run *unitRun, fw *fileWriter, shardDir string, resolver *
 				subject, entity = fillMeasureRow(run, &series, g, cells, fixed, *row)
 				have = true
 				if subject == csvfmt.TopNResultMeasure {
-					topN = &topNMerge{value: row.Fields[topNFieldName], version: row.Version}
+					topN = &topNMerge{value: row.Fields[topNFieldName], parameters: row.Tags[topNParametersColumn], version: row.Version}
 				}
 			case topN != nil:
 				if err = topN.add(g.topN, entity, ts, row); err != nil {
@@ -340,6 +350,11 @@ func writeMeasureShard(run *unitRun, fw *fileWriter, shardDir string, resolver *
 			g.unmergedTopN++
 		}
 		if topN != nil && topN.merged {
+			if len(topN.parameters) > 0 {
+				if topN.value, err = g.topN.CutTopNResult(entity, topN.value); err != nil {
+					return snapshot.ReadError(fmt.Sprintf("cut a %s row in %s", csvfmt.TopNResultMeasure, shardDir), err)
+				}
+			}
 			if idx, ok := g.resources[subject].fields[topNFieldName]; ok {
 				cells[idx] = csvfmt.EncodeBinary(topN.value)
 			}
@@ -353,9 +368,11 @@ func writeMeasureShard(run *unitRun, fw *fileWriter, shardDir string, resolver *
 
 // topNMerge accumulates the versions of one Top-N result data point, the highest first.
 type topNMerge struct {
-	value   []byte
-	version int64
-	merged  bool
+	value []byte
+	// parameters are the stored ones of value, for its next merge only.
+	parameters []byte
+	version    int64
+	merged     bool
 	// unmerged reports a version that could not be merged; like a query or a part merge,
 	// the export then keeps the value accumulated so far.
 	unmerged bool
@@ -367,12 +384,13 @@ func (m *topNMerge) add(merger TopNMerger, entity []*modelv1.TagValue, timestamp
 	if merger == nil {
 		return fmt.Errorf("the measure backend cannot merge %s versions", csvfmt.TopNResultMeasure)
 	}
-	value, err := merger.MergeTopNResults(entity, timestamp, m.version, row.Version, m.value, row.Fields[topNFieldName])
+	value, parameters, err := merger.MergeTopNResults(entity, timestamp, m.version, row.Version,
+		m.value, row.Fields[topNFieldName], m.parameters, row.Tags[topNParametersColumn])
 	if err != nil {
 		m.unmerged = true
 		return nil
 	}
-	m.value, m.merged = value, true
+	m.value, m.parameters, m.merged = value, parameters, true
 	return nil
 }
 
