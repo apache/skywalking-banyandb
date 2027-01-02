@@ -279,6 +279,21 @@ func (s *schemaManagementServer) RepairSchema(ctx context.Context, req *schemav1
 	return &schemav1.RepairSchemaResponse{}, nil
 }
 
+// broadcastRepair tells the watchers about a repair that changed the store, whether it came
+// from RepairSchema or from gossip. The insert or delete it overtook finds the change already
+// stored and broadcasts nothing, so this is the only event the watchers get.
+func (s *schemaManagementServer) broadcastRepair(property *propertyv1.Property, deleteTime int64) {
+	eventType := schemav1.SchemaEventType_SCHEMA_EVENT_TYPE_INSERT
+	if deleteTime > 0 {
+		eventType = schemav1.SchemaEventType_SCHEMA_EVENT_TYPE_DELETE
+	}
+	s.watchers.Broadcast(&schemav1.WatchSchemasResponse{
+		EventType:  eventType,
+		Property:   property,
+		DeleteTime: deleteTime,
+	})
+}
+
 type schemaUpdateServer struct {
 	schemav1.UnimplementedSchemaUpdateServiceServer
 	server   *server

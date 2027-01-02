@@ -242,6 +242,7 @@ func (s *server) PreRun(ctx context.Context) error {
 		MetricsScopeName:       "schema_property",
 		FlushInterval:          s.flushTimeout,
 		ExpireToDeleteDuration: expireToDelete,
+		OnRepaired:             s.schemaService.broadcastRepair,
 		Repair: db.RepairConfig{
 			Enabled:            true,
 			Location:           repairDir,

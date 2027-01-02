@@ -44,6 +44,12 @@ import (
 
 func startTestServer(t *testing.T) (schemav1.SchemaManagementServiceClient, schemav1.SchemaUpdateServiceClient) {
 	t.Helper()
+	_, mgmt, upd := startTestServerWithHandle(t)
+	return mgmt, upd
+}
+
+func startTestServerWithHandle(t *testing.T) (*server, schemav1.SchemaManagementServiceClient, schemav1.SchemaUpdateServiceClient) {
+	t.Helper()
 	srv := NewServer(observability.BypassRegistry).(*server)
 	flagSet := srv.FlagSet()
 	require.NoError(t, flagSet.Parse([]string{}))
@@ -70,7 +76,7 @@ func startTestServer(t *testing.T) (schemav1.SchemaManagementServiceClient, sche
 	conn, dialErr := grpc.NewClient(srv.addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, dialErr)
 	t.Cleanup(func() { _ = conn.Close() })
-	return schemav1.NewSchemaManagementServiceClient(conn), schemav1.NewSchemaUpdateServiceClient(conn)
+	return srv, schemav1.NewSchemaManagementServiceClient(conn), schemav1.NewSchemaUpdateServiceClient(conn)
 }
 
 func getFreePort(t *testing.T) uint32 {
@@ -447,6 +453,43 @@ func TestRepairSchema(t *testing.T) {
 		_, gotDeleteTime = latestSchemaState(t, mgmt)
 		assert.Equal(t, t1, gotDeleteTime)
 	})
+}
+
+func TestRepairSchemaNotifiesWatchers(t *testing.T) {
+	srv, mgmt, _ := startTestServerWithHandle(t)
+	watcherID, events := srv.watchers.Subscribe()
+	t.Cleanup(func() { srv.watchers.Unsubscribe(watcherID) })
+	deleteTime := time.Now().Add(-time.Minute).UnixNano()
+	earlierDeleteTime := deleteTime - int64(time.Minute)
+
+	// The steps share one stored entity and run in order.
+	for _, step := range []struct {
+		name       string
+		revision   int64
+		deleteTime int64
+		want       schemav1.SchemaEventType
+	}{
+		{name: "missing entity", revision: 2, want: schemav1.SchemaEventType_SCHEMA_EVENT_TYPE_INSERT},
+		{name: "same revision again", revision: 2},
+		{name: "older revision", revision: 1},
+		{name: "older tombstone", revision: 1, deleteTime: deleteTime},
+		{name: "newer revision", revision: 3, want: schemav1.SchemaEventType_SCHEMA_EVENT_TYPE_INSERT},
+		{name: "tombstone", revision: 3, deleteTime: deleteTime, want: schemav1.SchemaEventType_SCHEMA_EVENT_TYPE_DELETE},
+		{name: "same tombstone again", revision: 3, deleteTime: deleteTime},
+		{name: "live document of the deleted revision", revision: 3},
+		{name: "earlier delete time", revision: 3, deleteTime: earlierDeleteTime, want: schemav1.SchemaEventType_SCHEMA_EVENT_TYPE_DELETE},
+	} {
+		repairSchema(t, mgmt, step.revision, step.deleteTime)
+		// The repair handler broadcasts before it returns, so the event is already buffered.
+		select {
+		case event := <-events:
+			assert.Equal(t, step.want, event.GetEventType(), step.name)
+			assert.Equal(t, step.revision, event.GetProperty().GetMetadata().GetModRevision(), step.name)
+			assert.Equal(t, step.deleteTime, event.GetDeleteTime(), step.name)
+		default:
+			assert.Equal(t, schemav1.SchemaEventType_SCHEMA_EVENT_TYPE_UNSPECIFIED, step.want, "%s: no event", step.name)
+		}
+	}
 }
 
 // repairSchema repairs the "svc"/"id1" test property at the given revision and delete time.
