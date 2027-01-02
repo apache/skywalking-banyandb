@@ -32,7 +32,8 @@ jobs:
     # Measure takes about seven minutes on its own; keep the remainder separate
     # so compilation and runner variation do not consume all the headroom.
     strategy:
-      fail-fast: false
+      # The merge queue needs only the first failure. Other runs show all of them.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         lane:
           - name: Measure

@@ -333,6 +333,99 @@ jobs:
     with:
       images: ${{ needs.prepare.outputs.images }}
 
+  # A failed merge queue run cannot merge, and the pull requests behind it wait for its end. These jobs cancel it,
+  # and "Continuous Integration" then reports the failure. Each waits for its own tests only. They hold the one token
+  # that can write, so they must not check out or run any code of the pull request.
+  stop-e2e:
+    name: Stop after a failure (E2E)
+    needs: [e2e]
+    if: failure() && contains(needs.*.result, 'failure') && github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+  stop-banyand:
+    name: Stop after a failure (Banyand)
+    needs: [test-banyand]
+    if: failure() && contains(needs.*.result, 'failure') && github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+  stop-pkg:
+    name: Stop after a failure (Pkg)
+    needs: [test-pkg]
+    if: failure() && contains(needs.*.result, 'failure') && github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+  stop-standalone:
+    name: Stop after a failure (Standalone)
+    needs: [test-integration-standalone]
+    if: failure() && contains(needs.*.result, 'failure') && github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+  stop-distributed:
+    name: Stop after a failure (Distributed)
+    needs: [test-integration-distributed]
+    if: failure() && contains(needs.*.result, 'failure') && github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+  stop-trace-pipeline:
+    name: Stop after a failure (Trace Pipeline)
+    needs: [test-trace-pipeline-e2e]
+    if: failure() && contains(needs.*.result, 'failure') && github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+  stop-others:
+    name: Stop after a failure (Others)
+    needs:
+      - check
+      - build
+      - lint
+      - licenses
+      - vuln-check
+      - build-system
+      - test-bydbctl
+      - test-fodc
+      - test-fodc-e2e
+      - test-fodc-dashboard-e2e
+      - test-plugin-sidecar-e2e
+      - test-images
+    if: failure() && contains(needs.*.result, 'failure') && github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   result:
     name: Continuous Integration
     runs-on: ubuntu-24.04
