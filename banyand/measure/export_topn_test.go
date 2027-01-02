@@ -25,6 +25,7 @@ import (
 
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/pkg/schema/topnschema"
 )
 
 func topNBinary(t *testing.T, values map[string]int64) []byte {
@@ -101,5 +102,27 @@ func TestRenderTopNResultIgnoresTheOrderOfTiedItems(t *testing.T) {
 	require.NotEqual(t, want, partial, "a partial result renders differently from the merged one")
 
 	_, err = RenderTopNResult(entity[:3], leftFirst)
+	require.Error(t, err)
+}
+
+// TestTopNEntityParameters checks that the parameters of the entity can be told from those in a block, byte by byte: the
+// series ID is a hash of them.
+func TestTopNEntityParameters(t *testing.T) {
+	for _, fieldType := range []databasev1.FieldType{databasev1.FieldType_FIELD_TYPE_INT, databasev1.FieldType_FIELD_TYPE_FLOAT} {
+		params := TopNParameters{Limit: 1000, FieldType: fieldType}
+		want := params.String()
+		for _, rankings := range [][]TopNRanking{nil, {{ID: "liaison-0@1"}}, {{ID: "liaison-0@1", Version: 2, Entries: 3}, {Version: 1, Entries: 1}}} {
+			params.Rankings = rankings
+			got, err := topnschema.EntityParameters(params.String())
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		}
+	}
+	for _, stored := range []string{"", "{}", `{"limit":1000}`} {
+		got, err := topnschema.EntityParameters(stored)
+		require.NoError(t, err)
+		require.Equal(t, stored, got, "parameters without rankings are not changed")
+	}
+	_, err := topnschema.EntityParameters(`{"rankings"`)
 	require.Error(t, err)
 }

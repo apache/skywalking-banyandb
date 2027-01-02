@@ -20,6 +20,10 @@
 package topnschema
 
 import (
+	"encoding/json"
+	"fmt"
+	"strings"
+
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 )
@@ -35,6 +39,27 @@ const (
 
 // TagNames are the tag names of the top n result measure, its entity in this order.
 var TagNames = []string{"name", "direction", "group", "parameters"}
+
+// parameters are the parameters in the entity.
+type parameters struct {
+	Limit     int64                `json:"limit"`
+	FieldType databasev1.FieldType `json:"field_type"`
+}
+
+// EntityParameters returns the value of the parameters tag in the entity of a stored row. The tag in a block can also have
+// the rankings of the row, which are not a part of the entity: whoever computes a series or a shard from the tags of a block
+// must use this value.
+func EntityParameters(stored string) (string, error) {
+	if !strings.Contains(stored, `"rankings"`) {
+		return stored, nil
+	}
+	var params parameters
+	if err := json.Unmarshal([]byte(stored), &params); err != nil {
+		return "", fmt.Errorf("invalid parameters %q of a top n result: %w", stored, err)
+	}
+	entity, err := json.Marshal(params)
+	return string(entity), err
+}
 
 // Metadata returns the metadata of the top n result measure of a group.
 func Metadata(group string) *commonv1.Metadata {

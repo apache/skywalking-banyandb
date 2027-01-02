@@ -344,7 +344,7 @@ func (r *measureRowReplayer) routeColumnar(
 ) (uint32, []*modelv1.TagValue, string, error) {
 	if bc.cached.shardingKey == nil {
 		if !bc.routeValid {
-			tagValues, sid, rErr := partition.ApplyLocators(bc.subject, tagFamilies,
+			tagValues, sid, rErr := partition.ApplyLocators(bc.subject, entityTagFamilies(bc.subject, tagFamilies),
 				bc.cached.entityLocator, nil, r.targetShardNum)
 			if rErr != nil {
 				return 0, nil, "", fmt.Errorf("route %s: %w", bc.subject, rErr)
@@ -360,7 +360,7 @@ func (r *measureRowReplayer) routeColumnar(
 		}
 		return bc.shardID, bc.entityEnc, bc.nodeID, nil
 	}
-	tagValues, sid, rErr := partition.ApplyLocators(bc.subject, tagFamilies,
+	tagValues, sid, rErr := partition.ApplyLocators(bc.subject, entityTagFamilies(bc.subject, tagFamilies),
 		bc.cached.entityLocator, bc.cached.shardingKey, r.targetShardNum)
 	if rErr != nil {
 		return 0, nil, "", fmt.Errorf("route %s: %w", bc.subject, rErr)
@@ -409,7 +409,7 @@ func (r *measureRowReplayer) buildWriteRequest(
 		},
 		MessageId: uint64(time.Now().UnixNano()),
 	}
-	tagValues, shardID, err := partition.ApplyLocators(subject, tagFamilies,
+	tagValues, shardID, err := partition.ApplyLocators(subject, entityTagFamilies(subject, tagFamilies),
 		cached.entityLocator, cached.shardingKey, r.targetShardNum)
 	if err != nil {
 		return nil, nil, fmt.Errorf("route %s: %w", subject, err)

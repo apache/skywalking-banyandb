@@ -393,7 +393,11 @@ func fillMeasureRow(run *unitRun, series *seriesDecoder, g *measureGroup, cells 
 	resetRow(cells)
 	cells[fixed[csvfmt.KindTimestamp]] = csvfmt.EncodeTimestamp(row.Timestamp)
 	cells[fixed[csvfmt.KindVersion]] = csvfmt.EncodeInt(row.Version)
-	setStoredTags(cells, g.layout, row.Tags, row.TagTypes, res.tags, run, subject)
+	// The tags of a Top-N result are its entity. The block can have more in them, which only concerns its merges: an import
+	// would compute another series from it.
+	if subject != csvfmt.TopNResultMeasure {
+		setStoredTags(cells, g.layout, row.Tags, row.TagTypes, res.tags, run, subject)
+	}
 	setFields(cells, g.layout, row.Fields, row.FieldTypes, res.fields, run, subject)
 	fillEntity(cells, res.entity, entityValues)
 	fillIndexed(cells, res, row.IndexedTags, run, subject)

@@ -20,13 +20,16 @@ package lifecycle
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
 	"github.com/apache/skywalking-banyandb/banyand/internal/dump"
 	dumpmeasure "github.com/apache/skywalking-banyandb/banyand/internal/dump/measure"
 	pbv1 "github.com/apache/skywalking-banyandb/pkg/pb/v1"
+	"github.com/apache/skywalking-banyandb/pkg/schema/topnschema"
 )
 
 // skipReason classifies why a series was dropped during row-replay.
@@ -207,6 +210,32 @@ func (r *measureRowReplayer) decodeOrRebuildEntity(
 	return "", nil, skipReasonIncompletePart, false
 }
 
+// topNEntityParameters returns the parameters tag of a TopN result as its entity has it.
+func topNEntityParameters(stored *modelv1.TagValue) *modelv1.TagValue {
+	raw := stored.GetStr().GetValue()
+	params, err := topnschema.EntityParameters(raw)
+	if err != nil || params == raw {
+		return stored
+	}
+	return &modelv1.TagValue{Value: &modelv1.TagValue_Str{Str: &modelv1.Str{Value: params}}}
+}
+
+// entityTagFamilies returns the tag families to compute the series and the shard of a row from. They are the ones of the
+// row, except for a TopN result: the parameters in its block can have rankings, which its entity doesn't have.
+func entityTagFamilies(subject string, families []*modelv1.TagFamilyForWrite) []*modelv1.TagFamilyForWrite {
+	last := len(topnschema.TagNames) - 1
+	if subject != topnschema.Name || len(families) == 0 || len(families[0].Tags) <= last {
+		return families
+	}
+	params := topNEntityParameters(families[0].Tags[last])
+	if params == families[0].Tags[last] {
+		return families
+	}
+	tags := slices.Clone(families[0].Tags)
+	tags[last] = params
+	return []*modelv1.TagFamilyForWrite{{Tags: tags}}
+}
+
 // rebuildEntity recovers (subject, entityValues) for a seriesID whose entity the
 // sidx could not resolve, by reading the entity tag values straight from the
 // part's own columns and rehashing them with the exact write-side function
@@ -237,7 +266,11 @@ func (r *measureRowReplayer) rebuildEntity(seriesID common.SeriesID, lookup colu
 				if vt == pbv1.ValueTypeUnknown {
 					vt = c.colTypes[k]
 				}
-				values = append(values, dump.DecodeTagValue(vt, raw, nil))
+				value := dump.DecodeTagValue(vt, raw, nil)
+				if c.subject == topnschema.Name && k == len(topnschema.TagNames)-1 {
+					value = topNEntityParameters(value)
+				}
+				values = append(values, value)
 			}
 			r.rebuildEV = values
 			if !complete {
