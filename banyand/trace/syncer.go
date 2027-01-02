@@ -283,13 +283,15 @@ func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[
 	if tst.loopCloser.Closed() {
 		return 0, errClosed
 	}
-	// Decided before the sync: an owner that recovers while it runs is not in nodes and would miss the parts.
-	offlineNodes := tst.offlineShardOwners(nodes)
+	// Decided before the sync: an owner that is not in nodes misses the parts, even if it recovers while the sync runs or
+	// has just done so.
+	offlineNodes, connectedOwners := tst.missedShardOwners(nodes)
 
 	session := &syncSession{
 		tst: tst, sidxMap: tst.getAllSidx(), nodes: nodes, parts: partsToSync,
 		failures: make(map[string][]queue.FailedPart), delivery: newPartDelivery(),
 	}
+	session.delivery.leftOut = connectedOwners
 	partsInfo := collectPartsInfo(partsToSync, partIDsToSync, session.sidxMap)
 	if err := session.syncToNodes(); err != nil {
 		return 0, err
@@ -313,7 +315,7 @@ func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[
 				Msg("parts permanently failed after all retries and have been copied to failed-parts directory")
 		}
 		// An owner or a sync target may have gone down since the sync started.
-		offlineNodes = append(offlineNodes, tst.offlineShardOwners(nil)...)
+		offlineNodes = append(offlineNodes, tst.handoffCtrl.calculateOfflineNodes(nil, tst.group, tst.shardID)...)
 		session.markDisconnectedNodes()
 	}
 
@@ -328,6 +330,8 @@ func (tst *tsTable) executeSyncOperation(partsToSync []*part, partIDsToSync map[
 type partDelivery struct {
 	received    map[uint64][]string
 	unreachable map[uint64][]string
+	// leftOut are the owners that are connected, but that the sync doesn't send the parts to.
+	leftOut []string
 }
 
 func newPartDelivery() *partDelivery {
@@ -355,6 +359,11 @@ func (d *partDelivery) hasUnreachable() bool {
 	return d != nil && len(d.unreachable) > 0
 }
 
+// hasCandidates tells whether a part may be queued for a node that is not an offline owner.
+func (d *partDelivery) hasCandidates() bool {
+	return d.hasUnreachable() || (d != nil && len(d.leftOut) > 0)
+}
+
 // holders returns the nodes that have a part.
 func (d *partDelivery) holders(partID uint64) []string {
 	if d == nil {
@@ -363,8 +372,8 @@ func (d *partDelivery) holders(partID uint64) []string {
 	return d.received[partID]
 }
 
-// handoffCandidates returns the distinct nodes that a part can be queued for: the offline owners of its shard first, and
-// then the nodes that it was sent to in vain. These may be nodes that stand in for an offline owner.
+// handoffCandidates returns the distinct nodes that a part can be queued for: the offline owners of its shard first, then
+// the nodes that it was sent to in vain, which may stand in for an offline owner, and then the owners that were left out.
 func (d *partDelivery) handoffCandidates(partID uint64, offlineOwners []string) []string {
 	var candidates []string
 	add := func(nodes []string) {
@@ -377,6 +386,7 @@ func (d *partDelivery) handoffCandidates(partID uint64, offlineOwners []string) 
 	add(offlineOwners)
 	if d != nil {
 		add(d.unreachable[partID])
+		add(d.leftOut)
 	}
 	return candidates
 }

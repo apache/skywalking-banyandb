@@ -146,6 +146,94 @@ func TestHandoffRecovery_OfflineOwnerComesBeforeStandIn(t *testing.T) {
 	require.Empty(t, c.queued("c"), "one copy is missing, not two")
 }
 
+// TestHandoffRecovery_ReconnectedOwnerIsNotATarget connects an owner right after the sync has looked up its targets. The
+// owner is healthy by the time the sync looks for the offline ones, but it doesn't get the part from the sync.
+func TestHandoffRecovery_ReconnectedOwnerIsNotATarget(t *testing.T) {
+	all := []string{"a", "b", "c", "d"}
+	for _, tt := range []struct {
+		want     map[string][]int
+		name     string
+		rejects  string
+		targets  []string
+		nodes    int
+		down     bool
+		noGroup  bool
+		wantFail bool
+	}{
+		{name: "too few copies", nodes: 2, targets: []string{"a"}, want: map[string][]int{"a": {3}, "b": {3}}},
+		{name: "enough copies", nodes: 3, targets: []string{"a", "c"}, want: map[string][]int{"a": {3}, "c": {3}}},
+		{name: "already a target", nodes: 3, targets: []string{"a", "b"}, want: map[string][]int{"a": {3}, "b": {3}}},
+		{
+			name: "stand-in rejects the part", nodes: 3, targets: []string{"a", "c"}, rejects: "c", wantFail: true,
+			want: map[string][]int{"a": {3}, "b": {3}},
+		},
+		{
+			name: "owner rejects the part", nodes: 3, targets: []string{"a", "b"}, rejects: "b", wantFail: true,
+			want: map[string][]int{"a": {3}},
+		},
+		{name: "offline owner comes first", nodes: 4, targets: []string{"c"}, down: true, want: map[string][]int{"a": {3}, "c": {3}}},
+		{name: "unknown owners", nodes: 4, targets: []string{"a", "c"}, noGroup: true, want: map[string][]int{"a": {3}, "c": {3}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			nodes := all[:tt.nodes]
+			c := newHandoffCluster(t, map[string]uint32{copiesGroup: 1}, nodes...)
+			if tt.down {
+				c.setUp("a", false)
+			}
+			if tt.noGroup {
+				delete(c.groups, copiesGroup)
+			}
+			c.onSync = func(name string, _ int, parts []queue.StreamingPartData) ([]queue.FailedPart, error) {
+				if name == tt.rejects {
+					return failParts(parts, 3), nil
+				}
+				return nil, nil
+			}
+			tst := c.openQueueWithNodes(copiesGroup, func() []string { return tt.targets })
+			c.write(tst, 3)
+			c.waitSynced(tst)
+			require.NoError(t, tst.Close())
+			failedParts, err := filepath.Glob(filepath.Join(c.root, copiesGroup, "shard-0", storage.FailedPartsDirName, "*"))
+			require.NoError(t, err)
+			require.Equal(t, tt.wantFail, len(failedParts) > 0)
+
+			got := make(map[string][]int)
+			for _, name := range nodes {
+				c.recover(name)
+				if spans := c.received(name); len(spans) > 0 {
+					got[name] = spans
+				}
+			}
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestHandoffRecovery_ReconnectedOwnerGetsSeriesDocs checks that an owner which the sync left out can find the part by its
+// indexed tags after the replay.
+func TestHandoffRecovery_ReconnectedOwnerGetsSeriesDocs(t *testing.T) {
+	t.Parallel()
+	c := newHandoffCluster(t, map[string]uint32{copiesGroup: 1}, "a", "b")
+	c.setUp("b", false)
+	targets, err := c.registry.LocateAll(copiesGroup, 0, 2)
+	require.NoError(t, err)
+	require.NotContains(t, targets, "b")
+	c.setUp("b", true)
+	tst := c.openQueueWithNodes(copiesGroup, func() []string { return targets })
+	c.writeWithDocs(tst, 3)
+	c.waitSynced(tst)
+	require.NoError(t, tst.Close())
+	c.recover("b")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	require.Len(t, c.deliveries, 2)
+	for i, name := range []string{"a", "b"} {
+		require.Equal(t, name, c.deliveries[i].node)
+		require.Equal(t, 1, c.deliveries[i].docs, "the documents must come before the part")
+	}
+}
+
 // TestHandoffRecovery_OwnerBackDuringRetries brings an owner back after the retries of one part are used up. The other
 // part gets there with a retry, and the health check at the end finds nothing wrong.
 func TestHandoffRecovery_OwnerBackDuringRetries(t *testing.T) {

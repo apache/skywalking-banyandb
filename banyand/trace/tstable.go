@@ -434,25 +434,27 @@ func (tst *tsTable) getAllSidx() map[string]sidx.SIDX {
 	return result
 }
 
-// offlineShardOwners returns the owners of the shard that are down and so are not among onlineNodes.
-func (tst *tsTable) offlineShardOwners(onlineNodes []string) []string {
+// missedShardOwners returns the owners of the shard that are not among onlineNodes: those that are down, and those that
+// are connected.
+func (tst *tsTable) missedShardOwners(onlineNodes []string) ([]string, []string) {
 	if tst.handoffCtrl == nil {
-		return nil
+		return nil, nil
 	}
-	offlineNodes := tst.handoffCtrl.calculateOfflineNodes(onlineNodes, tst.group, tst.shardID)
+	offlineNodes, connectedNodes := tst.handoffCtrl.nodesOutsideSync(onlineNodes, tst.group, tst.shardID)
 	tst.l.Debug().
 		Str("group", tst.group).
 		Uint32("shardID", uint32(tst.shardID)).
 		Strs("onlineNodes", onlineNodes).
 		Strs("offlineNodes", offlineNodes).
+		Strs("connectedNodes", connectedNodes).
 		Msg("handoff enqueue evaluation")
-	return offlineNodes
+	return offlineNodes, connectedNodes
 }
 
-// enqueueForOfflineNodes enqueues parts via the handoff controller for the offline nodes, and for the sync targets that
-// could not be reached. delivery tells which nodes have each part.
+// enqueueForOfflineNodes enqueues parts via the handoff controller for the offline nodes, and for the other
+// candidates of delivery. delivery tells which nodes have each part.
 func (tst *tsTable) enqueueForOfflineNodes(offlineNodes []string, partsToSync []*part, partIDsToSync map[uint64]struct{}, delivery *partDelivery) {
-	if tst.handoffCtrl == nil || (len(offlineNodes) == 0 && !delivery.hasUnreachable()) {
+	if tst.handoffCtrl == nil || (len(offlineNodes) == 0 && !delivery.hasCandidates()) {
 		return
 	}
 

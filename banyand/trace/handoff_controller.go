@@ -441,8 +441,17 @@ type partInfo struct {
 
 // calculateOfflineNodes returns the list of offline nodes responsible for the shard.
 func (hc *handoffController) calculateOfflineNodes(onlineNodes []string, group string, shardID common.ShardID) []string {
+	offlineNodes, _ := hc.nodesOutsideSync(onlineNodes, group, shardID)
+	return offlineNodes
+}
+
+// nodesOutsideSync returns the nodes responsible for the shard that are not among onlineNodes: the offline ones and the
+// connected ones. A node is connected but not online if it came back after the sync had looked up its targets, or if the
+// loss of another node moved the shard away from it. There are no connected ones if the owners of the shard are unknown,
+// since most of the configured nodes are not meant to have its parts.
+func (hc *handoffController) nodesOutsideSync(onlineNodes []string, group string, shardID common.ShardID) ([]string, []string) {
 	if hc == nil {
-		return nil
+		return nil, nil
 	}
 
 	onlineSet := make(map[string]struct{}, len(onlineNodes))
@@ -459,25 +468,26 @@ func (hc *handoffController) calculateOfflineNodes(onlineNodes []string, group s
 		}
 	}
 
-	candidates, _ := hc.nodesForShard(group, uint32(shardID))
+	candidates, _, known := hc.nodesForShard(group, uint32(shardID))
 	seen := make(map[string]struct{}, len(candidates))
-	var offlineNodes []string
+	var offlineNodes, connectedNodes []string
 	for _, node := range candidates {
 		if _, dup := seen[node]; dup {
 			continue
 		}
 		seen[node] = struct{}{}
-		// Online nodes are delivered by the syncer; only enqueue truly offline nodes.
+		// Online nodes are delivered by the syncer.
 		if _, isOnline := onlineSet[node]; isOnline {
 			continue
 		}
-		if _, isHealthy := healthySet[node]; isHealthy {
-			continue
+		if _, isHealthy := healthySet[node]; !isHealthy {
+			offlineNodes = append(offlineNodes, node)
+		} else if known {
+			connectedNodes = append(connectedNodes, node)
 		}
-		offlineNodes = append(offlineNodes, node)
 	}
 
-	return offlineNodes
+	return offlineNodes, connectedNodes
 }
 
 // isNodeConnected tells whether the client has a connection to a node right now.
@@ -486,14 +496,14 @@ func (hc *handoffController) isNodeConnected(node string) bool {
 }
 
 // enqueueForOfflineNodes enqueues the provided core and sidx parts for the offline nodes that own the shard, and for the
-// nodes that delivery could not reach. A part is queued only for as many nodes as it lacks copies.
+// other candidates of delivery. A part is queued only for as many nodes as it lacks copies.
 func (hc *handoffController) enqueueForOfflineNodes(
 	offlineNodes []string,
 	coreParts []partInfo,
 	sidxParts map[string][]partInfo,
 	delivery *partDelivery,
 ) error {
-	if hc == nil || (len(offlineNodes) == 0 && !delivery.hasUnreachable()) {
+	if hc == nil || (len(offlineNodes) == 0 && !delivery.hasCandidates()) {
 		return nil
 	}
 
@@ -585,15 +595,15 @@ func extractShardDetails(coreParts []partInfo, sidxParts map[string][]partInfo) 
 	return "", 0, false
 }
 
-// nodesForShard returns the nodes that own a shard and the number of copies it must have. If the owners are unknown,
-// every configured node counts as one. If the number of copies is unknown too, each of them must have a copy, so that a
-// part is rather queued without need than lost to a node.
-func (hc *handoffController) nodesForShard(group string, shardID uint32) ([]string, int) {
+// nodesForShard returns the nodes that own a shard, the number of copies it must have, and whether the owners are known.
+// If they are not, every configured node counts as one. If the number of copies is unknown too, each of them must have a
+// copy, so that a part is rather queued without need than lost to a node.
+func (hc *handoffController) nodesForShard(group string, shardID uint32) ([]string, int, bool) {
 	if hc == nil {
-		return nil, 0
+		return nil, 0, false
 	}
 	if hc.resolveShardAssignments == nil {
-		return hc.allDataNodes, len(hc.allDataNodes)
+		return hc.allDataNodes, len(hc.allDataNodes), false
 	}
 	nodes, copies, err := hc.resolveShardAssignments(group, shardID)
 	if err != nil {
@@ -607,17 +617,17 @@ func (hc *handoffController) nodesForShard(group string, shardID uint32) ([]stri
 		if copies <= 0 {
 			copies = len(hc.allDataNodes)
 		}
-		return hc.allDataNodes, copies
+		return hc.allDataNodes, copies, false
 	}
 	if len(nodes) == 0 {
-		return hc.allDataNodes, copies
+		return hc.allDataNodes, copies, false
 	}
-	return nodes, copies
+	return nodes, copies, true
 }
 
 // filterNodesForShard returns the distinct nodes that own a shard and the number of copies it must have.
 func (hc *handoffController) filterNodesForShard(nodes []string, group string, shardID uint32) ([]string, int) {
-	candidates, copies := hc.nodesForShard(group, shardID)
+	candidates, copies, _ := hc.nodesForShard(group, shardID)
 	if len(candidates) == 0 {
 		return nil, copies
 	}
