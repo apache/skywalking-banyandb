@@ -105,30 +105,39 @@ func (b *block) processTags(tf tagValues, tagFamilyIdx, i int, elementsLen int) 
 		if !t.indexed {
 			continue
 		}
-		if tags[j].uniqueValues == nil {
-			tags[j].uniqueValues = make(map[string]struct{})
-		}
-		if t.valueArr != nil {
-			for _, v := range t.valueArr {
-				if v != nil {
-					tags[j].uniqueValues[convert.BytesToString(v)] = struct{}{}
-				}
-			}
-		} else if t.value != nil {
-			tags[j].uniqueValues[convert.BytesToString(t.value)] = struct{}{}
-		}
+		addUniqueTagValues(&tags[j], t)
 		if t.valueType == pbv1.ValueTypeInt64 {
-			if len(tags[j].min) == 0 {
-				tags[j].min = t.value
-			} else if bytes.Compare(t.value, tags[j].min) == -1 {
-				tags[j].min = t.value
-			}
-			if len(tags[j].max) == 0 {
-				tags[j].max = t.value
-			} else if bytes.Compare(t.value, tags[j].max) == 1 {
-				tags[j].max = t.value
+			updateInt64MinMax(&tags[j], t.value)
+		}
+	}
+}
+
+func addUniqueTagValues(dst *tag, t *tagValue) {
+	if dst.uniqueValues == nil {
+		dst.uniqueValues = make(map[string]struct{})
+	}
+	if t.valueArr != nil {
+		for _, v := range t.valueArr {
+			if v != nil {
+				dst.uniqueValues[convert.BytesToString(v)] = struct{}{}
 			}
 		}
+		return
+	}
+	if t.value != nil {
+		dst.uniqueValues[convert.BytesToString(t.value)] = struct{}{}
+	}
+}
+
+func updateInt64MinMax(dst *tag, value []byte) {
+	if len(value) != 8 {
+		return
+	}
+	if len(dst.min) == 0 || bytes.Compare(value, dst.min) < 0 {
+		dst.min = value
+	}
+	if len(dst.max) == 0 || bytes.Compare(value, dst.max) > 0 {
+		dst.max = value
 	}
 }
 

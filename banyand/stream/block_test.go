@@ -914,3 +914,77 @@ func Test_blockPointer_copyFrom(t *testing.T) {
 		})
 	}
 }
+
+func TestBlockProcessTagsInt64MinMaxWithNulls(t *testing.T) {
+	tests := []struct {
+		name    string
+		values  [][]byte
+		wantMin []byte
+		wantMax []byte
+	}{
+		{
+			name:    "null between values preserves earlier min",
+			values:  [][]byte{convert.Int64ToBytes(10), nil, convert.Int64ToBytes(100)},
+			wantMin: convert.Int64ToBytes(10),
+			wantMax: convert.Int64ToBytes(100),
+		},
+		{
+			name:    "trailing null preserves min",
+			values:  [][]byte{convert.Int64ToBytes(10), convert.Int64ToBytes(100), nil},
+			wantMin: convert.Int64ToBytes(10),
+			wantMax: convert.Int64ToBytes(100),
+		},
+		{
+			name: "leading middle and trailing nulls with negative values",
+			values: [][]byte{
+				nil,
+				convert.Int64ToBytes(-5),
+				nil,
+				convert.Int64ToBytes(20),
+				nil,
+			},
+			wantMin: convert.Int64ToBytes(-5),
+			wantMax: convert.Int64ToBytes(20),
+		},
+		{
+			name:    "all null values leave min and max empty",
+			values:  [][]byte{nil, nil},
+			wantMin: nil,
+			wantMax: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := len(tt.values)
+			timestamps := make([]int64, n)
+			elementIDs := make([]uint64, n)
+			tagFamilies := make([][]tagValues, n)
+			for i, val := range tt.values {
+				timestamps[i] = int64(i + 1)
+				elementIDs[i] = uint64(i)
+				tagFamilies[i] = []tagValues{
+					{
+						tag: "singleTag",
+						values: []*tagValue{
+							{
+								tag:       "intTag",
+								valueType: pbv1.ValueTypeInt64,
+								value:     val,
+								indexed:   true,
+							},
+						},
+					},
+				}
+			}
+
+			b := &block{}
+			b.mustInitFromElements(timestamps, elementIDs, tagFamilies)
+			require.Len(t, b.tagFamilies, 1)
+			require.Len(t, b.tagFamilies[0].tags, 1)
+			got := b.tagFamilies[0].tags[0]
+			require.Equal(t, tt.wantMin, got.min)
+			require.Equal(t, tt.wantMax, got.max)
+		})
+	}
+}
