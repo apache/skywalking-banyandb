@@ -100,7 +100,7 @@ func ResolveStageResourceOpts(ro *commonv1.ResourceOpts, nodeLabels map[string]s
 // everything OpenDB needs so the caller does no further stage logic.
 //
 // Only ResourceOpts is re-applied on a group UpdateOptions; the rotation/retention fields
-// are wired once at open time, so adding/removing/retiming a stage needs a node restart.
+// are wired once at open time, so adding or removing a stage, or changing its close flag, needs a node restart.
 type StageResolution struct {
 	// ResourceOpts holds the effective SegmentInterval/Ttl/ShardNum -- the matched stage's
 	// values (cumulative ttl) or the group default. It is always a fresh clone.

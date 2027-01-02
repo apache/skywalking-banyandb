@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/apache/skywalking-banyandb/api/common"
+	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	"github.com/apache/skywalking-banyandb/banyand/observability"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
@@ -153,6 +154,41 @@ func TestRetention(t *testing.T) {
 	})
 }
 
+// A group update changes the TTL of an open database. Retention must follow the new TTL, not the one it was opened with.
+func TestRetentionFollowsTTLUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		openTTL  int
+		newTTL   uint32
+		wantKept bool
+	}{
+		{name: "a longer TTL keeps the segment", openTTL: 3, newTTL: 30, wantKept: true},
+		{name: "a shorter TTL removes the segment", openTTL: 30, newTTL: 3, wantKept: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, c, segCtrl, dfFn := setUpDB(t, tc.openTTL)
+			defer dfFn()
+			segmentDir := segCtrl.copySegments()[0].location
+			db.UpdateOptions(&commonv1.ResourceOpts{
+				ShardNum:        1,
+				SegmentInterval: &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 1},
+				Ttl:             &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: tc.newTTL},
+			})
+
+			ts := c.Now().AddDate(0, 0, 10).UnixNano()
+			db.tsEventCh <- ts
+			// The worker takes the second event only after the retention run of the first one is done.
+			db.tsEventCh <- ts
+
+			if tc.wantKept {
+				require.DirExists(t, segmentDir)
+			} else {
+				require.NoDirExists(t, segmentDir)
+			}
+		})
+	}
+}
+
 func setUpDB(t *testing.T, ttlDays ...int) (*database[*MockTSTable, any], timestamp.MockClock, *segmentController[*MockTSTable, any], func()) {
 	dir, defFn := test.Space(require.New(t))
 
@@ -184,8 +220,8 @@ func setUpDB(t *testing.T, ttlDays ...int) (*database[*MockTSTable, any], timest
 	defer seg.DecRef()
 
 	db := tsdb.(*database[*MockTSTable, any])
-	segments, _ := db.segmentController.segments(context.Background(), false)
-	require.Equal(t, len(segments), 1)
+	// copySegments takes no reference, so retention can remove the directory of the segment.
+	require.Len(t, db.segmentController.copySegments(), 1)
 	return db, mc, db.segmentController, func() {
 		tsdb.Close()
 		defFn()

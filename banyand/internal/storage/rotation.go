@@ -51,7 +51,7 @@ func (d *database[T, O]) startRotationTask(ctx context.Context) error {
 	options := d.segmentController.getOptions()
 	var rt *retentionTask[T, O]
 	if !d.disableRetention {
-		rt = newRetentionTask(d, options.TTL)
+		rt = newRetentionTask(d)
 	}
 	run.GoOrDie(ctx, "storage-rotation", d.logger, func(taskCtx context.Context) {
 		var idleCheckTicker *time.Ticker
@@ -153,17 +153,15 @@ type retentionTask[T TSTable, O any] struct {
 	running  chan struct{}
 	expr     string
 	option   cron.ParseOption
-	duration time.Duration
 }
 
-func newRetentionTask[T TSTable, O any](database *database[T, O], ttl IntervalRule) *retentionTask[T, O] {
+func newRetentionTask[T TSTable, O any](database *database[T, O]) *retentionTask[T, O] {
 	return &retentionTask[T, O]{
 		database: database,
 		option:   cron.Minute | cron.Hour,
 		// Remove data which is
-		expr:     "5 0",
-		duration: ttl.estimatedDuration(),
-		running:  make(chan struct{}, 1),
+		expr:    "5 0",
+		running: make(chan struct{}, 1),
 	}
 }
 
@@ -189,7 +187,8 @@ func (rc *retentionTask[T, O]) run(ctx context.Context, now time.Time, l *logger
 
 	rc.database.incTotalRetentionStarted(1)
 	defer rc.database.incTotalRetentionFinished(1)
-	deadline := now.Add(-rc.duration)
+	// Read the TTL on every run: a group update can change it while the database is open.
+	deadline := now.Add(-rc.database.segmentController.getTTL().estimatedDuration())
 	start := time.Now()
 	hasData, err := rc.database.segmentController.remove(ctx, deadline)
 	if hasData {

@@ -744,6 +744,12 @@ func (sc *segmentController[T, O]) getSegmentInterval() IntervalRule {
 	return sc.opts.SegmentInterval
 }
 
+func (sc *segmentController[T, O]) getTTL() IntervalRule {
+	sc.optsMutex.RLock()
+	defer sc.optsMutex.RUnlock()
+	return sc.opts.TTL
+}
+
 func (sc *segmentController[T, O]) updateOptions(resourceOpts *commonv1.ResourceOpts) {
 	sc.optsMutex.Lock()
 	defer sc.optsMutex.Unlock()
@@ -1192,7 +1198,7 @@ func (sc *segmentController[T, O]) remove(_ context.Context, deadline time.Time)
 // Queries should exclude such fully expired segments to avoid serving TTL-expired
 // data; partially expired segments remain visible until their end passes the deadline.
 func (sc *segmentController[T, O]) getRetentionDeadline() time.Time {
-	return sc.clock.Now().Local().Add(-sc.getOptions().TTL.estimatedDuration())
+	return sc.clock.Now().Local().Add(-sc.getTTL().estimatedDuration())
 }
 
 func (sc *segmentController[T, O]) getExpiredSegmentsTimeRange() *timestamp.TimeRange {
