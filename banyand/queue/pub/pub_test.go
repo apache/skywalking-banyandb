@@ -65,6 +65,7 @@ var _ = ginkgo.Describe("Publish and Broadcast", func() {
 			p.OnAddOrUpdate(node1)
 			node2 := getDataNode("node2", addr2)
 			p.OnAddOrUpdate(node2)
+			waitForTwoActiveNodes(p)
 
 			bp := p.NewBatchPublisher(15 * time.Second)
 			ctx := context.TODO()
@@ -316,6 +317,7 @@ var _ = ginkgo.Describe("Publish and Broadcast", func() {
 			p.OnAddOrUpdate(node1)
 			node2 := getDataNode("node2", addr2)
 			p.OnAddOrUpdate(node2)
+			waitForTwoActiveNodes(p)
 
 			req := &streamv1.QueryRequest{}
 			ff, err := p.Broadcast(15*time.Second, data.TopicStreamQuery, bus.NewMessage(bus.MessageID(1), req))
@@ -341,6 +343,7 @@ var _ = ginkgo.Describe("Publish and Broadcast", func() {
 			p.OnAddOrUpdate(node1)
 			node2 := getDataNode("node2", addr2)
 			p.OnAddOrUpdate(node2)
+			waitForTwoActiveNodes(p)
 
 			ff, err := p.Broadcast(15*time.Second, data.TopicStreamQuery, bus.NewMessage(bus.MessageID(1), &streamv1.QueryRequest{}))
 			gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
@@ -373,6 +376,7 @@ var _ = ginkgo.Describe("Publish and Broadcast", func() {
 			p.OnAddOrUpdate(node1)
 			node2 := getDataNode("node2", addr2)
 			p.OnAddOrUpdate(node2)
+			waitForTwoActiveNodes(p)
 
 			ff, err := p.Broadcast(3*time.Second, data.TopicStreamQuery, bus.NewMessage(bus.MessageID(1), &streamv1.QueryRequest{}))
 			gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
@@ -422,6 +426,7 @@ var _ = ginkgo.Describe("Publish and Broadcast", func() {
 			p.OnAddOrUpdate(node1)
 			node2 := getDataNodeWithLabels("node2", addr2, node2Labels)
 			p.OnAddOrUpdate(node2)
+			waitForTwoActiveNodes(p)
 
 			nodeSelectors := map[string][]string{
 				group1: {""},
@@ -473,6 +478,7 @@ var _ = ginkgo.Describe("Publish and Broadcast", func() {
 			p.OnAddOrUpdate(node1)
 			node2 := getDataNodeWithLabels("node2", addr2, node2Labels)
 			p.OnAddOrUpdate(node2)
+			waitForTwoActiveNodes(p)
 
 			nodeSelectors := map[string][]string{
 				group1: {"role=ingest"},

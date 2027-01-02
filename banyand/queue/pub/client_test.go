@@ -164,6 +164,12 @@ var _ = ginkgo.Describe("publish clients register/unregister", func() {
 	})
 })
 
+// waitForTwoActiveNodes waits for both nodes of a test to pass their health checks. On a busy machine a
+// new node can miss the first check and become active only after a retry.
+func waitForTwoActiveNodes(p *pub) {
+	gomega.EventuallyWithOffset(1, p.connMgr.ActiveCount, flags.EventuallyTimeout).Should(gomega.Equal(2))
+}
+
 func verifyClients(p *pub, active, evict, onAdd, onDelete int) {
 	verifyClientsWithGomega(gomega.Default, p, data.TopicCommon, active, evict, onAdd, onDelete)
 }
