@@ -22,6 +22,9 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime/debug"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -217,7 +220,39 @@ func Open[S SubQueue, O any](ctx context.Context, opts Opts[S, O], _ string) (*Q
 			q.activeSeries.Collect()
 		})
 	}
+	q.openExistingShards()
 	return q, nil
+}
+
+// openExistingShards reopens the shards left on disk, so the parts they queued before a restart
+// are synced without waiting for a new write.
+func (q *Queue[S, O]) openExistingShards() {
+	for _, entry := range q.lfs.ReadDir(q.location) {
+		suffix, found := strings.CutPrefix(entry.Name(), shardPathPrefix+"-")
+		if !entry.IsDir() || !found {
+			continue
+		}
+		shardID, err := strconv.ParseUint(suffix, 10, 32)
+		if err != nil {
+			continue
+		}
+		q.reopenShard(common.ShardID(shardID))
+	}
+}
+
+// reopenShard opens a shard found on disk. A failure, including the panic raised by an unreadable part,
+// is logged instead of blocking the other shards; the next write to the shard tries again.
+// It recovers directly because panicdiag.WithRecovery runs the process-wide abort hook, which would stop the liaison.
+func (q *Queue[S, O]) reopenShard(shardID common.ShardID) {
+	defer func() {
+		if panicVal := recover(); panicVal != nil {
+			q.logger.Error().Uint32("shard_id", uint32(shardID)).Str("panic", fmt.Sprint(panicVal)).
+				Str("stack", string(debug.Stack())).Msg("panicked while reopening shard")
+		}
+	}()
+	if _, err := q.GetOrCreateShard(shardID); err != nil {
+		q.logger.Error().Err(err).Uint32("shard_id", uint32(shardID)).Msg("failed to reopen shard")
+	}
 }
 
 // GetOrCreateShard gets or creates a shard with the given ShardID.
